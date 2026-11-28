@@ -127,7 +127,7 @@ UpgradeBehavior: install
 $releaseDateLine
 InstallerSwitches:
   Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
-  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART /SP-
+  SilentWithProgress: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
 Installers:
   - Architecture: x64
     InstallerUrl: $x64InstallerUrl

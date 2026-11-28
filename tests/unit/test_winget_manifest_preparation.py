@@ -31,6 +31,7 @@ def _check_complete_multifile_set(tmp_path, result):
     assert "DisplayName: SunPack 9.8.7 (arm64)" in installer
     assert "InstallerSha256: " + "A" * 64 in installer
     assert "InstallerSha256: " + "B" * 64 in installer
+    assert "  SilentWithProgress: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" in installer.splitlines()
     assert "PackageVersion: 9.8.7" in locale
 
 
