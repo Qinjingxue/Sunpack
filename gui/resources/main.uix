@@ -7,7 +7,7 @@ const passwordIndexes=new WeakMap();
 const historyDraftIndexes=new WeakMap();
 export default {
   data() { return {
-    tab:'tasks',theme:'system',themeChoice:0,appearance:'light',language:'en',texts:{},dispatch:false,requests:[],ready:false,busy:false,
+    tab:'tasks',theme:'system',themeChoice:0,appearance:'light',language:'en',texts:{},dispatch:false,requests:[],ready:false,cliBusy:false,contextMenuBusy:false,
     actionError:'',errors:{},cliAllowed:false,runtime:{known:false,running:false,enabled:false,syncError:false},
     taskCursors:[],taskPages:[],taskPending:null,taskRevision:0,tasks:{rows:[],hasMore:false,next:''},passwords:{rows:[]},fields:[],directories:[],
     startupEnabled:false,contextMenuEnabled:false,directoryQuery:'',directorySelection:'',
@@ -194,7 +194,11 @@ export default {
     rememberCellPointer(id,part,event) { this.cellPointer=event.button===0?{id:id,part:part,x:event.offsetX}:null; },
     cellPointerX(id,part) { let p=this.cellPointer; this.cellPointer=null; return p&&p.id===id&&p.part===part?p.x:null; },
     send(op,payload) {
-      if(op==='cli'||op==='contextMenu') { if(this.busy) return; this.busy=true; this.actionError=''; }
+      if(op==='cli'||op==='contextMenu') {
+        let busy=op==='cli'?'cliBusy':'contextMenuBusy';
+        if(this[busy]) return;
+        this[busy]=true; this.actionError='';
+      }
       let requests=op==='filterTasks'||op==='filterPasswords'||op==='refreshSearch'?this.requests.filter(r=>r.op!==op):this.requests;
       this.requests=requests.concat([{op:op,payload:payload||{}}]); this.dispatch=true;
     },
@@ -1088,7 +1092,7 @@ export default {
           <label id="theme-error" v-show="showThemeSetting &amp;&amp; saveErrors['@theme']" class="error">{{ errorText(saveErrors['@theme']) }}</label>
           <div id="contextMenuSetting" v-show="showContextMenuSetting" class="card settings-row">
             <div class="setting-copy"><label id="context-menu-title" class="setting-title">{{ texts.contextMenu }}</label></div>
-            <button id="contextMenuToggle" :enabled="cliAllowed &amp;&amp; !busy" @click="send('contextMenu',{enabled:!contextMenuEnabled})">{{ contextMenuAction }}</button>
+            <button id="contextMenuToggle" :enabled="cliAllowed &amp;&amp; !contextMenuBusy" @click="send('contextMenu',{enabled:!contextMenuEnabled})">{{ contextMenuAction }}</button>
           </div>
           <label v-show="actionError" class="error">{{ errorText(actionError) }}</label>
           <VirtualList id="configItems" class="column" estimated-height="140px"><div v-for="g in matchingBlocks" :key="g.key" :id="'block-'+g.id" :class="'setting-card '+appearance">

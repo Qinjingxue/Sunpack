@@ -1334,12 +1334,13 @@ void Application::work() {
                         if(kind=="roots") edit_feedback["saveAck"]["passwordRebases"]=std::move(saved_passwords.rebases);
                     } else if(op=="contextMenu") {
                         flags|=ContextMenu;
-                        edit_feedback["busy"]=false;
+                        edit_feedback["contextMenuBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
                         const auto action=p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable;
                         change_context_menu(options_.cli,action,action==ContextMenuAction::Enable
                             ?startup_language(dir):std::string{});
                     } else if(op=="cli") {
+                        edit_feedback["cliBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
                         auto action=p.value("action",std::string());
                         std::vector<std::wstring> args={L"watch"};
@@ -1348,21 +1349,19 @@ void Application::work() {
                         else throw std::runtime_error("cliOperationUnknown");
                         auto result=run_cli(options_.cli,args,stop_);
                         SetEvent(service_refresh_);
-                        Json feedback={{"busy",false}};
                         if(result.code!=0) {
                             Json output;
                             try { wide(result.output); output=std::move(result.output); }
                             catch(...) { output={{"source","cliEncoding"}}; }
-                            feedback["actionError"]=error_text("cliFailureOutput",{
+                            edit_feedback["actionError"]=error_text("cliFailureOutput",{
                                 {"failure",{{"source",error_text("cliFailed",{{"code",result.code}})}}},{"output",output}});
                         }
-                        publish(std::move(feedback)); flags|=Startup;
+                        flags|=Startup;
                     } else throw std::runtime_error("uiOperationUnknown");
                 } catch(const std::exception& e) {
                     auto message=std::string(e.what());
                     if(op=="commit") edit_feedback["saveAck"]={{"ok",false},{"error",message}};
-                    else if(op=="contextMenu") edit_feedback["actionError"]=message;
-                    else publish({{"busy",false},{"actionError",message}});
+                    else edit_feedback["actionError"]=std::move(message);
                 }
             }
             auto read=[&](unsigned bit,const char* file,std::string& previous,bool& loaded,auto apply) {

@@ -98,6 +98,28 @@ Json state(UiPage page,const char* key) {
     return parse_json(text.get());
 }
 
+void settings_action_contract(const wchar_t* layout) {
+    auto page=ui_page_load_file(layout);
+    assert(page);
+    ui_page_set_bool(page,"cliAllowed",true);
+    ui_page_set_text(page,"tab",L"config");
+    auto handle=ui_page_root(page);
+    auto* root=ui::GetContext().handles.LookupRaw(handle);
+    assert(root);
+    auto* startup=root->FindById("startupToggle");
+    auto* menu=root->FindById("contextMenuToggle");
+    assert(startup && startup->onClick && menu && menu->onClick && menu->enabled);
+
+    startup->onClick();
+    assert(menu->enabled);
+    menu->onClick();
+    assert(!menu->enabled);
+    auto requests=state(page,"requests");
+    assert(requests.size()==2 && requests[0]["op"]=="cli" && requests[1]["op"]=="contextMenu");
+    ui_widget_destroy(handle);
+    ui_page_destroy(page);
+}
+
 void script_error_contracts() {
     for(const auto* source:{
         R"(<script>
@@ -719,7 +741,7 @@ void watch_commands(Application& app,const fs::path& dir) {
         click(app,button);
         pump([&]{
             return fs::exists(args_path) && read_json(args_path)==args &&
-                   state(app.page(),"busy")==false;
+                   state(app.page(),"cliBusy")==false;
         },std::string("Run ")+button);
         assert(state(app.page(),"actionError")=="");
     };
@@ -740,7 +762,7 @@ void recover_task_log(Application& app,const fs::path& dir) {
         auto rows=state(app.page(),"tasks")["rows"];
         return fs::exists(args) && read_json(args)==Json::array({"watch","relog"}) &&
                rows.size()==1 && rows[0]["name"]=="recovered.001" &&
-               state(app.page(),"errors").empty() && state(app.page(),"busy")==false;
+               state(app.page(),"errors").empty() && state(app.page(),"cliBusy")==false;
     },"Recover corrupt task log");
 }
 
@@ -1294,6 +1316,7 @@ int wmain(int argc,wchar_t** argv) {
     _set_error_mode(_OUT_TO_STDERR);
     _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
     const std::wstring mode=argc>1?argv[1]:L"--acceptance";
+    if(mode==L"--settings-actions" && argc==3) { settings_action_contract(argv[2]); return 0; }
     if(mode==L"--script-errors") { script_error_contracts(); return 0; }
     if(mode==L"--startup-failure") return startup_failure_contract();
     if(mode==L"--theme" || mode==L"--theme-session") return theme_contracts(argc,argv);
