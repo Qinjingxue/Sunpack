@@ -535,7 +535,7 @@ fn scan_embedded_archives_native_with_iocp(
                     .min(sample.len() as u64) as usize;
                 let multiple = sample.get(after_first..end)
                     .is_some_and(|tail| memmem::find(tail, ZIP_EOCD).is_some());
-                let _ = physical_zip_eocd.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                let _ = physical_zip_eocd.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                     Some(if old == 0 && !multiple { first + 1 } else { u64::MAX })
                 });
             } else {
