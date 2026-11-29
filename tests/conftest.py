@@ -16,6 +16,10 @@ def repo_root() -> Path:
 
 def pytest_addoption(parser):
     parser.addoption("--diagnostics-dir", default=None, help="Persist acceptance test progress")
+    parser.addoption(
+        "--deep-archive-matrix", action="store_true",
+        help="Run complementary rows in archive matrix tests",
+    )
 
 
 def pytest_configure(config):

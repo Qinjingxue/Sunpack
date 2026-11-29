@@ -4,7 +4,6 @@ import json
 import os
 import random
 import shutil
-import subprocess
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -13,7 +12,7 @@ from pathlib import Path
 import psutil
 
 from tests.helpers.marker_utils import marker_was_extracted, open_shared_file
-from tests.helpers.native_fixture import file_inventory, native_fixture
+from tests.helpers.native_fixture import file_inventory
 from tests.helpers.package import wait_for as wait_for
 from tests.helpers.real_archives import ArchiveFixtureFactory, STREAM_FORMATS
 from tests.real.archive_boundary import assert_extracted
@@ -31,10 +30,6 @@ class Watch:
     root: Path
     output: Path
 
-    @property
-    def event_file(self):
-        return self.package.data / ".sunpack_watch" / "events.json"
-
     def start(self):
         return self.package.json("daemon", "start", "-nt")["summary"]
 
@@ -50,22 +45,13 @@ class Watch:
         write_passwords(self.package, self.root, passwords)
 
     def display(self):
-        return native_fixture("display_events", path=str(self.event_file))
+        return self.package.watch_display()
 
     def event(self, kind, *, path=None):
-        if not self.event_file.is_file():
-            return None
-        try:
-            display = self.display()
-            rows = (*display["history"], *display["live"])
-        except subprocess.CalledProcessError:
-            return None
-        return next((row for row in rows if row["event"] == kind and (
-            path is None or Path(row.get("path", "")).name == path
-        )), None)
+        return self.package.watch_event(kind, path=path, raw=True)
 
     def await_event(self, kind, *, path=None):
-        return wait_for(lambda: self.event(kind, path=path), f"Watch event {kind} for {path}", timeout=15)
+        return self.package.await_watch_event(kind, path=path, raw=True)
 
     def await_archive(self, case):
         wait_for(

@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.helpers.native_fixture import assemble_carrier, assert_exact_tree, file_inventory
+from tests.helpers.native_fixture import apate_bytes, assemble_carrier, assert_exact_tree, file_inventory
 from tests.helpers.real_archives import (
     ArchiveCase, ArchiveFixtureFactory, choose_entry_path,
     create_7z_archive, create_rar_archive, create_zip_archive, create_tar_archive,
@@ -28,7 +28,7 @@ class NestedCase:
     lz4_files: dict
 
 
-def build_nested_case(root: Path, tag: str, outer_format: str) -> NestedCase:
+def build_nested_case(root: Path, tag: str, outer_format: str, *, mapped_carrier: bool = False) -> NestedCase:
     """Disguised encrypted split -> carrier -> encrypted 7z -> two ZIP branches.
 
     Every encryption level has a distinct secret. The healthy ZIP branch must
@@ -64,7 +64,11 @@ def build_nested_case(root: Path, tag: str, outer_format: str) -> NestedCase:
     lz4_files = file_inventory(lz4_source)
     lz4 = fixtures / "healthy.tar.lz4"
     create_tar_archive(lz4_source, lz4, "tar.lz4")
-    layout = assemble_carrier(outer_source / "nested-picture.jpg", [middle, lz4], seed=0x1A2B3C, decoys=True)
+    carrier = outer_source / "nested-picture.jpg"
+    layout = assemble_carrier(carrier, [middle, lz4], seed=0x1A2B3C, decoys=True)
+    if mapped_carrier:
+        data = carrier.read_bytes()
+        carrier.write_bytes(apate_bytes(data, bytes(len(data))))
     (outer_source / "outer-note.txt").write_text(f"outer::{tag}\n", encoding="utf-8")
     archive_dir = root / f"input-{tag}"
     archive_dir.mkdir()

@@ -48,6 +48,10 @@ def create_lz4_frames(output: Path, paths: list[Path]) -> dict:
     return native_fixture("lz4", output=str(output), paths=[str(path) for path in paths])
 
 
+def apate_bytes(data: bytes, mask: bytes) -> bytes:
+    return mask + data[len(mask):] + data[:len(mask)][::-1] + len(mask).to_bytes(4, "little")
+
+
 def file_inventory(root: Path) -> dict[str, dict]:
     return {
         item["path"]: {"size": item["size"], "crc32": item["crc32"]}

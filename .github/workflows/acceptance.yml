@@ -3,6 +3,11 @@ name: Acceptance Tests
 on:
   pull_request:
   workflow_dispatch:
+    inputs:
+      deep_archive_matrix:
+        description: "Run complementary archive matrix rows"
+        type: boolean
+        default: false
   workflow_call:
 
 permissions:
@@ -106,8 +111,9 @@ jobs:
         shell: pwsh
         env:
           SUNPACK_ACCEPTANCE_DIAGNOSTICS_DIR: ${{ github.workspace }}\.cache\acceptance-diagnostics
+          SUNPACK_CI_DEEP_ARCHIVE_MATRIX: ${{ inputs.deep_archive_matrix }}
         run: |
-          .\run_acceptance_tests.ps1 -NoWait -SkipEnvironmentRefresh -BuildProfile ci -ParallelWorkers 2 -StepTimeoutSeconds 900
+          .\run_acceptance_tests.ps1 -NoWait -SkipEnvironmentRefresh -BuildProfile ci -ParallelWorkers 2 -StepTimeoutSeconds 900 -DeepArchiveMatrix:($env:SUNPACK_CI_DEEP_ARCHIVE_MATRIX -eq 'true')
 
       - name: Upload acceptance diagnostics
         if: always()

@@ -1,6 +1,5 @@
 """Real inputs that exercise multiple archive stages in the same request."""
 
-from pathlib import Path
 from shutil import copyfile
 
 import pytest
@@ -74,7 +73,8 @@ def test_one_carrier_supplies_two_independent_split_heads(package, tmp_path, ent
 
 
 @pytest.mark.requires_watch_broker
-def test_watch_password_retry_preserves_completed_split_input_with_shared_head(package, tmp_path, shared_head):
+@pytest.mark.parametrize("recovery", ["password-live", "password-after-restart"])
+def test_watch_shared_head_recovers_only_the_blocked_split_input(package, tmp_path, shared_head, recovery):
     # Only the PKZIP disks are blocked. The successful 7z still shares their
     # physical head, which must survive until the ZIP password is supplied.
     carrier, seven, zip_case = shared_head
@@ -82,26 +82,30 @@ def test_watch_password_retry_preserves_completed_split_input_with_shared_head(p
     watch = watch_setup(package, tmp_path, passwords=["wrong", seven.password], cleanup="d", recursive=True)
     sources = carrier.parent.rename(watch.root / carrier.parent.name)
     carrier = sources / carrier.name
-    watch.await_event("failed_password", path=carrier.name)
+    package.await_watch_event("failed_password", path=carrier.name, root=sources)
     watch.await_archive(seven)
-    watch.stop()
+    restart = recovery == "password-after-restart"
+    if restart:
+        watch.stop()
 
-    first, = watch.output.rglob(seven.marker_name)
-    before = (first.stat().st_ino, first.stat().st_mtime_ns)
+    first = _payload_directory(watch.output, seven) / seven.marker_name
+    before = first.stat()
     assert not marker_present(watch.output, zip_case.marker_name)
     assert carrier.read_bytes() == original
 
-    # Remove the successful branch's password before reopening the runtime.
-    # Its previous result must remain valid when the other input resumes.
-    assert package.run("--persistent-shutdown").returncode == 0
+    # Drop the successful branch's password as the other input becomes ready.
+    # Its previous result must survive both live reload and persisted recovery.
+    if restart:
+        assert package.run("--persistent-shutdown").returncode == 0
     watch.passwords(["wrong", zip_case.password])
-    watch.start()
-    watch.await_archive(zip_case)
+    if restart:
+        watch.start()
     wait_for(lambda: source_directory_cleaned(sources), "cleanup of the shared carrier and both sets of volumes")
     watch.stop()
 
     assert _payload_directory(watch.output, seven) == first.parent
-    assert (first.stat().st_ino, first.stat().st_mtime_ns) == before
+    after = first.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert _payload_directory(watch.output, zip_case) != first.parent
     watch.assert_no_terminal_failures()
 

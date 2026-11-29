@@ -198,9 +198,7 @@ impl VolumeAttempts {
             sizes.sort_unstable();
             sizes.dedup();
             for size in sizes {
-                let Some(end) = head.structure_offset.unwrap_or(0).checked_add(size).filter(|_| size > 0) else {
-                    continue;
-                };
+                if size == 0 { continue; }
                 let mut trimmed = Vec::with_capacity(layout.len());
                 for (number, choices) in &layout {
                     let domain = if *number == 1 {
@@ -212,9 +210,9 @@ impl VolumeAttempts {
                                 if source.end - source.start == size { replacements.push(i); }
                                 continue;
                             }
-                            if end > source.end {
+                            let Some(end) = source.start.checked_add(size).filter(|&end| end <= source.end) else {
                                 continue;
-                            }
+                            };
                             if distinct_base_paths && end == source.end {
                                 replacements.push(i);
                                 continue;
@@ -361,9 +359,8 @@ fn head_geometry(head: &VolumeAnchor, format: &str) -> (Option<u64>, Option<u64>
 
 fn group_head_views(view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>, raw_zip: bool,
     locals_cache: Option<&super::structural::ZipLocalKeys<'_>>) -> HashMap<usize, Vec<usize>> {
-    // Group only heads at the same logical position with compatible structure.
     let mut equivalent = HashMap::new();
-    let mut aliases = HashMap::<usize, Vec<usize>>::new();
+    let mut aliases = group_physical_head_views(view, heads);
     if heads.len() > 1 {
         let mut repeated = HashSet::new();
         let mut paths = HashSet::new();
@@ -417,12 +414,62 @@ fn group_head_views(view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>, raw_
             match equivalent.entry(key) {
                 std::collections::hash_map::Entry::Vacant(entry) => { entry.insert(i); true }
                 std::collections::hash_map::Entry::Occupied(entry) => {
-                    aliases.entry(*entry.get()).or_default().push(i);
+                    let others = aliases.remove(&i);
+                    let merged = aliases.entry(*entry.get()).or_default();
+                    merged.push(i);
+                    merged.extend(others.into_iter().flatten());
                     false
                 }
             }
         });
     }
+    aliases
+}
+
+// An intact head can be exposed verbatim at different offsets. The header
+// and every available byte of the shorter slice come from the same forward
+// run. Keep the longer carrier's trim geometry and try all admitted bounds
+// in one slot domain. RAR already has a disk boundary and requires equality.
+fn group_physical_head_views(
+    view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>,
+) -> HashMap<usize, Vec<usize>> {
+    let mut aliases = HashMap::<usize, Vec<usize>>::new();
+    if heads.len() < 2 || !heads.iter().any(|&(i, _)| view.rows[i].anchor.as_ref().unwrap().view.is_some()) {
+        return aliases;
+    }
+    let mut identities = HashMap::new();
+    let mut superseded = HashSet::new();
+    for &(i, _) in heads.iter() {
+        let a = view.rows[i].anchor.as_ref().unwrap();
+        let end = a.extent_end().min(a.carrier_limit.unwrap_or(a.size));
+        let PhysicalRanges::Forward(start, Some(end)) =
+            PhysicalRanges::new(a.view.as_deref(), a.structure_offset.unwrap_or(0), Some(end))
+        else { continue; };
+        let rar_end = if a.format == "rar" {
+            if a.proven_extent_end().is_none() { continue; }
+            Some(end)
+        } else {
+            None
+        };
+        let unresolved = a.has_unresolved_carrier_extent();
+        // Preserve independent, explicitly bounded head extents. Only a
+        // carrier with an unknown end can cover a shorter observed extent.
+        let key = (&view.rows[i].path_key, start, rar_end);
+        let (representative, bound, trim, plain) = identities
+            .entry(key).or_insert((i, end, unresolved, a.view.is_none()));
+        if *representative == i || (*bound != end && !(*trim || unresolved)) {
+            continue;
+        }
+        let prefer = (unresolved, end, a.view.is_none()) > (*trim, *bound, *plain);
+        let (keep, omit) = if prefer { (i, *representative) } else { (*representative, i) };
+        let previous = aliases.remove(&omit);
+        let group = aliases.entry(keep).or_default();
+        group.push(omit);
+        group.extend(previous.into_iter().flatten());
+        superseded.insert(omit);
+        if prefer { (*representative, *bound, *trim, *plain) = (i, end, unresolved, a.view.is_none()); }
+    }
+    heads.retain(|(i, _)| !superseded.contains(i));
     aliases
 }
 

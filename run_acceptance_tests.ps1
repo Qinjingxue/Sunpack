@@ -3,6 +3,7 @@ param(
     [switch]$VerboseOutput,
     [switch]$NoWait,
     [switch]$SkipEnvironmentRefresh,
+    [switch]$DeepArchiveMatrix,
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [ValidateSet("release", "ci")]
@@ -505,6 +506,14 @@ try {
         "--dist", "worksteal", "tests/blackbox", "tests/unit", "tests/integration", "tests/real",
         "--ignore=tests/integration/test_disk_full_pause_resume.py"
     )
+    if ($DeepArchiveMatrix) {
+        Invoke-TestStep -Label "Complementary archive matrix" -RequireExecutedTests -Command @(
+            $python, "-m", "pytest", $pytestVerbosity, "-rs", "-n", [string]$ParallelWorkers,
+            "--dist", "worksteal", "--deep-archive-matrix",
+            "tests/blackbox/test_read_views.py::test_split_view_matrix_preserves_public_scan_and_delivery",
+            "tests/real/test_external_structure_corpus.py::test_empty_archive_preserves_output_without_recursive_children"
+        )
+    }
     # DiskPart must retain elevation, unlike ordinary launcher/GUI tests.
     # Missing elevation or any prerequisite skip is an incomplete acceptance run.
     $diskTestWorkers = if ($ParallelWorkers -gt 1) { [Math]::Min(3, $ParallelWorkers) } else { 0 }

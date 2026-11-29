@@ -58,6 +58,7 @@ _JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION = 8
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_JOB_MEMORY = 0x00000200
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_JOB_OBJECT_LIMIT_AFFINITY = 0x00000010
 _KERNEL = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
@@ -90,14 +91,18 @@ def _check(result):
 
 
 class WindowsJob:
-    def __init__(self, memory_limit=None):
+    def __init__(self, memory_limit=None, *, affinity_mask=None):
         self.memory_limit = memory_limit
+        self.affinity_mask = affinity_mask
 
     def __enter__(self):
         self.handle = _create_job(None, None)
         _check(self.handle)
         limits = _ExtendedLimits()
         limits.basic.flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if self.affinity_mask is not None:
+            limits.basic.flags |= _JOB_OBJECT_LIMIT_AFFINITY
+            limits.basic.affinity = self.affinity_mask
         if self.memory_limit is not None:
             limits.basic.flags |= _JOB_OBJECT_LIMIT_JOB_MEMORY
             limits.job_memory_limit = self.memory_limit
@@ -109,6 +114,8 @@ class WindowsJob:
                               ctypes.byref(configured), ctypes.sizeof(configured), None))
             assert configured.basic.flags & limits.basic.flags == limits.basic.flags
             assert configured.job_memory_limit == limits.job_memory_limit
+            if self.affinity_mask is not None and configured.basic.affinity != self.affinity_mask:
+                raise RuntimeError("Windows Job did not apply the requested processor affinity")
         except BaseException:
             _winapi.CloseHandle(self.handle)
             raise

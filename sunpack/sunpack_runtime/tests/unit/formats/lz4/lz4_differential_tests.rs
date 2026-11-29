@@ -2,6 +2,8 @@
 //! Payload checksums are deliberately deferred by the structural walker.
 use super::tests::{frame, index};
 use super::*;
+use crate::test_support::{fuzz_random, fuzz_replay};
+use std::ops::RangeInclusive;
 
 #[repr(C)]
 #[derive(Default)]
@@ -166,22 +168,27 @@ fn header_acceptance_matches_liblz4_for_all_flags_and_block_descriptors() {
     }
 }
 
-fn random(state: &mut u32) -> u32 {
-    *state ^= *state << 13;
-    *state ^= *state >> 17;
-    *state ^= *state << 5;
-    *state
-}
-fn compare_stream(bytes: &[u8], case: usize) {
+fn compare_stream(bytes: &[u8], original: Option<&[u8]>, seed: u32, case: usize) {
     let reference = Reference::decode(bytes);
+    if let Some(original) = original {
+        assert_eq!(
+            reference.as_deref(),
+            Some(original),
+            "fixture seed={seed} case={case}"
+        );
+    }
     let mut output = Vec::new();
     let decoded = decode_into(std::io::Cursor::new(bytes), &mut output).map(|()| output);
     assert_eq!(
         decoded.is_ok(),
         reference.is_some(),
-        "decoder mutation {case}: {bytes:02x?}"
+        "decoder seed={seed} case={case}: {bytes:02x?}"
     );
     let parsed = index(bytes.to_vec(), 0);
+    assert!(
+        parsed.end <= bytes.len() as u64,
+        "walker bounds seed={seed} case={case}: {parsed:?}"
+    );
     // A stream containing only skippable records is decodable, but deliberately
     // does not establish LZ4 archive identity without external format context.
     let structural_complete = parsed.error.is_empty()
@@ -191,76 +198,101 @@ fn compare_stream(bytes: &[u8], case: usize) {
         assert_eq!(
             decoded.unwrap(),
             reference,
-            "decoder output mutation {case}"
+            "decoder bytes seed={seed} case={case}"
         );
         assert!(
             structural_complete,
-            "walker rejected valid stream {case}: {parsed:?}"
+            "walker rejected valid stream seed={seed} case={case}: {parsed:?}"
         );
         if let Some(size) = parsed.decoded_size {
-            assert_eq!(size, reference.len() as u64);
+            assert_eq!(
+                size,
+                reference.len() as u64,
+                "walker size seed={seed} case={case}"
+            );
         }
-    } else if !structural_complete {
-        assert!(
-            decoded.is_err(),
-            "decoder accepted an incomplete structure {case}"
-        );
     }
     // A structurally complete frame with a bad payload/checksum is expected to
     // be rejected only by the decoder. Do not turn analysis into a full decode.
 }
 
-#[test]
-fn mutated_streams_match_liblz4_and_do_not_drift_from_structural_bounds() {
-    let mut state = 0x5a17_c0de;
+fn check_stream_mutations(seed: u32, cases: RangeInclusive<usize>) {
+    let mut state = seed;
     let mut case = 0;
-    for _ in 0..256 {
+    loop {
         let mut bytes = Vec::new();
-        for _ in 0..1 + random(&mut state) % 3 {
-            if random(&mut state) & 1 != 0 {
-                let size = random(&mut state) % 16;
-                bytes.extend_from_slice(&(0x184d2a50 | (random(&mut state) & 15)).to_le_bytes());
+        let mut original = Vec::new();
+        for _ in 0..1 + fuzz_random(&mut state) % 3 {
+            if fuzz_random(&mut state) & 1 != 0 {
+                let size = fuzz_random(&mut state) % 16;
+                bytes.extend_from_slice(
+                    &(0x184d2a50 | (fuzz_random(&mut state) & 15)).to_le_bytes(),
+                );
                 bytes.extend_from_slice(&size.to_le_bytes());
-                bytes.extend((0..size).map(|_| random(&mut state) as u8));
+                bytes.extend((0..size).map(|_| fuzz_random(&mut state) as u8));
             }
-            let flags = 0x40 | ((random(&mut state) as u8 & 15) << 2);
-            let compressed = random(&mut state) & 1 != 0;
-            let payload: Vec<u8> = (0..random(&mut state) % 2048)
+            let flags = 0x40 | ((fuzz_random(&mut state) as u8 & 15) << 2);
+            let compressed = fuzz_random(&mut state) & 1 != 0;
+            let payload: Vec<u8> = (0..fuzz_random(&mut state) % 2048)
                 .map(|at| {
                     if compressed {
                         (at % 17) as u8
                     } else {
-                        random(&mut state) as u8
+                        fuzz_random(&mut state) as u8
                     }
                 })
                 .collect();
+            original.extend_from_slice(&payload);
             bytes.extend(if compressed {
                 Reference::encode(&payload)
             } else {
                 frame(
                     &payload,
                     flags,
-                    (4 + random(&mut state) as u8 % 4) << 4,
+                    (4 + fuzz_random(&mut state) as u8 % 4) << 4,
                     (flags & 8 != 0).then_some(payload.len() as u64),
                     None,
                 )
             });
         }
-        compare_stream(&bytes, case);
-        case += 1;
-        for mutation in 0..16 {
-            let mut mutated = bytes.clone();
-            let at = random(&mut state) as usize % mutated.len();
-            match mutation % 4 {
-                0 => mutated[at] ^= 1 << (random(&mut state) % 8),
-                1 => mutated.truncate(at),
-                2 => {
-                    mutated.remove(at);
+        // Preserve the existing seed's input order. Replay advances the generator
+        // through earlier cases without decoding them.
+        for variant in 0..17 {
+            if variant == 0 {
+                if cases.contains(&case) {
+                    compare_stream(&bytes, Some(&original), seed, case);
                 }
-                _ => mutated.insert(at, random(&mut state) as u8),
+            } else {
+                let mut mutated = bytes.clone();
+                let at = fuzz_random(&mut state) as usize % mutated.len();
+                match (variant - 1) % 4 {
+                    0 => mutated[at] ^= 1 << (fuzz_random(&mut state) % 8),
+                    1 => mutated.truncate(at),
+                    2 => {
+                        mutated.remove(at);
+                    }
+                    _ => mutated.insert(at, fuzz_random(&mut state) as u8),
+                }
+                if cases.contains(&case) {
+                    compare_stream(&mutated, None, seed, case);
+                }
             }
-            compare_stream(&mutated, case);
+            if case == *cases.end() {
+                return;
+            }
             case += 1;
         }
     }
+}
+
+#[test]
+fn mutated_streams_match_liblz4_and_do_not_drift_from_structural_bounds() {
+    check_stream_mutations(0x5a17_c0de, 0..=256 * 17 - 1);
+}
+
+#[test]
+#[ignore = "extended seeded run and single-case replay"]
+fn fuzz_lz4_streams() {
+    let (seed, cases) = fuzz_replay(0x7c91_d02f, 4_096 * 17);
+    check_stream_mutations(seed, cases);
 }

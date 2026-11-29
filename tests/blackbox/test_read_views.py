@@ -12,14 +12,12 @@ from pathlib import Path
 
 import pytest
 
-from tests.blackbox.test_format_volume_matrix import _carrier, _one_marker, PASSWORD
+from tests.helpers.case_matrix import MatrixCase, select_cases
+from tests.helpers.native_fixture import apate_bytes as _apate
 from tests.helpers.real_archives import (
     ArchiveFixtureFactory, create_encrypted_rar_archive, create_zip_multidisk_archive,
 )
-
-
-def _apate(data, mask):
-    return mask + data[len(mask):] + data[:len(mask)][::-1] + len(mask).to_bytes(4, "little")
+from tests.helpers.split_carrier import PASSWORD, assert_split_carrier_outputs, make_split_carrier
 
 
 @pytest.mark.parametrize("mapped", [False, True])
@@ -108,7 +106,7 @@ def test_exact_depth_and_multi_volume_scan_summary(package, tmp_path):
     assert inside.read_bytes() == b"two exact layers"
 
     package.configure(filesystem={"read_views": ["plain", "apate:1", "apate:2"]})
-    case, parts = _carrier(tmp_path, "zip-spanned", PASSWORD)
+    case, parts = make_split_carrier(tmp_path, "zip-spanned", PASSWORD)
     for index, part in enumerate(parts[1:]):
         data = _apate(part.read_bytes(), b"JPEG")
         part.write_bytes(_apate(data, b"another mask") if index % 2 else data)
@@ -120,7 +118,7 @@ def test_exact_depth_and_multi_volume_scan_summary(package, tmp_path):
     assert all("view" not in src for src in group.get("volume_attempts", {}).get("sources", []))
     output = tmp_path / "volumes"
     package.json("extract", "-d", "-p", PASSWORD, "-o", output, "-c", "k", parts[0])
-    _one_marker(output, case)
+    assert_split_carrier_outputs(output, case)
 
 
 def test_transformed_7z_continuation_replaces_missing_volume_result(package, tmp_path):
@@ -152,7 +150,7 @@ def test_transformed_7z_continuation_replaces_missing_volume_result(package, tmp
 
 
 def test_selected_mixed_carrier_keeps_ordinary_peers_and_restored_siblings(package, tmp_path):
-    case, parts = _carrier(tmp_path, "rar5", PASSWORD)
+    case, parts = make_split_carrier(tmp_path, "rar5", PASSWORD)
     head = parts[0].read_bytes()
     parts[0].write_bytes(_apate(head, bytes(len(head))))
     for path in parts[1:]:
@@ -171,7 +169,7 @@ def test_selected_mixed_carrier_keeps_ordinary_peers_and_restored_siblings(packa
         output = tmp_path / ("out-" + source.name)
         result = package.json("extract", *flags, "-p", PASSWORD, "-c", "k", "-o", output, source)
         assert result["summary"]["failed_count"] == 0
-        _one_marker(output, case)
+        assert_split_carrier_outputs(output, case)
         sibling, = output.rglob("mask-sibling.txt")
         assert sibling.read_bytes() == b"ordinary ZIP mask"
         assert not list(output.rglob("unrelated.txt"))
@@ -338,61 +336,176 @@ def test_raw_zip_volume_views_with_indistinguishable_local_headers(package, tmp_
         assert sorted((p.name, p.read_bytes()) for p in out.rglob("*.txt")) == sorted(files.items())
 
 
-@pytest.mark.parametrize("kind", ["7z", "zip", "zip-spanned", "rar4", "rar5"])
-def test_three_volume_view_permutations(package, tmp_path, kind):
-    package.configure(filesystem={"read_views": ["plain", "apate:1", "apate:2"]})
+_VIEW_KINDS = ("7z", "zip", "zip-spanned", "rar4", "rar5")
+_VIEW_TARGETS = ("head", "middle", "tail", "directory")
+_CARRIER_PREFIX = b"carrier prefix" * 17
+_ANONYMOUS_KINDS = ("7z", "zip", "zip-spanned")
+# Reproduce intermediate ZIP local-header signatures with independent route,
+# filename and plain-view policy choices. Only one logical archive should be delivered.
+_ZIP_VIEW_WITNESSES = (
+    "original-202-tail-deep-mask0-plain",
+    "original-312-head-normal-mask0-mapped",
+    "numbered-302-directory-deep-mask0-plain",
+    "numbered-311-directory-deep-mask0-mapped",
+    "numbered-321-directory-deep-mask0-mapped",
+    "numbered-322-directory-deep-mask0-mapped",
+)
+
+
+def _view_case(layout, depths, target, deep, mask_start, plain):
+    head, middle, tail = depths
+    public_views = set(depths) == {0, 1, 2}
+    return MatrixCase(
+        f"{layout}-{head}{middle}{tail}-{target}-{'deep' if deep else 'normal'}-"
+        f"mask{mask_start}-{'plain' if plain else 'mapped'}",
+        {
+            "head": head, "middle": middle, "tail": tail, "layout": layout,
+            "target": target, "deep": deep, "mask_start": mask_start,
+            "plain": plain, "public_views": public_views,
+            "max_depth": max(depths),
+        },
+        cost=1 + int(public_views),
+    )
+
+
+def _historic_view_cases(kind):
+    for index, depths in enumerate(itertools.product(range(3), repeat=3)):
+        yield _view_case(
+            "numbered", depths, _VIEW_TARGETS[index % 4], bool(index % 2), index % 3,
+            depths not in ((2, 2, 1), (2, 2, 2)),
+        )
+    if kind in _ANONYMOUS_KINDS:
+        yield _view_case("anonymous", (0, 1, 2), "middle", False, 0, True)
+        yield _view_case("anonymous", (1, 1, 0), "middle", True, 1, True)
+
+
+def _split_view_candidates():
+    # Per-volume transforms, discovery entry and disguise vary independently.
+    # Without plain enabled, every volume must have a configured mapped view.
+    for depths in itertools.product(range(4), repeat=3):
+        for layout, target, deep, mask in itertools.product(
+            ("original", "numbered"), _VIEW_TARGETS, (False, True),
+            range(4) if any(depths) else (0,),
+        ):
+            for plain in ((True, False) if all(depths) else (True,)):
+                yield _view_case(layout, depths, target, deep, mask, plain)
+
+
+def _split_view_plan(kind, deep):
+    historic = tuple(_historic_view_cases(kind))
+    legal = {case.id: case for case in _split_view_candidates()}
+    legal.update((case.id, case) for case in historic)
+    witnesses = {case.id for case in historic if (
+        case.factors["layout"] == "anonymous" or not case.factors["plain"]
+        or case.id.startswith("numbered-000-")
+    )}
+    if kind == "zip":
+        witnesses.update(_ZIP_VIEW_WITNESSES[:2])
+    standard = select_cases(
+        legal.values(),
+        groups=(
+            ("head", "middle"), ("middle", "tail"), ("head", "tail"),
+            ("target", "layout", "deep"), ("mask_start", "deep"),
+            ("middle", "target"), ("tail", "mask_start"), ("head", "mask_start"),
+            ("middle", "mask_start"), ("plain", "max_depth"),
+            ("public_views", "target", "deep"),
+        ),
+        mandatory=witnesses,
+    )
+    if not deep:
+        return standard
+    standard_ids = {case.id for case in standard}
+    witnesses = standard_ids | {case.id for case in historic}
+    if kind == "zip":
+        witnesses.update(_ZIP_VIEW_WITNESSES)
+    extended = select_cases(
+        legal.values(),
+        groups=(("head", "middle", "tail"), ("middle", "target", "deep")),
+        mandatory=witnesses,
+    )
+    return tuple(case for case in extended if case.id not in standard_ids)
+
+
+def pytest_generate_tests(metafunc):
+    if "split_view_case" not in metafunc.fixturenames:
+        return
+    deep = metafunc.config.getoption("--deep-archive-matrix")
+    metafunc.parametrize(("split_view_fixture", "split_view_case"), [
+        pytest.param(kind, case, id=f"{kind}-{case.id}")
+        for kind in _VIEW_KINDS for case in _split_view_plan(kind, deep)
+    ], indirect=["split_view_fixture"], scope="module")
+
+
+@pytest.fixture(scope="module")
+def split_view_fixture(request, tmp_path_factory):
+    kind = request.param
+    fixture_root = tmp_path_factory.mktemp(f"view-{kind}")
     options = dict(password=PASSWORD, payload_size=150 * 1024, split_volume_size=64 * 1024)
     if kind == "zip-spanned":
-        case = create_zip_multidisk_archive(tmp_path, kind, **options)
+        case = create_zip_multidisk_archive(fixture_root, kind, **options)
     elif kind in ("rar4", "rar5"):
         case = create_encrypted_rar_archive(
-            tmp_path, kind, rar4=kind == "rar4", header_encrypt=True, split=True, **options)
+            fixture_root, kind, rar4=kind == "rar4", header_encrypt=True, split=True, **options)
     else:
         case = ArchiveFixtureFactory().create(
-            tmp_path, kind, kind, compression_level=0, split=True, **options)
-    parts = sorted(case.archive_dir.iterdir(), key=lambda p: (kind == "zip-spanned" and p.suffix == ".zip", p.name))
-    assert len(parts) == 3
-    disks = [part.read_bytes() for part in parts]
-    parts = [p.rename(p.with_name(f"mixed.{i:03d}.blob")) for i, p in enumerate(parts, 1)]
+            fixture_root, kind, kind, compression_level=0, split=True, **options)
+    originals = sorted(
+        case.archive_dir.iterdir(), key=lambda p: (kind == "zip-spanned" and p.suffix == ".zip", p.name),
+    )
+    assert len(originals) == 3
     expected = sorted((name, meta["size"], meta["crc32"])
                       for name, meta in case.metadata["expected_files"].items())
-    cases = list(itertools.product(range(3), repeat=3))
-    if kind in ("7z", "zip", "zip-spanned"):
-        cases.extend([(0, 1, 2), (1, 1, 0)])
-    for index, depths in enumerate(cases):
-        opaque = index >= 27
-        if depths == (2, 2, 1):
-            package.configure(filesystem={"read_views": ["apate:1", "apate:2"]})
-        if index == 27:
-            package.configure(filesystem={"read_views": ["plain", "apate:1", "apate:2"]})
-            # Selecting an anonymous interior chunk must discover an embedded
-            # first disk through the original filename-stem peer scope.
-            parts = [p.rename(p.with_name(name)) for p, name in zip(parts, ("mixed.b", "mixed.a", "mixed.c"))]
-            disks[0] = b"carrier prefix" * 17 + disks[0]
-        for part, disk, depth in zip(parts, disks, depths):
-            data = disk
-            for layer in range(depth):
-                # Include masks that preserve valid local headers and masks
-                # that erase all of the disk's physical signatures.
-                mask = (data[:8], bytes(len(data)), b"JPEG mask")[(index + layer) % 3]
-                data = _apate(data, mask)
-            part.write_bytes(data)
-        target = [*parts, case.archive_dir][index % 4]
-        flags = ("-d",) if index % 2 else ()
-        if opaque:
-            target = parts[1]
-            flags = () if index == 27 else ("-d",)
-        passwords = ("-p", "wrong-password", "-p", PASSWORD)
-        if sorted(depths) == [0, 1, 2]:
-            item, = package.json("scan", *flags, *passwords, target)["items"]
-            assert item["views"] == [{"method": "plain"}, {"method": "apate", "depth": 1},
-                                     {"method": "apate", "depth": 2}], (kind, depths, item)
-            if opaque:
-                assert item["offset"] == len(b"carrier prefix" * 17), (kind, depths, item)
-        out = tmp_path / f"out-{index}"
-        report = package.json("extract", *flags, *passwords, "-c", "k", "-o", out, target)
-        assert report["summary"]["failed_count"] == 0, (kind, depths)
-        assert _output_inventory(out) == expected, (kind, depths, target)
+    return tuple((part.name, part.read_bytes()) for part in originals), expected
+
+
+def test_split_view_matrix_preserves_public_scan_and_delivery(
+    package, tmp_path, split_view_fixture, split_view_case,
+):
+    disks, expected = split_view_fixture
+    factors = split_view_case.factors
+    layout = factors["layout"]
+    if layout == "anonymous":
+        names = ("mixed.b", "mixed.a", "mixed.c")
+    elif layout == "numbered":
+        names = ("mixed.001.blob", "mixed.002.blob", "mixed.003.blob")
+    else:
+        names = tuple(name for name, _ in disks)
+    folder = tmp_path / "input"
+    folder.mkdir()
+    parts = tuple(folder / name for name in names)
+    tags = ["plain"] if factors["plain"] else []
+    tags.extend(f"apate:{depth}" for depth in range(1, max(2, factors["max_depth"]) + 1))
+    package.configure(filesystem={"read_views": tags})
+    depths = (factors["head"], factors["middle"], factors["tail"])
+    for position, (part, (_, disk), depth) in enumerate(zip(parts, disks, depths, strict=True)):
+        # An anonymous middle disk must find its embedded head via peer scope.
+        data = _CARRIER_PREFIX + disk if layout == "anonymous" and position == 0 else disk
+        for layer in range(depth):
+            mask_start = factors["mask_start"]
+            mask_kind = (mask_start + layer) % 3
+            if mask_start == 3 and layer == 0:
+                mask = bytes(len(data) + 1)
+            elif mask_kind == 0:
+                mask = data[:8]
+            elif mask_kind == 1:
+                mask = bytes(len(data))
+            else:
+                mask = b"JPEG mask"
+            data = _apate(data, mask)
+        part.write_bytes(data)
+    target = (*parts, folder)[_VIEW_TARGETS.index(factors["target"])]
+    flags = ("-d",) if factors["deep"] else ()
+    passwords = ("-p", "wrong-password", "-p", PASSWORD)
+    if factors["public_views"]:
+        item, = package.json("scan", *flags, *passwords, target)["items"]
+        assert item["views"] == [{"method": "plain"}, {"method": "apate", "depth": 1},
+                                 {"method": "apate", "depth": 2}], (split_view_case, item)
+        if layout == "anonymous":
+            assert item["offset"] == len(_CARRIER_PREFIX), (split_view_case, item)
+    out = tmp_path / "out"
+    report = package.json("extract", *flags, *passwords, "-c", "k", "-o", out, target)
+    assert report["summary"]["failed_count"] == 0, (split_view_case, report)
+    assert _output_inventory(out) == expected, split_view_case
 
 
 def _output_inventory(directory):
@@ -634,7 +747,7 @@ def test_recursive_ratio_keeps_selected_disks_peers(package, tmp_path):
 
     # Normal mode discovers this head inside an admitted carrier. Its smaller
     # disks also contain prefixes, so geometry alone cannot recover the set.
-    case, disks = _carrier(tmp_path / "prefixed", "rar5", PASSWORD)
+    case, disks = make_split_carrier(tmp_path / "prefixed", "rar5", PASSWORD)
     outer = tmp_path / "nested-rar.blob"
     packed = io.BytesIO()
     with zipfile.ZipFile(packed, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -645,12 +758,12 @@ def test_recursive_ratio_keeps_selected_disks_peers(package, tmp_path):
     outer.write_bytes(_apate(packed.getvalue(), b"mask"))
     output = tmp_path / "prefixed-out"
     package.json("extract", "-r", "2", "-p", PASSWORD, "-o", output, "-c", "k", outer)
-    _one_marker(output, case)
+    assert_split_carrier_outputs(output, case)
 
 
 @pytest.mark.requires_watch_broker
 def test_watch_restores_views_after_missing_volume_restart(package, tmp_path):
-    case, parts = _carrier(tmp_path, "rar5", PASSWORD)
+    case, parts = make_split_carrier(tmp_path, "rar5", PASSWORD)
     for i, part in enumerate(parts):
         data = _apate(part.read_bytes(), b"header")
         part.write_bytes(_apate(data, bytes(64)) if i % 2 else data)
@@ -668,7 +781,7 @@ def test_watch_restores_views_after_missing_volume_restart(package, tmp_path):
     parts[1].write_bytes(missing)
     with package.watch_session():
         package.await_watch_event("done", root=case.archive_dir)
-    saved = _one_marker(output, case).stat()
+    saved = assert_split_carrier_outputs(output, case).stat()
     assert (saved.st_ino, saved.st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
 
 def test_zip_discovery_and_missing_parity(package, tmp_path):

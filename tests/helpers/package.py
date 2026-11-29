@@ -5,6 +5,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 import pytest
@@ -68,28 +69,43 @@ class Package:
 
         wait_for(admitted, "admission of startup Watch candidates")
 
-    def await_watch_event(self, *kinds, path=None, after=0, root=None):
-        events = self.data / ".sunpack_watch" / "events.json"
+    @property
+    def watch_event_file(self):
+        return self.data / ".sunpack_watch" / "events.json"
 
-        def find():
-            if not events.is_file():
-                return None
-            try:
-                display = native_fixture("display_events", path=str(events))
-            except subprocess.CalledProcessError:
-                return None  # The display store can be publishing its manifest.
+    def watch_display(self):
+        return native_fixture("display_events", path=str(self.watch_event_file))
+
+    def watch_event(self, *kinds, path=None, after=None, root=None, raw=False):
+        if not self.watch_event_file.is_file():
+            return None
+        try:
+            display = self.watch_display()
+        except subprocess.CalledProcessError:
+            return None  # The display store can be publishing its manifest.
+        if raw:
+            # Download scenarios also inspect grouped cards and historical events.
+            rows = chain(display["history"], display["live"])
+        else:
+            if after is None:
+                after = 0
             live = (row for row in display["live"]
                     if "members" not in row or row["event"] in ("failed_password", "suspended_missing_volume"))
             history = (row for row in display["history"] if "members" not in row)
-            for row in (*live, *history):
-                if row["event"] not in kinds or row["ts"] <= after:
-                    continue
-                source = Path(row.get("path", ""))
-                if (path is None or source.name == path) and (root is None or source.parent == root):
-                    return row
-            return None
+            rows = chain(live, history)
+        for row in rows:
+            if row["event"] not in kinds or (after is not None and row["ts"] <= after):
+                continue
+            source = Path(row.get("path", ""))
+            if (path is None or source.name == path) and (root is None or source.parent == root):
+                return row
+        return None
 
-        return wait_for(find, f"Watch event {kinds} for {path or root or self.data}", timeout=15)
+    def await_watch_event(self, *kinds, path=None, after=None, root=None, raw=False):
+        return wait_for(
+            lambda: self.watch_event(*kinds, path=path, after=after, root=root, raw=raw),
+            f"Watch event {kinds} for {path or root or self.data}", timeout=15,
+        )
 
     def configure(self, *, live=True, **overrides):
         path = self.data / "sunpack_config.json"

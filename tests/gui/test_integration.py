@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from tests.helpers.installer import inno_compiler
+from tests.helpers.split_carrier import watch_encrypted_rar5_recovery
 
 def _windows_argv(command: str) -> list[str]:
     parse = ctypes.windll.shell32.CommandLineToArgvW
@@ -29,23 +30,32 @@ def _windows_argv(command: str) -> list[str]:
 
 
 @pytest.mark.requires_watch_broker
-def test_encrypted_rar5_recovery_keeps_one_gui_card(package, tmp_path, repo_root):
+def test_encrypted_rar5_recovery_preserves_distinct_gui_cards(package, tmp_path, repo_root):
     # Reuse the real archive lifecycle. Runtime-only assertions cannot catch
     # stale cards, lost member chips, or C++ status projection after head changes.
-    from tests.blackbox.test_format_volume_matrix import _watch_encrypted_rar5_recovery
-
     arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
     binary = Path(os.environ.get("SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe"))
     assert binary.is_file(), "Build the native GUI with scripts/build_gui.ps1"
 
+    sibling_outputs = None
+
     def project(phase, parts, head):
+        nonlocal sibling_outputs
         result = subprocess.run(
             [str(binary), "--project", str(package.data / ".sunpack_watch" / "events.json")],
             capture_output=True, text=True, encoding="utf-8", check=True, timeout=30,
         )
         rows = json.loads(result.stdout)["tasks"]["rows"]
-        assert len(rows) == 1, rows
-        row = rows[0]
+        assert len(rows) == 2, rows
+        sibling, = [
+            row for row in rows
+            if any((Path(path) / "sibling.txt").is_file() for path in row["outputs"])
+        ]
+        assert sibling["statusTone"] == "success", sibling
+        if sibling_outputs is None:
+            sibling_outputs = sibling["outputs"]
+        assert sibling["outputs"] == sibling_outputs, sibling
+        row, = [row for row in rows if row is not sibling]
         assert row["statusTone"] == ("success" if phase == "done" else "waiting"), row
         assert row["statusText"] == {"password": "等待密码", "volumes": "等待分卷", "done": "成功"}[phase], row
         assert set(row["parts"]) == {part.name for part in parts}, row
@@ -55,7 +65,7 @@ def test_encrypted_rar5_recovery_keeps_one_gui_card(package, tmp_path, repo_root
         if phase == "done":
             assert row["outputs"] and all(Path(path).is_dir() for path in row["outputs"]), row
 
-    _watch_encrypted_rar5_recovery(package, tmp_path, project)
+    watch_encrypted_rar5_recovery(package, tmp_path, project)
 
 
 def _ps_string(value) -> str:

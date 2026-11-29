@@ -298,6 +298,11 @@ fn zip_end(view: Option<&ReadView>, start: u64) -> crate::io::archive_state::Phy
     crate::io::archive_state::PhysicalRanges::new(view, start, Some(start.saturating_add(22)))
 }
 
+fn zip_signature(extent: &InputExtent, offset: u64) -> crate::io::archive_state::PhysicalRanges {
+    let start = extent.start.saturating_add(offset);
+    crate::io::archive_state::PhysicalRanges::new(extent.view.as_deref(), start, Some(start.saturating_add(4)))
+}
+
 // Another view can cut a known single-disk ZIP inside its EOCD and
 // expose a later member as a weak local-header-only missing volume. Use only
 // proven ZIP coordinates and identical mapped bytes. A confirmed volume plan
@@ -1121,6 +1126,7 @@ pub(super) fn discover<'a>(
     let mut plain_zip_tails = HashSet::new();
     let mut required_zip_paths = HashSet::new();
     let mut proven_zip_ends = HashMap::<String, HashSet<_>>::new();
+    let mut proven_zip_heads = HashMap::<String, HashSet<_>>::new();
     let mut has_fixed_zip = false;
     let mut has_missing = false;
     let mut has_pending = false;
@@ -1258,26 +1264,28 @@ pub(super) fn discover<'a>(
             }
         }
         for group in relations {
-            if has_missing {
+            let mut has_zip_directory = false;
+            for (path, view, eocd) in group.proven_zip_tails() {
                 // A competing, directory-confirmed tail can be optional across
                 // layouts. It still accounts for its own headless missing marker.
-                for (path, view, eocd) in group.proven_zip_tails() {
-                    if let Some(at) = eocd {
-                        proven_zip_ends.entry(path_key(path)).or_default().insert(zip_end(view, at));
-                    }
+                if let Some(at) = eocd {
+                    has_zip_directory = true;
+                    if !has_missing { break; }
+                    proven_zip_ends.entry(path_key(path)).or_default().insert(zip_end(view, at));
+                }
+                if has_missing {
                     if let Some(&row) = zip_rows.get(path) {
-                        let root = raw.table.relation_anchors[row]
-                            .as_ref()
-                            .and_then(|a| a.anchor());
-                        if root.is_none_or(|a| {
-                            !a.is_volume_entry()
-                                || a.has_any(crate::analysis_native::volume_anchor::TERMINAL)
-                        }) {
+                        let root = raw.table.relation_anchors[row].as_ref().and_then(|a| a.anchor());
+                        if root.is_none_or(|a| !a.is_volume_entry()
+                            || a.has_any(crate::analysis_native::volume_anchor::TERMINAL)) {
                             required_zip_paths.insert(path_key(path));
                         }
                     }
                 }
             }
+            let split_marker = group.entry_anchor().is_some_and(|a| {
+                a.format == "zip" && a.has_any(crate::analysis_native::volume_anchor::ZIP_SPLIT_START)
+            });
             excluded_heads.extend(group.excluded_heads().iter().map(|a| {
                 (
                     path_key(&a.path),
@@ -1311,6 +1319,21 @@ pub(super) fn discover<'a>(
                 continue;
             }
             let input = task.entry();
+            if task.inputs[0].failure.is_none() && input.format_hint == "zip"
+                && input.mode.structured()
+                && (has_zip_directory || input.analysis.zip_eocd_offset.is_some())
+            {
+                // A header-preserving mask can leave the local signature in
+                // place while presenting unrelated bytes as the rest of the
+                // header. A directory-backed split head owns that signature.
+                let heads = input.volume_attempts.as_deref().into_iter().flat_map(|p| p.head_sources());
+                let fixed = input.parts.first().filter(|_| input.volume_attempts.is_none());
+                for head in heads.chain(fixed.map(|p| &p.extent)) {
+                    let signatures = proven_zip_heads.entry(path_key(&head.path)).or_default();
+                    signatures.insert(zip_signature(head, 0));
+                    if split_marker { signatures.insert(zip_signature(head, 4)); }
+                }
+            }
             if task.inputs[0].failure.is_none() || input.parts.len() > 1 {
                 replaced.insert(head_key(input));
                 if let Some(plan) = &input.volume_attempts {
@@ -1465,6 +1488,18 @@ pub(super) fn discover<'a>(
             proposals.push(task);
         }
     }
+    let superseded_zip_head = |logical: &LogicalInput| {
+        let input = &logical.input;
+        !proven_zip_heads.is_empty() && input.format_hint == "zip"
+            && input.volume_attempts.is_none() && input.analysis.zip_eocd_offset.is_none()
+            && logical.failure.as_ref().is_some_and(|f| f.kind == FailureKind::MissingVolume)
+            && input.parts.first().is_some_and(|part| {
+                part.extent.path == input.entry_path && part.volume_number.is_none_or(|n| n == 1)
+                    && proven_zip_heads.get(&path_key(&part.extent.path)).is_some_and(|signatures|
+                        signatures.contains(&zip_signature(&part.extent, 0)))
+            })
+    };
+    proposals.retain(|task| !superseded_zip_head(&task.inputs[0]));
     // The expanded domain replaces earlier plain-only volume proposals for the
     // same head. Preserve independent siblings sharing its physical carrier.
     if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.is_empty() {
@@ -1496,7 +1531,7 @@ pub(super) fn discover<'a>(
                         return false;
                     }
                 }
-                if clipped_missing(logical) {
+                if clipped_missing(logical) || superseded_zip_head(logical) {
                     return false;
                 }
                 let key = head_key(input);
