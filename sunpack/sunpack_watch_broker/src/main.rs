@@ -351,14 +351,19 @@ fn read_directory_query(
     }
     let sampled_bytes = first + remaining.min(buffer.len());
     let same_id = |left: &[u8; FILE_ID_BYTES], right: &[u8; FILE_ID_BYTES]| left == right;
-    let mut first_groups = buffer[..first].as_chunks::<FILE_ID_BYTES>().0.chunk_by(same_id);
+    let mut first_groups = buffer[..first]
+        .as_chunks::<FILE_ID_BYTES>()
+        .0
+        .chunk_by(same_id)
+        .peekable();
     let first_group = first_groups.next().expect("validated query is nonempty");
-    // A full repeated fragment provides no evidence for preallocating more IDs.
-    let capacity = if first_group.len() == first / FILE_ID_BYTES {
-        1
-    } else {
-        sampled_bytes / FILE_ID_BYTES
-    };
+    // Size the initial table from the prefix already grouped, so one other
+    // ID alongside a long run does not reserve space for a dense fragment.
+    let first_ids = first / FILE_ID_BYTES;
+    let capacity = first_groups.peek().map_or(1, |second_group| {
+        let observed = first_ids - (first_group.len() - 1) - (second_group.len() - 1);
+        observed * sampled_bytes / first
+    });
     let mut parents = HashMap::with_capacity(capacity);
     let mut next_index = 0usize;
     let mut insert = |parents: &mut HashMap<_, _>, group: &[[u8; FILE_ID_BYTES]]| {

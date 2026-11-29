@@ -424,6 +424,7 @@ impl Engine {
         self.clear_idle_stage_pool();
         #[cfg(windows)]
         crate::io::iocp::clear_scan_pool();
+        crate::io::reader::clear_idle_reader_bookkeeping();
         crate::analysis_native::volume_anchor::clear_cheap_probe_pool();
         crate::password::seven_zip::clear_password_pool();
         crate::relations::clear_regex_caches();

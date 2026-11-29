@@ -728,7 +728,8 @@ namespace sunpack::sevenzip
                            std::optional<std::size_t> named_slot, VolumeReadUncertainty *probe_reads,
                            NamedVolumeError volume_error)
             : probe_reads_(probe_reads), trace_(trace), volume_error_(std::move(volume_error)),
-              named_slot_(named_slot)
+              named_slot_(named_slot),
+              named_volume_unconfirmed_(named_slot && *named_slot != 0 && ranges->unconfirmed_volume)
         {
             ranges_.reserve(count);
             paths_.reserve(count);
@@ -832,7 +833,7 @@ namespace sunpack::sevenzip
                 // Named volumes are opened independently of the first stream.
                 const auto covered = static_cast<UInt32>(std::min<UInt64>(size, total_size_ - position_));
                 if (probe_reads_) probe_reads_->observe_logical_read(position_, covered);
-                else attempt_replay_->observe_volume_read(position_, covered, named_slot_);
+                else attempt_replay_->observe_volume_read(position_, covered, named_slot_, named_volume_unconfirmed_);
             }
             auto *out = static_cast<unsigned char *>(data);
 
@@ -1142,6 +1143,7 @@ namespace sunpack::sevenzip
         std::unique_ptr<OverlappedPrefetcher> prefetch_;
 
         HRESULT open_hresult_ = S_OK;
+        bool named_volume_unconfirmed_ = false;
 
     };
 

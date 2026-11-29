@@ -664,11 +664,16 @@ impl OutputDiscovery {
         let mut tables = outputs.iter().map(|output|
             directory_table(&output.root, &output.filtered, &output.raw, None, candidates, &mut verified, request)
         ).collect::<io::Result<Vec<_>>>()?;
+        let mut outputs = outputs.into_iter();
         let mut results = Vec::with_capacity(outputs.len());
-        Discovered::project_into(&mut tables, candidates, &verified, request, true, |scoped| results.push(scoped))?;
-        for (Self { root, raw, .. }, result) in outputs.into_iter().zip(&mut results) {
-            Self::authorize(root, raw, request, result);
-        }
+        Discovered::project_into(&mut tables, candidates, &verified, request, true, |mut scoped| {
+            // Projection emits in table order, including empty scopes. Retire
+            // the snapshot here, apart from references needed for volume retry.
+            let Self { root, raw, filtered } = outputs.next().unwrap();
+            drop(filtered);
+            Self::authorize(root, raw, request, &mut scoped);
+            results.push(scoped);
+        })?;
         Ok(results)
     }
 }
@@ -1073,6 +1078,7 @@ impl Discovered {
                 if needs_merge && scoped.tasks.len() > 1 {
                     merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
                 }
+                drop(table);
                 emit(scoped);
                 first += 1;
                 continue;

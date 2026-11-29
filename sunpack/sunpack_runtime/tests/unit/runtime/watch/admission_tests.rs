@@ -304,6 +304,8 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert_eq!(scheduler.pending[&id].busy_retry.streak, 1);
 
     let due = scheduler.pending[&id].due;
+    scheduler.candidate_diagnostics.admit(due, &id, 0);
+    assert!(scheduler.candidate_diagnostics.paths.contains_key(id.as_str()));
     drop(writer);
     let mut ready = scheduler.prepare_ready_blocking(due, 1).unwrap();
     if ready.is_empty() {
@@ -314,6 +316,7 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert_eq!(ready[0].1.candidate.size, b"first chunk without notification more data".len() as u64);
     assert!(ready[0].1.busy_retry.until.is_none());
     assert!(scheduler.pending.is_empty());
+    assert!(scheduler.candidate_diagnostics.deadline().is_none());
 }
 
 #[test]

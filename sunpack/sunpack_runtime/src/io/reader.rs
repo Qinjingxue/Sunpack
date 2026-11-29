@@ -1415,6 +1415,24 @@ pub(crate) fn release_reader_resources_under_roots(paths: Vec<String>) -> io::Re
 
 static MANAGER: OnceLock<ReaderManager> = OnceLock::new();
 
+pub(crate) fn clear_idle_reader_bookkeeping() {
+    let Some(manager) = MANAGER.get() else { return };
+    // Source and load teardown already removes the entries. Only release the
+    // small tables kept for reuse, leaving concurrent readers untouched.
+    if let Ok(mut handles) = manager.handles.lock() {
+        if handles.is_empty() {
+            handles.shrink_to_fit();
+        }
+    }
+    for shard in &manager.cache_shards {
+        if let Ok(mut shard) = shard.lock() {
+            if shard.loads.is_empty() {
+                shard.loads.shrink_to_fit();
+            }
+        }
+    }
+}
+
 pub(crate) fn invalidate_reader_path(path: &Path) {
     let Some(manager) = MANAGER.get() else { return };
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());

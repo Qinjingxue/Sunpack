@@ -2104,8 +2104,19 @@ impl CandidateDiagnostics {
         } else if self.paths.remove(path).is_none() {
             return;
         }
+        self.prune_retired();
+    }
+
+    fn retire_admitted<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
+        if self.paths.is_empty() { return; }
+        let before = self.paths.len();
+        for path in paths { self.paths.remove(path); }
+        if self.paths.len() != before { self.prune_retired(); }
+    }
+
+    fn prune_retired(&mut self) {
         for queue in [&mut self.readiness, &mut self.observations] {
-            queue.retain(|entry| !retired(&entry.path));
+            queue.retain(|entry| self.paths.contains_key(&entry.path));
             crate::collections::trim_deque(queue);
         }
         crate::collections::trim_map(&mut self.paths);
@@ -5633,6 +5644,9 @@ impl Scheduler {
             }
             prepared.push((id, pending));
         }
+        // A successful admission ends this generation's readiness diagnostics.
+        // Prune both expiry queues once for the entire batch.
+        self.candidate_diagnostics.retire_admitted(prepared.iter().map(|(id, _)| id.as_str()));
         Ok(prepared)
     }
 

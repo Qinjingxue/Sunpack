@@ -1304,7 +1304,7 @@ bool volume_composition_failure(const sunpack::sevenzip::ExtractArchiveResult& r
 bool unconfirmed_volume_failure(const sunpack::sevenzip::ExtractArchiveResult& result,
                                 const sunpack::sevenzip::ExtractionReplay& replay, bool password_verified) {
     using namespace sunpack::sevenzip;
-    if (replay.unconfirmed_slots.empty() || result.status != PasswordTestStatus::Damaged ||
+    if (!replay.has_unconfirmed_volumes || result.status != PasswordTestStatus::Damaged ||
         result.missing_volume || FAILED(result.input_trace.read_hresult) ||
         (result.encrypted && !password_verified && !result.password_crc_proven_items &&
             !replay.failed_member_passed_verifier)) return false;
@@ -1413,16 +1413,15 @@ RequestExecution execute_request(
 #endif
         if (volume_trials) volume_replay->volume_output_started = true;
         if (volume_replay) {
-            volume_replay->unconfirmed_slots.clear();
             volume_replay->failed_member_read_unconfirmed.reset();
             volume_replay->failed_member_passed_verifier = false;
             volume_replay->member_read_unconfirmed.store(false, std::memory_order_relaxed);
-            // PKZIP uses named, disk-relative streams. Record the actual
-            // selected disk ordinals, including an unopposed candidate.
-            if (format_hint == L"zip" && uses_named_volume_streams(request.archive_input.mode)) {
-                for (std::size_t i = 1; i < archive_input.ranges.size(); ++i)
-                    if (archive_input.ranges[i].unconfirmed_volume) volume_replay->unconfirmed_slots.push_back(i);
-            }
+            // PKZIP uses named, disk-relative streams. Each stream takes its
+            // own membership flag directly from the selected range.
+            const auto& parts = archive_input.ranges;
+            volume_replay->has_unconfirmed_volumes = format_hint == L"zip" &&
+                uses_named_volume_streams(request.archive_input.mode) && parts.size() > 1 &&
+                std::any_of(parts.begin() + 1, parts.end(), [](const auto& part) { return part.unconfirmed_volume; });
         }
         // The callback is synchronous and its emit() serializes calls. Each
         // password/composition keeps its own progress counters on this stack.

@@ -836,6 +836,7 @@ namespace sunpack::sevenzip
             // Archives without hard links have no further use for member names.
             if (hard_links_.empty()) decltype(hard_link_names_){}.swap(hard_link_names_);
             const HRESULT writer_error = async_writer_->finish_job(async_job_, cpu);
+            current_async_file_.reset();
             bool has_failed_file = false;
             for (const auto &state : async_files_)
             {
@@ -864,6 +865,9 @@ namespace sunpack::sevenzip
                     mark_current_item_failure(hr);
                 }
             }
+            // The namespace fence was the last consumer of these paths.
+            // Release them before allocating any output receipts for replay.
+            created_directories_.reset();
             if (output_error_ && operation_result_ == kOpOk)
             {
                 operation_result_ = kOpDataError;
@@ -888,9 +892,7 @@ namespace sunpack::sevenzip
                         receipt.mtime = item.mtime_ns;
                     }
             }
-            created_directories_.reset();
-            async_files_.clear();
-            current_async_file_.reset();
+            decltype(async_files_){}.swap(async_files_);
             output_paths_.reset();
         }
 
@@ -949,7 +951,7 @@ namespace sunpack::sevenzip
 
             current_trace_index_ = kNoTrace;
 
-            const bool track_membership = replay_ && !replay_->unconfirmed_slots.empty();
+            const bool track_membership = replay_ && replay_->has_unconfirmed_volumes;
             if (track_membership) {
                 replay_->member_read_unconfirmed.store(false, std::memory_order_relaxed);
                 replay_->member_has_mac = false;
@@ -1208,7 +1210,7 @@ namespace sunpack::sevenzip
 
             const bool had_data = async_writer_->record_operation_result(current_async_file_, opRes);
 
-            if (replay_ && !replay_->unconfirmed_slots.empty() && opRes != kOpOk &&
+            if (replay_ && replay_->has_unconfirmed_volumes && opRes != kOpOk &&
                 !unsupported_method(opRes) && !replay_->failed_member_read_unconfirmed.has_value()) {
                 replay_->failed_member_read_unconfirmed = replay_->member_read_unconfirmed.load(std::memory_order_relaxed);
                 // WinZip AES reports WrongPassword before decoding when its
