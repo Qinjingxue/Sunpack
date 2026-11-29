@@ -12,8 +12,8 @@ sunpack.exe <command> [options] [paths...]
 | `scan`, `s` | 읽기 전용 압축 파일 검색 및 암호 확인 |
 | `watch`, `w` | 폴더 감시 및 쓰기가 안정된 파일의 자동 처리 |
 | `daemon`, `d` | 백그라운드 프로세스와 로그인 시 시작 관리 |
-| `passwords`, `pw` | 암호 후보 출처 요약 |
-| `config`, `cfg` | 병합된 유효 설정의 표시 및 검사 |
+| `password`, `pw` | 암호 표시, 추가 및 편집 |
+| `config`, `cfg` | 설정 표시, 검사 및 편집 |
 | `doctor`, `doc` | 설정과 실행 환경의 읽기 전용 진단 |
 | `version`, `ver` | 설치된 버전 표시 |
 
@@ -123,21 +123,28 @@ sunpack.exe daemon startup <enable|disable|status>
 
 `start`는 저장된 감시 상태를 복원합니다. `start -nt`는 이번 시작에서 알림 영역 아이콘을 끕니다. `stop`은 프로세스 종료를 기다리며 감시 설정은 그대로 두고, `-j`와 `-h`를 받습니다. `startup`은 현재 사용자의 로그인 시 실행을 관리합니다.
 
-## passwords
+## password
 
 ```powershell
-sunpack.exe passwords [-j]
-sunpack.exe passwords -P .\passwords.txt -j
+sunpack.exe pw s [-j]
+sunpack.exe pw add example -p .\Archives
+sunpack.exe password e
+sunpack.exe password show -P .\passwords.txt -j
 ```
 
 `-p`, `-P`, `-a`를 사용할 수 있습니다. 압축 파일 경로를 받지 않으므로 전역 암호 후보의 출처만 보여 줍니다. 압축 해제 시에는 유효한 최근 성공 암호, 범위가 지정된 JSON 암호, CLI 입력, 현재 클립보드, 전역 JSON 암호, 클립보드 기록 순으로 사용합니다. 중복을 제거하며 필요한 경우 빈 암호를 먼저 시도합니다.
 
+`add`는 암호를 저장합니다. `-p PATH`로 적용할 폴더를 지정할 수 있으며 여러 번 사용할 수 있습니다. 상대 경로는 현재 작업 폴더를 기준으로 해석합니다. 생략하면 전역 암호가 됩니다. `edit`는 기본 텍스트 편집기로 암호 파일을 엽니다.
+
 ## config
 
 ```powershell
-sunpack.exe config [options] <show|validate>
-sunpack.exe config validate -j
+sunpack.exe config <show|s|validate|v|edit|e> [-j]
+sunpack.exe config v -j
+sunpack.exe config edit
 ```
+
+기본 텍스트 편집기로 사용자 설정 파일을 엽니다.
 
 `show`는 유효 설정을 표시하고, `validate`는 JSON, 필드값, 검색 규칙 이름과 규칙 설정을 검사합니다. `-j`는 JSON 출력입니다. 자세한 내용은 [설정 가이드](configuration.md)를 참고하세요.
 

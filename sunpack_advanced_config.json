@@ -57,7 +57,9 @@
     "event_log_retention_days": 7
   },
   "passwords": {
-    "clipboard_passwords_enabled": true
+    "clipboard_passwords_enabled": true,
+    "recent_success_enabled": true,
+    "recent_success_max_entries": 30
   },
   "extraction": {
     "content_requirement": "complete"

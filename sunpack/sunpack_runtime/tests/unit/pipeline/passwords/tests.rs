@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Mutex;
 use crate::password::attempts::{AttemptCache, MAX_REJECTIONS, MAX_SUCCESSES};
 
 #[test]
@@ -8,7 +9,6 @@ fn relations_share_batched_password_proofs_and_skip_single_volume_directory() {
     let bytes = hex_bytes(SINGLE_HP_HEX);
     let source = crate::test_support::temp_file("relations_password_plan", &bytes);
     let path = source.to_string_lossy().into_owned();
-    let cache = RecentPasswords::default();
     let wrong: Vec<Arc<str>> = (0..256).map(|n| Arc::from(format!("wrong-{n}"))).collect();
     let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
     pool.install(|| {
@@ -19,10 +19,10 @@ fn relations_share_batched_password_proofs_and_skip_single_volume_directory() {
         let threads = Arc::new(Mutex::new(Vec::new()));
         RAR5_CANDIDATE_THREADS.with(|value| *value.borrow_mut() = Some(threads.clone()));
         PLANNED_BATCHES.with(|value| *value.borrow_mut() = Some(Vec::new()));
-        let absent = CandidateSet::new(Arc::from([]), None, &cache, None);
+        let absent = CandidateSet::new(Arc::from([]), None, None);
         let (blocked, password) = absent.resolve_relation(&anchor, &session, &cancel).unwrap();
         assert!(blocked.needs_password && !blocked.wrong_password && password.is_none());
-        let candidates = CandidateSet::new(wrong.clone().into(), None, &cache, None);
+        let candidates = CandidateSet::new(wrong.clone().into(), None, None);
         let (blocked, password) = candidates.resolve_relation(&anchor, &session, &cancel).unwrap();
         assert!(blocked.wrong_password && password.is_none());
         assert_eq!(threads.lock().unwrap().len(), 256);
@@ -31,7 +31,7 @@ fn relations_share_batched_password_proofs_and_skip_single_volume_directory() {
         assert!(blocked.wrong_password);
         assert_eq!(threads.lock().unwrap().len(), 256, "hot retry must skip old KDFs");
         let mut extended = wrong.clone(); extended.push(Arc::from("secret"));
-        let candidates = CandidateSet::new(extended.into(), None, &cache, None);
+        let candidates = CandidateSet::new(extended.into(), None, None);
         let (resolved, password) = candidates.resolve_relation(&anchor, &session, &cancel).unwrap();
         assert_eq!(password.as_deref(), Some("secret"));
         assert!(resolved.standalone && !resolved.needs_password);
@@ -44,7 +44,7 @@ fn relations_share_batched_password_proofs_and_skip_single_volume_directory() {
         // Replacing the source invalidates old rejection/proof generations.
         std::fs::write(&source, [&bytes[..], b"tail"].concat()).unwrap();
         let changed = NativeArchiveSession::new(path.clone()).unwrap();
-        let candidates = CandidateSet::new(wrong.into(), None, &cache, None);
+        let candidates = CandidateSet::new(wrong.into(), None, None);
         assert!(candidates.resolve_relation(&anchor, &changed, &cancel).unwrap().0.wrong_password);
         assert_eq!(threads.lock().unwrap().len(), 513);
         RAR5_CANDIDATE_THREADS.with(|value| *value.borrow_mut() = None);
@@ -80,8 +80,7 @@ fn empty_and_three_configured_passwords_share_the_encrypted_header_batch() {
     impl Drop for Reset { fn drop(&mut self) { PLANNED_BATCHES.with(|value| *value.borrow_mut() = None); } }
     let _reset = Reset;
     for tail in ["correct", "wrong3"] {
-        let cache = RecentPasswords::default();
-        let candidates = CandidateSet::new(Arc::from([Arc::from("wrong1"), Arc::from("wrong2"), Arc::from(tail)]), None, &cache, None);
+        let candidates = CandidateSet::new(Arc::from([Arc::from("wrong1"), Arc::from("wrong2"), Arc::from(tail)]), None, None);
         PLANNED_BATCHES.with(|value| *value.borrow_mut() = Some(Vec::new()));
         let plan = candidates.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap();
         PLANNED_BATCHES.with(|value| {
@@ -103,8 +102,7 @@ fn encrypted_empty_rar_crc_failure_uses_verified_direct_password_plan() {
     // file CRC is damaged; its enclosing header CRC has been recomputed.
     let source = crate::test_support::temp_file("crc_empty_rar", &[82, 97, 114, 33, 26, 7, 1, 0, 51, 146, 181, 229, 10, 1, 5, 6, 0, 5, 1, 1, 128, 128, 0, 138, 98, 34, 111, 86, 2, 3, 60, 144, 0, 4, 128, 0, 32, 243, 251, 157, 52, 128, 3, 0, 9, 101, 109, 112, 116, 121, 46, 116, 120, 116, 48, 1, 0, 3, 15, 193, 88, 249, 247, 42, 138, 96, 222, 172, 113, 197, 80, 56, 137, 60, 185, 108, 179, 130, 137, 125, 195, 143, 174, 207, 163, 1, 120, 21, 154, 87, 254, 248, 185, 39, 15, 144, 111, 233, 62, 123, 127, 192, 14, 10, 3, 2, 164, 7, 232, 133, 136, 115, 221, 1, 51, 121, 211, 16, 206, 151, 73, 238, 124, 252, 221, 165, 125, 51, 144, 88, 29, 119, 86, 81, 3, 5, 4, 0]);
     let mut input = ArchiveInput::file(source.to_string_lossy().into_owned(), "rar".into(), "archive".into());
-    let cache = RecentPasswords::default();
-    let candidates = CandidateSet::new(Arc::from([Arc::from("fixture-secret")]), None, &cache, None);
+    let candidates = CandidateSet::new(Arc::from([Arc::from("fixture-secret")]), None, None);
     let plan = candidates.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
     assert_eq!(plan.verified_password.as_deref(), Some("fixture-secret"));
     assert!(plan.candidates().is_empty(), "must not use the all-rejected candidate fallback");
@@ -174,11 +172,10 @@ fn attempt_cache_keeps_batch_proofs_and_individual_negative_lru() {
 
 #[test]
 fn explicit_watch_scope_survives_family_resolution_and_recursion_but_cli_still_uses_path() {
-    let cache = RecentPasswords::default();
     let a = Path::new(r"C:\watch\A");
     let b = Path::new(r"C:\watch\B");
-    let watch = CandidateSet::new(Arc::from([]), None, &cache, Some(b));
-    let cli = CandidateSet::new(Arc::from([]), None, &cache, None);
+    let watch = CandidateSet::new(Arc::from([]), None, Some(b));
+    let cli = CandidateSet::new(Arc::from([]), None, None);
     for name in ["single.zip", "family.part1.rar", "family.7z.001", "family.zip", "wrapped.enc"] {
         let head = a.join(name);
         assert_eq!(watch.scope(head.to_str().unwrap()), b);
@@ -193,9 +190,8 @@ fn explicit_watch_scope_survives_family_resolution_and_recursion_but_cli_still_u
 
 #[test]
 fn failure_signatures_share_lazy_explicit_digest_without_changing_candidates() {
-    let cache = RecentPasswords::default();
     let values = Arc::from([Arc::from(""), Arc::from("first"), Arc::from("second")]);
-    let candidates = CandidateSet::new(values, None, &cache, None);
+    let candidates = CandidateSet::new(values, None, None);
     let inherited = candidates.with_scope(Some(Path::new(r"C:\root")));
     // Successful planning/display does not compute receipt fingerprints.
     assert_eq!(candidates.for_embedded(r"C:\root\input.zip"),
@@ -207,12 +203,12 @@ fn failure_signatures_share_lazy_explicit_digest_without_changing_candidates() {
     assert_eq!(inherited.signature(r"C:\nested\other.zip"), signature);
     assert_eq!(inherited.sources.explicit_signature.get().unwrap().as_ptr(), digest);
     let reordered = CandidateSet::new(
-        Arc::from([Arc::from(""), Arc::from("second"), Arc::from("first")]), None, &cache, None);
+        Arc::from([Arc::from(""), Arc::from("second"), Arc::from("first")]), None, None);
     assert_ne!(signature, reordered.signature(r"C:\root\input.zip"));
-    let empty = CandidateSet::new(Arc::from([Arc::from("")]), None, &cache, None);
-    let absent = CandidateSet::new(Arc::from([]), None, &cache, None);
+    let empty = CandidateSet::new(Arc::from([Arc::from("")]), None, None);
+    let absent = CandidateSet::new(Arc::from([]), None, None);
     assert_ne!(empty.signature("input.zip"), absent.signature("input.zip"));
-    let empty_snapshot = CandidateSet::new(Arc::from([]), Some(Arc::default()), &cache, None);
+    let empty_snapshot = CandidateSet::new(Arc::from([]), Some(Arc::default()), None);
     assert_eq!(absent.signature("input.zip"), empty_snapshot.signature("input.zip"));
 }
 
@@ -220,8 +216,6 @@ fn failure_signatures_share_lazy_explicit_digest_without_changing_candidates() {
 fn nearest_directory_controls_builtin_candidates_even_when_recent() {
     let parent = r"C:\parent";
     let child = r"C:\parent\child";
-    let history = RecentPasswords::default();
-    history.remember_recent(Arc::from("A"));
     for global_count in [0, BATCH_SIZE] {
         let mut records = vec![
             serde_json::json!({"enabled":true, "value":"A"}),
@@ -232,9 +226,9 @@ fn nearest_directory_controls_builtin_candidates_even_when_recent() {
         ];
         records.extend((0..global_count).map(|i| serde_json::json!({"enabled":true,"value":format!("other-{i}")})));
         let snapshot = Arc::new(PasswordSnapshot::from_test_document(
-            &serde_json::json!({"passwords":records}).to_string(),
+            &serde_json::json!({"passwords":records, "recent_success_history":["A", "recent-only"]}).to_string(),
         ));
-        let cli = CandidateSet::new(Arc::from([]), Some(snapshot.clone()), &history, None);
+        let cli = CandidateSet::new(Arc::from([]), Some(snapshot.clone()), None);
         let mut embedded = cli.embedded_scope_passwords();
         let path = r"C:\parent\other\archive.7z";
         let scoped = ScopedCandidates::new(cli.scope_buckets(path));
@@ -246,54 +240,14 @@ fn nearest_directory_controls_builtin_candidates_even_when_recent() {
             let values = embedded(path);
             assert_eq!(values[0].as_ref(), "A");
             assert_eq!(values.iter().filter(|value| value.as_ref() == "A").count(), 1);
+            assert_eq!(values.last().unwrap().as_ref(), "recent-only");
         }
         let watch = cli.with_scope(Some(Path::new(parent)));
         assert_eq!(watch.for_embedded(r"C:\elsewhere\family.7z.001").as_slice(), suppressed.as_ref());
-        let explicit = CandidateSet::new(Arc::from([Arc::from("A")]), Some(snapshot), &history, Some(Path::new(parent)));
-        assert_eq!(explicit.for_embedded(path)[0].as_ref(), "A");
+        let explicit = CandidateSet::new(Arc::from([Arc::from("A")]), Some(snapshot), Some(Path::new(parent)));
+        let explicit_order = explicit.for_embedded(path);
+        assert_eq!(&explicit_order[..2], [Arc::<str>::from("B"), Arc::from("A")]);
     }
-}
-
-#[test]
-fn scoped_recent_priority_reuses_global_lookup_and_preserves_order() {
-    let recent = RecentPasswords::default();
-    for password in ["item-900", "scoped", "item-800", "from-another-request"] {
-        recent.remember_recent(Arc::from(password));
-    }
-    let mut records: Vec<_> = (0..1024).map(|index| serde_json::json!({"enabled":true, "value": format!("item-{index}")})).collect();
-    records.extend([
-        serde_json::json!({"enabled":true, "value": "scoped", "scopes": [r"C:\parent"]}),
-        serde_json::json!({"enabled":true, "value": "item-900", "scopes": [r"C:\parent"]}),
-        serde_json::json!({"enabled":true, "value": "item-0", "scopes": [r"C:\parent"]}),
-    ]);
-    let snapshot = PasswordSnapshot::from_test_document(&serde_json::json!({"passwords": records}).to_string());
-    let candidates = CandidateSet::new(Arc::from([Arc::from("item-0"), Arc::from("explicit")]), Some(Arc::new(snapshot)), &recent, None);
-    PRIORITY_CANDIDATES.set(0);
-    let mut passwords = candidates.embedded_scope_passwords();
-    let scoped = passwords(r"C:\parent\nested\first.zip");
-    let unscoped = passwords(r"C:\other\first.zip");
-    assert_eq!(scoped.len(), 1026);
-    assert_eq!(unscoped.len(), 1025);
-    assert!(scoped[..6].iter().map(AsRef::as_ref).eq(["item-800", "scoped", "item-900", "item-0", "explicit", "item-1"]));
-    assert!(unscoped[..5].iter().map(AsRef::as_ref).eq(["item-800", "item-900", "item-0", "explicit", "item-1"]));
-    assert!(Arc::ptr_eq(&scoped, &passwords(r"C:\parent\another\second.zip")));
-    assert!(Arc::ptr_eq(&unscoped, &passwords(r"C:\elsewhere\second.zip")));
-    assert_eq!(PRIORITY_CANDIDATES.get(), 1026 + 3);
-
-    // The next snapshot only looks up the new password in the base dictionary.
-    recent.remember_recent(Arc::from("explicit"));
-    let nested = candidates.with_scope(Some(Path::new(r"C:\parent")));
-    let scope = ScopedCandidates::new(nested.scope_buckets(r"C:\output\inner.zip"));
-    let order: Vec<_> = nested.for_scope(&scope, &recent.snapshot()).take(5).map(AsRef::as_ref).collect();
-    assert_eq!(order, ["explicit", "item-800", "scoped", "item-900", "item-0"]);
-    assert_eq!(PRIORITY_CANDIDATES.get(), 1026 + 3 + 2 + 3);
-
-    // Reordering both a known password and a cached miss performs no base lookup.
-    recent.remember_recent(Arc::from("item-900"));
-    recent.remember_recent(Arc::from("from-another-request"));
-    let order: Vec<_> = nested.for_scope(&scope, &recent.snapshot()).take(5).map(AsRef::as_ref).collect();
-    assert_eq!(order, ["item-900", "explicit", "item-800", "scoped", "item-0"]);
-    assert_eq!(PRIORITY_CANDIDATES.get(), 1026 + 3 + 2 + 3 + 3);
 }
 
 #[test]
@@ -302,8 +256,7 @@ fn preflight_read_failure_retains_machine_readable_evidence() {
     // confirmation. This exercises the terminal planning projection.
     let path = crate::test_support::temp_file("enc_read_fault_evidence", b"short");
     let mut input = ArchiveInput::file(path.to_string_lossy().into_owned(), "enc".into(), "archive".into());
-    let cache = RecentPasswords::default();
-    let candidates = CandidateSet::new(Arc::from(["first".into(), "second".into()]), None, &cache, None);
+    let candidates = CandidateSet::new(Arc::from(["first".into(), "second".into()]), None, None);
     let failure = candidates.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().err().unwrap();
     assert_eq!(failure.kind, FailureKind::Damaged);
     let json = serde_json::to_value(&failure).unwrap();
@@ -335,7 +288,6 @@ fn sole_enc_candidate_uses_rust_only_when_scanning() {
     let name = path.to_string_lossy().into_owned();
     let mut input = ArchiveInput::file(name.clone(), "enc".into(), "archive".into());
     let sessions = [NativeArchiveSession::new(name).unwrap()];
-    let cache = RecentPasswords::default();
     let (key, attempts) = Key::for_input(&input, &sessions).unwrap();
     let rejected: Arc<str> = Arc::from("rejected");
     let proof_lifetime = Arc::downgrade(&rejected);
@@ -343,7 +295,6 @@ fn sole_enc_candidate_uses_rust_only_when_scanning() {
     let candidates = CandidateSet::new(
         Arc::from(["rejected".into(), "confirm-in-worker".into()]),
         None,
-        &cache,
         None,
     );
     let plan = candidates
@@ -367,17 +318,16 @@ fn explicit_empty_enc_candidate_is_not_absent_or_implicit() {
     let path = crate::test_support::temp_file("enc_empty_candidate_plan", b"short");
     let name = path.to_string_lossy().into_owned();
     let mut input = ArchiveInput::file(name, "enc".into(), "archive".into());
-    let cache = RecentPasswords::default();
-    let empty = CandidateSet::new(Arc::from([Arc::from("")]), None, &cache, None);
+    let empty = CandidateSet::new(Arc::from([Arc::from("")]), None, None);
     let plan = empty.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
     assert_eq!(plan.candidates(), [Arc::<str>::from("")]);
-    let absent = CandidateSet::new(Arc::from([]), None, &cache, None);
+    let absent = CandidateSet::new(Arc::from([]), None, None);
     assert_eq!(absent.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap()
         .err().unwrap().kind, FailureKind::WrongPassword);
     let sessions = member_sessions(&input, NativeArchiveSession::new(input.entry_path.clone()).unwrap());
     let (key, attempts) = Key::for_input(&input, &sessions).unwrap();
     attempts.reject(key.clone(), &[Arc::from("wrong")]);
-    let mixed = CandidateSet::new(Arc::from([Arc::from("wrong"), Arc::from("")]), None, &cache, None);
+    let mixed = CandidateSet::new(Arc::from([Arc::from("wrong"), Arc::from("")]), None, None);
     let plan = mixed.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
     assert_eq!(plan.candidates(), [Arc::<str>::from("")]);
     attempts.remember_proof(key, Some(Arc::from("")));
@@ -401,7 +351,6 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
         extent: InputExtent { view: None, path: path.to_string_lossy().into_owned(), start: 0, end: Some(4) },
         volume_number: Some(index as u32 + 1), canonical_name: format!("part{}.rar", index + 1),
     }).collect();
-    let cache = RecentPasswords::default();
     for mode in [OpenMode::NativeVolumes, OpenMode::SfxWithVolumes] {
         input.mode = mode;
         let sessions = member_sessions(&input, NativeArchiveSession::new(input.entry_path.clone()).unwrap());
@@ -414,7 +363,7 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
         assert_eq!(attempts.proof(&key).unwrap().as_deref(), Some("right"));
         // The invalid header would fail a fresh verifier call; a stored
         // proof must return before parsing/KDF for every compound layout.
-        let configured = CandidateSet::new(Arc::from([Arc::from("right")]), None, &cache, None);
+        let configured = CandidateSet::new(Arc::from([Arc::from("right")]), None, None);
         let plan = configured.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
         assert_eq!(plan.verified_password.as_deref(), Some("right"));
         let mut changed = input.clone();
@@ -479,10 +428,9 @@ fn copy_payload_hands_off_unfilterable_candidate_suffix_without_reprobing() {
     // Real 7-Zip Copy + AES, plain header, one short CRC-bearing member.
     let source = crate::test_support::temp_file("payload_prescreen_plan", &[55, 122, 188, 175, 39, 28, 0, 4, 178, 190, 162, 6, 16, 0, 0, 0, 0, 0, 0, 0, 90, 0, 0, 0, 0, 0, 0, 0, 137, 92, 122, 211, 37, 116, 224, 226, 140, 241, 42, 72, 179, 115, 25, 153, 186, 152, 193, 102, 1, 4, 6, 0, 1, 9, 16, 0, 7, 11, 1, 0, 2, 36, 6, 241, 7, 1, 18, 83, 15, 90, 12, 52, 178, 191, 180, 172, 56, 77, 7, 166, 158, 159, 175, 101, 31, 1, 0, 1, 0, 12, 16, 16, 0, 8, 10, 1, 53, 59, 166, 46, 0, 0, 5, 1, 25, 3, 0, 0, 0, 17, 5, 0, 120, 0, 0, 0, 20, 10, 1, 0, 100, 53, 227, 238, 121, 118, 221, 1, 21, 6, 1, 0, 32, 0, 0, 0, 0, 0]);
     let mut input = ArchiveInput::file(source.to_string_lossy().into_owned(), "7z".into(), "archive".into());
-    let recent = RecentPasswords::default();
     let mut values: Vec<Arc<str>> = vec![Arc::from("secret")];
     values.extend((0..300).map(|i| Arc::from(format!("wrong-{i}"))));
-    let candidates = CandidateSet::new(values.clone().into(), None, &recent, None);
+    let candidates = CandidateSet::new(values.clone().into(), None, None);
     PLANNED_BATCHES.with(|value| *value.borrow_mut() = Some(Vec::new()));
     let plan = candidates.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
     let batches = PLANNED_BATCHES.with(|value| value.borrow_mut().take().unwrap());
@@ -531,7 +479,7 @@ fn full_final_batch_confirms_password_and_prunes_ciphertext_alternative() {
     let passwords = std::iter::once(Arc::from("correct"))
         .chain((1..BATCH_SIZE).map(|n| Arc::from(format!("wrong-{n}"))))
         .collect();
-    let candidates = CandidateSet::new(passwords, None, &RecentPasswords::default(), None);
+    let candidates = CandidateSet::new(passwords, None, None);
     let plan = candidates.plan(&mut input, None, &Cancellation::new(), Mode::Extract).unwrap().unwrap();
     assert_eq!(plan.verified_password.as_deref(), Some("correct"));
     let volume = input.volume_attempts.unwrap();

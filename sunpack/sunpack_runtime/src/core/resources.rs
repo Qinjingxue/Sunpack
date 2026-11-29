@@ -1,6 +1,9 @@
 use std::{
-    env, io,
+    env,
+    fs::{self, OpenOptions},
+    io::{self, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 pub fn program_data_dir() -> io::Result<PathBuf> {
@@ -86,6 +89,55 @@ pub fn writable_data_dir(cwd: &Path) -> io::Result<PathBuf> {
         Some(_) => program_data_dir(),
         None => Ok(development_root(cwd).unwrap_or_else(|| cwd.to_path_buf())),
     }
+}
+
+pub(crate) fn ensure_editable_file(path: &Path, defaults: &str) -> io::Result<()> {
+    let absent = || {
+        fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    };
+    if absent() {
+        let _lock = FileMutex::lock(path, "SunPack.EditableFile")?;
+        if absent() {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let created = publish_editable_file(path, crate::io::atomic_file::rename_no_replace, |file| {
+                file.write_all(defaults.as_bytes())
+            });
+            // An external editor may create the file without taking the mutex.
+            if let Err(error) = created {
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn publish_editable_file(
+    path: &Path,
+    commit: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    let name = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let (temp, mut file) = loop {
+        let serial = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".{}.{}.{serial}.tmp", name.to_string_lossy(), std::process::id()));
+        match OpenOptions::new().create_new(true).write(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    };
+    let result = write(&mut file);
+    drop(file);
+    let result = result.and_then(|()| commit(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 fn tool_path(cwd: &Path, component: &str, name: &str) -> io::Result<PathBuf> {

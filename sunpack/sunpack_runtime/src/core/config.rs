@@ -88,6 +88,8 @@ pub struct WatchConfig {
 #[derive(Clone, Copy, PartialEq)]
 pub struct PasswordConfig {
     pub clipboard_passwords_enabled: bool,
+    pub recent_success_enabled: bool,
+    pub recent_success_max_entries: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -316,6 +318,15 @@ pub(crate) fn resolve_sources(cwd: &Path) -> ConfigSources {
     }
     sources.inline_override = inline.map(String::into_boxed_str);
     sources
+}
+
+pub(crate) fn editable_path(cwd: &Path) -> io::Result<PathBuf> {
+    let path = match resolve_sources(cwd).simple {
+        Some(path) => path,
+        None => resources::writable_data_dir(cwd)?.join(SIMPLE),
+    };
+    resources::ensure_editable_file(&path, include_str!("../../../../sunpack_config.json"))?;
+    Ok(path)
 }
 
 fn parse_file_json(path: &Path) -> io::Result<Value> {
@@ -926,6 +937,15 @@ impl Config {
                     value,
                     &["passwords", "clipboard_passwords_enabled"],
                 )?,
+                recent_success_enabled: bool_field(
+                    value,
+                    &["passwords", "recent_success_enabled"],
+                )?,
+                recent_success_max_entries: integer_field(
+                    value,
+                    &["passwords", "recent_success_max_entries"],
+                    1,
+                )? as usize,
             },
             recursive_extract,
             recursive_authorization,

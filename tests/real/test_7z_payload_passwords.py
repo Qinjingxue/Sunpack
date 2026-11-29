@@ -136,9 +136,7 @@ def test_payload_tiny_crc_collision_does_not_confirm_password(package, tmp_path,
     # the read-only confirmation path and must preserve the user's sentinel.
     package.configure(post_extract={"flatten_single_directory": False})
     for existing in (False, True):
-        # A previous successful scan/extract must not prioritize its recent
-        # secret ahead of the intentionally first colliding candidate.
-        assert package.run("--persistent-shutdown").returncode == 0
+        # The intentionally first explicit candidate precedes saved history.
         output = tmp_path / ("existing" if existing else "fresh")
         sentinel = output / "tiny-crc" / "keep.txt"
         if existing:

@@ -27,6 +27,8 @@ sunpack.exe config show
 | `watch.deduplication_scope`             | `"root"` compares within one monitored root; `"global"` compares across all monitored roots.                                 |
 | `watch.clipboard_monitor_enabled`       | `true` lets a running Watch save clipboard password history.                                                                 |
 | `watch.clipboard_builtin_max_entries`   | Keep the newest 30 clipboard history entries by default, minimum 1.                                                          |
+| `passwords.recent_success_enabled` | Defaults to enabled. Turning it off stops recording successful passwords and keeps existing history available. |
+| `passwords.recent_success_max_entries` | Retains up to 30 recently successful passwords by default, minimum 1. |
 | `watch.toast_report_retention_days`     | Keep failure reports for 30 days by default, minimum 1.                                                                      |
 | `extraction.content_requirement`        | `"complete"` to require a complete result, or `"allow_partial"` to accept partial recovery.                                  |
 
@@ -173,11 +175,11 @@ Failure reports use only `watch.toast_report_retention_days`. Count and byte lim
 
 State always lives in `.sunpack_watch` under the writable data directory (`%ProgramData%\SunPack` for installed copies). It is shared by CLI, Watch and the GUI. There is no state-directory setting or runtime directory-switch mechanism.
 
-The installer and `scripts/upgrade_config.ps1` own upgrades. Installed numeric base versions from 1.2.6 onward retain ordinary settings, `sunpack_watch_roots.txt` and `builtin_passwords.json`. Migration enables existing folder and saved password records and preserves `initial_scanned`. The installer formats the password list and clipboard history as one line each while preserving their values, order, and scopes. The new ordinary template defines the retained configuration fields: existing values (including `false`, `0`, empty values and `null`) are kept, new fields receive their defaults, and retired fields disappear. Filters are matched by name without restoring omitted modules. Older filter shapes and fields promoted from advanced to ordinary settings are converted at this boundary only. Advanced-only fields and unknown extensions are not retained; the advanced file is replaced by the new template.
+The installer and `scripts/upgrade_config.ps1` own upgrades. Installed numeric base versions from 1.2.6 onward retain ordinary settings, `sunpack_watch_roots.txt` and `builtin_passwords.json`. Migration enables existing folder and saved password records and preserves `initial_scanned`. The installer formats the password list and both histories as one line each while preserving their values, order, and scopes. The new ordinary template defines the retained configuration fields: existing values (including `false`, `0`, empty values and `null`) are kept, new fields receive their defaults, and retired fields disappear. Filters are matched by name without restoring omitted modules. Older filter shapes and fields promoted from advanced to ordinary settings are converted at this boundary only. Advanced-only fields and unknown extensions are not retained; the advanced file is replaced by the new template.
 
 Versions below 1.2.6 are reset for a fresh installation, including roots, passwords and ordinary settings. All known-version upgrades clear other managed data, including recovery tasks, catalog, task/event history, caches and failure reports; custom Watch state directories lose only known SunPack records. Compatible roots keep their initial-scan flags so clearing runtime state does not request a new initial scan. Unknown or missing installed versions with existing data stop the upgrade without changing it; an empty data directory is a fresh installation. Invalid configuration or unsafe paths also stop preparation before application replacement.
 
-Persistent passwords come only from `builtin_passwords.json`, including its `clipboard_history`. Clipboard history is an array of strings. Saved passwords require a boolean `enabled` on each record. Add records with `value` to `passwords`; optional `scopes` lists absolute directories and applies to their descendants too. Omit `scopes` for global passwords. Runtime sources are explicit input (`-p`, `-P`, or the password prompt) and the current clipboard.
+The `clipboard_history` and `recent_success_history` string arrays in `builtin_passwords.json` store passwords in plain text and supply global candidates. CLI and Watch add a password to the recent success history after a successful extraction. Both histories are deduplicated when building the candidate list. Saved passwords require a boolean `enabled` on each record. Add records with `value` to `passwords`; optional `scopes` lists absolute directories and applies to their descendants too. Omit `scopes` for global passwords. Runtime sources are explicit input (`-p`, `-P`, or the password prompt) and the current clipboard.
 
 ```json
 {
@@ -185,7 +187,8 @@ Persistent passwords come only from `builtin_passwords.json`, including its `cli
     { "value": "global-password", "enabled": true },
     { "value": "scoped-password", "enabled": true, "scopes": ["D:/Downloads", "E:/Archives"] }
   ],
-  "clipboard_history": []
+  "clipboard_history": [],
+  "recent_success_history": []
 }
 ```
 

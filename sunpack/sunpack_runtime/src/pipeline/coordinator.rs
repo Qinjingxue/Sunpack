@@ -2,7 +2,8 @@ use super::results::RunOutcome as Outcome;
 use super::checkpoint::{CheckpointKey, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
 use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
-use super::passwords::{CandidateSet, RecentPasswords};
+use super::passwords::CandidateSet;
+use crate::core::passwords::History;
 use super::scheduling::{boxed_phase, stage, Scheduler, Spawner};
 use super::shell_updates::{ShellNotifier, ShellUpdates};
 use super::worker::{self, Process};
@@ -62,7 +63,6 @@ pub struct EngineState {
     worker: Mutex<WorkerOwner>,
     mode_changes: super::AsyncGate,
     leases: Arc<Leases>,
-    recent_passwords: RecentPasswords,
     scheduler: OnceLock<Arc<Scheduler>>,
     shell: ShellNotifier,
     output_names: Arc<Mutex<OutputNames>>,
@@ -83,7 +83,6 @@ impl Engine {
             }),
             mode_changes: super::AsyncGate::default(),
             leases: Arc::new(Leases::default()),
-            recent_passwords: RecentPasswords::default(),
             scheduler: OnceLock::new(),
             shell: ShellNotifier::default(),
             output_names: Arc::default(),
@@ -225,11 +224,13 @@ impl Engine {
         if let Some(output) = request.output_root.take() {
             request.output_root = Some(std::path::absolute(output)?);
         }
+        if !request.config.passwords.recent_success_enabled {
+            request.password_store = None;
+        }
         let resolve_aliases = request.inputs.len() > 1 && self.leases.has_aliases(request_id);
         let candidates = CandidateSet::new(
             std::mem::take(&mut request.passwords),
             request.password_snapshot.clone(),
-            &self.recent_passwords,
             request.password_scope.as_deref(),
         );
         let options = OnceLock::new();
@@ -274,6 +275,7 @@ impl Engine {
             cleanup_tasks: Mutex::default(),
             cleanup_refs: Arc::default(),
             shared_source_publication: Mutex::default(),
+            completed_passwords: Mutex::default(),
         }))
     }
 
@@ -290,13 +292,12 @@ impl Engine {
             Ok(prepared) => prepared,
             Err(error) => return super::scheduling::Join::ready(complete(Err(error))),
         };
-        let engine = self.clone();
         prepared.submit(id, request.origin, &request.cancel.clone(), move |spawner| {
             Box::pin(async move {
                 let result = async {
                     stage("discovery", &request.cancel).await?;
                     let candidates = CandidateSet::new(Arc::clone(&request.passwords),
-                        request.password_snapshot.clone(), &engine.recent_passwords,
+                        request.password_snapshot.clone(),
                         request.password_scope.as_deref());
                     let options = discovery::scan_options(&request.config, request.deep)?;
                     // The dedup visitor consumes projected inputs only. Drop the
@@ -337,7 +338,7 @@ impl Engine {
 
     pub(crate) fn find_watch_volume(&self, request: &Request, options: &NativeDirectoryScanOptions, retry_incomplete: bool) -> io::Result<Option<Arc<super::PreparedVolume>>> {
         let candidates = CandidateSet::new(Arc::clone(&request.passwords), request.password_snapshot.clone(),
-            &self.recent_passwords, request.password_scope.as_deref());
+            request.password_scope.as_deref());
         discovery::find_watch_volume(request, options, &candidates, retry_incomplete)
     }
 
@@ -427,11 +428,6 @@ impl Engine {
         crate::password::seven_zip::clear_password_pool();
         crate::relations::clear_regex_caches();
         self.output_names.lock().unwrap().clear_history();
-        self.recent_passwords.clear();
-    }
-
-    pub(crate) fn recent_passwords(&self) -> Vec<Arc<str>> {
-        self.recent_passwords.recent()
     }
 }
 
@@ -486,6 +482,7 @@ struct Run<'a, O> {
     cleanup_tasks: Mutex<CleanupTasks>,
     cleanup_refs: Arc<Mutex<CleanupRefs>>,
     shared_source_publication: Mutex<()>,
+    completed_passwords: Mutex<CompletedPasswords>,
 }
 
 // Request-local cleanup ownership follows the planned consumers, not the
@@ -1157,6 +1154,43 @@ struct CreatedOutput {
     sources: Vec<PathBuf>,
 }
 
+#[derive(Default)]
+struct CompletedPasswords {
+    all: CacheOrder<Arc<str>, ()>,
+    committed: Option<CacheOrder<Arc<str>, ()>>,
+}
+
+impl CompletedPasswords {
+    fn record(&mut self, password: &str, committed: bool, limit: usize) {
+        // Only roots that still own rollback output need a separate order.
+        // Their hits must be unable to evict an earlier committed password.
+        if !committed && self.committed.is_none() {
+            let mut earlier = CacheOrder::default();
+            for password in self.all.keys() {
+                earlier.insert(Arc::clone(password), (), limit);
+            }
+            self.committed = Some(earlier);
+        }
+        let mut shared = None;
+        let mut record = |order: &mut CacheOrder<Arc<str>, ()>| {
+            if order.get_mut(password).is_none() {
+                let key = Arc::clone(shared.get_or_insert_with(|| Arc::from(password)));
+                order.insert(key, (), limit);
+            }
+        };
+        record(&mut self.all);
+        if committed {
+            if let Some(earlier) = &mut self.committed {
+                record(earlier);
+            }
+        }
+    }
+
+    fn finish(self, cancelled: bool) -> CacheOrder<Arc<str>, ()> {
+        if cancelled { self.committed.unwrap_or(self.all) } else { self.all }
+    }
+}
+
 impl CreatedOutputs {
     fn register(registry: &Mutex<Self>, path: &Path, result: &ArchiveResult) {
         let key = output_key(path);
@@ -1186,6 +1220,11 @@ impl CreatedOutputs {
     fn commit_key(&mut self, key: &str) {
         self.0.remove(key);
         self.0.extract_if(descendant_key_range(key), |_, _| true).for_each(drop);
+    }
+
+    fn owns(&self, path: &Path) -> bool {
+        !self.0.is_empty() && crate::path_keys::path_ancestors(&output_key(path))
+            .any(|ancestor| self.0.contains_key(ancestor))
     }
 
     fn relocate_flatten(&mut self, root: &Path, source: &Path, destination: &Path) {
@@ -1369,8 +1408,9 @@ impl<'run, O: Observer> Run<'run, O> {
         }
         // Scheduler completion joins every writer, even on cancellation. Never
         // roll back a tree while a native job or recursive branch can write it.
+        let cancelled = self.request.cancel.cancelled();
         let rollback = async {
-            if self.request.cancel.cancelled() {
+            if cancelled {
                 stage("cancel_cleanup", &Cancellation::default()).await?;
                 let mut discarded = Outcome::default();
                 self.created_outputs.lock().unwrap().rollback(
@@ -1385,6 +1425,18 @@ impl<'run, O: Observer> Run<'run, O> {
         });
         rollback?;
         publication?;
+        if let Some(store) = &self.request.password_store {
+            let completed = std::mem::take(&mut *self.completed_passwords.lock().unwrap()).finish(cancelled);
+            if !completed.is_empty() {
+                let limit = self.request.config.passwords.recent_success_max_entries;
+                let values: Vec<_> = completed.keys().map(AsRef::<str>::as_ref).collect();
+                let saved = stage("report", &Cancellation::default()).await
+                    .and_then(|()| store.merge_history(History::RecentSuccess, &values, limit));
+                if let Err(error) = saved {
+                    eprintln!("Cannot save recent successful passwords: {error}");
+                }
+            }
+        }
         let mut outcome = executed?;
         outcome.errors.extend(
             std::mem::replace(&mut *self.scan_errors.lock().unwrap(), DirectoryReadErrors::report())
@@ -1615,7 +1667,10 @@ impl<'run, O: Observer> Run<'run, O> {
         }
         if result.as_ref().is_ok_and(Outcome::settled) {
             stage("report", &Cancellation::default()).await?;
-            let mut outcome = result.unwrap().into();
+            let mut outcome: PublicOutcome = result.unwrap().into();
+            if compact && self.request.password_store.is_some() {
+                self.record_completed_passwords(&outcome.archives);
+            }
             if O::PUBLISHES_ROOTS {
                 outcome = self.observer.root_finished(id, path, outcome, self.output_names.owner).await?;
             }
@@ -1624,6 +1679,26 @@ impl<'run, O: Observer> Run<'run, O> {
             }
             Ok(outcome.into())
         } else { result }
+    }
+
+    fn record_completed_passwords(&self, archives: &[ArchiveResult]) {
+        // Retained receipts already completed on an earlier request.
+        let mut passwords = archives.iter()
+            .filter(|archive| archive.failure.is_none() && !archive.partial
+                && !archive.retained && archive.encrypted == Some(true))
+            .filter_map(|archive| {
+                let password = archive.password.as_deref().filter(|value| !value.contains('\0'))?;
+                Some((password, archive.output.as_deref()))
+            })
+            .peekable();
+        if passwords.peek().is_some() {
+            let limit = self.request.config.passwords.recent_success_max_entries;
+            let owned = self.created_outputs.lock().unwrap();
+            let mut completed = self.completed_passwords.lock().unwrap();
+            for (password, output) in passwords {
+                completed.record(password, !output.is_some_and(|path| owned.owns(path)), limit);
+            }
+        }
     }
 
     fn notify(&self, event: impl FnOnce() -> Event) {
@@ -3306,7 +3381,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     || plan.verified_password.is_some() || flag(value, "password_verified"))
                 {
                     result.password = plan
-                        .remember_confirmation(matched_index, &self.engine.recent_passwords)
+                        .resolved_password(matched_index)
                         .map(str::to_owned);
                 }
                 #[cfg(debug_assertions)]
@@ -3361,7 +3436,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         && flag(value, "password_verified");
                     if proven_on_scan || (failure.kind == FailureKind::Damaged && worker::number(value, "password_crc_proven_items") != 0) {
                         result.password = plan
-                            .remember_confirmation(matched_index, &self.engine.recent_passwords)
+                            .resolved_password(matched_index)
                             .map(str::to_owned);
                     }
                     if let Some((output, verified_files)) = output.as_ref().zip(

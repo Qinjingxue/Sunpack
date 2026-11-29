@@ -6,7 +6,6 @@ import subprocess
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from itertools import count
 from pathlib import Path
 from threading import Barrier
 
@@ -20,7 +19,7 @@ def test_config_reload_and_literal_password_sources(package, tmp_path):
     password_file = tmp_path / "密码.txt"
     long = "长" * 23000  # Cross the native reader's 64 KiB buffer.
     password_file.write_bytes(f"\ufeffbom\r\n  spaces  \r#literal\n\n中文\u2028next\n{long}".encode())
-    report = package.json("passwords", "-p", "  spaces  ", "-P", password_file)
+    report = package.json("password", "show", "-p", "  spaces  ", "-P", password_file)
     assert report["items"][0]["combined_passwords"] == ["  spaces  ", "\ufeffbom", "#literal", "中文", "next", long]
 
     before = package.json("config", "show")
@@ -98,35 +97,76 @@ def test_invalid_config_diagnostics_preserve_last_good_request_settings(package,
     assert package.json("scan", archive)["summary"]["archive_count"] == 1
 
 
+def test_config_and_password_subcommands_and_append_scopes(package):
+    assert package.json("cfg", "s")["inputs"]["action"] == "show"
+    assert package.json("config", "v")["items"][0]["ok"]
+    for command in ("config", "pw"):
+        help_result = package.run(command, "-h")
+        assert help_result.returncode == 0 and "edit (e)" in help_result.stdout
+        assert package.run(command, "e", "-h").returncode == 0
+
+    path = package.data / "builtin_passwords.json"
+    contents = {"passwords": [], "clipboard_history": ["clipboard"], "recent_success_history": ["recent"]}
+    path.write_bytes(b"\xef\xbb\xbf" + json.dumps(contents, indent=2).encode())
+    password = '  -密"码  '
+    first_scope = package.data / "first folder"
+    second_scope = package.data / "second"
+    assert package.json("pw", "add", "-p", first_scope.name, password)["summary"]["added"]
+    assert password not in package.json("password", "s")["items"][0]["combined_passwords"]
+
+    report = package.json("password", "add", password, "-p", first_scope, "-p", second_scope)
+    assert report["summary"]["added"] and password not in json.dumps(report, ensure_ascii=False)
+    assert not package.json("pw", "add", password, "-p", second_scope)["summary"]["added"]
+    assert package.json("password", "add", password)["summary"]["added"]
+    saved = path.read_bytes()
+    assert not package.json("pw", "add", password)["summary"]["added"]
+    assert saved == path.read_bytes() and saved.startswith(b"\xef\xbb\xbf")
+    assert json.loads(saved) == {
+        **contents,
+        "passwords": [
+            {"value": password, "enabled": True, "scopes": [str(first_scope)]},
+            {"value": password, "enabled": True, "scopes": [str(second_scope)]},
+            {"value": password, "enabled": True},
+        ],
+    }
+    show = package.json("pw", "s")
+    assert show["command"] == "password" and show["items"][0]["combined_passwords"] == [password, "clipboard", "recent"]
+    show = package.json("pw", "s", "-p", "recent", "-p", "explicit", "-p", "clipboard")
+    assert show["items"][0]["combined_passwords"] == ["recent", "explicit", "clipboard", password]
+    assert show["summary"]["combined_password_count"] == 4
+    assert package.run("pw", "add").returncode == 2
+    assert package.run("pw", "add", password, "-p", "-j").returncode == 2
+
+
 def test_cli_password_values_and_noninteractive_prompt_contract(package):
-    missing = package.run("passwords", "-j", "-p")
+    missing = package.run("password", "show", "-j", "-p")
     assert missing.returncode == 2 and not missing.stdout
     assert "-p" in missing.stderr
 
-    report = package.json("passwords", "-p", "-pa", "-p", "-npa", "-p", "--", "-p", "-j", "-p", "-42")
+    report = package.json("password", "show", "-p", "-pa", "-p", "-npa", "-p", "--", "-p", "-j", "-p", "-42")
     assert report["items"][0]["user_passwords"] == ["-pa", "-npa", "--", "-j", "-42"]
     for argument in ("-psecret", "-p=secret", "-vpsecret"):
-        assert package.run("passwords", argument).returncode == 2
+        assert package.run("password", "show", argument).returncode == 2
 
     # A command-line field can span multiple pipe reads, with more arguments
     # following immediately in the same request.
     long_argument = "密" * 6000
-    report = package.json("passwords", "-p", long_argument, "-p", "last")
+    report = package.json("password", "show", "-p", long_argument, "-p", "last")
     assert report["items"][0]["combined_passwords"] == [long_argument, "last"]
 
-    prompt = package.json("passwords", "-a", code=2)
-    assert prompt["inputs"]["argv"] == ["passwords", "-a", "-j"]
+    prompt = package.json("password", "show", "-a", code=2)
+    assert prompt["inputs"]["argv"] == ["password", "show", "-a", "-j"]
     assert prompt["errors"] == ["interactive password input is unavailable in JSON mode"]
-    arguments = ("passwords", "-j", "-a", "-p", "example-password")
+    arguments = ("password", "show", "-j", "-a", "-p", "example-password")
     rejected = package.run(*arguments)
     assert rejected.returncode == 2
     assert json.loads(rejected.stdout)["inputs"]["argv"] == list(arguments)
 
-    result = package.run("passwords", "-a", input="  secret  \rquietQpassword\n\n")
+    result = package.run("password", "show", "-a", input="  secret  \rquietQpassword\n\n")
     assert result.returncode == 0, (result.stdout, result.stderr)
     assert "['  secret  ', 'quietQpassword']" in result.stdout
     # Main preserves text-source candidates; NUL validation belongs to builtin JSON.
-    nul = package.run("passwords", "-a", input="truncated\x00suffix\n\n")
+    nul = package.run("password", "show", "-a", input="truncated\x00suffix\n\n")
     assert nul.returncode == 0, nul.stderr
     assert "truncated\\x00suffix" in nul.stdout
 
@@ -134,30 +174,30 @@ def test_cli_password_values_and_noninteractive_prompt_contract(package):
 def test_running_cli_keeps_last_passwords_until_valid_edit_or_deletion(package):
     path = package.data / "builtin_passwords.json"
     path.write_bytes(b'{"passwords":[{"enabled":true,"value":"first"}]}')
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == ["first"]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
 
     path.write_bytes(b'{"passwords":[{"enabled":true,"value":"\xff"}]}')
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == ["first"]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
 
     # Replace a file with the same length and last-write time while the same
     # runtime is running. The file identity must also invalidate its snapshot.
     path.write_bytes(b'{"passwords":[{"enabled":true,"value":"first"}]}')
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == ["first"]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
     before = path.stat()
     replacement = path.with_suffix(".tmp")
     replacement.write_bytes(b'{"passwords":[{"enabled":true,"value":"other"}]}')
     os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
     replacement.replace(path)
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == ["other"]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["other"]
 
     path.write_text(json.dumps({
         "passwords": [{"value": "other", "enabled": False}],
         "clipboard_history": ["active"],
     }), encoding="utf-8")
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == ["active"]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["active"]
 
     path.unlink()
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == []
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == []
     assert not path.exists()
 
 
@@ -242,7 +282,7 @@ def test_cold_start_releases_startup_ownership_before_prompt_completion(package)
         except (FileNotFoundError, psutil.NoSuchProcess):
             pass
     prompt = subprocess.Popen(
-        [str(package.launcher), "passwords", "-a"],
+        [str(package.launcher), "password", "show", "-a"],
         cwd=package.data, env=package.env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
@@ -283,42 +323,62 @@ def test_existing_runtime_uses_latest_archive_request_idle_setting(package, tmp_
     assert not state.exists()
 
 
-@pytest.mark.parametrize("paused_watch", [False, True], ids=["cli", "paused-watch"])
-def test_resident_cli_clears_reusable_archive_state_after_idle(package, tmp_path, paused_watch):
-    package.configure(performance={"persistent_server_idle_seconds": "+inf"},
-                      watch={"runtime_cache_cleanup_idle_seconds": 60})
-    if paused_watch:
-        status = package.json("watch", "disable")["summary"]
-        assert status["running"] and not status["enabled"]
-    member = tmp_path / "member.txt"
-    member.write_bytes(b"archive cache probe")
-    encrypted = tmp_path / "encrypted.7z"
-    subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mhe=on",
-                    "-pidle-test-key", str(encrypted), str(member)], check=True, capture_output=True)
-    plain = tmp_path / "plain.zip"
-    with zipfile.ZipFile(plain, "w") as payload:
-        payload.writestr(member.name, member.read_bytes())
+def test_successful_passwords_persist_across_restart_and_respect_limit(package, tmp_path):
+    package.configure(passwords={"recent_success_max_entries": 2})
+    passwords = package.data / "builtin_passwords.json"
+    passwords.write_text('{"passwords":[],"clipboard_history":["second","clipboard-only"]}', encoding="utf-8")
+    payload = tmp_path / "member.txt"
+    payload.write_bytes(b"archive password history")
+    archives = {}
+    for key in ("first", "second", "third"):
+        archive = tmp_path / f"{key}.opaque"
+        subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mhe=on",
+                        f"-p{key}", str(archive), str(payload)], check=True, capture_output=True)
+        archives[key] = archive
 
-    def extract(path, destination):
-        output = tmp_path / destination
-        report = package.json("extract", "-c", "k", "-p", "idle-test-key", "-o", output, path)
-        assert next(output.rglob(member.name)).read_bytes() == member.read_bytes()
-        return report["items"][0]["recent_passwords"]
+    report = package.json("scan", "-p", "first", archives["first"])
+    assert report["items"][0]["password_used"] == "first"
+    assert package.json("password", "show")["items"][0]["recent_passwords"] == []
 
-    assert extract(encrypted, "warm") == ["idle-test-key"]
-    assert extract(plain, "reuse") == ["idle-test-key"]
-    state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    for key, archive in archives.items():
+        report = package.json("extract", "-p", key, "-c", "k", "-o", tmp_path / "out", archive)
+        assert report["summary"]["success_count"] == 1
 
-    package.configure(watch={"runtime_cache_cleanup_idle_seconds": 0})
-    if paused_watch:
-        package.json("watch", "reload")
-    assert package.json("scan", plain)["summary"]["archive_count"] == 1
-    probes = count()
-    wait_for(lambda: extract(plain, f"idle-{next(probes)}") == [],
-             "the resident CLI releasing recent password state", timeout=5)
-    assert owner.is_running()
-    assert int(state.read_text(encoding="utf-8").splitlines()[3]) == owner.pid
+    assert package.run("--persistent-shutdown").returncode == 0
+    document = json.loads(passwords.read_text(encoding="utf-8"))
+    assert document["clipboard_history"] == ["second", "clipboard-only"]
+    assert document["recent_success_history"] == ["second", "third"]
+    sources = package.json("password", "show")["items"][0]
+    assert sources["recent_passwords"] == ["second", "third"]
+    assert sources["combined_passwords"] == ["second", "clipboard-only", "third"]
+
+    package.configure(passwords={"recent_success_enabled": False})
+    destination = tmp_path / "restart-out"
+    report = package.json("extract", "-c", "k", "-o", destination, archives["third"])
+    assert report["summary"]["success_count"] == 1
+    assert next(destination.rglob(payload.name)).read_bytes() == payload.read_bytes()
+    report = package.json("extract", "-p", "first", "-c", "k", "-o", destination, archives["first"])
+    assert report["summary"]["success_count"] == 1
+    assert json.loads(passwords.read_text(encoding="utf-8")) == document
+
+
+def test_successful_encrypted_archive_can_remember_an_empty_password(package, tmp_path):
+    # A stored ZipCrypto member encrypted with the empty key, including a
+    # correct encrypted header and payload CRC.
+    archive = tmp_path / "empty-password.zip"
+    archive.write_bytes(bytes.fromhex(
+        "504b0304140001000000000000001d32ba93380000002c0000000b0000007061796c6f61642e747874"
+        "ab1b61579be247098bee80e6f2aa1d5d2c9f1edc1e4535d09cbc0ea4d9abe949197788f30f5f5927"
+        "24bb9431f746a7eb725a91766d9c6887504b01021400140001000000000000001d32ba9338000000"
+        "2c0000000b00000000000000000000000000000000007061796c6f61642e747874504b0506000000"
+        "000100010039000000610000000000"
+    ))
+    output = tmp_path / "out"
+    result = package.json("extract", "-p", "", "-c", "k", "-o", output, archive)
+    assert result["summary"]["success_count"] == 1
+    member, = output.rglob("payload.txt")
+    assert member.read_bytes() == b"ZIP member encrypted with an empty password\n"
+    assert result["items"][0]["recent_passwords"] == [""]
 
 
 def test_launcher_restarts_while_previous_runtime_drains(package):
@@ -519,13 +579,13 @@ def test_gui_password_edits_are_visible_to_running_runtime(package):
         pytest.skip("Build the GUI test binary")
     assert Path(binary).is_file()
     path = package.data / "builtin_passwords.json"
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == []
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == []
     result = subprocess.run(
         [binary, "--password-add", str(path), " GUI # 中文 "],
         capture_output=True, check=True, timeout=30,
     )
     assert result.returncode == 0
-    assert package.json("passwords")["items"][0]["builtin_passwords"] == [" GUI # 中文 "]
+    assert package.json("password", "show")["items"][0]["builtin_passwords"] == [" GUI # 中文 "]
 
 
 def test_main_cli_contracts_preserve_parent_flags_and_reject_abbreviations(package, tmp_path):
@@ -541,7 +601,7 @@ def test_main_cli_contracts_preserve_parent_flags_and_reject_abbreviations(packa
     abbreviated_help = package.run("--hel")
     assert abbreviated_help.returncode == 2
     assert "the following arguments are required: command" in abbreviated_help.stderr
-    empty = package.json("passwords", "-P=", "-p", "explicit")
+    empty = package.json("password", "show", "-P=", "-p", "explicit")
     assert empty["items"][0]["user_passwords"] == ["explicit"]
 
 

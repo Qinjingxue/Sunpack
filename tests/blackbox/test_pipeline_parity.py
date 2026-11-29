@@ -130,7 +130,7 @@ def test_deduplicates_the_same_archive_through_a_junction(package, tmp_path, com
         assert [path.read_bytes() for path in output.rglob("item.txt")] == [b"payload"]
 
 
-def test_damaged_zipcrypto_remembers_password_proved_by_earlier_member(package, tmp_path):
+def test_damaged_zipcrypto_does_not_save_a_password_from_failed_extraction(package, tmp_path):
     source = tmp_path / "damaged.zip"
     (tmp_path / "first.txt").write_bytes(b"verified content")
     (tmp_path / "second.txt").write_bytes(b"damaged content")
@@ -149,7 +149,7 @@ def test_damaged_zipcrypto_remembers_password_proved_by_earlier_member(package, 
     )
 
     assert report["tasks"][0]["failures"][0]["kind"] == "damaged"
-    assert report["items"][0]["recent_passwords"] == ["proof-key"]
+    assert report["items"][0]["recent_passwords"] == []
 
 
 def test_deep_detect_finds_zip_after_unproven_signature(package, tmp_path):

@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import psutil
 
+from tests.helpers.marker_utils import open_shared_file
 from tests.helpers.native_fixture import native_fixture
 
 
@@ -112,6 +113,72 @@ def test_watch_output_home_expansion_in_add_and_roots_file(package, tmp_path):
     assert [p.read_bytes() for p in (home / "loaded-output").rglob("second.txt")] == [b"roots file output"]
     assert not (added / "~").exists()
     assert not (loaded / "~").exists()
+
+
+def test_watch_uses_new_success_history_to_retry_another_root(package, tmp_path):
+    learning = tmp_path / "learning"
+    waiting = tmp_path / "waiting"
+    learning.mkdir()
+    waiting.mkdir()
+    learn_output = tmp_path / "learn-out"
+    wait_output = tmp_path / "wait-out"
+    key = "watch-learned-key"
+    suppressed_key = "watch-suppressed-key"
+    passwords = package.data / "builtin_passwords.json"
+    passwords.write_text(json.dumps({
+        "passwords": [
+            {"enabled": True, "value": value, "scopes": [str(learning)]}
+            for value in (key, suppressed_key)
+        ],
+    }), encoding="utf-8")
+
+    for name, destination, password in (
+        ("learning", tmp_path, key), ("waiting", waiting, key),
+        ("suppressed", tmp_path, suppressed_key),
+    ):
+        member = tmp_path / f"{name}.txt"
+        member.write_bytes(name.encode())
+        subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mhe=on",
+                        f"-p{password}", str(destination / f"{name}.opaque"), str(member)],
+                       check=True, capture_output=True)
+
+    package.json("watch", "add", learning, "-o", learn_output)
+    package.json("watch", "add", waiting, "-o", wait_output)
+    with package.watch_session():
+        package.await_watch_event("failed_password", path="waiting.opaque")
+        (tmp_path / "learning.opaque").replace(learning / "learning.opaque")
+        _wait_for_output(learn_output, "learning.txt", b"learning")
+        _wait_for_output(wait_output, "waiting.txt", b"waiting")
+        package.configure(passwords={"recent_success_enabled": False})
+        package.json("watch", "reload")
+        (tmp_path / "suppressed.opaque").replace(learning / "suppressed.opaque")
+        _wait_for_output(learn_output, "suppressed.txt", b"suppressed")
+    assert json.loads(passwords.read_text(encoding="utf-8"))["recent_success_history"] == [key]
+
+
+def test_watch_reloads_password_after_startup_sharing_conflict(package, tmp_path):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    output = tmp_path / "out"
+    member = tmp_path / "payload.txt"
+    content = b"retry after the password file unlocks"
+    member.write_bytes(content)
+    archive = watched / "waiting.zip"
+    key = "unlocked-password-file"
+    subprocess.run([str(package.tools / "7z.exe"), "a", "-tzip", "-mem=ZipCrypto",
+                    f"-p{key}", str(archive), str(member)], check=True, capture_output=True)
+    package.json("watch", "add", watched, "-o", output)
+    with package.watch_session():
+        package.await_watch_event("failed_password", path=archive.name)
+
+    passwords = package.data / "builtin_passwords.json"
+    passwords.write_text(json.dumps({"passwords": [], "recent_success_history": [key]}), encoding="utf-8")
+    locked = open_shared_file(passwords, "rb", share=0)
+    with locked, package.watch_session():
+        package.await_watch_event("watch_password_reload_failed")
+        assert not list(output.rglob(member.name))
+        locked.close()
+        _wait_for_output(output, member.name, content)
 
 
 def test_watch_imports_clipboard_passwords_after_adding_a_root(package, tmp_path):

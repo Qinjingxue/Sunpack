@@ -102,14 +102,14 @@ fn option_aliases_share_values_without_leaking_action_scope() {
     }
     for args in [
         vec!["scan", "-o", "dest", "a.zip"],
-        vec!["passwords", "-R"],
+        vec!["password", "show", "-R"],
         vec!["watch", "--start", "add", "root"],
         vec!["daemon", "start", "--start"],
         vec!["watch", "remove", "-R", "root"],
         vec!["config", "show", "-srs"],
         vec!["doctor", "-v"],
         vec!["version", "-j"],
-        vec!["passwords", "-pa"],
+        vec!["password", "show", "-pa"],
         vec!["daemon", "start", "--no-tray"],
         vec!["config", "validate", "--scan-rule-stdin"],
     ] { assert!(parse(&args).is_err(), "{args:?}"); }
@@ -182,7 +182,7 @@ fn argparse_option_resolution_and_boundaries() {
     assert_eq!(value.passwords.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), ["secret", "-.5", "-with space"]);
     assert_eq!(value.paths, ["--no-b"]);
     for password in ["-１２３", "-١٢٣", "-१२३", "-.１２", "-١.٢", "-1\n", "-.1\n", "-１２\n", "-²", "-\n", "-1\n\n", "-1\r\n"] {
-        let value = parse(&["passwords", "-p", password, "-j"]).unwrap();
+        let value = parse(&["password", "show", "-p", password, "-j"]).unwrap();
         assert_eq!(value.passwords[0].as_ref(), password);
     }
     assert_eq!(parse(&["extract", "a.zip", "--", "-b.zip"]).unwrap().paths, ["a.zip", "-b.zip"]);
@@ -195,7 +195,12 @@ fn argparse_option_resolution_and_boundaries() {
     assert!(parse(&["watch", "-j", "--", "start", "-nt"]).is_err());
     assert_eq!(parse(&["daemon", "startup", "--", "status"]).unwrap().paths, ["status"]);
     assert_eq!(parse(&["daemon", "startup", "status", "--"]).unwrap().paths, ["status"]);
-    assert_eq!(parse(&["pw", "-j", "-p", "=x"]).unwrap().passwords[0].as_ref(), "=x");
+    let show = parse(&["pw", "-j", "s", "-p", "=x"]).unwrap();
+    assert!(show.json);
+    assert_eq!(show.passwords[0].as_ref(), "=x");
+    let add = parse(&["pw", "add", "-p", "input", "-p", "another", "--", "-secret"]).unwrap();
+    assert_eq!(add.password_scopes, ["input", "another"]);
+    assert_eq!(add.new_password.as_deref(), Some("-secret"));
     assert!(parse(&["--he"]).is_err());
     assert!(parse(&["extract", "--he"]).is_err());
     for args in [

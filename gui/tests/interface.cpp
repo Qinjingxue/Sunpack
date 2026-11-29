@@ -794,6 +794,41 @@ std::string root_row_id(Application& app,const fs::path& path) {
     throw std::runtime_error("Root row missing: "+utf8(path.wstring()));
 }
 
+void password_history(Application& app,const fs::path& dir) {
+    const auto path=dir/"builtin_passwords.json";
+    navigate(app,"tabPasswords","passwords");
+    click(app,"clipboardHistory");
+    pump([&]{return state(app.page(),"passwords")["scope"]=="@history";},"Show clipboard passwords");
+    assert(state(app.page(),"passwords")["rows"][0]["value"]=="history");
+
+    click(app,"recentSuccessHistory");
+    pump([&]{return state(app.page(),"passwords")["scope"]=="@recent";},"Show recently successful passwords");
+    const auto recent=state(app.page(),"passwords")["rows"][0];
+    assert(recent["value"]=="recent-key");
+    click(app,("save-history-"+recent["id"].get<std::string>()).c_str());
+    finish_input(app);
+    auto saved=read_json(path);
+    assert(saved["passwords"].back()["value"]=="recent-key");
+
+    click(app,"selectAllPasswords");
+    click(app,"deleteSelectedPasswords");
+    finish_input(app);
+    saved=read_json(path);
+    assert(saved["recent_success_history"].empty() && saved["clipboard_history"]==Json::array({"history"}));
+
+    saved["clipboard_history"].push_back("external clip");
+    atomic_write(path,std::string(16*1024*1024,' ')+saved.dump());
+    click(app,"clipboardHistory");
+    pump([&]{
+        auto view=state(app.page(),"passwords");
+        return view["scope"]=="@history" && view["rows"].size()==2 && view["rows"][1]["value"]=="external clip";
+    },"Show externally updated clipboard history after switching tabs");
+    const auto clip=state(app.page(),"passwords")["rows"][1]["id"].get<std::string>();
+    click(app,("save-history-"+clip).c_str());
+    finish_input(app);
+    assert(read_json(path)["passwords"].back()["value"]=="external clip");
+}
+
 void roots_and_passwords(Application& app,const fs::path& dir) {
     auto resize_toolbar=[&](const char* search,const char* record,const char* below,int width) {
         ui_window_set_size(app.window(),width,560);
@@ -922,7 +957,8 @@ void roots_and_passwords(Application& app,const fs::path& dir) {
     auto history=read_json(passwords_path);
     assert(history["passwords"].back()["value"]=="history" && history["clipboard_history"]==Json::array({"history"}));
     assert(read_file(passwords_path)=="{\n  \"passwords\": "+history["passwords"].dump()+
-        ",\n  \"clipboard_history\": "+history["clipboard_history"].dump()+"\n}\n");
+        ",\n  \"clipboard_history\": "+history["clipboard_history"].dump()+
+        ",\n  \"recent_success_history\": "+history["recent_success_history"].dump()+"\n}\n");
     auto history_id=state(app.page(),"passwords")["rows"][0]["id"].get<std::string>();
     assert(rect(app,"history-value-"+history_id).right<=rect(app,"save-history-"+history_id).left);
     assert(rect(app,"savedPasswords").top>=rect(app,"passwordSearch").bottom);
@@ -1352,7 +1388,7 @@ int wmain(int argc,wchar_t** argv) {
         config["cli"]["language"]="zh";
         if(mode==L"--acceptance") config["recursive_extract"]="2";
         atomic_write(dir/"sunpack_config.json",config.dump());
-        atomic_write(dir/"builtin_passwords.json",R"({"passwords":[{"value":"  #中文  ","enabled":true}],"clipboard_history":["history"]})");
+        atomic_write(dir/"builtin_passwords.json",R"({"passwords":[{"value":"  #中文  ","enabled":true}],"clipboard_history":["history"],"recent_success_history":["recent-key"]})");
         atomic_write(dir/"sunpack_watch_roots.txt",utf8(dir.wstring())+" | | false | false | false | true\n");
         publish_events(dir/".sunpack_watch"/"events.json",
             Json{{"event","done"},{"path",utf8((dir/"carrier.001").wstring())}}.dump()+"\n");
@@ -1370,6 +1406,8 @@ int wmain(int argc,wchar_t** argv) {
         assert(IsWindowVisible(hwnd) && state(app.page(),"errors").empty());
         if(mode==L"--history") {
             task_history(app,dir);
+        } else if(mode==L"--password-history") {
+            password_history(app,dir);
         } else if(mode==L"--read-views") {
             navigate(app,"tabConfig","config");
             read_view_config(app,dir);

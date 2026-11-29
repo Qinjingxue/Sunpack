@@ -103,13 +103,13 @@ std::string read_file(const fs::path& p, size_t limit) {
     if (f.value == INVALID_HANDLE_VALUE) win_error("opReadFile");
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(f, &size)) win_error("opFileSize");
-    if (size.QuadPart > static_cast<LONGLONG>(limit)) throw std::runtime_error("fileTooLarge");
+    if (static_cast<ULONGLONG>(size.QuadPart) > limit) throw std::runtime_error("fileTooLarge");
     std::string out; out.reserve(size_t(size.QuadPart));
     char buffer[65536]; DWORD count;
     for (;;) {
         if (!ReadFile(f, buffer, sizeof(buffer), &count, nullptr)) win_error("opReadFile");
         if (!count) break;
-        if (out.size() + count > limit) throw std::runtime_error("fileTooLarge");
+        if (count > limit - out.size()) throw std::runtime_error("fileTooLarge");
         out.append(buffer, count);
     }
     return out;

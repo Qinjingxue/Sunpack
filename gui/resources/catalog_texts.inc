@@ -105,13 +105,6 @@ constexpr Message ui_messages[] = {
         "このデータフォルダーには CLI が設定されていません。--cli を指定してください。",
         "이 데이터 폴더에 CLI가 설정되지 않았습니다. --cli를 지정하세요.",
     }},
-    {"clipboardArrayRequired", {
-        "clipboard_history 必须为数组",
-        "Clipboard history must be an array.",
-        "剪貼簿歷程記錄必須為陣列。",
-        "クリップボード履歴は配列である必要があります。",
-        "클립보드 기록은 배열이어야 합니다.",
-    }},
     {"config", {
         "配置管理",
         "Settings",
@@ -686,6 +679,13 @@ constexpr Message ui_messages[] = {
         "パスワードファイルに不明なプロパティがあります。",
         "암호 파일에 알 수 없는 속성이 있습니다.",
     }},
+    {"passwordHistoryArrayRequired", {
+        "密码历史必须为数组",
+        "Password history must be an array.",
+        "密碼歷程記錄必須為陣列。",
+        "パスワード履歴は配列である必要があります。",
+        "암호 기록은 배열이어야 합니다.",
+    }},
     {"passwordOperationUnknown", {
         "未知密码操作",
         "Unknown password operation.",
@@ -909,6 +909,13 @@ constexpr Message ui_messages[] = {
         "由設定檔管理",
         "設定ファイルで管理",
         "설정 파일에서 관리",
+    }},
+    {"recentSuccessHistory", {
+        "最近成功密码",
+        "Recently successful passwords",
+        "最近成功密碼",
+        "最近使用できたパスワード",
+        "최근 성공한 암호",
     }},
     {"recordEditHint", {
         "一行一个，Ctrl+S或失焦保存",
@@ -1762,6 +1769,27 @@ constexpr Message setting_messages[] = {
         "CLI 使用剪貼簿中的密碼",
         "CLI でクリップボードのパスワードを使用",
         "CLI에서 클립보드 암호 사용",
+    }},
+    {"fields/passwords/recent_success_enabled/description", {
+        "自动保存成功解压所用的密码。关闭后仍可使用已有历史。",
+        "Save passwords used in successful extractions. Existing history remains available when disabled.",
+        "自動儲存成功解壓縮所用的密碼。關閉後仍可使用既有記錄。",
+        "展開に成功したパスワードを自動保存します。無効にしても既存の履歴は使用できます。",
+        "압축 해제에 성공한 암호를 자동으로 저장합니다. 꺼도 기존 기록은 사용할 수 있습니다.",
+    }},
+    {"fields/passwords/recent_success_enabled/label", {
+        "保存最近成功密码",
+        "Save recently successful passwords",
+        "儲存最近成功密碼",
+        "最近使用できたパスワードを保存",
+        "최근 성공한 암호 저장",
+    }},
+    {"fields/passwords/recent_success_max_entries/label", {
+        "最近成功密码保存上限",
+        "Recently successful password limit",
+        "最近成功密碼保留上限",
+        "最近使用できたパスワードの保存上限",
+        "최근 성공한 암호 저장 한도",
     }},
     {"fields/performance/persistent_server_idle_seconds/label", {
         "后台服务空闲退出（秒）",

@@ -13,7 +13,7 @@ mod worker;
 #[cfg(test)]
 pub(crate) use worker::coalesced_wait_batches;
 
-use crate::core::{config::Config, passwords::PasswordSnapshot};
+use crate::core::{config::Config, passwords::{BuiltinStore, PasswordSnapshot}};
 use crate::io::archive_state::VolumeCompleteness;
 use crate::io::reader::PhysicalFileGeneration;
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,7 @@ pub struct Request {
     pub deep: bool,
     pub passwords: Arc<[Arc<str>]>,
     pub password_snapshot: Option<Arc<PasswordSnapshot>>,
+    pub(crate) password_store: Option<Arc<BuiltinStore>>,
     pub(crate) password_scope: Option<PathBuf>,
     pub config: Arc<Config>,
     pub checkpoints: Vec<InputCheckpoint>,
@@ -126,6 +127,7 @@ impl Request {
             deep: false,
             passwords: Arc::from([]),
             password_snapshot: None,
+            password_store: None,
             password_scope: None,
             config,
             checkpoints: Vec::new(),

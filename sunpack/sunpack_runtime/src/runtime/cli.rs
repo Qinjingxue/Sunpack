@@ -2,6 +2,7 @@ use super::{watch, windows, Session, Stream};
 use super::failure::report as failures;
 use crate::core::config::{self, CleanupMode, Config, ReadMode, Recursion};
 use crate::core::i18n::Language;
+use crate::core::passwords::PasswordList;
 use crate::core::{passwords, resources};
 use crate::io::cancellation::is_cancellation;
 use crate::pipeline::{
@@ -115,7 +116,7 @@ impl Host {
         ))
     }
 
-    fn password_snapshot(&self, cwd: &Path) -> io::Result<Arc<passwords::PasswordSnapshot>> {
+    fn password_source(&self, cwd: &Path) -> io::Result<(Arc<passwords::BuiltinStore>, Arc<passwords::PasswordSnapshot>)> {
         let store = passwords::BuiltinStore::shared(cwd)?;
         {
             let mut held = self.passwords.lock().unwrap();
@@ -127,11 +128,12 @@ impl Host {
         }
         let source = self.sources.lock().unwrap().iter()
             .find(|source| source.password_path == store.path()).cloned();
-        Ok(if source.as_ref().is_some_and(|source| source.current()) {
+        let snapshot = if source.as_ref().is_some_and(|source| source.current()) {
             store.observed_snapshot()
         } else {
             store.snapshot_for_request()
-        })
+        };
+        Ok((store, snapshot))
     }
 
     fn generation(&self, cwd: &Path, config_sources: config::ConfigSources, inspect: bool) -> config::ConfigRead {
@@ -202,8 +204,10 @@ impl Host {
 #[derive(Default)]
 struct Options {
     command: &'static str,
-    action: String,
+    action: &'static str,
     paths: Vec<String>,
+    new_password: Option<String>,
+    password_scopes: Vec<String>,
     json: bool,
     verbose: bool,
     help: bool,
@@ -226,17 +230,48 @@ const COMMANDS: &[(&str, &str)] = &[
     ("extract", "e"),
     ("watch", "w"),
     ("scan", "s"),
-    ("passwords", "pw"),
+    ("password", "pw"),
     ("config", "cfg"),
     ("daemon", "d"),
     ("doctor", "doc"),
     ("version", "ver"),
 ];
 
+fn subcommands(command: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    match command {
+        "watch" => &[
+            ("enable", "ea", "cli.watch.enable"), ("disable", "da", "cli.watch.disable"),
+            ("add", "", "cli.watch.add"), ("remove", "rm", "cli.watch.remove"),
+            ("list", "ls", "cli.watch.list"), ("reload", "rl", "cli.watch.reload"),
+            ("relog", "rlg", "cli.watch.relog"), ("status", "st", "cli.watch.status"),
+        ],
+        "daemon" => &[
+            ("start", "", "cli.daemon.start"), ("stop", "", "cli.daemon.stop"),
+            ("startup", "", "cli.daemon.startup"),
+        ],
+        "config" => &[
+            ("show", "s", "cli.config.show_help"), ("validate", "v", "cli.config.validate_help"),
+            ("edit", "e", "cli.config.edit_help"),
+        ],
+        "password" => &[
+            ("show", "s", "cli.password.show"), ("add", "", "cli.password.add"),
+            ("edit", "e", "cli.password.edit"),
+        ],
+        _ => &[],
+    }
+}
+
+fn accepted_names(specs: impl Iterator<Item = (&'static str, &'static str)>) -> String {
+    specs.flat_map(|(name, alias)| [name, alias])
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 // One declaration drives option names, arity, parser scope and help.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OptionId {
-    Help, Json, Verbose, NoPause, Pause, Recursive, Deep, Password, PasswordFile,
+    Help, Json, Verbose, NoPause, Pause, Recursive, Deep, Password, PasswordScope, PasswordFile,
     AskPassword, Recur, Cleanup, Output, Flatten, NoFlatten,
     NoTray, RuleStdin,
 }
@@ -244,7 +279,7 @@ enum OptionId {
 #[derive(Clone, Copy)]
 enum OptionScope {
     Any, Json, Common, ArchiveOrAdd, Passwords, Extract, ExtractOrAdd,
-    DaemonStart, Validate,
+    DaemonStart, Validate, PasswordAdd,
 }
 
 impl OptionScope {
@@ -256,7 +291,8 @@ impl OptionScope {
             Self::Json => !command.is_empty() && command != "version",
             Self::Common => archives || command == "watch" || (command == "daemon" && matches!(action, "start" | "startup")),
             Self::ArchiveOrAdd => archives || add,
-            Self::Passwords => archives || command == "passwords",
+            Self::Passwords => archives || (command == "password" && action == "show"),
+            Self::PasswordAdd => command == "password" && action == "add",
             Self::Extract => command == "extract",
             Self::ExtractOrAdd => command == "extract" || add,
             Self::DaemonStart => command == "daemon" && action == "start",
@@ -288,6 +324,7 @@ const OPTION_SPECS: &[OptionSpec] = &[
     OptionSpec { id: OptionId::Recursive, name: "-R", metavar: "", scope: OptionScope::ArchiveOrAdd, help: "cli.recursive_scan", watch_help: "cli.recursive_scan", watch_order: 8 },
     OptionSpec { id: OptionId::Deep, name: "-d", metavar: "", scope: OptionScope::ArchiveOrAdd, help: "cli.deep_detect", watch_help: "cli.watch.deep_detect", watch_order: 9 },
     OptionSpec { id: OptionId::Password, name: "-p", metavar: "PASSWORD", scope: OptionScope::Passwords, help: "cli.password", watch_help: "cli.password", watch_order: 7 },
+    OptionSpec { id: OptionId::PasswordScope, name: "-p", metavar: "PATH", scope: OptionScope::PasswordAdd, help: "cli.password.scope", watch_help: "", watch_order: 0 },
     OptionSpec { id: OptionId::PasswordFile, name: "-P", metavar: "PASSWORD_FILE", scope: OptionScope::Passwords, help: "cli.password_file", watch_help: "cli.password_file", watch_order: 8 },
     OptionSpec { id: OptionId::AskPassword, name: "-a", metavar: "", scope: OptionScope::Passwords, help: "cli.prompt_passwords", watch_help: "cli.prompt_passwords", watch_order: 9 },
     OptionSpec { id: OptionId::Recur, name: "-r", metavar: "RECURSIVE_EXTRACT", scope: OptionScope::Extract, help: "cli.recursive_extract", watch_help: "cli.recursive_extract", watch_order: 11 },
@@ -299,16 +336,16 @@ const OPTION_SPECS: &[OptionSpec] = &[
     OptionSpec { id: OptionId::RuleStdin, name: "-srs", metavar: "", scope: OptionScope::Validate, help: "", watch_help: "", watch_order: 20 },
 ];
 
-fn option_spec(flag: &str) -> Option<&'static OptionSpec> {
-    OPTION_SPECS.iter().find(|spec| spec.name == flag)
+fn option_spec(flag: &str, scope: ParserScope<'_>) -> Option<&'static OptionSpec> {
+    OPTION_SPECS.iter().find(|spec| spec.name == flag && spec.scope.accepts(scope.command, scope.action))
 }
 
 fn short_option(letter: u8) -> Option<&'static OptionSpec> {
-    // Passwords require standalone -p followed by a separate literal value.
+    // Both forms of -p take a separate argument.
     OPTION_SPECS.iter().find(|spec| {
         let bytes = spec.name.as_bytes();
         bytes.len() == 2 && bytes[0] == b'-' && bytes[1] == letter
-            && spec.id != OptionId::Password
+            && !matches!(spec.id, OptionId::Password | OptionId::PasswordScope)
     })
 }
 
@@ -341,7 +378,8 @@ impl Options {
             .iter()
             .find(|(name, alias)| command.as_ref() == *name || command.as_ref() == *alias)
             .map(|(name, _)| *name)
-            .ok_or_else(|| root.invalid_choice("command", &command, "extract, e, watch, w, scan, s, passwords, pw, config, cfg, daemon, d, doctor, doc, version, ver"))?;
+            .ok_or_else(|| root.invalid_choice("command", &command, &accepted_names(COMMANDS.iter().copied())))?;
+        let actions = subcommands(command);
         let mut options = Self {
             command,
             ..Self::default()
@@ -355,15 +393,15 @@ impl Options {
         // argparse reports unknown arguments only after processing actions;
         // a later help action may exit successfully first.
         while let Some(mut arg) = args.pop_front() {
-            let scope = root.with(command, &options.action);
+            let scope = root.with(command, options.action);
             let from_cluster = std::mem::take(&mut in_cluster);
             supplied = true;
             if arg == "--" && !positional {
                 // Only a command with positional operands consumes the
                 // separator. A subcommand selector instead sees it as a value.
-                let action_missing = matches!(command, "watch" | "daemon" | "config") && options.action.is_empty();
-                let has_operands = match (command, options.action.as_str()) {
-                    ("extract" | "scan", _) | ("watch", "add" | "remove") => true,
+                let action_missing = !actions.is_empty() && options.action.is_empty();
+                let has_operands = match (command, options.action) {
+                    ("extract" | "scan", _) | ("watch", "add" | "remove") | ("password", "add") => true,
                     ("daemon", "startup") => options.paths.is_empty() || args.is_empty(),
                     _ => false,
                 };
@@ -374,7 +412,7 @@ impl Options {
                 }
             }
             if positional || !looks_like_option(&arg) {
-                if matches!(command, "watch" | "daemon" | "config") && options.action.is_empty() {
+                if !actions.is_empty() && options.action.is_empty() {
                     // The action has its own common options. Explicit parent
                     // flags are restored after parsing the action.
                     options.json = false;
@@ -382,32 +420,30 @@ impl Options {
                     options.pause = false;
                     options.no_pause = false;
                     positional = false;
-                    let action = match (command, arg.as_ref()) {
-                        ("watch", "ea") => "enable".into(),
-                        ("watch", "da") => "disable".into(),
-                        ("watch", "rl") => "reload".into(),
-                        ("watch", "rlg") => "relog".into(),
-                        ("watch", "rm") => "remove".into(),
-                        ("watch", "ls") => "list".into(),
-                        ("watch", "st") => "status".into(),
-                        _ => arg.into_owned(),
-                    };
-                    if !matches!((command, action.as_str()),
-                        ("watch", "add" | "remove" | "enable" | "disable" | "status" | "reload" | "list" | "relog")
-                        | ("daemon", "start" | "stop" | "startup")
-                        | ("config", "show" | "validate"))
-                    {
-                        return Err(scope.invalid_choice(&format!("{command}_action"), &action, match command { "watch" => "enable, ea, disable, da, add, remove, rm, list, ls, reload, rl, relog, rlg, status, st", "daemon" => "start, stop, startup", _ => "show, validate" }));
-                    }
-                    options.action = action;
+                    options.action = actions
+                        .iter()
+                        .find(|(name, alias, _)| arg == *name || (!alias.is_empty() && arg == *alias))
+                        .map(|&(name, _, _)| name)
+                        .ok_or_else(|| scope.invalid_choice(
+                            &format!("{command}_action"),
+                            &arg,
+                            &accepted_names(actions.iter().map(|&(name, alias, _)| (name, alias))),
+                        ))?;
                 } else {
+                    if command == "password" && options.action == "add" {
+                        if paths_closed || options.new_password.is_some() {
+                            return Err(scope.error("cli.password.add_arity", &[]));
+                        }
+                        options.new_password = Some(arg.into_owned());
+                        continue;
+                    }
                     if paths_closed {
                         unrecognized.push(arg.into_owned());
                         continue;
                     }
                     after_action = true;
                     if !matches!(command, "extract" | "scan")
-                        && !matches!((command, options.action.as_str()), ("watch", "add" | "remove") | ("daemon", "startup"))
+                        && !matches!((command, options.action), ("watch", "add" | "remove") | ("daemon", "startup"))
                     {
                         unrecognized.push(arg.into_owned());
                         continue;
@@ -425,9 +461,9 @@ impl Options {
                 }
                 continue;
             }
-            paths_closed |= !options.paths.is_empty();
+            paths_closed |= !options.paths.is_empty() || options.new_password.is_some();
             validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), scope)?;
-            if !from_cluster && matches!(command, "watch" | "daemon" | "config") && options.action.is_empty() {
+            if !from_cluster && !actions.is_empty() && options.action.is_empty() {
                 match arg.as_ref() {
                     "-j" => parent_flags.0 = true,
                     "-v" => parent_flags.1 = true,
@@ -436,7 +472,7 @@ impl Options {
                 }
             }
             if !arg.starts_with("--") && arg.len() > 2 && arg.as_bytes()[1].is_ascii() {
-                let short = short_option(arg.as_bytes()[1]).filter(|spec| spec.scope.accepts(command, &options.action));
+                let short = short_option(arg.as_bytes()[1]).filter(|spec| spec.scope.accepts(command, options.action));
                 if short.is_some_and(OptionSpec::takes_value) {
                     if from_cluster || arg.as_bytes()[2] != b'=' {
                         arg.to_mut().insert(2, '=');
@@ -451,23 +487,24 @@ impl Options {
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_ref(), None), |(flag, value)| (flag, Some(value)));
+            let selected = option_spec(flag, scope);
+            let id = selected.map(|spec| spec.id);
             let mut take = || {
                 inline
                     .map(str::to_owned)
                     .or_else(|| {
                         args.pop_front()
-                            .filter(|value| flag == "-p" || !looks_like_option(value))
+                            .filter(|value| id == Some(OptionId::Password) || !looks_like_option(value))
                             .map(Cow::into_owned)
                     })
                     .ok_or_else(|| scope.argument_error(flag, "cli.parser.expected_argument", &[]))
             };
-            let selected = option_spec(flag).filter(|spec| spec.scope.accepts(command, &options.action));
             if let (Some(spec), Some(value)) = (selected, inline) {
-                if !spec.takes_value() || spec.id == OptionId::Password {
+                if !spec.takes_value() || matches!(spec.id, OptionId::Password | OptionId::PasswordScope) {
                     return Err(scope.explicit_argument(flag, value));
                 }
             }
-            match selected.map(|spec| spec.id) {
+            match id {
                 Some(OptionId::Help) => {
                     options.help = true;
                     break;
@@ -510,6 +547,10 @@ impl Options {
                     options.output = Some(take()?).filter(|value| command != "extract" || !value.is_empty());
                     continue;
                 }
+                Some(OptionId::PasswordScope) => {
+                    options.password_scopes.push(take()?);
+                    continue;
+                }
                 Some(OptionId::Password) => {
                     options.passwords.push(take()?.into());
                     continue;
@@ -529,18 +570,14 @@ impl Options {
                 }
             }
         }
-        let scope = root.with(command, &options.action);
-        let wants_paths = match (command, options.action.as_str()) {
-            ("extract" | "scan", "") => true,
-            ("watch", "add" | "remove") | ("daemon", "startup") => true,
-            ("watch", "enable" | "disable" | "status" | "reload" | "list" | "relog" | "")
-            | ("daemon", "start" | "stop" | "")
-            | ("config", "show" | "validate" | "")
-            | ("passwords" | "doctor" | "version", "") => false,
-            _ => return Err(invalid(load_language().translate("cli.parser.invalid_action", &[("action", &options.action)]))),
-        };
+        let scope = root.with(command, options.action);
+        let wants_paths = matches!((command, options.action),
+            ("extract" | "scan", "") | ("watch", "add" | "remove") | ("daemon", "startup"));
         if options.help {
             return Ok(options);
+        }
+        if command == "password" && options.action == "add" && options.new_password.is_none() {
+            return Err(scope.required("password"));
         }
         if wants_paths && options.paths.is_empty() {
             if !supplied || (matches!(command, "watch" | "daemon") && !after_action) {
@@ -549,7 +586,7 @@ impl Options {
                 return Err(scope.required(if options.action == "startup" { "action" } else { "paths" }));
             }
         }
-        if matches!(command, "watch" | "daemon" | "config") && options.action.is_empty() {
+        if !actions.is_empty() && options.action.is_empty() {
             if supplied {
                 return Err(scope.required(&format!("{command}_action")));
             }
@@ -685,7 +722,7 @@ fn help(options: &Options, language: Language, session: &dyn Session) -> io::Res
     // All current labels and descriptions fit its 120-column help layout.
     let mut positional = Vec::new();
     let mut specs: Vec<_> = OPTION_SPECS.iter()
-        .filter(|spec| spec.scope.accepts(options.command, &options.action) && !spec.help.is_empty())
+        .filter(|spec| spec.scope.accepts(options.command, options.action) && !spec.help.is_empty())
         .collect();
     if options.command == "watch" {
         specs.sort_by_key(|spec| spec.watch_order);
@@ -702,32 +739,21 @@ fn help(options: &Options, language: Language, session: &dyn Session) -> io::Res
             }
         }
         "scan" | "extract" => positional.push(("paths".into(), format!("cli.{}.paths", options.command))),
-        "watch" => match options.action.as_str() {
-            "" => {
-                for (action, label) in [
-                    ("enable", "enable (ea)"), ("disable", "disable (da)"), ("add", "add"), ("remove", "remove (rm)"),
-                    ("list", "list (ls)"), ("reload", "reload (rl)"), ("relog", "relog (rlg)"),
-                    ("status", "status (st)"),
-                ] {
-                    positional.push((label.into(), format!("cli.watch.{}", action.replace('-', "_"))));
-                }
+        command if options.action.is_empty() => {
+            for &(action, alias, help) in subcommands(command) {
+                let label = if alias.is_empty() { action.to_owned() } else { format!("{action} ({alias})") };
+                positional.push((label, help.to_owned()));
             }
-            "add" | "remove" => positional.push(("paths".into(), "cli.watch.paths".into())),
-            _ => {}
-        },
-        "daemon" => match options.action.as_str() {
-            "" => {
-                for action in ["start", "stop", "startup"] {
-                    positional.push((action.into(), format!("cli.daemon.{action}")));
-                }
-            }
-            "startup" => positional.push(("action".into(), "cli.daemon.startup_action".into())),
-            _ => {}
-        },
-        "config" if options.action.is_empty() => positional.extend([
-            ("show".into(), "cli.config.show_help".into()),
-            ("validate".into(), "cli.config.validate_help".into()),
-        ]),
+        }
+        "watch" if matches!(options.action, "add" | "remove") => {
+            positional.push(("paths".into(), "cli.watch.paths".into()));
+        }
+        "daemon" if options.action == "startup" => {
+            positional.push(("action".into(), "cli.daemon.startup_action".into()));
+        }
+        "password" if options.action == "add" => {
+            positional.push(("password".into(), "cli.password.value".into()));
+        }
         _ => {}
     }
     let width = positional.iter().chain(&optional)
@@ -863,7 +889,9 @@ pub(super) async fn run(
     // catch their own failures and return an empty command-input envelope.
     let error_argv = (options.json && matches!(options.command, "scan" | "extract")).then_some(args);
     let inspection = options.command == "doctor" || (options.command == "config" && !options.rule_stdin);
-    let generation = (!options.rule_stdin && options.command != "version")
+    let needs_config = !matches!((options.command, options.action),
+        ("version", _) | ("config", "edit") | ("password", "add" | "edit"));
+    let generation = (needs_config && !options.rule_stdin)
         .then(|| host.generation(cwd, config::resolve_sources(cwd), inspection));
     let language = generation.as_ref().map_or_else(|| config::load_language(cwd), config::ConfigRead::language);
     session.set_language(language);
@@ -875,10 +903,15 @@ pub(super) async fn run(
             }
             Err(error) => Err(error),
         },
-        "passwords" => match generation.unwrap().normalized(true) {
+        "password" if options.action == "add" => {
+            append_password(cwd, options.new_password.as_deref().unwrap(), &options.password_scopes, language)
+        }
+        "password" if options.action == "edit" => passwords::editable_path(cwd).and_then(|path| edit_file("password", path)),
+        "password" => match generation.unwrap().normalized(true) {
             Ok(config) => show_passwords(host, cwd, &options, session, language, config).await,
             Err(error) => Err(error),
         },
+        "config" if options.action == "edit" => config::editable_path(cwd).and_then(|path| edit_file("config", path)),
         "config" if options.rule_stdin => validate_scan_rule(session).await,
         "config" => show_config(generation.unwrap().into_inspection(), &options, session, language),
         "version" => show_version(session),
@@ -1632,7 +1665,7 @@ async fn archives(
         }
     };
     crate::pipeline::stage("password_reload", cancel).await?;
-    let builtin = host.password_snapshot(cwd)?;
+    let (store, mut builtin) = host.password_source(cwd)?;
     let clipboard = cli_clipboard(&settings);
     if cancel.cancelled() {
         return interrupted(options, session, language, Some(&inputs), Vec::new());
@@ -1705,6 +1738,9 @@ async fn archives(
         request.deep = options.deep;
         request.passwords = user.iter().chain(&clipboard).cloned().collect();
         request.password_snapshot = Some(Arc::clone(&builtin));
+        if !scan {
+            request.password_store = Some(Arc::clone(&store));
+        }
         request.cancel = cancel.clone();
         request.checkpoints = std::mem::take(&mut checkpoints);
         request.generated_sources = std::mem::take(&mut generated_sources);
@@ -1799,10 +1835,7 @@ async fn archives(
                 "password_retry_count": 0, "cleanup_results": cleanup.values,
             });
             result.password_sources = Some(Box::new(PasswordSources::new(
-                user,
-                clipboard,
-                engine.recent_passwords(),
-                builtin,
+                user, clipboard, store.observed_snapshot(),
             )));
             return Ok((i32::from(!result.errors.is_empty()), result));
         }
@@ -1849,6 +1882,7 @@ async fn archives(
         }
         user.extend(additional);
         dedupe(&mut user);
+        builtin = store.observed_snapshot();
     }
     // Each round has already written its report. Only the latest status per
     // carrier and any request-level input failures affect the final exit code.
@@ -2286,49 +2320,77 @@ struct PasswordItem<'a> {
     user_passwords: &'a [Arc<str>],
     recent_passwords: &'a [Arc<str>],
     clipboard_passwords: &'a [Arc<str>],
-    builtin_passwords: &'a [Arc<str>],
-    combined_passwords: &'a [Arc<str>],
+    builtin_passwords: PasswordList<'a>,
+    combined_passwords: CombinedPasswords<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct CombinedPasswords<'a> {
+    prefix: &'a [Arc<str>],
+    builtin: PasswordList<'a>,
+    overlaps: &'a [usize],
+}
+
+impl<'a> CombinedPasswords<'a> {
+    fn len(self) -> usize {
+        self.prefix.len() + self.builtin.len() - self.overlaps.len()
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a Arc<str>> {
+        let mut overlaps = self.overlaps.iter().copied().peekable();
+        self.prefix.iter().chain(self.builtin.iter().enumerate()
+            .filter_map(move |(index, value)| overlaps.next_if_eq(&index).is_none().then_some(value)))
+    }
+}
+
+impl Serialize for CombinedPasswords<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.prefix.is_empty() {
+            return self.builtin.serialize(serializer);
+        }
+        serializer.collect_seq(self.iter())
+    }
 }
 
 struct PasswordSources {
     user: Vec<Arc<str>>,
     clipboard: Vec<Arc<str>>,
-    recent: Vec<Arc<str>>,
     builtin: Arc<passwords::PasswordSnapshot>,
-    combined: Vec<Arc<str>>,
+    prefix: Vec<Arc<str>>,
+    overlaps: Vec<usize>,
 }
 
 impl PasswordSources {
     fn new(
-        user: Vec<Arc<str>>, clipboard: Vec<Arc<str>>, recent: Vec<Arc<str>>,
+        user: Vec<Arc<str>>, clipboard: Vec<Arc<str>>,
         builtin: Arc<passwords::PasswordSnapshot>,
     ) -> Self {
-        let global = builtin.global();
-        let configured = user.iter().chain(&clipboard).chain(global);
-        let mut missing_recent: HashSet<&str> = recent.iter().map(Arc::as_ref).collect();
-        if !missing_recent.is_empty() {
-            for value in configured.clone() {
-                missing_recent.remove(value.as_ref());
-                if missing_recent.is_empty() { break; }
+        let mut seen = HashSet::with_capacity(user.len() + clipboard.len());
+        let prefix = user.iter().chain(&clipboard)
+            .filter(|&value| seen.insert(value.as_ref())).cloned().collect();
+        // Stored global passwords are already unique. Remember only the
+        // positions hidden by the explicit prefix and borrow all other values.
+        let mut overlaps = Vec::new();
+        if !seen.is_empty() {
+            for (index, value) in builtin.global().iter().enumerate() {
+                if seen.remove(value.as_ref()) {
+                    overlaps.push(index);
+                    if seen.is_empty() { break; }
+                }
             }
         }
-        let mut seen = HashSet::new();
-        let combined = recent.iter()
-            .filter(|value| !missing_recent.contains(value.as_ref()))
-            .chain(configured)
-            .filter(|&value| seen.insert(value.as_ref()))
-            .cloned()
-            .collect();
-        Self { user, clipboard, recent, builtin, combined }
+        Self { user, clipboard, builtin, prefix, overlaps }
     }
 
     fn item(&self) -> PasswordItem<'_> {
         PasswordItem {
             user_passwords: &self.user,
-            recent_passwords: &self.recent,
+            recent_passwords: self.builtin.recent_success(),
             clipboard_passwords: &self.clipboard,
             builtin_passwords: self.builtin.global(),
-            combined_passwords: &self.combined,
+            combined_passwords: CombinedPasswords {
+                prefix: &self.prefix, builtin: self.builtin.global(), overlaps: &self.overlaps,
+            },
         }
     }
 }
@@ -2389,6 +2451,33 @@ fn password_list_repr<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
     text
 }
 
+fn edit_file(command: &'static str, path: PathBuf) -> io::Result<(i32, CommandResult)> {
+    let path = std::path::absolute(path)?;
+    windows::open_editor(&path)?;
+    let mut result = CommandResult::new(command);
+    result.inputs = json!({"action": "edit"});
+    result.summary = json!({"path": path, "opened": true});
+    Ok((0, result))
+}
+
+fn append_password(
+    cwd: &Path, value: &str, scopes: &[String], language: Language,
+) -> io::Result<(i32, CommandResult)> {
+    let scopes = scopes.iter().map(|scope| {
+        if scope.is_empty() {
+            return Err(invalid(language.text("cli.password.empty_scope")));
+        }
+        resolve(cwd, scope)
+    }).collect::<io::Result<Vec<_>>>()?;
+    let store = passwords::BuiltinStore::shared(cwd)?;
+    let added = store.append_password(value, &scopes)?;
+    let mut result = CommandResult::new("password");
+    result.inputs = json!({"action": "add"});
+    result.summary = json!({"added": added});
+    result.logs.push(language.text(if added { "cli.password.added" } else { "cli.password.already_saved" }).into());
+    Ok((0, result))
+}
+
 async fn show_passwords(
     host: &Host,
     cwd: &Path,
@@ -2400,14 +2489,14 @@ async fn show_passwords(
     let user = cli_passwords(cwd, options, session, language).await?;
     crate::pipeline::stage("password_reload", &Cancellation::new()).await?;
     let clipboard = cli_clipboard(&settings);
-    let snapshot = host.password_snapshot(cwd)?;
-    let sources = PasswordSources::new(user, clipboard, Vec::new(), snapshot);
+    let (_, snapshot) = host.password_source(cwd)?;
+    let sources = PasswordSources::new(user, clipboard, snapshot);
     let item = sources.item();
-    let mut result = CommandResult::new("passwords");
+    let mut result = CommandResult::new("password");
     if options.json {
-        result.inputs = json!({"json":true});
+        result.inputs = json!({"action":"show", "json":true});
         result.summary = json!({
-            "user_password_count": item.user_passwords.len(), "recent_password_count": 0,
+            "user_password_count": item.user_passwords.len(), "recent_password_count": item.recent_passwords.len(),
             "clipboard_password_count": item.clipboard_passwords.len(), "builtin_password_count": item.builtin_passwords.len(),
             "combined_password_count": item.combined_passwords.len(),
         });
@@ -2422,10 +2511,10 @@ async fn show_passwords(
         ("cli.passwords.user_input", item.user_passwords),
         ("cli.passwords.recent", item.recent_passwords),
         ("cli.passwords.clipboard", item.clipboard_passwords),
-        ("cli.passwords.builtin", item.builtin_passwords),
     ] {
         show(key, password_list_repr(values.iter().map(Arc::as_ref)))?;
     }
+    show("cli.passwords.builtin", password_list_repr(item.builtin_passwords.iter().map(Arc::as_ref)))?;
     show("cli.passwords.final_order", password_list_repr(item.combined_passwords.iter().map(Arc::as_ref)))?;
     Ok((0, result))
 }
@@ -2583,7 +2672,7 @@ async fn daemon_command(
 ) -> io::Result<(i32, CommandResult)> {
     let mut result = CommandResult::new("daemon");
     result.inputs = json!({"action": options.action});
-    match options.action.as_str() {
+    match options.action {
         "start" => result.summary = host.watch.start_async(cwd, host.engine(cwd)?, !options.no_tray).await?,
         // The launcher/pipe handles shutdown before dispatching CLI requests.
         "stop" => return Err(invalid("daemon stop requires the persistent control channel")),
@@ -2622,7 +2711,7 @@ async fn watch_command(
     let mut result = CommandResult::new("watch");
     result.inputs = json!({"action": options.action});
     let mut code = 0;
-    match options.action.as_str() {
+    match options.action {
         "enable" | "disable" => result.summary = host.watch.set_enabled_async(cwd, host.engine(cwd)?, options.action == "enable").await?,
         "reload" => result.summary = host.watch.reload_async().await?,
         "add" => {

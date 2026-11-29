@@ -12,8 +12,8 @@ sunpack.exe <command> [options] [paths...]
 | `scan`, `s` | 読み取り専用のアーカイブ検索とパスワード確認 |
 | `watch`, `w` | フォルダー監視と、安定したファイルの自動処理 |
 | `daemon`, `d` | バックグラウンドプロセスとサインイン時起動の管理 |
-| `passwords`, `pw` | パスワード候補の取得元の要約 |
-| `config`, `cfg` | マージ後の設定の表示・検証 |
+| `password`, `pw` | パスワードの表示・追加・編集 |
+| `config`, `cfg` | 設定の表示・検証・編集 |
 | `doctor`, `doc` | 設定・環境の読み取り専用チェック |
 | `version`, `ver` | インストール済みバージョンの表示 |
 
@@ -123,21 +123,28 @@ sunpack.exe daemon startup <enable|disable|status>
 
 `start` は保存された監視状態を復元します。 `start -nt` はその起動に限りトレイを無効にします。 `stop` は停止を待ち、監視の設定を変更せず、`-j` と `-h` を受け付けます。 `startup` は現在のユーザーのサインイン時起動を管理します。
 
-## passwords
+## password
 
 ```powershell
-sunpack.exe passwords [-j]
-sunpack.exe passwords -P .\passwords.txt -j
+sunpack.exe pw s [-j]
+sunpack.exe pw add example -p .\Archives
+sunpack.exe password e
+sunpack.exe password show -P .\passwords.txt -j
 ```
 
 `-p`、`-P`、`-a` を利用できます。アーカイブパスを受け取らないため、グローバル候補の取得元のみ表示します。展開時は該当する直近の成功候補、範囲付き JSON パスワード、CLI 入力、現在のクリップボード、グローバル JSON パスワード、クリップボード履歴の順です。重複を除き、必要に応じて空のパスワードを先に試します。
 
+`add` はパスワードを登録します。`-p PATH` で適用先フォルダーを指定でき、複数回指定できます。相対パスは現在の作業フォルダーが基準です。省略すると全フォルダーで使えます。`edit` は既定のテキストエディターでパスワードファイルを開きます。
+
 ## config
 
 ```powershell
-sunpack.exe config [options] <show|validate>
-sunpack.exe config validate -j
+sunpack.exe config <show|s|validate|v|edit|e> [-j]
+sunpack.exe config v -j
+sunpack.exe config edit
 ```
+
+既定のテキストエディターでユーザー設定を開きます。
 
 `show` は有効な設定を出力し、`validate` は JSON、フィールド値、検出ルール名とその設定を確認します。 `-j` で JSON を出力します。[設定ガイド](configuration.md) も参照してください。
 

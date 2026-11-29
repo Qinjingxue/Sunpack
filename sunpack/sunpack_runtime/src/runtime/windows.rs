@@ -39,6 +39,36 @@ pub(super) fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
 }
 
+pub(super) fn open_editor(path: &Path) -> io::Result<()> {
+    use windows_sys::Win32::{
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+        UI::{
+            Shell::{AssocQueryKeyW, ShellExecuteExW, ASSOCKEY_SHELLEXECCLASS,
+                SEE_MASK_CLASSKEY, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+
+    let path = wide(path.as_os_str());
+    // Use the text editor association, as the manager does for JSON records.
+    let mut class = null_mut();
+    let text_extension = wide(OsStr::new(".txt"));
+    hresult(unsafe { AssocQueryKeyW(0, ASSOCKEY_SHELLEXECCLASS, text_extension.as_ptr(), null(), &mut class) })?;
+    let class = RegistryKey(class);
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_CLASSKEY | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpFile: path.as_ptr(),
+        hkeyClass: class.0,
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    hresult(unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) })?;
+    let opened = bool_result(unsafe { ShellExecuteExW(&mut launch) });
+    unsafe { CoUninitialize() };
+    opened
+}
+
 pub(super) struct Event(OwnedHandle);
 
 impl Event {
@@ -407,7 +437,7 @@ impl Drop for ToastPresenter<'_> {
 fn hresult(value: i32) -> io::Result<()> {
     if value < 0 {
         Err(io::Error::other(format!(
-            "Windows toast call failed (HRESULT {value:#010X})"
+            "Windows call failed (HRESULT {value:#010X})"
         )))
     } else {
         Ok(())

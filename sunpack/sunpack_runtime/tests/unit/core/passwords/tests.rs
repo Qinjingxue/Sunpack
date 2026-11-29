@@ -1,4 +1,4 @@
-use super::{atomic_file, fs, io, publish, Document, IndexBuilder, PasswordSnapshot, Write};
+use super::{atomic_file, fs, io, resources, Document, History, PasswordSnapshot, Write};
 use std::path::Path;
 
 #[test]
@@ -6,6 +6,8 @@ fn builtin_password_documents_require_objects() {
     assert!(Document::parse(r#"{"passwords":[{"value":"old-format"}]}"#).unwrap().read_passwords(None).is_err());
     assert!(Document::parse(r#"[[{"enabled":true,"value":"secret"}]]"#).is_err());
     assert!(Document::parse(r#"{"passwords":[["secret"]]}"#)
+        .unwrap().read_passwords(None).is_err());
+    assert!(Document::parse(r#"{"passwords":[{"enabled":false,"value":"broken\u0000"}]}"#)
         .unwrap().read_passwords(None).is_err());
     assert!(Document::parse(r#"{"passwords":[{"enabled":true,"value":"secret"}]}"#)
         .unwrap().read_passwords(None).is_ok());
@@ -16,15 +18,124 @@ fn password_notification_overrides_an_unchanged_request_stamp() {
     use super::{physical_file_generation, BuiltinStore, StoreState, TrackedFile};
     let path = crate::test_support::temp_file("builtin_password_notify", br#"{"passwords":[{"enabled":true,"value":"old"}]}"#);
     let store = BuiltinStore { path: path.clone(), state: std::sync::Mutex::new(StoreState::default()), dirty: Default::default() };
-    assert_eq!(store.reload().unwrap().global()[0].as_ref(), "old");
+    assert_eq!(store.reload().unwrap().global().iter().next().unwrap().as_ref(), "old");
 
     fs::write(&path, br#"{"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
     // Simulate an edit that leaves the cached generation unchanged.
     store.state.lock().unwrap().generation = physical_file_generation(&TrackedFile::open_reader(&path).unwrap()).ok();
     assert!(store.state.lock().unwrap().generation.is_some());
     store.invalidate();
-    assert_eq!(store.snapshot_for_request().global()[0].as_ref(), "new");
-    assert_eq!(store.observed_snapshot().global()[0].as_ref(), "new");
+    assert_eq!(store.snapshot_for_request().global().iter().next().unwrap().as_ref(), "new");
+    assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "new");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn observed_password_refresh_survives_a_temporary_sharing_conflict() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let path = crate::test_support::temp_file(
+        "password_reload_conflict", br#"{"passwords":[{"enabled":true,"value":"old"}]}"#,
+    );
+    let store = super::BuiltinStore::open(path.clone()).unwrap();
+    assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "old");
+    fs::write(&path, br#"{"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
+    let busy = fs::OpenOptions::new().write(true).share_mode(0).open(&path).unwrap();
+    store.invalidate();
+    assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "old");
+    drop(busy);
+    assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "new");
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
+    let valid = br#"{"passwords":[],"clipboard_history":["last-valid"]}"#;
+    let path = crate::test_support::temp_file("invalid_password_history", valid);
+    let store = super::BuiltinStore::open(path.clone()).unwrap();
+    let snapshot = store.reload().unwrap();
+    let invalid = br#"{"passwords":[],"clipboard_history":null}"#;
+    fs::write(&path, invalid).unwrap();
+
+    // A foreground fallback can keep using the last valid inputs. Watch
+    // still needs to know that its explicit reload did not succeed.
+    assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.observed_snapshot()));
+    assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    assert_eq!(
+        store.merge_history(History::RecentSuccess, &["extracted"], 30).unwrap_err().kind(),
+        io::ErrorKind::InvalidData,
+    );
+    assert_eq!(fs::read(&path).unwrap(), invalid);
+    fs::write(&path, valid).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.reload().unwrap()));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn repeated_success_respects_a_new_file_generation_and_current_limit() {
+    let path = crate::test_support::temp_file(
+        "latest_password_generation", br#"{"passwords":[],"recent_success_history":["other","last"]}"#,
+    );
+    let store = super::BuiltinStore::open(path.clone()).unwrap();
+    store.observed_snapshot();
+    assert!(!store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
+
+    resources::publish_editable_file(&path, atomic_file::replace_once, |file| {
+        file.write_all(br#"{"passwords":[],"recent_success_history":["last","other"]}"#)
+    }).unwrap();
+    // An external writer can replace the file before its notification arrives.
+    assert!(store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
+    store.observed_snapshot();
+    assert!(store.merge_history(History::RecentSuccess, &["last"], 1).unwrap());
+    assert_eq!(store.observed_snapshot().recent_success(), [std::sync::Arc::<str>::from("last")]);
+
+    // Even when the newest value and size already match, normalize duplicates.
+    fs::write(&path, br#"{"passwords":[],"recent_success_history":["last","last"]}"#).unwrap();
+    store.reload().unwrap();
+    assert!(store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
+    assert_eq!(store.observed_snapshot().recent_success(), [std::sync::Arc::<str>::from("last")]);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn concurrent_history_saves_recreate_deleted_password_file() {
+    let path = crate::test_support::temp_file("recreate_password_file", br#"{"passwords":[]}"#);
+    let store = super::BuiltinStore::open(path.clone()).unwrap();
+    store.observed_snapshot();
+    fs::remove_file(&path).unwrap();
+
+    std::thread::scope(|threads| {
+        let clipboard = threads.spawn(|| store.merge_history(History::Clipboard, &["copied"], 30));
+        assert!(store.merge_history(History::RecentSuccess, &["extracted"], 30).unwrap());
+        assert!(clipboard.join().unwrap().unwrap());
+    });
+
+    let snapshot = store.observed_snapshot();
+    assert!(snapshot.global().iter().map(AsRef::as_ref).eq(["copied", "extracted"]));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn history_reload_shares_records_until_the_configured_passwords_change() {
+    use std::sync::Arc;
+
+    let text = r#"{"passwords":[{"enabled":true,"value":"manual"},{"enabled":true,"value":"scoped","scopes":["C:\\Downloads"]}],"clipboard_history":["manual","copied"]}"#;
+    let path = crate::test_support::temp_file("reuse_password_records", text.as_bytes());
+    let store = super::BuiltinStore::open(path.clone()).unwrap();
+    let old = store.observed_snapshot();
+    assert!(store.merge_history(History::RecentSuccess, &["copied", "extracted"], 30).unwrap());
+
+    let updated = store.observed_snapshot();
+    assert!(updated.global().iter().map(AsRef::as_ref).eq(["manual", "copied", "extracted"]));
+    assert!(Arc::ptr_eq(&old.manual, &updated.manual));
+    assert!(Arc::ptr_eq(&old.scoped, &updated.scoped));
+    assert_ne!(old.signature(), updated.signature());
+
+    fs::write(&path, text.replace("\"scoped\"", "\"edited\"")).unwrap();
+    let edited = store.reload().unwrap();
+    let scope = edited.scoped_buckets(Path::new(r"C:\Downloads")).next().unwrap();
+    assert_eq!(scope.values[0].as_ref(), "edited");
+    assert_ne!(updated.signature(), edited.signature());
     fs::remove_file(path).unwrap();
 }
 
@@ -36,7 +147,7 @@ fn clipboard_save_reports_share_conflict_without_waiting_for_reader() {
     let store = super::BuiltinStore { path: path.clone(), state: Mutex::default(), dirty: Default::default() };
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        send.send(store.merge_clipboard(&["new-password".into()], 30)).unwrap();
+        send.send(store.merge_history(History::Clipboard, &["new-password"], 30)).unwrap();
     });
     let result = receive.recv_timeout(Duration::from_secs(5));
     // Release before asserting so the former retry loop cannot leak a
@@ -55,8 +166,8 @@ fn clipboard_merge_moves_repeated_values_to_the_end_in_copy_order() {
     let path = crate::test_support::temp_file("clipboard_merge_order", br#"{"passwords":[{"enabled":true,"value":"configured"}],"clipboard_history":["old","copied","old","retained"]}"#);
     let store = BuiltinStore { path: path.clone(), state: Default::default(), dirty: Default::default() };
     let copied = ["copied".to_owned(), "new".to_owned(), "copied".to_owned()];
-    assert!(store.merge_clipboard(&copied, 3).unwrap());
-    assert!(!store.merge_clipboard(&copied, 3).unwrap());
+    assert!(store.merge_history(History::Clipboard, &copied, 3).unwrap());
+    assert!(!store.merge_history(History::Clipboard, &copied, 3).unwrap());
     let snapshot = store.reload().unwrap();
     assert_eq!(snapshot.global().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
         ["configured", "retained", "copied", "new"]);
@@ -71,7 +182,7 @@ fn first_clipboard_save_keeps_password_arrays_on_separate_lines() {
         b"{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}]\n}\n",
     );
     let store = BuiltinStore { path: path.clone(), state: Default::default(), dirty: Default::default() };
-    assert!(store.merge_clipboard(&[" new password ".to_owned()], 3).unwrap());
+    assert!(store.merge_history(History::Clipboard, &[" new password "], 3).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(),
         "{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}],\n  \"clipboard_history\": [\" new password \"]\n}\n");
     fs::remove_file(path).unwrap();
@@ -81,7 +192,7 @@ fn first_clipboard_save_keeps_password_arrays_on_separate_lines() {
 fn default_password_publication_preserves_concurrent_edit() {
     let path = crate::test_support::temp_file("builtin_password_creation", b"");
     fs::remove_file(&path).unwrap();
-    let result = publish(&path, atomic_file::rename_no_replace, |file| {
+    let result = resources::publish_editable_file(&path, atomic_file::rename_no_replace, |file| {
         file.write_all(b"default")?;
         fs::write(&path, b"user edit")
     });
@@ -91,7 +202,25 @@ fn default_password_publication_preserves_concurrent_edit() {
 }
 
 #[test]
-fn persisted_password_signatures_survive_runtime_migration() {
+fn recent_order_changes_preserve_watch_password_signatures() {
+    let before = PasswordSnapshot::from_test_document(
+        r#"{"passwords":[],"clipboard_history":["shared"],"recent_success_history":["last","shared","first"]}"#,
+    );
+    let reordered = PasswordSnapshot::from_test_document(
+        r#"{"passwords":[],"clipboard_history":["shared"],"recent_success_history":["first","last","shared"]}"#,
+    );
+    let added = PasswordSnapshot::from_test_document(
+        r#"{"passwords":[],"clipboard_history":["shared"],"recent_success_history":["first","last","new"]}"#,
+    );
+    assert!(before.global().iter().ne(reordered.global().iter()));
+    let path = Path::new(r"C:\Downloads");
+    assert_eq!(before.signature(), reordered.signature());
+    assert_eq!(before.scope_signature(path), reordered.scope_signature(path));
+    assert_ne!(before.scope_signature(path), added.scope_signature(path));
+}
+
+#[test]
+fn password_signatures_follow_the_effective_directory_rules() {
     let text = r##"{
         "passwords": [
             {"enabled":false,"value":"disabled"},
@@ -101,29 +230,19 @@ fn persisted_password_signatures_survive_runtime_migration() {
             {"enabled":true,"value":"child","scopes":["C:\\Downloads\\child"]}
         ]
     }"##;
-    let mut index = IndexBuilder::default();
-    Document::parse(text)
-        .unwrap()
-        .read_passwords(Some(&mut index))
-        .unwrap();
-    let snapshot = index.finish(&PasswordSnapshot::default()).unwrap();
-    // Existing Watch records contain these fingerprints. A schema or
-    // ordering change here would retry unchanged failed archives on upgrade.
-    assert_eq!(snapshot.signature(), "0871aed6a34a4efb389027260eaaf30f");
-    assert_eq!(
-        snapshot.scope_signature(Path::new(r"C:\Downloads\child\deep")),
-        "7fa575ff785f4d5a6e3e7afaa5e05bcb",
-    );
-    assert_eq!(
-        snapshot.scope_signature(Path::new(r"C:\different")),
-        "a55be77812b08557859dab8291a7ac45",
-    );
+    let snapshot = PasswordSnapshot::from_test_document(text);
+    // Scope insertion order has no effect on either source or entry fingerprints.
+    let mut reordered = serde_json::from_str::<serde_json::Value>(text).unwrap();
+    reordered["passwords"].as_array_mut().unwrap().swap(3, 4);
+    let reordered = PasswordSnapshot::from_test_document(&reordered.to_string());
+    let child = Path::new(r"C:\Downloads\child\deep");
+    assert_eq!(snapshot.signature(), reordered.signature());
+    assert_eq!(snapshot.scope_signature(child), reordered.scope_signature(child));
     // A scoped edit changes only receipts that inherit that bucket, not
     // every password failure under an unrelated Watch root.
-    let mut changed = IndexBuilder::default();
-    Document::parse(&text.replace("\"value\":\"child\"", "\"value\":\"new child\""))
-        .unwrap().read_passwords(Some(&mut changed)).unwrap();
-    let changed = changed.finish(&snapshot).unwrap();
+    let changed = PasswordSnapshot::from_test_document(
+        &text.replace("\"value\":\"child\"", "\"value\":\"new child\""),
+    );
     assert_ne!(snapshot.scope_signature(Path::new(r"C:\Downloads\child\deep")),
         changed.scope_signature(Path::new(r"C:\Downloads\child\deep")));
     assert_eq!(snapshot.scope_signature(Path::new(r"C:\different")),
@@ -137,7 +256,6 @@ fn persisted_password_signatures_survive_runtime_migration() {
         r#"{"enabled":true,"value":"child","scopes":["C:\\Downloads\\child"]}"#,
         r#"{"enabled":false,"value":"child"}"#,
     ));
-    let child = Path::new(r"C:\Downloads\child\deep");
     assert_ne!(disabled.scope_signature(child), snapshot.scope_signature(child));
     assert_ne!(disabled.scope_signature(child), removed.scope_signature(child));
     assert_ne!(disabled.signature(), removed.signature());

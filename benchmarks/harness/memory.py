@@ -18,8 +18,8 @@ class ProcessSample:
     rss_mib: float
     private_mib: float
     process_count: int
-    threads: int
-    handles: int
+    threads: int | None
+    handles: int | None
     broker_process_count: int
     broker_rss_mib: float
     broker_private_mib: float

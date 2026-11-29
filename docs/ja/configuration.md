@@ -22,6 +22,8 @@ sunpack.exe config show
 | `passwords.clipboard_passwords_enabled` | 既定は `true`。CLI で現在のクリップボードをパスワード候補にする。 |
 | `watch.clipboard_monitor_enabled` | 既定は `true`。Watch がクリップボード履歴を保存。 |
 | `watch.clipboard_builtin_max_entries` | クリップボード履歴の保持件数。既定は 30、最小 1。 |
+| `passwords.recent_success_enabled` | 既定で有効。無効にすると新しい記録を保存せず、既存の履歴は使用できます。 |
+| `passwords.recent_success_max_entries` | 最近使用できたパスワードの保持件数。既定は 30、最小 1。 |
 | `watch.toast_report_retention_days` | 失敗レポートの保持日数。既定は 30、最小 1。 |
 | `watch.event_log_retention_days` | CLI と Watch が共有するタスク履歴とイベントの保持日数。 |
 | `watch.deduplication` | `"none"`、`"file_id"`、`"hash"`。 |
@@ -99,7 +101,7 @@ sunpack.exe watch list
 
 `-o` を省くと各アーカイブの隣に展開します。 `-R` はルートごとに保存されます。GZIP、BZIP2、XZ、Zstandard、LZ4 は外側のストリームを先に展開し、出力された TAR は通常の再帰展開で処理します。通常の TAR 分析はオフセット 0 からで、他のオフセットの候補は Embedded が検出します。
 
-パスワードは `builtin_passwords.json` に保存します。 `enabled` は真偽値で、`scopes` に指定した絶対フォルダーとその配下に適用されます。省略すると全フォルダーに適用されます。 `clipboard_history` は文字列の配列です。
+パスワードは `builtin_passwords.json` に保存します。 `enabled` は真偽値で、`scopes` に指定した絶対フォルダーとその配下に適用されます。省略すると全フォルダーに適用されます。 `clipboard_history` と `recent_success_history` は、全フォルダーで候補として使う平文の文字列配列です。CLI と Watch は展開に成功したパスワードを記録し、試行時に重複を除きます。
 
 ```json
 {
@@ -107,7 +109,8 @@ sunpack.exe watch list
     { "value": "共通パスワード", "enabled": true },
     { "value": "フォルダー用パスワード", "enabled": true, "scopes": ["D:/Downloads", "E:/Archives"] }
   ],
-  "clipboard_history": []
+  "clipboard_history": [],
+  "recent_success_history": []
 }
 ```
 

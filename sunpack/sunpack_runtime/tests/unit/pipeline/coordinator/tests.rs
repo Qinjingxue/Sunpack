@@ -615,7 +615,7 @@ fn verified_scan_finishes_without_starting_worker() {
     let observer = |_: Event| {};
     let mut run = test_run(&engine, &request, &observer);
     Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-        Arc::from([Arc::from("secret")]), None, &engine.recent_passwords, None,
+        Arc::from([Arc::from("secret")]), None, None,
     );
     for projected in [false, true] {
         let path = source.to_string_lossy().into_owned();
@@ -680,7 +680,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let observer = |_: Event| {};
         let mut run = test_run(&engine, &request, &observer);
         Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, &engine.recent_passwords, None,
+            Arc::from([Arc::from("secret")]), None, None,
         );
         let (sent, received) = mpsc::channel();
         let process = Process::with_test_input(Input(sent));
@@ -877,7 +877,7 @@ fn test_run<'a, O: Observer>(
         engine: engine.clone(),
         request: Arc::new(request.clone()),
         resolve_aliases: false,
-        candidates: CandidateSet::new(Arc::from([]), None, &engine.recent_passwords, None),
+        candidates: CandidateSet::new(Arc::from([]), None, None),
         options: OnceLock::new(),
         deep_options: None,
         observer: ObserverRef::Borrowed(observer),
@@ -893,6 +893,7 @@ fn test_run<'a, O: Observer>(
         cleanup_tasks: Mutex::default(),
         cleanup_refs: Arc::default(),
         shared_source_publication: Mutex::default(),
+        completed_passwords: Mutex::default(),
     })
 }
 
@@ -1790,7 +1791,7 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
         let observer = |_: Event| {};
         let mut run = test_run(&engine, &request, &observer);
         Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, &engine.recent_passwords, None);
+            Arc::from([Arc::from("secret")]), None, None);
         let mut inventories = Vec::new();
         let mut manifests = Vec::new();
         for index in [3, 7, 15] {
@@ -1804,7 +1805,6 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
         let results = run.recursion.serve(&request.cancel, |depth, _| {
             assert_eq!(depth, 2);
             assert!(manifests.iter().all(|manifest| manifest.upgrade().is_none()));
-            assert!(engine.recent_passwords().is_empty());
             answer
         }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.discover_children_many(inventories.into_iter(), 1, &run.candidates))
@@ -1826,9 +1826,8 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
 
 #[test]
 fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
-    // Real RAR5 -hp fixture (password "secret"). A real successful probe
-    // changes this request's password cache, so this catches discovery moved
-    // above the prompt without a mock or process-global test counters.
+    // A real RAR5 -hp fixture proves that consent admits the encrypted archive
+    // and that declining leaves the output tree undiscovered.
     let rar = encrypted_rar_fixture();
     let source = crate::test_support::temp_file("recursive_consent", b"source");
     let root = source.with_extension("output");
@@ -1850,7 +1849,7 @@ fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
         let observer = |_: Event| {};
         let mut run = test_run(&engine, &request, &observer);
         Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, &engine.recent_passwords, None,
+            Arc::from([Arc::from("secret")]), None, None,
         );
         let manifest = output_manifest(&[("encrypted.bin", &rar), ("carrier.bin", &carrier)]);
         let retained = Arc::downgrade(manifest.records().unwrap());
@@ -1859,7 +1858,6 @@ fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
         let scheduler = Scheduler::new();
         let (nested, scanned) = run.recursion.serve(&request.cancel, |depth, pending| {
             assert!(retained.upgrade().is_none(), "prompt retained the worker manifest");
-            assert!(engine.recent_passwords().is_empty(), "password probe ran before consent");
             prompted.lock().unwrap().push((depth, pending));
             answer
         }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
@@ -1868,14 +1866,9 @@ fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
         assert_eq!(*prompted.lock().unwrap(), [(2, 1)]);
         assert_eq!(scanned, answer);
         if answer {
-            assert_eq!(engine.recent_passwords().as_slice(), [Arc::<str>::from("secret")]);
             assert!(!nested.tasks.is_empty(), "approved archive was not discovered");
             assert!(nested.scan_errors.is_empty(), "departed carrier reported as unreadable");
-            engine.clear_idle_caches();
-            assert!(engine.recent_passwords().is_empty());
-            assert_eq!(run.candidates.for_embedded(&source.to_string_lossy()), [Arc::<str>::from("secret")]);
         } else {
-            assert!(engine.recent_passwords().is_empty());
             assert!(nested.tasks.is_empty());
             assert!(nested.scan_errors.is_empty(), "decline still scanned the carrier");
         }
@@ -2219,7 +2212,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     request.origin = Origin::Watch;
     Arc::make_mut(&mut request.config).filesystem.read_views = crate::io::view::ConfiguredViews::parse([Some("plain"), Some("apate:1")].into_iter()).unwrap();
     let engine = Engine::new(PathBuf::from("unused-worker"));
-    let candidates = CandidateSet::new(Arc::from([]), None, &engine.recent_passwords, None);
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
     let options = discovery::scan_options(&request.config, false).unwrap();
     let discovered = discovery::discover(&request, &options, &candidates, true).unwrap();
     let [task] = discovered.tasks.as_slice() else {
@@ -2859,7 +2852,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                 }
                 let mut checkpoint = InputCheckpoint::create(&source, Arc::new((input).clone()), &result, &generations, Some(&container)).unwrap();
                 checkpoint.set_password_signature(|| CandidateSet::new(
-                    Arc::from([]), None, &RecentPasswords::default(), None,
+                    Arc::from([]), None, None,
                 ).signature(&input.entry_path));
                 request.checkpoints.push(checkpoint);
             }
@@ -3718,6 +3711,48 @@ fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     assert!(
         outcome.cleanup_results.len() == 1 && matches!(outcome.cleanup_results.iter().next(), Some(CleanupResult { path, mode: "flatten", status: CleanupStatus::Failed, .. }) if path == &output)
     );
+}
+
+#[test]
+fn cancelled_carrier_cannot_replace_committed_password_with_rolled_back_segment() {
+    let source = crate::test_support::temp_file("password_rollback", b"carrier");
+    let root = source.with_extension("output");
+    let segment = root.join("segment");
+    fs::create_dir_all(&segment).unwrap();
+    let kept = root.with_extension("kept");
+    fs::create_dir_all(&kept).unwrap();
+    let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "archive".into());
+    let entry = |password: &str, output: PathBuf| {
+        let mut archive = receipt(&input, DiscoverySource::Embedded, 1);
+        archive.encrypted = Some(true);
+        archive.password = Some(password.into());
+        archive.output = Some(output);
+        archive
+    };
+    let engine = Engine::new(PathBuf::from("unused-worker"));
+    let mut request = Request::new(Vec::new(), Mode::Extract);
+    Arc::make_mut(&mut request.config).passwords.recent_success_max_entries = 1;
+    let observer = |_: Event| {};
+    let run = test_run(&engine, &request, &observer);
+    let archives = [
+        entry("committed", kept.clone()),
+        entry("rolled-back", segment),
+    ];
+    CreatedOutputs::register(&run.created_outputs, &root, &archives[1]);
+    for (cancelled, expected) in [(false, "rolled-back"), (true, "committed")] {
+        run.record_completed_passwords(&archives);
+        let saved = std::mem::take(&mut *run.completed_passwords.lock().unwrap()).finish(cancelled);
+        assert!(saved.keys().map(AsRef::as_ref).eq([expected]));
+    }
+    request.cancel.cancel();
+    let result = Outcome { archives: Vec::from(archives).into(), ..Outcome::default() };
+    let outcome = Scheduler::new().run(1, request.origin, &Cancellation::default(), |_| {
+        Box::pin(run.finish(Ok(result)))
+    }).unwrap();
+    assert!(kept.is_dir() && !root.exists());
+    assert_eq!(outcome.archives[1].failure.as_ref().unwrap().kind, FailureKind::Cancelled);
+    fs::remove_dir(kept).unwrap();
+    fs::remove_file(source).unwrap();
 }
 
 #[test]

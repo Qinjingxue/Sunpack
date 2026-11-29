@@ -621,7 +621,7 @@ if ($processArch -eq $buildArch) {
             [IO.File]::WriteAllText($smokeInput, "SunPack archive smoke test")
             Compress-Archive -LiteralPath $smokeInput -DestinationPath $smokeArchive
             Invoke-Native -FilePath $distExePath -Arguments @("-h")
-            Invoke-Native -FilePath $distExePath -Arguments @("passwords", "-j") | Out-Null
+            Invoke-Native -FilePath $distExePath -Arguments @("password", "show", "-j") | Out-Null
             Invoke-Native -FilePath $distExePath -Arguments @("scan", $smokeArchive, "-j") | Out-Null
             Invoke-Native -FilePath $distExePath -Arguments @("extract", $smokeArchive, "-c", "k", "-o", $smokeOutput, "-j") | Out-Null
             Assert-PathExists -LiteralPath (Join-Path $smokeOutput "probe\probe.txt") -Description "Extracted smoke fixture"

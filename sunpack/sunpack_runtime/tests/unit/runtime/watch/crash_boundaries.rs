@@ -325,7 +325,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
                 pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
                 active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, cache_deadline: None,
+                tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
                 external: Arc::default(), broker_lease: None,
             };
 

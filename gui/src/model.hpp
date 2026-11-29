@@ -1,6 +1,7 @@
 #pragma once
 #include "platform.hpp"
 #include <nlohmann/json.hpp>
+#include <array>
 #include <string_view>
 #include <memory>
 #include <unordered_map>
@@ -15,6 +16,13 @@ std::string task_time_query(const std::wstring& query);
 Json parse_json(const std::string& text);
 Json read_json(const fs::path& path);
 void validate_passwords(const Json& document);
+std::string read_password_file(const fs::path& path);
+struct PasswordHistorySpans {
+    struct Span { size_t start=0,length=0; };
+    std::array<Span,2> fields{};
+    bool refresh(const std::string& previous, const std::string& text, const std::string& scope, Json& document);
+};
+const char* password_history_key(std::string_view scope);
 bool password_matches_scope(const Json& record, const std::string& scope);
 struct WatchRoot { fs::path input; std::string output; bool deep = false; bool initial_scanned = false; bool recursive = false; bool enabled = true; };
 using WatchRoots = std::vector<WatchRoot>;

@@ -27,6 +27,8 @@ sunpack.exe config show
 | `watch.deduplication_scope`             | 預設 `"root"` 僅比較目前監控目錄；`"global"` 比較全部監控目錄。                             |
 | `watch.clipboard_monitor_enabled`       | 預設 `true`，執行中的 Watch 儲存剪貼簿密碼歷史。                                            |
 | `watch.clipboard_builtin_max_entries`   | 預設保留最新 30 條剪貼簿歷史，最小 1。                                                      |
+| `passwords.recent_success_enabled` | 預設開啟。關閉後停止記錄成功密碼，既有記錄仍可使用。 |
+| `passwords.recent_success_max_entries` | 最近成功密碼預設保留 30 筆，最小 1。 |
 | `watch.toast_report_retention_days`     | 預設保留失敗報告 30 天，最小 1。                                                            |
 | `extraction.content_requirement`        | `"complete"` 要求完整結果；`"allow_partial"` 接受部分復原結果。                             |
 
@@ -139,11 +141,11 @@ GUI 按 Windows 本地時區編輯時間，儲存時轉成 UTC。大小單位支
 
 狀態固定放在可寫資料目錄下的 `.sunpack_watch`，安裝版即 `%ProgramData%\SunPack\.sunpack_watch`，CLI、Watch、GUI 共用。不再提供狀態目錄設定或執行階段切換機制。
 
-升級只由安裝程式和 `scripts/upgrade_config.ps1` 處理。已安裝版本的數字基礎版本從 1.2.6 起，保留一般設定、`sunpack_watch_roots.txt` 和 `builtin_passwords.json`。升級為舊目錄和密碼補上啟用狀態，並保留 `initial_scanned`。安裝程式將密碼清單和剪貼簿歷史各壓縮為一行，保留內容、順序和密碼範圍。以新一般範本確定設定欄位：已有值（包括 `false`、`0`、空值和 `null`）保留，新增欄位補預設值，廢棄欄位移除。過濾模組按名稱匹配，不還原使用者省略的模組；舊過濾欄位及從進階設定移到一般設定的項目只在升級邊界轉換。僅限進階欄位及未知擴充不保留，進階設定直接換成新模板。
+升級只由安裝程式和 `scripts/upgrade_config.ps1` 處理。已安裝版本的數字基礎版本從 1.2.6 起，保留一般設定、`sunpack_watch_roots.txt` 和 `builtin_passwords.json`。升級為舊目錄和密碼補上啟用狀態，並保留 `initial_scanned`。安裝程式將密碼清單和兩類密碼歷史分別壓縮為一行，保留內容、順序和密碼範圍。以新一般範本確定設定欄位：已有值（包括 `false`、`0`、空值和 `null`）保留，新增欄位補預設值，廢棄欄位移除。過濾模組按名稱匹配，不還原使用者省略的模組；舊過濾欄位及從進階設定移到一般設定的項目只在升級邊界轉換。僅限進階欄位及未知擴充不保留，進階設定直接換成新模板。
 
 低於 1.2.6 的版本按全新安裝清理，包括根目錄、密碼及一般設定。已知版本升級均清除其他托管資料，包括復原任務、目錄索引、任務和事件歷史、快取及失敗報告；自訂 Watch 狀態目錄僅刪除已知 SunPack 記錄。相容根目錄保留初掃標記，清理執行狀態不會要求重新初掃。已有資料卻無法辨識或缺少安裝版本時，停止升級且不改資料；空資料目錄視為新安裝。損壞設定或不安全路徑也會在替換程式前停止準備。
 
-持久化密碼只來自 `builtin_passwords.json`，包括其中的 `clipboard_history`。剪貼簿歷史使用字串陣列。密碼清單中的記錄必須帶布林欄位 `enabled`，停用的記錄保留在檔案中。在 `passwords` 中填寫 `value`，可用 `scopes` 指定一個或多個絕對目錄，對其子目錄也生效；省略 `scopes` 即全局生效。執行階段來源包括顯式輸入（`-p`、`-P` 或密碼提示框）與目前剪貼簿。
+`builtin_passwords.json` 中的 `clipboard_history` 和 `recent_success_history` 是明文字串陣列，皆提供全域候選。CLI 和 Watch 在有密碼的壓縮檔成功解壓縮後記錄密碼，建立嘗試清單時會去除重複項目。密碼清單中的記錄必須帶布林欄位 `enabled`，停用的記錄保留在檔案中。在 `passwords` 中填寫 `value`，可用 `scopes` 指定一個或多個絕對目錄，對其子目錄也生效；省略 `scopes` 即全局生效。執行階段來源包括顯式輸入（`-p`、`-P` 或密碼提示框）與目前剪貼簿。
 
 ```json
 {
@@ -151,7 +153,8 @@ GUI 按 Windows 本地時區編輯時間，儲存時轉成 UTC。大小單位支
     { "value": "全域密碼", "enabled": true },
     { "value": "資料夾密碼", "enabled": true, "scopes": ["D:/Downloads", "E:/Archives"] }
   ],
-  "clipboard_history": []
+  "clipboard_history": [],
+  "recent_success_history": []
 }
 ```
 

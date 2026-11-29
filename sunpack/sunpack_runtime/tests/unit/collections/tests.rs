@@ -37,6 +37,7 @@ fn cache_order_reuses_slots_and_matches_lru_on_hits_and_replacements() {
             }
             assert_eq!(cache.newest, previous);
             assert_eq!(actual, expected.iter().copied().collect::<Vec<_>>());
+            assert!(cache.keys().copied().eq(expected.iter().map(|&(key, _)| key)));
             assert_eq!(cache.entries.len(), expected.len());
             assert_eq!(cache.slots.len(), expected.len());
         }

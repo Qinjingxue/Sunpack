@@ -3,26 +3,27 @@ use crate::{
     fast_hash_core::Hash128,
     io::{
         atomic_file,
-        reader::{physical_file_generation, PhysicalFileGeneration},
+        reader::{capture_file_generation, physical_file_generation, PhysicalFileGeneration},
         resource_lifecycle::TrackedFile,
     },
     path_keys::path_key,
 };
 use serde::{
     de::{self, value::MapAccessDeserializer, DeserializeSeed, MapAccess, SeqAccess, Visitor},
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
 };
 use serde_json::value::RawValue;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
-    fs::{self, OpenOptions},
-    io::{self, Read, Write},
+    fs,
+    io::{self, BufWriter, Read, Write},
     marker::PhantomData,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::Ordering,
         Arc, Mutex, Weak,
     },
 };
@@ -30,7 +31,22 @@ use windows_sys::Win32::Foundation::HWND;
 use xxhash_rust::xxh3::xxh3_128;
 
 pub(crate) const FILENAME: &str = "builtin_passwords.json";
-const DEFAULT_DOCUMENT: &str = "{\n  \"passwords\": [],\n  \"clipboard_history\": []\n}\n";
+const DEFAULT_DOCUMENT: &str = "{\n  \"passwords\": [],\n  \"clipboard_history\": [],\n  \"recent_success_history\": []\n}\n";
+
+#[derive(Clone, Copy)]
+pub(crate) enum History {
+    Clipboard,
+    RecentSuccess,
+}
+
+impl History {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Clipboard => "clipboard_history",
+            Self::RecentSuccess => "recent_success_history",
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Bucket {
@@ -39,27 +55,66 @@ pub(crate) struct Bucket {
     digest: [u8; 32],
 }
 
+type ScopedBuckets = HashMap<Box<str>, Bucket>;
+
 pub struct PasswordSnapshot {
-    global: Bucket,
-    scoped: HashMap<Box<str>, Bucket>,
+    manual: Arc<[Arc<str>]>,
+    history: Arc<[Arc<str>]>,
+    scoped: Arc<ScopedBuckets>,
+    recent_success: Arc<[Arc<str>]>,
+    recent_has_duplicates: bool,
+    manual_digest: [u8; 32],
+    global_digest: [u8; 32],
+    scoped_digest: [u8; 32],
+    clipboard_len: usize,
     signature: Box<str>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PasswordList<'a>([&'a [Arc<str>]; 2]);
+
+impl<'a> PasswordList<'a> {
+    pub(crate) fn len(self) -> usize {
+        self.0[0].len() + self.0[1].len()
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = &'a Arc<str>> {
+        self.0[0].iter().chain(self.0[1])
+    }
+}
+
+impl Serialize for PasswordList<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut sequence = serializer.serialize_seq(Some(self.len()))?;
+        for value in self.iter() {
+            sequence.serialize_element(value)?;
+        }
+        sequence.end()
+    }
+}
+
+fn hash_passwords<'a>(
+    hash: &mut Hash128, len: usize, passwords: impl IntoIterator<Item = &'a Arc<str>>,
+) {
+    hash.update(&(len as u64).to_le_bytes());
+    for value in passwords {
+        hash.update(&(value.len() as u64).to_le_bytes());
+        hash.update(value.as_bytes());
+    }
 }
 
 impl Bucket {
     fn new(values: Vec<Arc<str>>, disabled: Vec<Arc<str>>) -> Self {
         let mut hash = Hash128::new();
-        for entries in std::iter::once(&values).chain((!disabled.is_empty()).then_some(&disabled)) {
-            hash.update(&(entries.len() as u64).to_le_bytes());
-            for value in entries {
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value.as_bytes());
-            }
+        hash_passwords(&mut hash, values.len(), &values);
+        if !disabled.is_empty() {
+            hash_passwords(&mut hash, disabled.len(), &disabled);
         }
-        let digest = hash.hex_digest();
         Self {
-            values: Arc::from(values),
+            values: values.into(),
             disabled: (!disabled.is_empty()).then(|| Arc::from(disabled)),
-            digest,
+            digest: hash.hex_digest(),
         }
     }
 
@@ -70,34 +125,119 @@ impl Bucket {
 
 impl Default for PasswordSnapshot {
     fn default() -> Self {
-        Self::new(Bucket::new(Vec::new(), Vec::new()), HashMap::new())
+        let mut hash = Hash128::new();
+        hash_passwords(&mut hash, 0, []);
+        let manual_digest = hash.hex_digest();
+        let scoped = Arc::default();
+        let scoped_digest = scoped_digest(&scoped);
+        Self {
+            manual: Arc::from([]),
+            history: Arc::from([]),
+            recent_success: Arc::from([]),
+            recent_has_duplicates: false,
+            signature: source_signature(&manual_digest, &scoped_digest),
+            scoped,
+            manual_digest,
+            global_digest: manual_digest,
+            scoped_digest,
+            clipboard_len: 0,
+        }
     }
+}
+
+fn scoped_digest(scoped: &ScopedBuckets) -> [u8; 32] {
+    let mut hash = Hash128::new();
+    let mut entries: Vec<_> = scoped.iter().collect();
+    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    for (scope, bucket) in entries {
+        hash.update(&(scope.len() as u64).to_le_bytes());
+        hash.update(scope.as_bytes());
+        hash.update(&bucket.digest);
+    }
+    hash.hex_digest()
+}
+
+fn source_signature(global_digest: &[u8; 32], scoped_digest: &[u8; 32]) -> Box<str> {
+    let mut hash = Hash128::new();
+    hash.update(global_digest);
+    hash.update(scoped_digest);
+    hash.hexdigest().into_boxed_str()
 }
 
 impl PasswordSnapshot {
     #[cfg(test)]
     pub(crate) fn from_test_document(text: &str) -> Self {
-        let mut index = IndexBuilder::default();
-        Document::parse(text).unwrap().read_passwords(Some(&mut index)).unwrap();
-        index.finish(&Self::default()).unwrap_or_default()
+        let document = Document::parse(text).unwrap();
+        document.snapshot(&Self::default(), false).unwrap().unwrap_or_default()
     }
 
-    fn new(global: Bucket, scoped: HashMap<Box<str>, Bucket>) -> Self {
-        let mut hash = Hash128::new();
-        hash.update(&0_u64.to_le_bytes());
-        hash.update(&global.digest);
-        let mut entries: Vec<_> = scoped.iter().collect();
-        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-        for (scope, bucket) in entries {
-            hash.update(&(scope.len() as u64).to_le_bytes());
-            hash.update(scope.as_bytes());
-            hash.update(&bucket.digest);
+    fn with_histories(
+        &self,
+        manual: Option<Vec<Arc<str>>>,
+        scoped: Arc<ScopedBuckets>,
+        clipboard: &[String],
+        recent: &[String],
+    ) -> Option<Self> {
+        let recent_changed = !recent.iter().map(String::as_str).eq(self.recent_success.iter().map(AsRef::as_ref));
+        let recent_success: Arc<[Arc<str>]> = if recent_changed {
+            recent.iter().map(|value| Arc::from(value.as_str())).collect()
+        } else {
+            Arc::clone(&self.recent_success)
+        };
+        // History changes share the ordered manual list and its digest with in-flight requests.
+        let (manual, manual_digest) = if let Some(manual) = manual.filter(|values| *values != *self.manual) {
+            let mut hash = Hash128::new();
+            hash_passwords(&mut hash, manual.len(), &manual);
+            (Arc::from(manual), hash.hex_digest())
+        } else {
+            (Arc::clone(&self.manual), self.manual_digest)
+        };
+        let mut unseen = HashSet::with_capacity(clipboard.len() + recent.len());
+        unseen.extend(recent.iter().map(String::as_str));
+        let recent_has_duplicates = unseen.len() != recent.len();
+        unseen.extend(clipboard.iter().map(String::as_str));
+        if !unseen.is_empty() {
+            for value in manual.iter() {
+                if unseen.remove(value.as_ref()) && unseen.is_empty() { break; }
+            }
         }
-        Self {
-            global,
-            scoped,
-            signature: hash.hexdigest().into_boxed_str(),
+        let mut history = Vec::with_capacity(unseen.len());
+        history.extend(clipboard.iter().map(String::as_str)
+            .filter(|value| unseen.remove(value)).map(Arc::from));
+        let clipboard_len = history.len();
+        history.extend(recent_success.iter().filter(|value| unseen.remove(value.as_ref())).cloned());
+
+        let history_changed = clipboard_len != self.clipboard_len || history != *self.history;
+        let scoped_changed = !Arc::ptr_eq(&self.scoped, &scoped);
+        if Arc::ptr_eq(&self.manual, &manual) && !history_changed && !scoped_changed && !recent_changed {
+            return None;
         }
+        let history = if history_changed { Arc::from(history) } else { Arc::clone(&self.history) };
+        let global_digest = if history.is_empty() {
+            manual_digest
+        } else if history_changed || manual_digest != self.manual_digest {
+            let mut hash = Hash128::new();
+            hash.update(&manual_digest);
+            let (clipboard, recent) = history.split_at(clipboard_len);
+            // A different order of the same recent candidates cannot unblock a job.
+            let mut sorted_recent: Vec<_> = recent.iter().collect();
+            sorted_recent.sort_unstable();
+            hash_passwords(&mut hash, clipboard.len(), clipboard);
+            hash_passwords(&mut hash, sorted_recent.len(), sorted_recent);
+            hash.hex_digest()
+        } else {
+            self.global_digest
+        };
+        let scoped_digest = if scoped_changed { scoped_digest(&scoped) } else { self.scoped_digest };
+        let signature = if scoped_digest != self.scoped_digest || global_digest != self.global_digest {
+            source_signature(&global_digest, &scoped_digest)
+        } else {
+            self.signature.clone()
+        };
+        Some(Self {
+            manual, history, scoped, recent_success, recent_has_duplicates,
+            manual_digest, global_digest, scoped_digest, clipboard_len, signature,
+        })
     }
 
     pub fn signature(&self) -> &str {
@@ -106,15 +246,19 @@ impl PasswordSnapshot {
 
     pub fn scope_signature(&self, path: &Path) -> String {
         let mut hash = Hash128::new();
-        hash.update(&self.global.digest);
+        hash.update(&self.global_digest);
         for bucket in self.scoped_buckets(path) {
             hash.update(&bucket.digest);
         }
         hash.hexdigest()
     }
 
-    pub fn global(&self) -> &[Arc<str>] {
-        &self.global.values
+    pub(crate) fn global(&self) -> PasswordList<'_> {
+        PasswordList([&self.manual, &self.history])
+    }
+
+    pub(crate) fn recent_success(&self) -> &[Arc<str>] {
+        &self.recent_success
     }
 
     pub(crate) fn scoped_buckets(&self, path: &Path) -> impl Iterator<Item = &Bucket> + '_ {
@@ -152,6 +296,8 @@ struct Document<'a> {
     passwords: &'a RawValue,
     #[serde(borrow, default, deserialize_with = "present_raw")]
     clipboard_history: Option<&'a RawValue>,
+    #[serde(borrow, default, deserialize_with = "present_raw")]
+    recent_success_history: Option<&'a RawValue>,
 }
 
 fn present_raw<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
@@ -161,13 +307,13 @@ where
     <&RawValue>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Record<'a> {
     enabled: bool,
     #[serde(borrow)]
     value: Cow<'a, str>,
-    #[serde(borrow, default, deserialize_with = "present_raw")]
+    #[serde(borrow, default, deserialize_with = "present_raw", skip_serializing_if = "Option::is_none")]
     scopes: Option<&'a RawValue>,
 }
 
@@ -213,6 +359,13 @@ struct IndexBuilder {
     scoped: HashMap<Box<str>, ScopeEntries>,
 }
 
+fn dedupe_interned(entries: &mut Vec<Arc<str>>) {
+    if entries.len() > 1 {
+        let mut seen = HashSet::with_capacity(entries.len());
+        entries.retain(|value| seen.insert(Arc::as_ptr(value)));
+    }
+}
+
 impl IndexBuilder {
     fn intern(&mut self, value: &str) -> Arc<str> {
         if let Some(value) = self.values.get(value) {
@@ -223,41 +376,44 @@ impl IndexBuilder {
         value
     }
 
-    fn finish(self, previous: &PasswordSnapshot) -> Option<PasswordSnapshot> {
-        let mut changed = self.scoped.len() != previous.scoped.len();
-        let mut bucket = |ScopeEntries { mut values, mut disabled }: ScopeEntries, previous: Option<&Bucket>| {
-            // Every spelling already shares one interned allocation.
-            for entries in [&mut values, &mut disabled] {
-                if entries.len() > 1 {
-                    let mut seen = HashSet::with_capacity(entries.len());
-                    entries.retain(|value| seen.insert(Arc::as_ptr(value)));
-                }
-            }
-            if let Some(previous) = previous.filter(|old|
+    fn finish(mut self, previous: &Arc<ScopedBuckets>) -> (Vec<Arc<str>>, Arc<ScopedBuckets>) {
+        dedupe_interned(&mut self.global);
+        let mut changed = self.scoped.len() != previous.len();
+        let scoped = self.scoped.into_iter().map(|(scope, ScopeEntries { mut values, mut disabled })| {
+            dedupe_interned(&mut values);
+            dedupe_interned(&mut disabled);
+            let bucket = if let Some(old) = previous.get(scope.as_ref()).filter(|old|
                 old.values.as_ref() == values && old.disabled() == disabled)
             {
-                previous.clone()
+                old.clone()
             } else {
                 changed = true;
                 Bucket::new(values, disabled)
-            }
-        };
-        let global = bucket(ScopeEntries { values: self.global, disabled: Vec::new() }, Some(&previous.global));
-        let scoped = self
-            .scoped
-            .into_iter()
-            .map(|(scope, values)| {
-                let values = bucket(values, previous.scoped.get(scope.as_ref()));
-                (scope, values)
-            })
-            .collect();
-        changed.then(|| PasswordSnapshot::new(global, scoped))
+            };
+            (scope, bucket)
+        }).collect();
+        (self.global, if changed { Arc::new(scoped) } else { Arc::clone(previous) })
     }
 }
 
-struct Passwords<'a>(Option<&'a mut IndexBuilder>);
+fn directory_scope_key(path: &Path) -> String {
+    let mut key = scope_key(path);
+    key.truncate(key.trim_end_matches(['\\', '/']).len());
+    key
+}
 
-impl<'de> DeserializeSeed<'de> for Passwords<'_> {
+struct PasswordAddition<'a> {
+    value: &'a str,
+    global: bool,
+    scopes: Vec<(&'a Path, String)>,
+}
+
+struct Passwords<'a, 'b> {
+    index: Option<&'a mut IndexBuilder>,
+    addition: Option<&'a mut PasswordAddition<'b>>,
+}
+
+impl<'de> DeserializeSeed<'de> for Passwords<'_, '_> {
     type Value = ();
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
@@ -265,7 +421,7 @@ impl<'de> DeserializeSeed<'de> for Passwords<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for Passwords<'_> {
+impl<'de> Visitor<'de> for Passwords<'_, '_> {
     type Value = ();
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -274,10 +430,16 @@ impl<'de> Visitor<'de> for Passwords<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut entries: A) -> Result<(), A::Error> {
         while let Some(JsonObject(record)) = entries.next_element::<JsonObject<Record<'_>>>()? {
-            if !record.enabled && record.scopes.is_none() { continue; }
             valid_text(&record.value).map_err(de::Error::custom)?;
+            let mut addition = self.addition.as_deref_mut().filter(|addition| addition.value == record.value);
+            if record.scopes.is_none() {
+                if let Some(addition) = addition.as_deref_mut() {
+                    addition.global = false;
+                }
+                if !record.enabled { continue; }
+            }
             let password = self
-                .0
+                .index
                 .as_deref_mut()
                 .map(|index| index.intern(&record.value));
             if let Some(raw) = record.scopes {
@@ -295,18 +457,19 @@ impl<'de> Visitor<'de> for Passwords<'_> {
                             "scope must be an absolute Windows directory",
                         ));
                     }
-                    if let (Some(index), Some(password)) = (self.0.as_deref_mut(), &password) {
-                        let mut key = scope_key(path);
-                        key.truncate(key.trim_end_matches(['\\', '/']).len());
+                    if let (Some(index), Some(password)) = (self.index.as_deref_mut(), &password) {
                         let entries = index
                             .scoped
-                            .entry(key.into_boxed_str())
+                            .entry(directory_scope_key(path).into_boxed_str())
                             .or_default();
                         let target = if record.enabled { &mut entries.values } else { &mut entries.disabled };
                         target.push(password.clone());
+                    } else if let Some(addition) = addition.as_deref_mut().filter(|addition| !addition.scopes.is_empty()) {
+                        let key = directory_scope_key(path);
+                        addition.scopes.retain(|(_, pending)| *pending != key);
                     }
                 }
-            } else if let (Some(index), Some(password)) = (self.0.as_deref_mut(), password) {
+            } else if let (Some(index), Some(password)) = (self.index.as_deref_mut(), password) {
                 index.global.push(password);
             }
         }
@@ -324,15 +487,26 @@ impl<'a> Document<'a> {
     }
 
     fn read_passwords(&self, index: Option<&mut IndexBuilder>) -> io::Result<()> {
-        Passwords(index)
+        self.scan_passwords(index, None)
+    }
+
+    fn scan_passwords(&self, index: Option<&mut IndexBuilder>, addition: Option<&mut PasswordAddition<'_>>) -> io::Result<()> {
+        Passwords { index, addition }
             .deserialize(&mut serde_json::Deserializer::from_str(
                 self.passwords.get(),
             ))
             .map_err(invalid_json)
     }
 
-    fn history(&self) -> io::Result<Vec<String>> {
-        let Some(raw) = self.clipboard_history else {
+    fn history_value(&self, history: History) -> Option<&'a RawValue> {
+        match history {
+            History::Clipboard => self.clipboard_history,
+            History::RecentSuccess => self.recent_success_history,
+        }
+    }
+
+    fn history(&self, history: History) -> io::Result<Vec<String>> {
+        let Some(raw) = self.history_value(history) else {
             return Ok(Vec::new());
         };
         let values: Vec<String> = serde_json::from_str(raw.get()).map_err(invalid_json)?;
@@ -342,12 +516,27 @@ impl<'a> Document<'a> {
         }
         Ok(values)
     }
+
+    fn snapshot(&self, previous: &PasswordSnapshot, reuse_records: bool) -> io::Result<Option<PasswordSnapshot>> {
+        let clipboard = self.history(History::Clipboard)?;
+        let recent = self.history(History::RecentSuccess)?;
+        let (manual, scoped) = if reuse_records {
+            (None, Arc::clone(&previous.scoped))
+        } else {
+            let mut index = IndexBuilder::default();
+            self.read_passwords(Some(&mut index))?;
+            let (manual, scoped) = index.finish(&previous.scoped);
+            (Some(manual), scoped)
+        };
+        Ok(previous.with_histories(manual, scoped, &clipboard, &recent))
+    }
 }
 
 #[derive(Default)]
 struct StoreState {
     generation: Option<PhysicalFileGeneration>,
-    observed: Option<[u8; 16]>,
+    observed: Option<([u8; 16], bool)>,
+    validated_records: Option<u128>,
     snapshot: Arc<PasswordSnapshot>,
 }
 
@@ -356,6 +545,18 @@ enum ReadMode {
     Refresh,
     Observe,
     CheckStamp,
+}
+
+pub(crate) fn editable_path(cwd: &Path) -> io::Result<PathBuf> {
+    let path = resources::writable_data_dir(cwd)?.join(FILENAME);
+    resources::ensure_editable_file(&path, DEFAULT_DOCUMENT)?;
+    Ok(path)
+}
+
+fn raw_span(text: &str, raw: &RawValue) -> Range<usize> {
+    let raw = raw.get();
+    let start = raw.as_ptr() as usize - text.as_ptr() as usize;
+    start..start + raw.len()
 }
 
 pub struct BuiltinStore {
@@ -382,36 +583,12 @@ impl BuiltinStore {
     }
 
     fn open(path: PathBuf) -> io::Result<Self> {
-        let absent = || {
-            fs::symlink_metadata(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        };
-        if absent() {
-            let _lock = FileMutex::lock(&path, "SunPack.EditableFile")?;
-            if absent() {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let result = publish(&path, atomic_file::rename_no_replace, |file| {
-                    file.write_all(DEFAULT_DOCUMENT.as_bytes())
-                });
-                if let Err(error) = result {
-                    // An editor that does not use the SunPack mutex can still
-                    // publish between the absence check and the atomic rename.
-                    if error.kind() != io::ErrorKind::AlreadyExists {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        let store = Self {
+        resources::ensure_editable_file(&path, DEFAULT_DOCUMENT)?;
+        Ok(Self {
             path,
             state: Mutex::default(),
-            dirty: std::sync::atomic::AtomicBool::new(false),
-        };
-        if let Err(error) = store.reload() {
-            eprintln!("Cannot load password JSON: {error}");
-        }
-        Ok(store)
+            dirty: std::sync::atomic::AtomicBool::new(true),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -466,111 +643,192 @@ impl BuiltinStore {
                 }
                 return Ok(state.snapshot.clone());
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.invalidate();
+                return Err(error);
+            }
         };
         let generation = physical_file_generation(&file).ok();
         if !dirty && mode == ReadMode::CheckStamp && generation.is_some() && generation == state.generation {
             return Ok(state.snapshot.clone());
         }
         let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
+        if let Err(error) = file.read_to_end(&mut text) {
+            self.invalidate();
+            return Err(error);
+        }
         drop(file);
         state.generation = generation;
         let observed = xxh3_128(&text).to_ne_bytes();
-        if state.observed == Some(observed) {
+        // An explicit Watch reload must distinguish invalid input from a usable snapshot.
+        if state.observed.is_some_and(|(hash, valid)| hash == observed && (valid || mode != ReadMode::Refresh)) {
             return Ok(state.snapshot.clone());
         }
-        // Cache invalid documents too so that only another edit needs parsing.
-        state.observed = Some(observed);
+        // Invalid input is remembered, but its generation cannot attest to the
+        // last valid history when deciding whether a write is a no-op.
+        state.observed = Some((observed, false));
         let text = std::str::from_utf8(&text)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         let document = Document::parse(text)?;
-        let mut index = IndexBuilder::default();
-        document.read_passwords(Some(&mut index))?;
-        for value in document.history()? {
-            let value = index.intern(&value);
-            index.global.push(value);
-        }
-        if let Some(updated) = index.finish(&state.snapshot) {
+        let records = xxh3_128(document.passwords.get().as_bytes());
+        if let Some(updated) = document.snapshot(&state.snapshot, state.validated_records == Some(records))? {
             state.snapshot = Arc::new(updated);
         }
+        state.validated_records = Some(records);
+        state.observed = Some((observed, true));
         Ok(state.snapshot.clone())
     }
 
-    pub fn merge_clipboard(&self, values: &[String], max_entries: usize) -> io::Result<bool> {
+    fn recent_already_last(&self, value: &str, max_entries: usize) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let recent = state.snapshot.recent_success();
+        if self.dirty.load(Ordering::Acquire) || !state.observed.is_some_and(|(_, valid)| valid)
+            || state.snapshot.recent_has_duplicates
+            || recent.len() > max_entries || recent.last().is_none_or(|last| last.as_ref() != value)
+        {
+            return false;
+        }
+        // Use the same physical stamp as request reads to account for other writers.
+        state.generation.as_ref().is_some_and(|known|
+                capture_file_generation(&self.path).is_ok_and(|current| &current == known))
+            && !self.dirty.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn merge_history(
+        &self,
+        source: History,
+        values: &[impl AsRef<str>],
+        max_entries: usize,
+    ) -> io::Result<bool> {
         if values.is_empty() || max_entries == 0 {
             return Ok(false);
         }
+        if let (History::RecentSuccess, [last]) = (source, values) {
+            if self.recent_already_last(last.as_ref(), max_entries) {
+                return Ok(false);
+            }
+        }
+        self.edit_document(|original, document| {
+            let history = document.history(source)?;
+            let mut seen = HashSet::with_capacity(history.len() + values.len());
+            let mut recent = Vec::with_capacity(values.len());
+            for value in values {
+                let value = value.as_ref();
+                valid_text(value)
+                    .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+                if seen.insert(value) {
+                    recent.push(value);
+                }
+            }
+            let mut updated: Vec<&str> = history.iter().map(String::as_str)
+                .filter(|value| seen.insert(*value))
+                .collect();
+            updated.extend(recent);
+            let updated = &updated[updated.len().saturating_sub(max_entries)..];
+            if updated
+                .iter()
+                .copied()
+                .eq(history.iter().map(String::as_str))
+            {
+                return Ok(false);
+            }
+            // History writes leave the configured records byte-for-byte intact.
+            // A fingerprint of that exact span can reuse the last validation.
+            let records = xxh3_128(document.passwords.get().as_bytes());
+            let validated = self.state.lock().unwrap_or_else(|error| error.into_inner())
+                .validated_records == Some(records);
+            if !validated {
+                document.read_passwords(None)?;
+            }
+            document.history(match source {
+                History::Clipboard => History::RecentSuccess,
+                History::RecentSuccess => History::Clipboard,
+            })?;
+            let span = match document.history_value(source) {
+                Some(history) => raw_span(original, history),
+                None => {
+                    let end = raw_span(original, document.passwords).end;
+                    end..end
+                }
+            };
+            self.replace_span(original, span.clone(), |file| {
+                if span.is_empty() {
+                    write!(file, ",\n  \"{}\": ", source.key())?;
+                }
+                serde_json::to_writer(file, updated).map_err(invalid_json)
+            })
+        })
+    }
+
+    pub(crate) fn append_password(&self, value: &str, scopes: &[PathBuf]) -> io::Result<bool> {
+        valid_text(value).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        let mut addition = PasswordAddition { value, global: scopes.is_empty(), scopes: Vec::new() };
+        for scope in scopes {
+            if !scope.is_absolute() || scope.as_os_str().to_string_lossy().contains('\0') {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "scope must be an absolute Windows directory"));
+            }
+            let key = directory_scope_key(scope);
+            if !addition.scopes.iter().any(|(_, pending)| *pending == key) {
+                addition.scopes.push((scope.as_path(), key));
+            }
+        }
+        self.edit_document(|original, document| {
+            document.scan_passwords(None, Some(&mut addition))?;
+            if !addition.global && addition.scopes.is_empty() {
+                return Ok(false);
+            }
+            document.history(History::Clipboard)?;
+            document.history(History::RecentSuccess)?;
+            let list = document.passwords.get();
+            let entries = list[1..list.len() - 1].trim_end();
+            let end = raw_span(original, document.passwords).start + 1 + entries.len();
+            let scopes = if addition.global {
+                None
+            } else {
+                let paths: Vec<_> = addition.scopes.iter().map(|(path, _)| *path).collect();
+                Some(serde_json::value::to_raw_value(&paths).map_err(invalid_json)?)
+            };
+            let record = Record { enabled: true, value: Cow::Borrowed(value), scopes: scopes.as_deref() };
+            self.replace_span(original, end..end, |file| {
+                if !entries.is_empty() {
+                    file.write_all(b",")?;
+                }
+                serde_json::to_writer(file, &record).map_err(invalid_json)
+            })
+        })
+    }
+
+    fn edit_document(&self, edit: impl FnOnce(&str, &Document<'_>) -> io::Result<bool>) -> io::Result<bool> {
+        use crate::io::resource_lifecycle::read_shared_utf8_text;
         let _lock = FileMutex::lock(&self.path, "SunPack.EditableFile")?;
-        let original = crate::io::resource_lifecycle::read_shared_utf8_text(&self.path)?;
-        let document = Document::parse(original.strip_prefix('\u{feff}').unwrap_or(&original))?;
-        document.read_passwords(None)?;
-        let history = document.history()?;
-        let mut seen = HashSet::with_capacity(history.len() + values.len());
-        let mut recent = Vec::with_capacity(values.len());
-        for value in values {
-            valid_text(value)
-                .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
-            if seen.insert(value.as_str()) {
-                recent.push(value.as_str());
+        let original = match read_shared_utf8_text(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                resources::ensure_editable_file(&self.path, DEFAULT_DOCUMENT)?;
+                read_shared_utf8_text(&self.path)?
             }
-        }
-        let mut updated: Vec<&str> = history.iter().map(String::as_str)
-            .filter(|value| seen.insert(*value))
-            .collect();
-        updated.extend(recent);
-        let updated = &updated[updated.len().saturating_sub(max_entries)..];
-        if updated
-            .iter()
-            .copied()
-            .eq(history.iter().map(String::as_str))
-        {
-            return Ok(false);
-        }
-        let (start, end, prefix) = match document.clipboard_history {
-            Some(history) => {
-                let start = history.get().as_ptr() as usize - original.as_ptr() as usize;
-                (start, start + history.get().len(), "")
-            }
-            None => {
-                let passwords = document.passwords.get();
-                let end = passwords.as_ptr() as usize - original.as_ptr() as usize + passwords.len();
-                (end, end, ",\n  \"clipboard_history\": ")
-            }
+            original => original?,
         };
-        publish(&self.path, atomic_file::replace_once, |file| {
-            file.write_all(original[..start].as_bytes())?;
-            file.write_all(prefix.as_bytes())?;
-            serde_json::to_writer(&mut *file, updated).map_err(invalid_json)?;
-            file.write_all(original[end..].as_bytes())
+        let document = Document::parse(original.strip_prefix('\u{feff}').unwrap_or(&original))?;
+        edit(&original, &document)
+    }
+
+    fn replace_span(
+        &self,
+        original: &str,
+        span: Range<usize>,
+        write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        resources::publish_editable_file(&self.path, atomic_file::replace_once, |file| {
+            let mut file = BufWriter::new(file);
+            file.write_all(original[..span.start].as_bytes())?;
+            write(&mut file)?;
+            file.write_all(original[span.end..].as_bytes())?;
+            file.flush()
         })?;
+        self.invalidate();
         Ok(true)
     }
-}
-
-fn publish(
-    path: &Path,
-    commit: impl FnOnce(&Path, &Path) -> io::Result<()>,
-    write: impl FnOnce(&mut fs::File) -> io::Result<()>,
-) -> io::Result<()> {
-    static TEMP_ID: AtomicU64 = AtomicU64::new(0);
-    let (temp, mut file) = loop {
-        let serial = TEMP_ID.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".{FILENAME}.{}.{serial}.tmp", std::process::id()));
-        match OpenOptions::new().create_new(true).write(true).open(&temp) {
-            Ok(file) => break (temp, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-    let result = write(&mut file);
-    drop(file);
-    let result = result.and_then(|()| commit(&temp, path));
-    if result.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    result
 }
 
 pub fn clipboard_passwords(window: HWND) -> io::Result<Vec<String>> {

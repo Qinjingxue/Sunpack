@@ -4,7 +4,7 @@ use crate::pipeline::{block_on, stage, AsyncGate};
 use std::future::poll_fn;
 use std::task::{Poll, Waker};
 use crate::core::config::{self, Config, Snapshot};
-use crate::core::passwords::BuiltinStore;
+use crate::core::passwords::{BuiltinStore, History};
 use crate::core::resources::{self, FileMutex};
 use crate::filesystem;
 use crate::filesystem::WatchSnapshotResult;
@@ -54,6 +54,7 @@ mod completion_tests;
 const ROOTS_FILE: &str = "sunpack_watch_roots.txt";
 const WATCH_METADATA: &str = ".sunpack_watch";
 const ROOTS_LOCK: &str = "SunPackWatchRoots";
+const EDITABLE_FILE_RETRY: Duration = Duration::from_millis(100);
 
 #[inline]
 fn admission_now() -> Instant {
@@ -2593,8 +2594,15 @@ struct Scheduler {
     monitor: Option<(crate::core::clipboard_monitor::Monitor, bool, usize)>,
     toast: Option<super::toast::Toast>,
     cache_deadline: Option<Instant>,
+    password_reload: PasswordReload,
     external: Arc<OutputPublications>,
     broker_lease: Option<Arc<BrokerLease>>,
+}
+
+#[derive(Default)]
+struct PasswordReload {
+    due: Option<Instant>,
+    startup_pending: bool,
 }
 
 impl Drop for Scheduler {
@@ -2870,10 +2878,13 @@ impl Scheduler {
             monitor: None,
             toast: None,
             cache_deadline: None,
+            password_reload: PasswordReload::default(),
             candidate_diagnostics: CandidateDiagnostics::default(),
             external,
             broker_lease: lease,
         };
+        // Install the observer before reading once for both recovery and retry.
+        let initial_passwords = scheduler.load_password_snapshot(enabled);
         scheduler.reconcile_roots(false)?;
         scheduler.activate_scan_options()?;
         scheduler.retire_missing_entries(None, true)?;
@@ -2881,7 +2892,9 @@ impl Scheduler {
         scheduler.reconcile_shell();
         if enabled {
             scheduler.recover_pending(None)?;
-            scheduler.password_update(true)?;
+            if let Some(passwords) = initial_passwords {
+                scheduler.reconcile_password_snapshot(&passwords, true)?;
+            }
             scheduler.checkpoint(&HashMap::new(), true, true)?;
             scheduler.root_progress.checkpoint = false;
             scheduler.retry_missing_volumes(None)?;
@@ -3057,7 +3070,7 @@ impl Scheduler {
                         crate::core::clipboard_monitor::Notification::Clipboard(values) => {
                             // The window thread owns clipboard persistence, as in main.
                             // Only publish an invalidation to the scheduler after saving.
-                            match passwords.merge_clipboard(&values, clipboard_limit) {
+                            match passwords.merge_history(History::Clipboard, &values, clipboard_limit) {
                                 Ok(true) => { hub.update(|signals| signals.password_changed = true); }
                                 Ok(false) => {},
                                 Err(error) => journal.log(json!({
@@ -3642,7 +3655,8 @@ impl Scheduler {
             // deadline remains relevant while Watch admission is paused.
             let deadline = if self.enabled() {
                 let due = if self.dedup_rebuild.is_none() { self.next_admission() } else { None };
-                self.cache_deadline.into_iter().chain(due).chain(self.candidate_diagnostics.deadline()).min()
+                self.cache_deadline.into_iter().chain(due).chain(self.password_reload.due)
+                    .chain(self.candidate_diagnostics.deadline()).min()
             } else {
                 self.cache_deadline
             };
@@ -3703,7 +3717,9 @@ impl Scheduler {
                 let result = self.engine.run_stage("catalog_maintenance", Origin::Watch, || self.journal.rebuild_log()).and_then(|result| result);
                 waiter.send(result);
             }
-            if self.enabled() && (signals.password_changed || !signals.reload_waiters.is_empty()) {
+            if self.enabled() && (signals.password_changed || !signals.reload_waiters.is_empty()
+                || self.password_reload.due.is_some_and(|deadline| deadline <= Instant::now()))
+            {
                 self.password_update(false)?;
             }
             if signals.foreground_finished {
@@ -3735,7 +3751,7 @@ impl Scheduler {
                 }
                 // The new name may be visible before the replacement writer
                 // releases its handle. Closing it need not produce an event.
-                reload_retry = retry.then(|| Instant::now() + Duration::from_millis(100));
+                reload_retry = retry.then(|| Instant::now() + EDITABLE_FILE_RETRY);
             }
             let enabled = self.enabled();
             if enabled && !signals.volumes.is_empty() {
@@ -4894,14 +4910,33 @@ impl Scheduler {
     }
 
     fn password_update_blocking(&mut self, startup: bool) -> io::Result<()> {
-        let snapshot = match self.passwords.reload() {
-            Ok(snapshot) => snapshot,
+        let startup = startup || self.password_reload.startup_pending;
+        if let Some(snapshot) = self.load_password_snapshot(startup) {
+            self.reconcile_password_snapshot(&snapshot, startup)?;
+        }
+        Ok(())
+    }
+
+    fn load_password_snapshot(&mut self, startup: bool) -> Option<Arc<crate::core::passwords::PasswordSnapshot>> {
+        let result = self.passwords.reload();
+        let retry = result.as_ref().is_err_and(crate::io::atomic_file::sharing_conflict);
+        // The editor can release its sharing handle without a new file event.
+        let already_waiting = self.password_reload.due.is_some();
+        self.password_reload.due = retry.then(|| Instant::now() + EDITABLE_FILE_RETRY);
+        self.password_reload.startup_pending = startup && result.is_err();
+        match result {
+            Ok(snapshot) => Some(snapshot),
             Err(error) => {
-                self.journal
-                    .log(json!({"event":"watch_password_reload_failed","error":error.to_string()}));
-                return Ok(());
+                if !retry || !already_waiting {
+                    self.journal
+                        .log(json!({"event":"watch_password_reload_failed","error":error.to_string()}));
+                }
+                None
             }
-        };
+        }
+    }
+
+    fn reconcile_password_snapshot(&mut self, snapshot: &crate::core::passwords::PasswordSnapshot, startup: bool) -> io::Result<()> {
         if self.journal.suspended() { return Ok(()); }
         let signature = password_source_signature(&self.user_password_signature, snapshot.signature());
         let state = self.journal.state();
@@ -4911,7 +4946,7 @@ impl Scheduler {
             // A prior runtime can publish the password generation before
             // scheduling every affected blocker. Reconcile entries once when
             // taking ownership, even if the global generation is current.
-            self.retry_password_failures(&snapshot, None,
+            self.retry_password_failures(snapshot, None,
                 if startup { "startup_password_reconcile" } else { "password_retry" })?;
             self.persist_candidates(BTreeMap::new(), !changed)?;
         }
@@ -5776,6 +5811,7 @@ impl Scheduler {
         let passwords = self.passwords.snapshot();
         request.passwords = Arc::clone(&self.settings.user_passwords);
         request.password_snapshot = Some(Arc::clone(&passwords));
+        request.password_store = Some(Arc::clone(&self.passwords));
         request.password_scope = Some(password_scope.clone());
         if let Some(recovery) = local_recovery {
             request.discovery_scope = Some(recovery.scope.clone());

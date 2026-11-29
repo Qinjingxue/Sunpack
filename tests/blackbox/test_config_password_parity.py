@@ -79,7 +79,7 @@ def test_unreadable_builtin_password_source_does_not_abort_request(package):
     path.unlink()
     path.mkdir()
 
-    result = package.json("passwords", "-p", "explicit")
+    result = package.json("password", "show", "-p", "explicit")
     assert result["items"][0]["combined_passwords"] == ["explicit"]
     assert path.is_dir()
 
@@ -106,11 +106,11 @@ def test_scan_rule_validation_reads_complete_redirected_json(package):
 def test_password_text_sources_preserve_nul_candidates(package, tmp_path):
     passwords = tmp_path / "passwords.txt"
     passwords.write_bytes(b"before\nbad\x00candidate\nafter\n")
-    result = package.json("passwords", "-p", "good", "-P", passwords)
+    result = package.json("password", "show", "-p", "good", "-P", passwords)
     assert result["items"][0]["combined_passwords"] == [
         "good", "before", "bad\x00candidate", "after",
     ]
-    interactive = package.run("passwords", "-a", input="bad\x00candidate\n\n")
+    interactive = package.run("password", "show", "-a", input="bad\x00candidate\n\n")
     assert interactive.returncode == 0, interactive.stderr
     assert "bad\\x00candidate" in interactive.stdout
 
@@ -140,7 +140,7 @@ def test_enabled_invalid_regex_only_blocks_filtered_scans_and_reports_all_rules(
         for name, enabled in [("blacklist", True), ("whitelist", False)]
     ]})
     assert package.json("config", "show")["items"]
-    assert package.json("passwords", "-p", "good")["items"][0]["combined_passwords"] == ["good"]
+    assert package.json("password", "show", "-p", "good")["items"][0]["combined_passwords"] == ["good"]
     validation = package.json("config", "validate", code=2)
     errors = validation["items"][0]["errors"]
     assert len(errors) == 2
@@ -281,7 +281,7 @@ def test_explicit_config_checks_reject_bom_without_losing_last_valid_snapshot(pa
     override = tmp_path / "override.json"
     override.write_text('{"cli":{"language":"en"}}', encoding="utf-8")
     package.env["SUNPACK_CONFIG_OVERRIDES"] = str(override)
-    assert package.json("passwords", "-p", "example")["items"][0]["user_passwords"] == ["example"]
+    assert package.json("password", "show", "-p", "example")["items"][0]["user_passwords"] == ["example"]
 
     override.write_text("{}", encoding="utf-8-sig")
     for action in ("show", "validate"):
@@ -291,12 +291,12 @@ def test_explicit_config_checks_reject_bom_without_losing_last_valid_snapshot(pa
     config_check = next(row for row in doctor["items"] if row["name"] == "config")
     assert config_check["status"] == "fail"
     assert "Unexpected UTF-8 BOM" in config_check["detail"]
-    assert package.json("passwords", "-p", "example")["items"][0]["user_passwords"] == ["example"]
+    assert package.json("password", "show", "-p", "example")["items"][0]["user_passwords"] == ["example"]
 
 
 def test_cli_null_language_uses_english_with_explicit_cli_section(package):
     package.configure(cli={"language": None})
-    result = package.run("passwords", "-p", "example")
+    result = package.run("password", "show", "-p", "example")
     assert result.returncode == 0
     assert "[CLI] Password source summary:" in result.stdout
 

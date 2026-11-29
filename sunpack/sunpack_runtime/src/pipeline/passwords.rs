@@ -4,50 +4,12 @@ use crate::io::archive_state::{ArchiveInput, OpenMode};
 use crate::io::cancellation::Cancellation;
 use crate::io::reader::NativeArchiveSession;
 use crate::password::{self, attempts::Key, evidence::SurvivingCandidates};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 const BATCH_SIZE: usize = password::VERIFICATION_BATCH_SIZE;
-const MAX_RECENT_PASSWORDS: usize = 64;
-
-type RecentOrder = Arc<VecDeque<Arc<str>>>;
-
-#[derive(Clone, Default)]
-pub(super) struct RecentPasswords(Arc<Mutex<RecentOrder>>);
-
-impl RecentPasswords {
-    pub(super) fn recent(&self) -> Vec<Arc<str>> {
-        self.snapshot().iter().cloned().collect()
-    }
-
-    fn snapshot(&self) -> RecentOrder {
-        Arc::clone(&self.0.lock().unwrap())
-    }
-
-    pub(super) fn clear(&self) {
-        let recent = std::mem::take(&mut *self.0.lock().unwrap());
-        drop(recent);
-    }
-
-    fn remember_recent(&self, password: Arc<str>) {
-        if password.is_empty() {
-            return;
-        }
-        let mut current = self.0.lock().unwrap();
-        if current.front() == Some(&password) {
-            return;
-        }
-        let recent = Arc::make_mut(&mut current);
-        if let Some(index) = recent.iter().position(|old| *old == password) {
-            recent.remove(index);
-        }
-        recent.push_front(password);
-        recent.truncate(MAX_RECENT_PASSWORDS);
-    }
-}
-
 #[derive(Clone)]
 pub(super) struct CandidateSet {
     sources: Arc<CandidateSources>,
@@ -58,14 +20,6 @@ struct CandidateSources {
     explicit: Arc<[Arc<str>]>,
     snapshot: Arc<PasswordSnapshot>,
     explicit_signature: OnceLock<String>,
-    recent: RecentPasswords,
-    recent_priority: Mutex<Option<RecentPriority>>,
-}
-
-#[derive(Clone)]
-struct RecentPriority {
-    recent: RecentOrder,
-    indices: Arc<[Option<usize>]>,
 }
 
 struct ScopedCandidates<'a> {
@@ -98,42 +52,6 @@ impl<'a> ScopedCandidates<'a> {
     }
 }
 
-impl CandidateSources {
-    fn base_password(&self, index: usize) -> &Arc<str> {
-        if index < self.explicit.len() {
-            &self.explicit[index]
-        } else {
-            &self.snapshot.global()[index - self.explicit.len()]
-        }
-    }
-
-    fn recent_indices(&self, recent: &RecentOrder) -> Arc<[Option<usize>]> {
-        let previous = {
-            let cached = self.recent_priority.lock().unwrap();
-            if let Some(cached) = cached.as_ref().filter(|cached| Arc::ptr_eq(&cached.recent, recent)) {
-                return Arc::clone(&cached.indices);
-            }
-            cached.clone()
-        };
-        // A confirmation frequently just moves a known password to the front.
-        // Reuse both hits and misses when the rank changes. Only an unseen
-        // password can trigger another pass over the configured dictionary.
-        let cached = previous.iter().flat_map(|entry| {
-            entry.recent.iter().map(AsRef::as_ref).zip(entry.indices.iter().copied())
-        });
-        let configured = self.explicit.iter().chain(self.snapshot.global()).enumerate();
-        let indices: Arc<[_]> = prioritize(recent, cached, configured).into();
-        let current = self.recent.0.lock().unwrap();
-        if Arc::ptr_eq(&current, recent) {
-            let cached = RecentPriority { recent: Arc::clone(recent), indices: Arc::clone(&indices) };
-            let displaced = self.recent_priority.lock().unwrap().replace(cached);
-            drop(current);
-            drop(displaced);
-        }
-        indices
-    }
-}
-
 impl CandidateSet {
     #[cfg(debug_assertions)]
     pub(super) fn resolution_password_rank(&self, password: Option<&str>) -> Option<usize> {
@@ -144,7 +62,6 @@ impl CandidateSet {
     pub(super) fn new(
         explicit: Arc<[Arc<str>]>,
         snapshot: Option<Arc<PasswordSnapshot>>,
-        recent: &RecentPasswords,
         inherited_scope: Option<&Path>,
     ) -> Self {
         Self {
@@ -152,8 +69,6 @@ impl CandidateSet {
                 explicit,
                 snapshot: snapshot.unwrap_or_default(),
                 explicit_signature: OnceLock::new(),
-                recent: recent.clone(),
-                recent_priority: Mutex::default(),
             }),
             inherited_scope: inherited_scope.map(Arc::from),
         }
@@ -217,53 +132,22 @@ impl CandidateSet {
     fn for_scope<'b>(
         &'b self,
         scoped: &'b ScopedCandidates<'_>,
-        recent: &RecentOrder,
     ) -> impl Iterator<Item = &'b Arc<str>> + 'b {
-        let explicit_len = self.sources.explicit.len();
-        let priority = if recent.is_empty() {
-            Vec::new()
-        } else if explicit_len + self.sources.snapshot.global().len() >= BATCH_SIZE {
-            let base = self.sources.recent_indices(recent);
-            let mut ranked = if scoped.buckets.is_empty() {
-                vec![None; recent.len()]
-            } else {
-                prioritize(recent, std::iter::empty(), scoped.enabled().map(|value| (value, value)))
-            };
-            // An applicable scoped entry has precedence over the shared base.
-            // Both lists are indexed by recent rank, so fill only empty slots.
-            for (slot, &index) in ranked.iter_mut().zip(base.iter()) {
-                if slot.is_some() { continue; }
-                if let Some(index) = index {
-                    let value = self.sources.base_password(index);
-                    if index < explicit_len || scoped.allows(value) {
-                        *slot = Some(value);
-                    }
-                }
-            }
-            ranked
-        } else {
-            prioritize(recent, std::iter::empty(), self.configured(scoped).map(|(value, _)| (value, value)))
-        };
-        let mut seen: HashSet<&str> = priority.iter().copied().flatten().map(AsRef::as_ref).collect();
-        priority
-            .into_iter()
-            .flatten()
-            .chain(self.configured(scoped).filter_map(move |(value, track)| {
-                // Global entries are already unique. Only earlier sources can
-                // duplicate them, so the set never grows with this dictionary.
-                let unique = if track { seen.insert(value.as_ref()) } else { !seen.contains(value.as_ref()) };
-                unique.then_some(value)
-            }))
+        let mut seen = HashSet::new();
+        self.configured(scoped).filter_map(move |(value, track)| {
+            // Only the earlier sources can duplicate a global entry.
+            let unique = if track { seen.insert(value.as_ref()) } else { !seen.contains(value.as_ref()) };
+            unique.then_some(value)
+        })
     }
 
     pub(super) fn for_embedded(&self, path: &str) -> Vec<Arc<str>> {
         let scope = ScopedCandidates::new(self.scope_buckets(path));
-        self.for_scope(&scope, &self.sources.recent.snapshot()).cloned().collect()
+        self.for_scope(&scope).cloned().collect()
     }
 
     pub(super) fn embedded_scope_passwords(&self) -> impl FnMut(&str) -> Arc<[Arc<str>]> + '_ {
         let mut by_scope = HashMap::new();
-        let mut recent = None;
         move |path| {
             let buckets = self.scope_buckets(path);
             // The snapshot owns immutable buckets for this entire pass. The
@@ -272,14 +156,9 @@ impl CandidateSet {
             let key: Vec<_> = buckets.iter().map(|bucket| std::ptr::from_ref(*bucket).addr()).collect();
             Arc::clone(by_scope.entry(key).or_insert_with(|| {
                 let scope = ScopedCandidates::new(buckets);
-                let recent = recent.get_or_insert_with(|| self.sources.recent.snapshot());
-                self.for_scope(&scope, recent).cloned().collect::<Vec<_>>().into()
+                self.for_scope(&scope).cloned().collect::<Vec<_>>().into()
             }))
         }
-    }
-
-    pub(super) fn remember_verified(&self, password: Arc<str>) {
-        self.sources.recent.remember_recent(password);
     }
 
     /// Relations uses the same generation-bound proofs, bounded batches and
@@ -377,10 +256,8 @@ impl CandidateSet {
         preparation: &mut password::context::Preparation<'_>,
         remaining: &mut Option<Arc<crate::io::archive_state::VolumeAttemptPlan>>,
     ) -> io::Result<Result<PasswordPlan, Failure>> {
-        let recent = &self.sources.recent;
         if input.volume_attempts.is_none() {
             if let Some(password) = &known {
-                recent.remember_recent(password.clone());
                 return Ok(Ok(PasswordPlan::verified(password.clone())));
             }
         }
@@ -425,7 +302,6 @@ impl CandidateSet {
         let mut fixed_plan = |password: Arc<str>,
                               preparation: &mut password::context::Preparation<'_>|
          -> io::Result<Result<PasswordPlan, Failure>> {
-            recent.remember_recent(password.clone());
             let plan = PasswordPlan::verified(password.clone());
             if input.volume_attempts.is_some() {
                 preparation.fix_password();
@@ -471,7 +347,7 @@ impl CandidateSet {
             }
         }
         let candidates = self
-            .for_scope(&scope, &recent.snapshot())
+            .for_scope(&scope)
             .filter(|value| needs_password || !value.is_empty());
         let projected = input.volume_attempts.is_some();
         let mut batch = Vec::with_capacity(BATCH_SIZE + usize::from(projected));
@@ -573,7 +449,6 @@ impl CandidateSet {
                     };
                     if !result.final_confirmation_required.unwrap_or(true) {
                         let password = Arc::clone(&batch[index]);
-                        recent.remember_recent(password.clone());
                         // A different candidate list can satisfy another tail of the same plan.
                         if let Some((key, cache)) = attempts
                             .as_ref()
@@ -724,31 +599,6 @@ impl CandidateSet {
     }
 }
 
-fn prioritize<'a, 'b, T: Copy>(
-    recent: &VecDeque<Arc<str>>,
-    cached: impl Iterator<Item = (&'b str, Option<T>)>,
-    configured: impl Iterator<Item = (T, &'a Arc<str>)>,
-) -> Vec<Option<T>> {
-    let mut positions: HashMap<_, _> = recent.iter().enumerate()
-        .map(|(index, password)| (password.as_ref(), index)).collect();
-    let mut priority = vec![None; recent.len()];
-    for (password, value) in cached {
-        if let Some(index) = positions.remove(password) {
-            priority[index] = value;
-        }
-    }
-    if positions.is_empty() { return priority; }
-    for (id, password) in configured {
-        #[cfg(test)]
-        PRIORITY_CANDIDATES.with(|count| count.set(count.get() + 1));
-        if let Some(index) = positions.remove(password.as_ref()) {
-            priority[index] = Some(id);
-            if positions.is_empty() { break; }
-        }
-    }
-    priority
-}
-
 fn open_sessions(input: &ArchiveInput) -> io::Result<Vec<NativeArchiveSession>> {
     let head = input
         .parts
@@ -823,22 +673,13 @@ impl PasswordPlan {
         }
     }
 
-    pub(super) fn remember_confirmation(
-        &self,
-        index: Option<usize>,
-        recent: &RecentPasswords,
-    ) -> Option<&str> {
+    pub(super) fn resolved_password(&self, index: Option<usize>) -> Option<&str> {
         let candidates = self.candidates();
-        let password = match index {
-            Some(index) => candidates.get(index)?,
-            None if candidates.len() <= 1 => self
-                .verified_password
-                .as_ref()
-                .or_else(|| candidates.first())?,
-            None => return None,
-        };
-        recent.remember_recent(Arc::clone(password));
-        Some(password)
+        match index {
+            Some(index) => candidates.get(index),
+            None if candidates.len() <= 1 => self.verified_password.as_ref().or_else(|| candidates.first()),
+            None => None,
+        }.map(AsRef::as_ref)
     }
 }
 
@@ -854,7 +695,6 @@ impl Failure {
 #[cfg(test)]
 thread_local! {
     static PLANNED_BATCHES: std::cell::RefCell<Option<Vec<Vec<Arc<str>>>>> = const { std::cell::RefCell::new(None) };
-    static PRIORITY_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

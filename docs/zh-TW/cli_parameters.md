@@ -13,8 +13,8 @@ sunpack.exe <command> [options] [paths...]
 | `extract`, `e` | 掃描、辨識、解壓縮、驗證、後處理和清理。 |
 | `watch`, `w` | 監控目錄，檔案穩定後自動處理。 |
 | `scan`, `s` | 唯讀掃描封存檔並確認密碼。 |
-| `passwords`, `pw` | 查看目前命令可用的密碼來源匯總。 |
-| `config`, `cfg` | 查看或驗證合並後的有效設定。 |
+| `password`, `pw` | 顯示、新增或編輯密碼。 |
+| `config`, `cfg` | 顯示、驗證或編輯設定。 |
 | `daemon`, `d` | 啟停背景程序及管理登錄啟動項。 |
 | `doctor`, `doc` | 唯讀檢查設定和執行環境。 |
 | `version`, `ver` | 輸出目前安裝的 SunPack 版本號。 |
@@ -47,7 +47,7 @@ sunpack w st
 
 `extract` 和 `scan` 在有前景封存檔請求執行期間使用高程序優先順序。最後一個前景請求結束後，如果 Watch 正在執行，則保留前景優先順序直到 Watch 的閒置期限；沒有執行 Watch 時，共用執行階段和原生 worker 立即復原設定中的 `runtime.process_mode`。Watch 快取清理遵循 `watch.runtime_cache_cleanup_idle_seconds`。
 
-`passwords` 只支援 `-j` 以及密碼輸入參數；`config` 支援 `-j`。JSON 結果使用統一外層欄位：`command`、`inputs`、`summary`、`errors`、`items`、`tasks`、`logs`；具體命令按語義填充 `items` 或 `tasks`。
+`password show` 只支援 `-j` 以及密碼輸入參數；`config` 支援 `-j`。JSON 結果使用統一外層欄位：`command`、`inputs`、`summary`、`errors`、`items`、`tasks`、`logs`；具體命令按語義填充 `items` 或 `tasks`。
 
 `extract` 和 `scan` 的普通文字寫入 stdout，錯誤寫入 stderr。`[扫描错误]` 表示檔案系統掃描失敗，`[解压失败]` 表示封存檔處理失敗；`[扫描不完整]` 表示部分路徑無法讀取，發現結果可能不完整，其餘可讀取的輸入仍會繼續處理。`-j` 輸出 JSON 結果，不輸出這些文字消息。
 
@@ -196,12 +196,12 @@ sunpack.exe daemon startup <enable|disable|status>
 
 “監控此目錄”依次執行 `watch add` 和 `daemon start`，不會涵蓋已儲存的暫停狀態。
 
-## passwords
+## password
 
 用法：
 
 ```powershell
-sunpack.exe passwords [options]
+sunpack.exe password <show|s|add|edit|e> [options]
 ```
 
 參數：
@@ -213,14 +213,18 @@ sunpack.exe passwords [options]
 | `-P PASSWORD_FILE` | 從文字檔案讀取密碼，每行一個。 |
 | `-a` | 在終端交互輸入密碼。 |
 
-`passwords` 沒有封存檔路徑，因此僅匯總全局候選。封存檔解壓縮時，最近成功的有效密碼優先，其後依次為 JSON 中匹配範圍的密碼、CLI 輸入、目前剪貼簿、JSON 全局密碼及剪貼簿歷史。重複項會去除重複，必要時先嘗試空密碼。
+`password show` 彙整全域候選。解壓縮時依序使用符合目錄的密碼、CLI 輸入、目前剪貼簿、全域密碼、剪貼簿歷程和最近成功記錄，並移除重複項目。需要時先嘗試空密碼。
+
+新增密碼時可以 `-p PATH` 指定目錄，重複傳入即可指定多個目錄。相對路徑以目前工作目錄解析。省略 `-p` 時會儲存為全域密碼。`edit` 以系統預設文字編輯器開啟密碼檔。
 
 範例：
 
 ```powershell
-sunpack.exe passwords
-sunpack.exe passwords -p 123456
-sunpack.exe passwords -P .\passwords.txt -j
+sunpack.exe password show
+sunpack.exe pw add example -p .\Archives
+sunpack.exe password edit
+sunpack.exe password show -p 123456
+sunpack.exe password show -P .\passwords.txt -j
 ```
 
 ## config
@@ -228,13 +232,14 @@ sunpack.exe passwords -P .\passwords.txt -j
 用法：
 
 ```powershell
-sunpack.exe config [options] <show|validate>
+sunpack.exe config <show|s|validate|v|edit|e> [-j]
 ```
 
 | 子命令 | 說明 |
 | --- | --- |
-| `show` | 打印目前讀取到的有效設定。 |
-| `validate` | 驗證 JSON、欄位值、偵測規則名和規則設定。 |
+| `show` / `s` | 打印目前讀取到的有效設定。 |
+| `validate` / `v` | 驗證 JSON、欄位值、偵測規則名和規則設定。 |
+| `edit` / `e` | 以系統預設文字編輯器開啟使用者設定檔。 |
 
 參數：
 

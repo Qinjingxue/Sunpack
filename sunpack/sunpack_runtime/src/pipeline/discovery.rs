@@ -977,7 +977,6 @@ fn probe_relations(
     let mut departed = HashSet::new();
     for (anchor, password, change) in &mut resolved {
         if let Some(password) = password.take() {
-            candidates.remember_verified(password.clone());
             verified.insert((path_key(&anchor.path), anchor.structure_offset.unwrap_or(0), anchor.view.clone()), password);
         }
         match change {

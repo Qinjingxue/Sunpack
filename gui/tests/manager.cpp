@@ -625,6 +625,31 @@ void batch_editing(Fixture& fixture) {
     assert(read_roots(roots).size()==3 && fs::is_directory(first));
 }
 }
+void password_history_refresh() {
+    fails([]{parse_json(R"({"items":[{"value":1,"\u0076alue":2}]})");});
+    PasswordHistorySpans spans;
+    Json document;
+    const std::string first=R"({"clipboard_history":["old"],"passwords":[{"value":"manual","enabled":true}],"recent_success_history":["first"]})";
+    assert(spans.refresh({},first,"@all",document));
+    const auto* record=&document.at("passwords").at(0);
+    auto copied=first;
+    copied.replace(copied.find("\"old\""),5,"\"longer clipboard value\"");
+    assert(!spans.refresh(first,copied,"@recent",document));
+    assert(document.at("clipboard_history").at(0)=="longer clipboard value");
+    auto extracted=copied;
+    extracted.replace(extracted.find("\"first\""),7,"\"second\"");
+    assert(spans.refresh(copied,extracted,"@recent",document));
+    assert(document.at("recent_success_history").at(0)=="second" && &document.at("passwords").at(0)==record);
+
+    auto invalid=extracted;
+    invalid.insert(invalid.find("\"second\"")+8,1,'\0');
+    fails([&]{spans.refresh(extracted,invalid,"@recent",document);});
+    auto manual=extracted;
+    manual.replace(manual.find("\"manual\""),8,"\"updated\"");
+    assert(spans.refresh(extracted,manual,"@all",document));
+    assert(document.at("passwords").at(0).at("value")=="updated");
+}
+
 int wmain(int argc,wchar_t** argv) {
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(argc>=3 && std::wstring(argv[1])==L"--project") {
@@ -656,7 +681,7 @@ int wmain(int argc,wchar_t** argv) {
         std::cout<<menu_commands().dump(-1,' ',true);
         return 0;
     }
-    try { Fixture f; native_context_menu_entrypoint(f); projection(f); editing(f); roots(f); range_editing(f); localization(f); batch_editing(f); std::cout<<"GUI file contracts passed\n"; }
+    try { Fixture f; native_context_menu_entrypoint(f); projection(f); editing(f); password_history_refresh(); roots(f); range_editing(f); localization(f); batch_editing(f); std::cout<<"GUI file contracts passed\n"; }
     catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
     CliCommand cli{executable_path(),fs::temp_directory_path(),{L"--echo"}};
     Handle stop(CreateEventW(nullptr,TRUE,FALSE,nullptr));

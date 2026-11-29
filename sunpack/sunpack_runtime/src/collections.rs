@@ -183,6 +183,11 @@ impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
         self.slots.is_empty()
     }
 
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        std::iter::successors(self.oldest, |&index| self.slots[index].next)
+            .map(|index| &self.slots[index].key)
+    }
+
     pub(crate) fn insert(&mut self, key: K, value: V, limit: usize) -> Option<(K, V)> {
         if let Some(&index) = self.entries.get(&key) {
             self.slots[index].value = value;

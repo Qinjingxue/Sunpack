@@ -50,6 +50,7 @@ def test_compatible_upgrade_retains_inputs_and_retires_state(tmp_path, repo_root
     password_document = {
         "passwords": [{"value": ' 密码\r\n "]  ", ', "scopes": ["D:/工作"]}, {"value": "off", "enabled": False}],
         "clipboard_history": ["历史", "/Date(1)/", "  2025-01-01T00:00:00Z  "],
+        "recent_success_history": ["最近成功", "  unchanged  "],
     }
     expanded = json.dumps(password_document, indent=2, ensure_ascii=False).replace("/", r"\/")
     passwords.write_bytes(b'\xef\xbb\xbf' + expanded.replace("\n", "\r\n").encode("utf-8"))

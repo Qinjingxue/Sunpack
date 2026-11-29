@@ -171,29 +171,121 @@ bool password_matches_scope(const Json& record,const std::string& scope) {
     });
 }
 Json parse_json(const std::string& text) {
-    std::vector<std::set<std::string>> fields;
-    try { return Json::parse(text, [&fields](int, Json::parse_event_t event, Json& value) {
-        if (event == Json::parse_event_t::object_start) fields.emplace_back();
-        else if (event == Json::parse_event_t::key && !fields.back().insert(value.get<std::string>()).second)
-            throw std::runtime_error("jsonDuplicateKey");
-        else if (event == Json::parse_event_t::object_end) fields.pop_back();
-        return true;
-    }); } catch(const Json::parse_error& error) {
+    using Input=decltype(nlohmann::detail::input_adapter(text));
+    using DomParser=nlohmann::detail::json_sax_dom_parser<Json,Input>;
+    // The callback DOM parser scans the accumulated array for discarded
+    // entries at every object end. Duplicate detection only needs key events.
+    struct UniqueKeys : DomParser {
+        using DomParser::DomParser;
+        std::vector<std::set<std::string>> fields;
+        bool start_object(size_t size) {
+            fields.emplace_back();
+            return DomParser::start_object(size);
+        }
+        bool key(std::string& value) {
+            if(!fields.back().insert(value).second) throw std::runtime_error("jsonDuplicateKey");
+            return DomParser::key(value);
+        }
+        bool end_object() {
+            fields.pop_back();
+            return DomParser::end_object();
+        }
+    };
+    Json result;
+    UniqueKeys parser(result);
+    try { Json::sax_parse(text,&parser); }
+    catch(const Json::parse_error& error) {
         throw std::runtime_error(error_text("invalidJson",{{"byte",error.byte}}));
     }
+    return result;
 }
 Json read_json(const fs::path& path) { return parse_json(read_file(path)); }
+static constexpr char clipboard_history[] = "clipboard_history";
+static constexpr char recent_success_history[] = "recent_success_history";
+static constexpr std::array history_keys{clipboard_history,recent_success_history};
+
+const char* password_history_key(std::string_view scope) {
+    if (scope=="@history") return clipboard_history;
+    if (scope=="@recent") return recent_success_history;
+    return nullptr;
+}
+
+std::string read_password_file(const fs::path& path) {
+    return read_file(path,std::string().max_size());
+}
+
+static Json parse_password_json(const std::string& text) {
+    const auto nul=text.find('\0');
+    if(nul!=std::string::npos) throw std::runtime_error(error_text("invalidJson",{{"byte",nul+1}}));
+    return parse_json(text);
+}
+
+static void validate_password_history(const Json& history) {
+    if (!history.is_array()) throw std::runtime_error("passwordHistoryArrayRequired");
+    for (const auto& item : history) validate_password_text(item);
+}
+
 void validate_passwords(const Json& j) {
     if (!j.is_object() || !j.contains("passwords") || !j["passwords"].is_array())
         throw std::runtime_error("passwordArrayRequired");
-    for (auto it=j.begin(); it!=j.end(); ++it)
-        if (it.key() != "passwords" && it.key() != "clipboard_history") throw std::runtime_error("passwordFileUnknownField");
-    for (const auto& record : j["passwords"]) validate_password_record(record);
-    if (j.contains("clipboard_history")) {
-        if (!j["clipboard_history"].is_array()) throw std::runtime_error("clipboardArrayRequired");
-        for (const auto& item : j["clipboard_history"]) validate_password_text(item);
+    for (auto it=j.begin(); it!=j.end(); ++it) {
+        if (it.key()=="passwords") continue;
+        if (it.key()!=clipboard_history && it.key()!=recent_success_history)
+            throw std::runtime_error("passwordFileUnknownField");
+        validate_password_history(*it);
     }
+    for (const auto& record : j["passwords"]) validate_password_record(record);
 }
+
+bool PasswordHistorySpans::refresh(const std::string& previous, const std::string& text,
+    const std::string& scope, Json& document) {
+    const auto* history=password_history_key(scope);
+    const auto* visible=history?history:"passwords";
+    const std::string_view before=previous, after=text;
+    // Rust history writes splice one JSON value. Reuse the parsed document
+    // only when every byte outside that value is still identical.
+    for(size_t i=0;i<fields.size();++i) {
+        auto& range=fields[i];
+        if(!range.length) continue;
+        const auto old_end=range.start+range.length;
+        const auto tail=before.size()-old_end;
+        if(after.size()<range.start+tail) continue;
+        const auto new_end=after.size()-tail;
+        if(before.substr(old_end)!=after.substr(new_end) ||
+           before.substr(0,range.start)!=after.substr(0,range.start)) continue;
+        const auto replacement=after.substr(range.start,new_end-range.start);
+        if(replacement.empty() || replacement.front()!='[' || replacement.back()!=']') break;
+        Json value;
+        try {
+            value=parse_password_json(std::string(replacement));
+            validate_password_history(value);
+        } catch(const std::runtime_error&) {
+            // The matched surroundings can also enclose structural edits.
+            break;
+        }
+        auto& current=document.at(history_keys[i]);
+        const bool changed=history==history_keys[i] && current!=value;
+        current=std::move(value);
+        for(auto& field:fields)
+            if(field.length && field.start>range.start) field.start=new_end+(field.start-old_end);
+        range.length=new_end-range.start;
+        return changed;
+    }
+    auto value=parse_password_json(text);
+    validate_passwords(value);
+    const auto old=document.find(visible), next=value.find(visible);
+    const bool changed=old==document.end()?next!=value.end():next==value.end() || *old!=*next;
+    JsonTokens tokens(text);
+    for(const auto* key:history_keys) tokens.select(std::string("/")+key);
+    tokens.scan();
+    for(size_t i=0;i<fields.size();++i) {
+        const auto& range=tokens.ranges.at(std::string("/")+history_keys[i]);
+        fields[i]={range.start,range.length};
+    }
+    document=std::move(value);
+    return changed;
+}
+
 static std::string format_password_document(const Json& document) {
     std::string text="{\n";
     for(auto it=document.begin();it!=document.end();++it) {
@@ -361,9 +453,9 @@ static Json apply_password_changes(Json& document,const Json& edits) {
     bool first=true;
     for(auto& edit:edits) {
         if(edit.contains("originals")) {
-            const bool history=edit.at("history").get<bool>();
-            auto& rows=document.at(history?"clipboard_history":"passwords");
             const auto directory=edit.value("scope",std::string());
+            const auto* history=password_history_key(directory);
+            auto& rows=document.at(history?history:"passwords");
             const auto scope=history || directory.empty()?std::wstring():scope_key(wide(directory));
             const auto& originals=edit.at("originals");
             std::unordered_multiset<std::string_view> selected;
@@ -552,9 +644,9 @@ Json save_changes(const fs::path& dir,const Json& field,const Json& passwords,co
         }
         if(!passwords.empty() || (!removed_scopes.empty() && fs::exists(dir/"builtin_passwords.json"))) {
             auto path=dir/"builtin_passwords.json";
-            original_password_text=read_file(path);
+            original_password_text=read_password_file(path);
             delta_base_matches=original_password_text==password_baseline;
-            auto current=parse_json(original_password_text);
+            auto current=parse_password_json(original_password_text);
             if(!deleting_roots) std::string().swap(original_password_text);
             validate_passwords(current);
             auto count=current["passwords"].size();
@@ -684,8 +776,8 @@ fs::path task_directory(const Json& row) {
 }
 Json password_rows(const Json& passwords,const View& v) {
     Json rows=Json::array();
-    const bool history=v.password_scope=="@history";
-    const auto source=passwords.find(history?"clipboard_history":"passwords");
+    const auto* history=password_history_key(v.password_scope);
+    const auto source=passwords.find(history?history:"passwords");
     if(source!=passwords.end()) {
         const auto query=fold_search(v.password_query);
         const auto selected=history || v.password_scope=="@all"?std::wstring():scope_key(wide(v.password_scope));

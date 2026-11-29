@@ -210,6 +210,15 @@
       "min": 1,
       "integer": true
     },
+    "/passwords/recent_success_enabled": {
+      "label": "fields/passwords/recent_success_enabled/label",
+      "description": "fields/passwords/recent_success_enabled/description"
+    },
+    "/passwords/recent_success_max_entries": {
+      "label": "fields/passwords/recent_success_max_entries/label",
+      "min": 1,
+      "integer": true
+    },
     "/passwords/clipboard_passwords_enabled": {
       "label": "fields/passwords/clipboard_passwords_enabled/label",
       "description": "fields/passwords/clipboard_passwords_enabled/description"

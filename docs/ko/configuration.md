@@ -22,6 +22,8 @@ sunpack.exe config show
 | `passwords.clipboard_passwords_enabled` | 기본값은 `true`입니다. 현재 클립보드를 CLI 암호 후보에 포함합니다. |
 | `watch.clipboard_monitor_enabled` | 기본값은 `true`입니다. Watch가 클립보드 기록을 저장합니다. |
 | `watch.clipboard_builtin_max_entries` | 클립보드 기록 개수로, 기본값 30, 최솟값 1입니다. |
+| `passwords.recent_success_enabled` | 기본값은 켜짐입니다. 끄면 새 기록을 저장하지 않으며 기존 기록은 사용할 수 있습니다. |
+| `passwords.recent_success_max_entries` | 최근 성공한 암호의 보관 개수로, 기본값 30, 최솟값 1입니다. |
 | `watch.toast_report_retention_days` | 실패 보고서 보관 일수로, 기본값 30일, 최솟값 1일입니다. |
 | `watch.event_log_retention_days` | CLI와 Watch가 공유하는 작업 내역과 이벤트의 보관 일수입니다. |
 | `watch.deduplication` | `"none"`, `"file_id"`, `"hash"` 중 하나를 지정합니다. |
@@ -99,7 +101,7 @@ sunpack.exe watch list
 
 `-o`를 생략하면 원본 옆에 풉니다. `-R`은 감시 루트별로 저장합니다. GZIP, BZIP2, XZ, Zstandard, LZ4는 먼저 바깥 스트림을 풀고 결과로 생성된 TAR를 일반 재귀 경로에서 처리합니다. 일반 TAR 분석은 오프셋 0부터 시작하고, 그 외 오프셋의 후보는 Embedded 검색에서 찾습니다.
 
-암호는 `builtin_passwords.json`에 저장합니다. `enabled`는 불리언 값입니다. `scopes`에 지정한 절대 경로 및 그 하위 폴더에 적용되며, 생략하면 전역 암호입니다. `clipboard_history`는 문자열 배열입니다.
+암호는 `builtin_passwords.json`에 저장합니다. `enabled`는 불리언 값입니다. `scopes`에 지정한 절대 경로 및 그 하위 폴더에 적용되며, 생략하면 전역 암호입니다. `clipboard_history`와 `recent_success_history`는 모든 폴더에서 후보로 사용하는 평문 문자열 배열입니다. CLI와 Watch는 압축 해제에 성공한 암호를 기록하고, 시도할 후보의 중복을 제거합니다.
 
 ```json
 {
@@ -107,7 +109,8 @@ sunpack.exe watch list
     { "value": "전역 암호", "enabled": true },
     { "value": "폴더 암호", "enabled": true, "scopes": ["D:/Downloads", "E:/Archives"] }
   ],
-  "clipboard_history": []
+  "clipboard_history": [],
+  "recent_success_history": []
 }
 ```
 

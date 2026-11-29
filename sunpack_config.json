@@ -16,7 +16,9 @@
     "clipboard_builtin_max_entries": 30
   },
   "passwords": {
-    "clipboard_passwords_enabled": true
+    "clipboard_passwords_enabled": true,
+    "recent_success_enabled": true,
+    "recent_success_max_entries": 30
   },
   "recursive_extract": "*",
   "recursive_authorization": {

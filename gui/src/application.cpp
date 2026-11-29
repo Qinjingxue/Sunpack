@@ -400,7 +400,7 @@ void Application::acknowledge_save(const Json& ack) {
                         {"removed",missing},{"pending",pending_keys.count(it.key())!=0}});
                 }
                 auto scope=page_value(page_,"passwordScope").get<std::string>();
-                if(scope!="@history") for(size_t i=0;i<records.size();++i) if(password_matches_scope(*records[i].record,scope))
+                if(!password_history_key(scope)) for(size_t i=0;i<records.size();++i) if(password_matches_scope(*records[i].record,scope))
                     row_rebases.push_back({{"originals",ack["passwordRebases"][i]["originals"]},{"original",records[i].original}});
             }
             original=ack.at("passwordOriginal").get<std::string>();
@@ -891,7 +891,7 @@ void Application::handle_command(Json command) {
         auto path=options_.data_dir/(roots?"sunpack_watch_roots.txt":"builtin_passwords.json");
         if(!fs::exists(path)) {
             FileMutex lock(path,roots?L"SunPackWatchRoots":L"SunPack.EditableFile");
-            if(!fs::exists(path)) atomic_write(path,roots?"":"{\n  \"passwords\": [],\n  \"clipboard_history\": []\n}\n");
+            if(!fs::exists(path)) atomic_write(path,roots?"":"{\n  \"passwords\": [],\n  \"clipboard_history\": [],\n  \"recent_success_history\": []\n}\n");
         }
         HKEY text_class=nullptr;
         if(FAILED(AssocQueryKeyW(ASSOCF_NONE,ASSOCKEY_SHELLEXECCLASS,L".txt",nullptr,&text_class)))
@@ -1182,6 +1182,7 @@ void Application::work() {
         std::unique_ptr<DirectoryWatcher> data_watcher;
         std::unique_ptr<DirectoryWatcher> log_watcher;
         std::string last_config,last_passwords,last_roots;
+        PasswordHistorySpans password_spans;
         bool config_read=false,passwords_read=false,roots_read=false;
         Json previous_patch=Json::object();
         // Retry only after an observed publication race; no history cache.
@@ -1306,6 +1307,7 @@ void Application::work() {
                                 // are detected against the bytes read under the write lock.
                                 passwords=std::move(saved_passwords.document);
                                 last_passwords=std::move(saved_passwords.file_text);
+                                password_spans={};
                                 passwords_read=true;
                                 flags&=~Passwords;
                                 retries.erase(Passwords);
@@ -1367,7 +1369,7 @@ void Application::work() {
             auto read=[&](unsigned bit,const char* file,std::string& previous,bool& loaded,auto apply) {
                 if(!(flags&bit)) return;
                 try {
-                    auto text=read_file(dir/file);
+                    auto text=bit==Passwords?read_password_file(dir/file):read_file(dir/file);
                     if(!loaded || text!=previous) { apply(text); previous=std::move(text); loaded=true; }
                     errors.erase(file);
                     retries.erase(bit);
@@ -1386,7 +1388,10 @@ void Application::work() {
                 config=std::move(value); config_changed=true;
             });
             read(Passwords,"builtin_passwords.json",last_passwords,passwords_read,[&](const std::string& text){
-                auto value=parse_json(text); validate_passwords(value); passwords=std::move(value); passwords_changed=true;
+                if(password_spans.refresh(last_passwords,text,view.password_scope,passwords)) {
+                    passwords_changed=true;
+                    password_delta=Json();
+                }
             });
             read(Roots,"sunpack_watch_roots.txt",last_roots,roots_read,[&](const std::string& text){
                 roots=parse_roots(text,options_.root_base()); tasks_changed=roots_changed=true;

@@ -43,7 +43,7 @@ pub(super) fn audit_scheduler(base: &Path, worker: PathBuf) -> Scheduler {
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
         pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
         active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, cache_deadline: None,
+        tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
     }
 }
@@ -466,7 +466,7 @@ fn checkpoint_submits_the_first_ready_generation() {
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
                 pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
                 active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, cache_deadline: None,
+                tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
                 external: Arc::default(), broker_lease: None,
             };
             let source_text = source.to_str().unwrap();
@@ -624,7 +624,7 @@ fn watch_discovery_read_failure_retries_only_its_archive() {
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
         pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
         active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, cache_deadline: None,
+        tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
     };
     scheduler.options = Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap());
@@ -699,7 +699,7 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
                 pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
                 active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, cache_deadline: None,
+                tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
                 external: Arc::default(), broker_lease: None,
             };
             let owner = source.to_str().unwrap();
@@ -798,7 +798,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
                 pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
                 active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, cache_deadline: None,
+                tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
                 external: Arc::default(), broker_lease: Some(lease),
             };
             let owner = source.to_str().unwrap();
@@ -928,7 +928,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
             parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
             pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
             active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-            tray: None, monitor: None, toast: None, cache_deadline: None,
+            tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
             external: Arc::default(), broker_lease: None,
         };
         let path = source.to_str().unwrap();
@@ -1062,7 +1062,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
             pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
             active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-            tray: None, monitor: None, toast: None, cache_deadline: None,
+            tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
             external: Arc::default(), broker_lease: None,
         };
 

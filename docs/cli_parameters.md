@@ -13,8 +13,8 @@ Top-level commands:
 | `extract`, `e` | Scan, identify, extract, verify, post-process, and clean up. |
 | `watch`, `w` | Monitor directories and process files automatically once they are stable. |
 | `scan`, `s` | Read-only archive discovery and password confirmation. |
-| `passwords`, `pw` | Show a summary of the password sources available to the current command. |
-| `config`, `cfg` | Show or validate the merged effective configuration. |
+| `password`, `pw` | Show, append, or edit passwords. |
+| `config`, `cfg` | Show, validate, or edit configuration. |
 | `daemon`, `d` | Control the daemon and logon startup. |
 | `doctor`, `doc` | Read-only check of configuration and runtime environment. |
 | `version`, `ver` | Print the installed SunPack version. |
@@ -47,7 +47,7 @@ These options apply to `extract` and `scan`:
 
 `extract` and `scan` use high process priority while any foreground archive request is active. After the last foreground request finishes, an active Watch retains foreground priority until its idle deadline; without Watch, the shared runtime and native worker immediately return to the configured `runtime.process_mode`. Watch cache cleanup follows `watch.runtime_cache_cleanup_idle_seconds`.
 
-`passwords` supports only `-j` plus the password input options; `config` supports `-j`. JSON results use a unified outer set of fields: `command`, `inputs`, `summary`, `errors`, `items`, `tasks`, `logs`; each command fills `items` or `tasks` according to its own semantics.
+`password show` supports only `-j` plus the password input options; `config` supports `-j`. JSON results use a unified outer set of fields: `command`, `inputs`, `summary`, `errors`, `items`, `tasks`, `logs`; each command fills `items` or `tasks` according to its own semantics.
 
 For `extract` and `scan`, normal text goes to stdout and errors go to stderr. `[Scan error]` identifies filesystem scan failures; `[Extraction failed]` identifies archive processing failures. `[Scan incomplete]` means some paths could not be read and the discovered results may be incomplete. Readable inputs are still processed. `-j` emits the JSON result without these text messages.
 
@@ -196,12 +196,12 @@ sunpack.exe daemon startup <enable|disable|status>
 
 “Watch this folder” runs `watch add` followed by `daemon start`; it does not override a saved pause.
 
-## passwords
+## password
 
 Usage:
 
 ```powershell
-sunpack.exe passwords [options]
+sunpack.exe password <show|s|add|edit|e> [options]
 ```
 
 Options:
@@ -213,14 +213,18 @@ Options:
 | `-P PASSWORD_FILE` | Read passwords from a text file, one per line. |
 | `-a` | Prompt for passwords interactively in the terminal. |
 
-`passwords` has no archive path and summarizes global candidates. Extraction tries eligible recent successes first, then matching JSON scopes, CLI input, the current clipboard, and JSON global passwords and clipboard history. Candidates are deduplicated, with an empty password tried first when necessary.
+`password show` summarizes global candidates. Extraction uses matching directory passwords, CLI input, the current clipboard, global passwords, clipboard history, and recent successes in that order. Repeated values are removed, and an empty password is tried first when needed.
+
+Show, append, or edit passwords. Supply a directory with `-p PATH` to scope an appended password. Repeat `-p` for multiple directories. A relative path is resolved against the current directory. Omitting `-p` saves a global password. `edit` opens the password file in the default text editor.
 
 Examples:
 
 ```powershell
-sunpack.exe passwords
-sunpack.exe passwords -p 123456
-sunpack.exe passwords -P .\passwords.txt -j
+sunpack.exe password show
+sunpack.exe pw add example -p .\Archives
+sunpack.exe password edit
+sunpack.exe password show -p 123456
+sunpack.exe password show -P .\passwords.txt -j
 ```
 
 ## config
@@ -228,13 +232,14 @@ sunpack.exe passwords -P .\passwords.txt -j
 Usage:
 
 ```powershell
-sunpack.exe config [options] <show|validate>
+sunpack.exe config <show|s|validate|v|edit|e> [-j]
 ```
 
 | Subcommand | Description |
 | --- | --- |
-| `show` | Print the effective configuration currently loaded. |
-| `validate` | Validate the JSON, field values, detection rule names, and rule configuration. |
+| `show` / `s` | Print the effective configuration currently loaded. |
+| `validate` / `v` | Validate the JSON, field values, detection rule names, and rule configuration. |
+| `edit` / `e` | Use the default text editor to open the ordinary user configuration. |
 
 Options:
 
