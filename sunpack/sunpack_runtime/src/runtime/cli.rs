@@ -99,6 +99,9 @@ impl Host {
     }
 
     pub(super) fn clear_idle_caches(&self) {
+        if let Some(store) = self.passwords.lock().unwrap().as_ref() {
+            store.release_missing_snapshot();
+        }
         if let Some(engine) = self.engine.get() {
             engine.clear_idle_caches();
         } else {

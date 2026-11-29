@@ -536,10 +536,18 @@ impl<'a> Document<'a> {
 
 #[derive(Default)]
 struct StoreState {
+    missing_since: Option<std::time::Instant>,
     generation: Option<PhysicalFileGeneration>,
     observed: Option<([u8; 16], bool)>,
     validated_records: Option<u128>,
     snapshot: Arc<PasswordSnapshot>,
+}
+
+impl StoreState {
+    fn current(&self) -> Arc<PasswordSnapshot> {
+        static EMPTY: std::sync::LazyLock<Arc<PasswordSnapshot>> = std::sync::LazyLock::new(Arc::default);
+        if self.missing_since.is_some() { Arc::clone(&EMPTY) } else { Arc::clone(&self.snapshot) }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -598,11 +606,21 @@ impl BuiltinStore {
     }
 
     pub fn snapshot(&self) -> Arc<PasswordSnapshot> {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .snapshot
-            .clone()
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).current()
+    }
+
+    pub(crate) fn validated_fallback(&self) -> Option<Arc<PasswordSnapshot>> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.validated_records.map(|_| state.current())
+    }
+
+    pub(crate) fn release_missing_snapshot(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.missing_since.is_some_and(|since| since.elapsed() >= resources::EDITABLE_FILE_RETRY)
+            && matches!(self.path.try_exists(), Ok(false))
+        {
+            *state = StoreState::default();
+        }
     }
 
     pub fn reload(&self) -> io::Result<Arc<PasswordSnapshot>> {
@@ -624,7 +642,9 @@ impl BuiltinStore {
 
     fn request_snapshot(&self, mode: ReadMode) -> Arc<PasswordSnapshot> {
         self.read_snapshot(mode).unwrap_or_else(|error| {
-            eprintln!("Cannot load password JSON; keeping the last valid snapshot: {error}");
+            if error.kind() != io::ErrorKind::NotFound {
+                eprintln!("Cannot load password JSON; keeping the last valid snapshot: {error}");
+            }
             self.snapshot()
         })
     }
@@ -635,12 +655,21 @@ impl BuiltinStore {
         // Concurrent readers must wait for this reload before using the cache.
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
         if !dirty && mode == ReadMode::Observe {
-            return Ok(Arc::clone(&state.snapshot));
+            return Ok(state.current());
         }
         let mut file = match TrackedFile::open_reader(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if state.observed.is_some() {
+                    // ReplaceFileW can briefly remove the name before installing its
+                    // replacement. Only a later open that still finds it absent
+                    // retires the last validated document. Requests see no candidates
+                    // while absent, and an invalid replacement keeps its fallback.
+                    let now = std::time::Instant::now();
+                    if now.duration_since(*state.missing_since.get_or_insert(now)) < resources::EDITABLE_FILE_RETRY {
+                        self.invalidate();
+                        return Err(error);
+                    }
                     *state = StoreState::default();
                 }
                 return Ok(state.snapshot.clone());
@@ -650,6 +679,7 @@ impl BuiltinStore {
                 return Err(error);
             }
         };
+        state.missing_since = None;
         let generation = physical_file_generation(&file).ok();
         if !dirty && mode == ReadMode::CheckStamp && generation.is_some() && generation == state.generation {
             return Ok(state.snapshot.clone());

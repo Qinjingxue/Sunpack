@@ -54,6 +54,10 @@ fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
     let path = crate::test_support::temp_file("invalid_password_history", valid);
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     let snapshot = store.reload().unwrap();
+    // An editor can unlink the old name before publishing an invalid replacement.
+    fs::remove_file(&path).unwrap();
+    assert!(store.snapshot_for_request().global().iter().next().is_none());
+    assert!(store.snapshot().global().iter().next().is_none());
     let invalid = br#"{"recent_success_history":[],"passwords":[],"clipboard_history":null}"#;
     fs::write(&path, invalid).unwrap();
 
@@ -69,7 +73,11 @@ fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
     assert_eq!(fs::read(&path).unwrap(), invalid);
     fs::write(&path, valid).unwrap();
     assert!(std::sync::Arc::ptr_eq(&snapshot, &store.reload().unwrap()));
-    fs::remove_file(path).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::NotFound));
+    store.state.lock().unwrap().missing_since = Some(std::time::Instant::now() - resources::EDITABLE_FILE_RETRY);
+    assert!(store.reload().unwrap().global().iter().next().is_none());
+    assert_eq!(std::sync::Arc::strong_count(&snapshot), 1);
 }
 
 #[test]

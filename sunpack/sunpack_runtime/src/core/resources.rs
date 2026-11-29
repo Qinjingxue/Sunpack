@@ -91,6 +91,8 @@ pub fn writable_data_dir(cwd: &Path) -> io::Result<PathBuf> {
     }
 }
 
+pub(crate) const EDITABLE_FILE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
 pub(crate) fn ensure_editable_file(path: &Path, defaults: &str) -> io::Result<()> {
     let absent = || {
         fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)

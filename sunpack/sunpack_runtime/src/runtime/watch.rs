@@ -5,7 +5,7 @@ use std::future::poll_fn;
 use std::task::{Poll, Waker};
 use crate::core::config::{self, Config, Snapshot};
 use crate::core::passwords::{BuiltinStore, History};
-use crate::core::resources::{self, FileMutex};
+use crate::core::resources::{self, FileMutex, EDITABLE_FILE_RETRY};
 use crate::filesystem;
 use crate::filesystem::{directory_identity as output_identity, WatchSnapshotResult};
 use crate::io::config_changes::{DirectoryChange, NativeConfigChanges};
@@ -54,7 +54,6 @@ mod completion_tests;
 const ROOTS_FILE: &str = "sunpack_watch_roots.txt";
 const WATCH_METADATA: &str = ".sunpack_watch";
 const ROOTS_LOCK: &str = "SunPackWatchRoots";
-const EDITABLE_FILE_RETRY: Duration = Duration::from_millis(100);
 
 #[inline]
 fn admission_now() -> Instant {
@@ -3817,6 +3816,7 @@ impl Scheduler {
                 if self.active.is_empty() && self.pending.is_empty() {
                     let engine = Arc::clone(&self.engine);
                     windows::maintain_when_foreground_idle(&engine, || {
+                        self.passwords.release_missing_snapshot();
                         if !enabled { return Ok(()); }
                         self.checkpoint(&HashMap::new(), true, false)?;
                         engine.run_stage("catalog_maintenance", Origin::Watch, || {
@@ -4957,21 +4957,25 @@ impl Scheduler {
 
     fn load_password_snapshot(&mut self, startup: bool) -> Option<Arc<crate::core::passwords::PasswordSnapshot>> {
         let result = self.passwords.reload();
-        let retry = result.as_ref().is_err_and(crate::io::atomic_file::sharing_conflict);
-        // The editor can release its sharing handle without a new file event.
+        let missing = result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        let retry = missing || result.as_ref().is_err_and(crate::io::atomic_file::sharing_conflict);
+        // A lasting deletion or a released sharing handle need not send another notification.
         let already_waiting = self.password_reload.due.is_some();
         self.password_reload.due = retry.then(|| Instant::now() + EDITABLE_FILE_RETRY);
-        self.password_reload.startup_pending = startup && result.is_err();
-        match result {
+        let snapshot = match result {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
-                if !retry || !already_waiting {
+                if !missing && (!retry || !already_waiting) {
                     self.journal
                         .log(json!({"event":"watch_password_reload_failed","error":error.to_string()}));
                 }
-                None
+                // A malformed replacement can restore the previously validated
+                // candidates after an observation of the missing name.
+                self.passwords.validated_fallback()
             }
-        }
+        };
+        self.password_reload.startup_pending = startup && snapshot.is_none();
+        snapshot
     }
 
     fn reconcile_password_snapshot(&mut self, snapshot: &crate::core::passwords::PasswordSnapshot, startup: bool) -> io::Result<()> {
