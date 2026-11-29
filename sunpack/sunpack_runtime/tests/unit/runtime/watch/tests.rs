@@ -510,8 +510,8 @@ fn flatten_recovery_keeps_intent_after_local_probe_failure() {
         })));
         Ok(operations)
     }).unwrap();
-    assert!(finish_flatten(&journal, root.to_str().unwrap()).is_err());
-    recover_finish_flatten(&journal, root.to_str().unwrap()).unwrap();
+    assert!(finish_flatten(&journal, root.to_str().unwrap(), None).is_err());
+    recover_finish_flatten(&journal, root.to_str().unwrap(), None).unwrap();
     assert!(journal.state().runtime_record(&record_key).is_some());
     drop(journal);
     fs::remove_dir_all(directory).unwrap();
@@ -2197,6 +2197,32 @@ fn flatten_recovery_rebases_durable_output_identities() {
 }
 
 #[test]
+fn flatten_live_publication_rejects_a_replacement_on_a_stable_volume() {
+    let marker = crate::test_support::temp_file("flatten_replaced_destination", b"");
+    let base = marker.with_extension("outputs");
+    let root = base.join("output");
+    let work = base.join("work");
+    let leaf = root.join("inner");
+    let destination = base.join("inner");
+    let root_text = root.to_str().unwrap();
+    fs::create_dir_all(&leaf).unwrap();
+    let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
+    prepare_flatten(&journal, "", &root, &work, &leaf, &destination, None, None).unwrap();
+    let flatten_key = format!("flatten|{}", key(&root));
+
+    fs::rename(&root, &work).unwrap();
+    fs::rename(work.join("inner"), &destination).unwrap();
+    fs::remove_dir(&work).unwrap();
+    fs::rename(&destination, base.join("delivered")).unwrap();
+    fs::create_dir(&destination).unwrap();
+    assert!(finish_flatten(&journal, root_text, Some(&destination)).is_err());
+    assert!(journal.state().runtime_record(&flatten_key).is_some());
+    drop(journal);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn flatten_keeps_physical_work_when_its_literal_junction_disappears() {
     let marker = crate::test_support::temp_file("flatten_detached_work", b"");
     let base = marker.with_extension("outputs");
@@ -2215,11 +2241,11 @@ fn flatten_keeps_physical_work_when_its_literal_junction_disappears() {
     fs::rename(&root, &work).unwrap();
     fs::rename(physical_work.join("leaf"), &root).unwrap();
     fs::remove_dir(alias).unwrap();
-    finish_flatten(&journal, root.to_str().unwrap()).unwrap();
+    finish_flatten(&journal, root.to_str().unwrap(), None).unwrap();
     assert_eq!(journal.state().runtime_keys("flatten|").len(), 1);
     assert!(journal.state().owns_path(physical_work.to_str().unwrap()));
     fs::remove_dir(&physical_work).unwrap();
-    finish_flatten(&journal, root.to_str().unwrap()).unwrap();
+    finish_flatten(&journal, root.to_str().unwrap(), None).unwrap();
     assert!(journal.state().runtime_keys("flatten|").is_empty());
     assert_eq!(journal.state().active_output_keys().len(), 1);
     drop(journal);

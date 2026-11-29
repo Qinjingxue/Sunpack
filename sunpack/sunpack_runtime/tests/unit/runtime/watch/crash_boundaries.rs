@@ -83,7 +83,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         if phase == "rebased" {
             // The wrappers are still present, so the durable intent remains
             // with outputs_rebased=true until the recovery cleanup completes.
-            finish_flatten(&journal, root.to_str().unwrap()).unwrap();
+            finish_flatten(&journal, root.to_str().unwrap(), Some(&destination)).unwrap();
             let record = journal.state().runtime_record(&format!("flatten|{}", key(&root))).unwrap();
             assert_eq!(record["outputs_rebased"], true);
         }

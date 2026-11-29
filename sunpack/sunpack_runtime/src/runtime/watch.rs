@@ -1076,11 +1076,11 @@ impl Watch {
         Ok(())
     }
 
-    pub(super) fn finish_external_flatten(&self, output: &Path) -> io::Result<()> {
+    pub(super) fn finish_external_flatten(&self, root: &Path, moved_to: Option<&Path>) -> io::Result<()> {
         let journal = self.external.current.read().unwrap().as_ref()
             .and_then(|external| external.journal.upgrade());
         if let Some(journal) = journal {
-            finish_flatten(&journal, &output.to_string_lossy())?;
+            finish_flatten(&journal, &root.to_string_lossy(), moved_to)?;
         }
         Ok(())
     }
@@ -7674,7 +7674,7 @@ impl Observer for WatchObserver {
 
     fn after_flatten(&self, _id: crate::pipeline::TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
         if old != root {
-            finish_flatten(&self.journal, &root.to_string_lossy())?;
+            finish_flatten(&self.journal, &root.to_string_lossy(), Some(output))?;
             if root != output && key(root) != key(output) {
                 let root_key = key(root);
                 let mut outputs = self.outputs.lock().unwrap();
@@ -7703,7 +7703,7 @@ impl Observer for WatchObserver {
             return Ok(());
         };
         let output = output.to_string_lossy().into_owned();
-        finish_flatten(&self.journal, &output)?;
+        finish_flatten(&self.journal, &output, None)?;
         let task = archive.path.to_string_lossy().into_owned();
         self.journal.commit(true, |state| {
             use crate::watch_store::NativeWatchOperations;
@@ -7825,13 +7825,13 @@ fn prepare_flatten(
     Ok(())
 }
 
-fn finish_flatten(journal: &journal::Journal, root: &str) -> io::Result<()> {
-    journal.commit(true, |state| finish_flatten_operations(state, root))
+fn finish_flatten(journal: &journal::Journal, root: &str, moved_to: Option<&Path>) -> io::Result<()> {
+    journal.commit(true, |state| finish_flatten_operations(state, root, moved_to))
 }
 
-fn recover_finish_flatten(journal: &journal::Journal, root: &str) -> io::Result<()> {
+fn recover_finish_flatten(journal: &journal::Journal, root: &str, moved_to: Option<&Path>) -> io::Result<()> {
     journal.commit(true, |state| {
-        match finish_flatten_operations(state, root) {
+        match finish_flatten_operations(state, root, moved_to) {
             Ok(operations) => Ok(operations),
             Err(error) => {
                 journal.log(json!({"event":"flatten_recovery_failed","path":root,"error":error.to_string()}));
@@ -7841,7 +7841,7 @@ fn recover_finish_flatten(journal: &journal::Journal, root: &str) -> io::Result<
     })
 }
 
-fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root: &str)
+fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root: &str, moved_to: Option<&Path>)
     -> io::Result<crate::watch_store::NativeWatchOperations>
 {
     use crate::watch_store::NativeWatchOperations;
@@ -7863,7 +7863,15 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
         work_exists |= Path::new(alias).try_exists()?;
     }
     let target = output_identity(destination);
-    let published = target.as_ref().is_ok_and(|identity| Some(identity.as_str()) == expected);
+    // FAT-family directory IDs can change when the leaf moves to another parent.
+    // A completed exclusive rename proves publication while the operation is live.
+    let published = target.as_ref().is_ok_and(|identity| {
+        Some(identity.as_str()) == expected
+            || (moved_to == Some(Path::new(destination))
+                && filesystem::watch_filesystem_type(destination).is_ok_and(|name| {
+                    ["FAT", "FAT32", "exFAT"].iter().any(|fat| name.eq_ignore_ascii_case(fat))
+                }))
+    });
     let current = if !published && renamed && !work_exists { output_identity(root)? } else { target? };
     if !published && (work_exists || old != current) {
         return Ok(NativeWatchOperations::empty());
@@ -7878,6 +7886,7 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
     operations.set_runtime(record_key, work_exists.then(|| {
         let mut next = (*record).clone();
         next["outputs_rebased"] = Value::Bool(true);
+        next["new_identity"] = json!(current);
         next
     }));
     let owner = record["owner"]
@@ -7891,7 +7900,8 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
     }
     if published && !already_rebased {
         if let Some(batch) = record["cleanup_batch"].as_str() {
-            rebase_cleanup_sources(state, batch, Path::new(leaf), Path::new(destination), &mut operations)?;
+            let changed_identity = expected.filter(|&expected| expected != current).map(|expected| (expected, current.as_str()));
+            rebase_cleanup_sources(state, batch, Path::new(leaf), Path::new(destination), changed_identity, &mut operations)?;
         }
         if let Some(id) = record["continuation"].as_str() {
             continuation::relocate_output(state, id, Path::new(root), Path::new(destination), &mut operations)?;
@@ -7914,19 +7924,30 @@ fn rebase_cleanup_sources(
     batch: &str,
     leaf: &Path,
     destination: &Path,
+    changed_identity: Option<(&str, &str)>,
     operations: &mut crate::watch_store::NativeWatchOperations,
 ) -> io::Result<()> {
-    // Descendant deletions have joined before the parent moves; only a
-    // pending retry whose delivered output moves with the leaf needs rebasing.
+    // Rebase pending descendant retries and the parent's alternate receipt.
     let prefix = format!("{SOURCE_DELETE_PREFIX}{batch}|");
+    let update_alternate = |path: &str, identity: &str| {
+        changed_identity.filter(|(expected, _)| identity == *expected && Path::new(path) == destination)
+            .map(|(_, current)| current)
+    };
     let records = state.project_runtime(&prefix, |id, value| {
-        [&value["output"][0], &value["alternate"][0]].iter().any(|path| {
+        let alternate = &value["alternate"];
+        let relocated = [&value["output"][0], &alternate[0]].iter().any(|path| {
             path.as_str().is_some_and(|path| Path::new(path).starts_with(leaf))
-        }).then(|| (id.to_owned(), Arc::clone(value)))
+        });
+        let updated = changed_identity.is_some() && alternate[0].as_str().zip(alternate[1].as_str())
+            .is_some_and(|(path, identity)| update_alternate(path, identity).is_some());
+        (relocated || updated).then(|| (id.to_owned(), Arc::clone(value)))
     });
     let moved = |path: &Path| path.strip_prefix(leaf).ok().map(|suffix| destination.join(suffix));
     for (id, value) in records {
         let mut record = SourceCleanupPublication::deserialize(&*value).map_err(io::Error::other)?;
+        if let Some((path, identity)) = &mut record.alternate {
+            if let Some(current) = update_alternate(path, identity) { *identity = current.to_owned(); }
+        }
         for (path, _) in std::iter::once(&mut record.output).chain(record.alternate.as_mut()) {
             if let Some(next) = moved(Path::new(path)) { *path = next.to_string_lossy().into_owned(); }
         }
@@ -8028,7 +8049,7 @@ fn recover_flattens(journal: &journal::Journal, eligible: impl Fn(&str) -> bool)
             if prepared { crate::postprocess::FlattenLeaf::Prepared(leaf) }
             else { crate::postprocess::FlattenLeaf::Resume { leaf, published: false } }
         };
-        crate::postprocess::flatten_single_branch_directories(
+        let outcome = crate::postprocess::flatten_single_branch_directories(
             Path::new(root),
             Path::new(work),
             operation,
@@ -8036,12 +8057,13 @@ fn recover_flattens(journal: &journal::Journal, eligible: impl Fn(&str) -> bool)
             || Ok(()),
         );
 
-        if identity_if_present(destination).is_ok_and(|identity| identity.as_deref() == Some(new)) {
+        if matches!(outcome, crate::postprocess::FlattenOutcome::Published { .. }) {
             if let Err(error) = crate::io::atomic_file::sync_parent(Path::new(destination)) {
                 journal.log(json!({"event":"flatten_recovery_failed","path":destination,"error":error.to_string()}));
                 continue;
             }
-            recover_finish_flatten(journal, root)?;
+            let moved = (!published).then_some(Path::new(destination));
+            recover_finish_flatten(journal, root, moved)?;
             if journal.state().runtime_record(&id).is_none() { settled.push(destination.to_owned()); }
         }
     }

@@ -1513,7 +1513,7 @@ impl Observer for Progress {
     }
 
     fn after_flatten(&self, id: TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
-        if old != root { self.watch.finish_external_flatten(root)?; }
+        if old != root { self.watch.finish_external_flatten(root, Some(output))?; }
         if self.visible {
             // Keep relocation in the same ordered stream as registration and
             // Finished, so buffered results cannot restore stale output paths.
@@ -1530,7 +1530,7 @@ impl Observer for Progress {
 
     fn after_output(&self, archive: &ArchiveResult, _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
         if let Some(output) = &archive.output {
-            self.watch.finish_external_flatten(output)?;
+            self.watch.finish_external_flatten(output, None)?;
         }
         Ok(())
     }

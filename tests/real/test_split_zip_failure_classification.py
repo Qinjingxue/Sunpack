@@ -49,7 +49,12 @@ def test_real_pkzip_disks_classify_wrong_password_and_missing_volumes(
         case.metadata["volume_paths"] = paths
         case.entry_path = paths[0]
     originals = {path: path.read_bytes() for path in case.metadata["volume_paths"]}
-    package.configure(filesystem={"scan_filters_enabled": False}, recursive_extract=1)
+    # Keep the successful phase from supplying a password to the wrong-password phase.
+    package.configure(
+        filesystem={"scan_filters_enabled": False},
+        passwords={"recent_success_enabled": False},
+        recursive_extract=1,
+    )
 
     def run(phase, passwords, expected):
         root = tmp_path / phase

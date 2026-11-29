@@ -291,10 +291,10 @@ impl Observer for FlattenPublication<'_> {
         _: crate::pipeline::TaskId,
         root: &Path,
         old: &Path,
-        _: &Path,
+        output: &Path,
     ) -> io::Result<()> {
         if root != old {
-            finish_flatten(self.journal, &root.to_string_lossy())?;
+            finish_flatten(self.journal, &root.to_string_lossy(), Some(output))?;
         }
         Ok(())
     }

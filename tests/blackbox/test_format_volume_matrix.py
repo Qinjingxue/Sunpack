@@ -114,6 +114,8 @@ def test_renamed_rar5_volumes_resolve_encrypted_headers_before_numbering(package
         renamed.append(target)
 
     output = tmp_path / "out"
+    if not carrier:
+        package.configure(post_extract={"flatten_single_directory": True, "flatten_directory_name": "outer"})
     report = package.json("extract", "-d", "-r", "1", "-c", "k", "-o", output,
                           "-p", PASSWORD, renamed[0])
 

@@ -220,6 +220,7 @@ def test_cli_output_does_not_require_usn(package, tmp_path, filesystem, watching
     payload = b"ordinary output on a filesystem without USN"
     with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("wrapper/payload.txt", payload)
+    package.configure(post_extract={"flatten_directory_name": "inner"})
     with _vhd(tmp_path, filesystem) as root, _runtime(package):
         if watching:
             watched = tmp_path / "unrelated"
@@ -234,8 +235,8 @@ def test_cli_output_does_not_require_usn(package, tmp_path, filesystem, watching
                 package.json("extract", source, "-o", output, "-r", "1", "-c", "k",
                              "-f" if flatten else "-nf", "-npa")
                 assert [path.read_bytes() for path in output.rglob("payload.txt")] == [payload]
-                extracted = output / "plain"
-                assert (extracted / ("payload.txt" if flatten else "wrapper/payload.txt")).is_file()
+                relative = "wrapper/payload.txt" if flatten else "plain/wrapper/payload.txt"
+                assert (output / relative).is_file()
         finally:
             if watching:
                 package.json("daemon", "stop")
