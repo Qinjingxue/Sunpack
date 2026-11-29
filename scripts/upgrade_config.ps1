@@ -70,6 +70,8 @@ function Get-CompactPasswordDocument([string]$Path) {
     }
     if ($document -isnot [pscustomobject] -or -not $document.PSObject.Properties['passwords']) { return }
 
+    $addRecentHistory = $document.PSObject.Properties.Name -cnotcontains 'recent_success_history'
+
     # Keep the original JSON tokens. PowerShell can coerce date-like strings
     # when parsing, so the parsed object is only used to validate the input.
     $text = [Text.StringBuilder]::new($source.Length)
@@ -93,7 +95,13 @@ function Get-CompactPasswordDocument([string]$Path) {
         switch -Exact ($part) {
             '{' { if ($depth -eq 0) { $part = "{`n  " }; ++$depth }
             '[' { ++$depth }
-            '}' { --$depth; if ($depth -eq 0) { $part = "`n}`n" } }
+            '}' {
+                --$depth
+                if ($depth -eq 0) {
+                    if ($addRecentHistory) { [void]$text.Append(",`n  `"recent_success_history`": []") }
+                    $part = "`n}`n"
+                }
+            }
             ']' { --$depth }
             ',' { if ($depth -eq 1) { $part = ",`n  " } }
             ':' { if ($depth -eq 1) { $part = ': ' } }

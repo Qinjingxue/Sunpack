@@ -96,7 +96,7 @@ def test_installer_repairs_existing_and_new_data_permissions(tmp_path, repo_root
     nested.mkdir(parents=True)
     fresh.mkdir()
     password_file = existing / "builtin_passwords.json"
-    password_file.write_text('{"passwords":[],"clipboard_history":[]}', encoding="utf-8")
+    password_file.write_text('{"passwords":[],"clipboard_history":[],"recent_success_history":[]}', encoding="utf-8")
     backup = nested / "builtin_passwords.txt.bak"
     backup.write_text("preserved", encoding="utf-8")
     original = password_file.read_bytes()
@@ -180,7 +180,7 @@ end;
         roots_file = directory / "sunpack_watch_roots.txt"
         roots_file.write_text("C:\\Downloads | | false | false | false | true\n", encoding="utf-8")
         temp = directory / ".clipboard.tmp"
-        temp.write_text('{"passwords":[],"clipboard_history":["updated"]}', encoding="utf-8")
+        temp.write_text('{"passwords":[],"clipboard_history":["updated"],"recent_success_history":[]}', encoding="utf-8")
         temp.replace(directory / "builtin_passwords.json")
         assert json.loads((directory / "builtin_passwords.json").read_text(encoding="utf-8"))["clipboard_history"] == ["updated"]
         # Python rename succeeds with Modify, while ReplaceFile without a
@@ -190,7 +190,7 @@ end;
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads((directory / "builtin_passwords.json").read_text(encoding="utf-8")) == {
-            "passwords": [{"value": "GUI saved", "enabled": True}], "clipboard_history": ["updated"],
+            "passwords": [{"value": "GUI saved", "enabled": True}], "clipboard_history": ["updated"], "recent_success_history": [],
         }
     security = _powershell(f"""
 $ErrorActionPreference = 'Stop'

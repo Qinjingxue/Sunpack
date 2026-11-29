@@ -177,19 +177,19 @@ def test_cli_password_values_and_noninteractive_prompt_contract(package):
 
 def test_running_cli_keeps_last_passwords_until_valid_edit_or_deletion(package):
     path = package.data / "builtin_passwords.json"
-    path.write_bytes(b'{"passwords":[{"enabled":true,"value":"first"}]}')
+    path.write_bytes(b'{"recent_success_history":[],"passwords":[{"enabled":true,"value":"first"}]}')
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
 
-    path.write_bytes(b'{"passwords":[{"enabled":true,"value":"\xff"}]}')
+    path.write_bytes(b'{"recent_success_history":[],"passwords":[{"enabled":true,"value":"\xff"}]}')
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
 
     # Replace a file with the same length and last-write time while the same
     # runtime is running. The file identity must also invalidate its snapshot.
-    path.write_bytes(b'{"passwords":[{"enabled":true,"value":"first"}]}')
+    path.write_bytes(b'{"recent_success_history":[],"passwords":[{"enabled":true,"value":"first"}]}')
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["first"]
     before = path.stat()
     replacement = path.with_suffix(".tmp")
-    replacement.write_bytes(b'{"passwords":[{"enabled":true,"value":"other"}]}')
+    replacement.write_bytes(b'{"recent_success_history":[],"passwords":[{"enabled":true,"value":"other"}]}')
     os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
     replacement.replace(path)
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["other"]
@@ -197,6 +197,7 @@ def test_running_cli_keeps_last_passwords_until_valid_edit_or_deletion(package):
     path.write_text(json.dumps({
         "passwords": [{"value": "other", "enabled": False}],
         "clipboard_history": ["active"],
+        "recent_success_history": [],
     }), encoding="utf-8")
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == ["active"]
 
@@ -330,7 +331,7 @@ def test_existing_runtime_uses_latest_archive_request_idle_setting(package, tmp_
 def test_successful_passwords_persist_across_restart_and_respect_limit(package, tmp_path):
     package.configure(passwords={"recent_success_max_entries": 2})
     passwords = package.data / "builtin_passwords.json"
-    passwords.write_text('{"passwords":[],"clipboard_history":["second","clipboard-only"]}', encoding="utf-8")
+    passwords.write_text('{"passwords":[],"clipboard_history":["second","clipboard-only"],"recent_success_history":[]}', encoding="utf-8")
     payload = tmp_path / "member.txt"
     payload.write_bytes(b"archive password history")
     archives = {}
@@ -535,7 +536,7 @@ def test_continuous_watch_retries_retained_nested_input_after_password_edit(pack
 
     passwords = package.data / "builtin_passwords.json"
     updated = passwords.with_suffix(".tmp")
-    updated.write_text(json.dumps({"passwords": [{"enabled": True, "value": "nested-key"}]}), encoding="utf-8")
+    updated.write_text(json.dumps({"passwords": [{"enabled": True, "value": "nested-key"}], "recent_success_history": []}), encoding="utf-8")
     updated.replace(passwords)
     _await_watch(
         lambda: not retained.exists() and any(output.rglob(marker.name)),

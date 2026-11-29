@@ -181,6 +181,8 @@ Versions below 1.2.6 are reset for a fresh installation, including roots, passwo
 
 The `clipboard_history` and `recent_success_history` string arrays in `builtin_passwords.json` store passwords in plain text and supply global candidates. CLI and Watch add a password to the recent success history after a successful extraction. Both histories are deduplicated when building the candidate list. Saved passwords require a boolean `enabled` on each record. Add records with `value` to `passwords`; optional `scopes` lists absolute directories and applies to their descendants too. Omit `scopes` for global passwords. Runtime sources are explicit input (`-p`, `-P`, or the password prompt) and the current clipboard.
 
+The `recent_success_history` field is required. The installer adds an empty array when upgrading a password file that lacks it.
+
 ```json
 {
   "passwords": [

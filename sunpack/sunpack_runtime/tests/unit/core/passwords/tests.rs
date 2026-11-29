@@ -3,24 +3,25 @@ use std::path::Path;
 
 #[test]
 fn builtin_password_documents_require_objects() {
-    assert!(Document::parse(r#"{"passwords":[{"value":"old-format"}]}"#).unwrap().read_passwords(None).is_err());
+    assert!(Document::parse(r#"{"recent_success_history":[],"passwords":[{"value":"old-format"}]}"#).unwrap().read_passwords(None).is_err());
+    assert!(Document::parse(r#"{"passwords":[]}"#).is_err());
     assert!(Document::parse(r#"[[{"enabled":true,"value":"secret"}]]"#).is_err());
-    assert!(Document::parse(r#"{"passwords":[["secret"]]}"#)
+    assert!(Document::parse(r#"{"recent_success_history":[],"passwords":[["secret"]]}"#)
         .unwrap().read_passwords(None).is_err());
-    assert!(Document::parse(r#"{"passwords":[{"enabled":false,"value":"broken\u0000"}]}"#)
+    assert!(Document::parse(r#"{"recent_success_history":[],"passwords":[{"enabled":false,"value":"broken\u0000"}]}"#)
         .unwrap().read_passwords(None).is_err());
-    assert!(Document::parse(r#"{"passwords":[{"enabled":true,"value":"secret"}]}"#)
+    assert!(Document::parse(r#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"secret"}]}"#)
         .unwrap().read_passwords(None).is_ok());
 }
 
 #[test]
 fn password_notification_overrides_an_unchanged_request_stamp() {
     use super::{physical_file_generation, BuiltinStore, StoreState, TrackedFile};
-    let path = crate::test_support::temp_file("builtin_password_notify", br#"{"passwords":[{"enabled":true,"value":"old"}]}"#);
+    let path = crate::test_support::temp_file("builtin_password_notify", br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"old"}]}"#);
     let store = BuiltinStore { path: path.clone(), state: std::sync::Mutex::new(StoreState::default()), dirty: Default::default() };
     assert_eq!(store.reload().unwrap().global().iter().next().unwrap().as_ref(), "old");
 
-    fs::write(&path, br#"{"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
+    fs::write(&path, br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
     // Simulate an edit that leaves the cached generation unchanged.
     store.state.lock().unwrap().generation = physical_file_generation(&TrackedFile::open_reader(&path).unwrap()).ok();
     assert!(store.state.lock().unwrap().generation.is_some());
@@ -34,11 +35,11 @@ fn password_notification_overrides_an_unchanged_request_stamp() {
 fn observed_password_refresh_survives_a_temporary_sharing_conflict() {
     use std::os::windows::fs::OpenOptionsExt;
     let path = crate::test_support::temp_file(
-        "password_reload_conflict", br#"{"passwords":[{"enabled":true,"value":"old"}]}"#,
+        "password_reload_conflict", br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"old"}]}"#,
     );
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "old");
-    fs::write(&path, br#"{"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
+    fs::write(&path, br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"new"}]}"#).unwrap();
     let busy = fs::OpenOptions::new().write(true).share_mode(0).open(&path).unwrap();
     store.invalidate();
     assert_eq!(store.observed_snapshot().global().iter().next().unwrap().as_ref(), "old");
@@ -49,11 +50,11 @@ fn observed_password_refresh_survives_a_temporary_sharing_conflict() {
 
 #[test]
 fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
-    let valid = br#"{"passwords":[],"clipboard_history":["last-valid"]}"#;
+    let valid = br#"{"recent_success_history":[],"passwords":[],"clipboard_history":["last-valid"]}"#;
     let path = crate::test_support::temp_file("invalid_password_history", valid);
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     let snapshot = store.reload().unwrap();
-    let invalid = br#"{"passwords":[],"clipboard_history":null}"#;
+    let invalid = br#"{"recent_success_history":[],"passwords":[],"clipboard_history":null}"#;
     fs::write(&path, invalid).unwrap();
 
     // A foreground fallback can keep using the last valid inputs. Watch
@@ -99,7 +100,7 @@ fn repeated_success_respects_a_new_file_generation_and_current_limit() {
 
 #[test]
 fn concurrent_history_saves_recreate_deleted_password_file() {
-    let path = crate::test_support::temp_file("recreate_password_file", br#"{"passwords":[]}"#);
+    let path = crate::test_support::temp_file("recreate_password_file", br#"{"recent_success_history":[],"passwords":[]}"#);
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     store.observed_snapshot();
     fs::remove_file(&path).unwrap();
@@ -119,7 +120,7 @@ fn concurrent_history_saves_recreate_deleted_password_file() {
 fn history_reload_shares_records_until_the_configured_passwords_change() {
     use std::sync::Arc;
 
-    let text = r#"{"passwords":[{"enabled":true,"value":"manual"},{"enabled":true,"value":"scoped","scopes":["C:\\Downloads"]}],"clipboard_history":["manual","copied"]}"#;
+    let text = r#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"manual"},{"enabled":true,"value":"scoped","scopes":["C:\\Downloads"]}],"clipboard_history":["manual","copied"]}"#;
     let path = crate::test_support::temp_file("reuse_password_records", text.as_bytes());
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     let old = store.observed_snapshot();
@@ -142,7 +143,7 @@ fn history_reload_shares_records_until_the_configured_passwords_change() {
 #[test]
 fn clipboard_save_reports_share_conflict_without_waiting_for_reader() {
     use std::{os::windows::fs::OpenOptionsExt, sync::{mpsc, Mutex}, time::Duration};
-    let path = crate::test_support::temp_file("clipboard_share_conflict", br#"{"passwords":[],"clipboard_history":[]}"#);
+    let path = crate::test_support::temp_file("clipboard_share_conflict", br#"{"recent_success_history":[],"passwords":[],"clipboard_history":[]}"#);
     let reader = fs::OpenOptions::new().read(true).share_mode(3).open(&path).unwrap();
     let store = super::BuiltinStore { path: path.clone(), state: Mutex::default(), dirty: Default::default() };
     let (send, receive) = mpsc::channel();
@@ -156,14 +157,14 @@ fn clipboard_save_reports_share_conflict_without_waiting_for_reader() {
     worker.join().unwrap();
     let error = result.expect("clipboard save waited for an external reader").unwrap_err();
     assert!(matches!(error.raw_os_error(), Some(32 | 33)));
-    assert_eq!(fs::read(&path).unwrap(), br#"{"passwords":[],"clipboard_history":[]}"#);
+    assert_eq!(fs::read(&path).unwrap(), br#"{"recent_success_history":[],"passwords":[],"clipboard_history":[]}"#);
     fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn clipboard_merge_moves_repeated_values_to_the_end_in_copy_order() {
     use super::BuiltinStore;
-    let path = crate::test_support::temp_file("clipboard_merge_order", br#"{"passwords":[{"enabled":true,"value":"configured"}],"clipboard_history":["old","copied","old","retained"]}"#);
+    let path = crate::test_support::temp_file("clipboard_merge_order", br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"configured"}],"clipboard_history":["old","copied","old","retained"]}"#);
     let store = BuiltinStore { path: path.clone(), state: Default::default(), dirty: Default::default() };
     let copied = ["copied".to_owned(), "new".to_owned(), "copied".to_owned()];
     assert!(store.merge_history(History::Clipboard, &copied, 3).unwrap());
@@ -179,12 +180,12 @@ fn first_clipboard_save_keeps_password_arrays_on_separate_lines() {
     use super::BuiltinStore;
     let path = crate::test_support::temp_file(
         "first_clipboard_save",
-        b"{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}]\n}\n",
+        b"{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}],\n  \"recent_success_history\": []\n}\n",
     );
     let store = BuiltinStore { path: path.clone(), state: Default::default(), dirty: Default::default() };
     assert!(store.merge_history(History::Clipboard, &[" new password "], 3).unwrap());
     assert_eq!(fs::read_to_string(&path).unwrap(),
-        "{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}],\n  \"clipboard_history\": [\" new password \"]\n}\n");
+        "{\n  \"passwords\": [{\"enabled\":true,\"value\":\"configured\"}],\n  \"clipboard_history\": [\" new password \"],\n  \"recent_success_history\": []\n}\n");
     fs::remove_file(path).unwrap();
 }
 
@@ -228,7 +229,8 @@ fn password_signatures_follow_the_effective_directory_rules() {
             {"enabled":true,"value":"#literal"},
             {"enabled":true,"value":" secret ","scopes":["C:\\Downloads"]},
             {"enabled":true,"value":"child","scopes":["C:\\Downloads\\child"]}
-        ]
+        ],
+        "recent_success_history": []
     }"##;
     let snapshot = PasswordSnapshot::from_test_document(text);
     // Scope insertion order has no effect on either source or entry fingerprints.

@@ -126,6 +126,7 @@ def test_watch_uses_new_success_history_to_retry_another_root(package, tmp_path)
     suppressed_key = "watch-suppressed-key"
     passwords = package.data / "builtin_passwords.json"
     passwords.write_text(json.dumps({
+        "recent_success_history": [],
         "passwords": [
             {"enabled": True, "value": value, "scopes": [str(learning)]}
             for value in (key, suppressed_key)

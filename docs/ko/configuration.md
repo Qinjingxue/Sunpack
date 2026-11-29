@@ -103,6 +103,8 @@ sunpack.exe watch list
 
 암호는 `builtin_passwords.json`에 저장합니다. `enabled`는 불리언 값입니다. `scopes`에 지정한 절대 경로 및 그 하위 폴더에 적용되며, 생략하면 전역 암호입니다. `clipboard_history`와 `recent_success_history`는 모든 폴더에서 후보로 사용하는 평문 문자열 배열입니다. CLI와 Watch는 압축 해제에 성공한 암호를 기록하고, 시도할 후보의 중복을 제거합니다.
 
+`recent_success_history`는 필수 항목입니다. 업그레이드할 때 설치 프로그램은 이 항목이 없는 암호 파일에 빈 배열을 추가합니다.
+
 ```json
 {
   "passwords": [

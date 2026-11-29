@@ -86,7 +86,7 @@ def test_concurrent_nested_groups_isolate_password_failure_and_cleanup(package, 
         for case, values in ((healthy, healthy.passwords), (blocked, blocked.passwords[:2]))
         for value in values
     ]
-    (package.data / "builtin_passwords.json").write_text(json.dumps({"passwords": scopes}), encoding="utf-8")
+    (package.data / "builtin_passwords.json").write_text(json.dumps({"passwords": scopes, "recent_success_history": []}), encoding="utf-8")
     report = package.json(
         "extract", "-d", "-r", "*", "-c", "d", "-f", "-o", output,
         healthy.outer.archive_dir, blocked.outer.archive_dir, code=1,

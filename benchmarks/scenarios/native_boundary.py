@@ -92,7 +92,7 @@ def _configure_watch(app, args, inputs, outputs, *, live=False, deep=True):
         config["post_extract"]["archive_cleanup_mode"] = "d"
     path.write_text(json.dumps(config), encoding="utf-8")
     (app.data / "builtin_passwords.json").write_text(
-        json.dumps({"passwords": [{"enabled": True, "value": value} for value in args.password]}), encoding="utf-8",
+        json.dumps({"passwords": [{"enabled": True, "value": value} for value in args.password], "recent_success_history": []}), encoding="utf-8",
     )
     scan_flags = ("-d",) if deep else ()
     app.run("watch", "add", "-R", *scan_flags, "-o", outputs, inputs)
@@ -281,7 +281,7 @@ def main(argv=None):
                     for i in range(args.password_entries)
                 ]
                 entries.append({"enabled": True, "value": "benchmark-key", "scopes": [str(selected)]})
-                (app.data / "builtin_passwords.json").write_text(json.dumps({"passwords": entries}), encoding="utf-8")
+                (app.data / "builtin_passwords.json").write_text(json.dumps({"passwords": entries, "recent_success_history": []}), encoding="utf-8")
                 for run in range(args.runs):
                     if args.cold:
                         app.shutdown()

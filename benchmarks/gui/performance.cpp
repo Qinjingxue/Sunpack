@@ -335,7 +335,7 @@ void seed(const fs::path& dir,const RunOptions& o) {
     Json passwords=Json::array(),history=Json::array();
     for(size_t i=0;i<o.passwords;i++) passwords.push_back({{"value","saved-password-"+std::to_string(i)},{"enabled",true}});
     for(size_t i=0;i<o.history;i++) history.push_back("clipboard-password-"+std::to_string(i));
-    write_utf8(dir/"builtin_passwords.json",Json{{"passwords",passwords},{"clipboard_history",history}}.dump(2)+"\n");
+    write_utf8(dir/"builtin_passwords.json",Json{{"passwords",passwords},{"clipboard_history",history},{"recent_success_history",Json::array()}}.dump(2)+"\n");
 }
 }
 

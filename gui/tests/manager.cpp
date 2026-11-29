@@ -265,7 +265,7 @@ void projection(Fixture& f) {
 void editing(Fixture& f) {
     auto p=f.dir/"builtin_passwords.json";
     Json original={{"value","  #中文 密码  "},{"enabled",true},{"scopes",{"C:/A","D:/B"}}};
-    atomic_write(p,Json({{"passwords",{original}},{"clipboard_history",{"后台密码"}}}).dump());
+    atomic_write(p,Json({{"passwords",{original}},{"clipboard_history",{"后台密码"}},{"recent_success_history",Json::array()}}).dump());
     save_password_edit(p,{{"operation","removeScope"},{"original",original.dump()},{"scope","c:\\a"}});
     auto j=read_json(p); assert(j["passwords"][0]["scopes"]==Json::array({"D:/B"}));
     assert(j["clipboard_history"][0]=="后台密码");
@@ -273,9 +273,9 @@ void editing(Fixture& f) {
     assert(read_json(p)["passwords"].empty());
     save_password_edit(p,{{"operation","add"},{"value"," p # "}}); assert(read_json(p)["passwords"][0]["value"]==" p # ");
     fails([&]{save_password_edit(p,{{"operation","replace"},{"original",original.dump()},{"value","wrong record"}});});
-    for(auto raw:{"{\"passwords\":[{\"value\":\"a\",\"scopes\":[]}]}","{\"passwords\":[],\"unknown\":1}","{\"passwords\":[{\"value\":\"a\",\"unknown\":1}]}","{\"passwords\":[],\"passwords\":[]}"})
+    for(auto raw:{"{\"passwords\":[{\"value\":\"a\",\"scopes\":[]}],\"recent_success_history\":[]}","{\"passwords\":[],\"recent_success_history\":[],\"unknown\":1}","{\"passwords\":[{\"value\":\"a\",\"unknown\":1}],\"recent_success_history\":[]}","{\"passwords\":[],\"passwords\":[]}"})
         fails([&]{validate_passwords(parse_json(raw));});
-    validate_passwords(parse_json(R"({"passwords":[{"value":"#","enabled":true,"scopes":["\\\\server\\share","C:/中文"]}],"clipboard_history":[]})"));
+    validate_passwords(parse_json(R"({"passwords":[{"value":"#","enabled":true,"scopes":["\\\\server\\share","C:/中文"]}],"clipboard_history":[],"recent_success_history":[]})"));
     // Coordinate with a second writer using the exact production lock.
     std::thread writer([&]{ FileMutex lock(p); auto current=read_json(p); current["clipboard_history"].push_back("latest"); atomic_write(p,current.dump()); }); writer.join();
     save_password_edit(p,{{"operation","add"},{"value","after history"}}); assert(read_json(p)["clipboard_history"].back()=="latest");
@@ -286,7 +286,7 @@ void editing(Fixture& f) {
     assert(read_json(p)["passwords"].size()==4 && read_json(p)["clipboard_history"].back()=="latest");
     // Each exact scope keeps its own setting, including global and child scopes.
     Json scope_a={{"value","same"},{"enabled",true},{"scopes",{"C:/A"}}},scope_b={{"value","same"},{"enabled",true},{"scopes",{"D:/B"}}};
-    Json document={{"passwords",{scope_a,scope_b}},{"clipboard_history",{"retained"}}},retained,rebases;
+    Json document={{"passwords",{scope_a,scope_b}},{"clipboard_history",{"retained"}},{"recent_success_history",Json::array()}},retained,rebases;
     atomic_write(p,document.dump());
     auto apply_edit=[&](Json edit) {
         PasswordSaveSnapshot snapshot;
@@ -326,7 +326,7 @@ void editing(Fixture& f) {
     // A multi-scope legacy record is edited/deleted only in the selected
     // directory; other associations survive the same atomic transaction.
     Json multi={{"value","old"},{"enabled",true},{"scopes",{"C:/A","D:/B"}}};
-    atomic_write(p,Json{{"passwords",{multi}}}.dump());
+    atomic_write(p,Json{{"passwords",{multi}},{"recent_success_history",Json::array()}}.dump());
     apply_edit({{"operation","replace"},{"original",multi.dump()},{"scope","c:\\a"},{"value","new"},{"scopes",{"C:/A"}}});
     assert(retained==Json({{"value","new"},{"enabled",true},{"scopes",{"C:/A"}}}));
     assert(document["passwords"].size()==2 && document["passwords"][1]==Json({{"value","old"},{"enabled",true},{"scopes",{"D:/B"}}}));
@@ -525,7 +525,7 @@ void batch_editing(Fixture& fixture) {
     auto config=dir/"sunpack_config.json", passwords=dir/"builtin_passwords.json", roots=dir/"sunpack_watch_roots.txt";
     atomic_write(config,R"({"watch":{"toast_enabled":true,"clipboard_builtin_max_entries":1},"large":123456789012345678901234567890})");
     Json old={{"value","old"},{"enabled",true},{"scopes",{utf8(dir.wstring())}}};
-    atomic_write(passwords,Json{{"passwords",{old}},{"clipboard_history",{"latest background history"}}}.dump());
+    atomic_write(passwords,Json{{"passwords",{old}},{"clipboard_history",{"latest background history"}},{"recent_success_history",Json::array()}}.dump());
     atomic_write(roots,"# retained\n"+utf8(dir.wstring())+" | | false | false | false | true\n");
     Json field={{"pointer","/watch/toast_enabled"},{"original","true"},{"type","boolean"},{"text",""},{"boolean",false}};
     Json pwd=Json::array({Json{{"operation","replace"},{"original",old.dump()},{"value","changed"},{"scopes",{utf8(dir.wstring())}}}});
@@ -605,7 +605,7 @@ void batch_editing(Fixture& fixture) {
         Json{{"value","shared"},{"enabled",true},{"scopes",{utf8(first.wstring()),utf8(second.wstring())}}},
         Json{{"value","global"},{"enabled",true}},Json{{"value","child"},{"enabled",true},{"scopes",{utf8(child.wstring())}}},
         Json{{"value","sibling-prefix"},{"enabled",true},{"scopes",{utf8((dir/"first2").wstring())}}}
-    })},{"clipboard_history",{"only","background update"}}};
+    })},{"clipboard_history",{"only","background update"}},{"recent_success_history",Json::array()}};
     atomic_write(passwords,cleanup.dump());
     Json deletion=Json::array({Json{{"operation","delete"},{"original",utf8(first.wstring())},{"input",utf8(first.wstring())},{"output",""},{"deep",false}}});
     auto roots_before=read_file(roots), passwords_before=read_file(passwords);

@@ -103,6 +103,8 @@ sunpack.exe watch list
 
 パスワードは `builtin_passwords.json` に保存します。 `enabled` は真偽値で、`scopes` に指定した絶対フォルダーとその配下に適用されます。省略すると全フォルダーに適用されます。 `clipboard_history` と `recent_success_history` は、全フォルダーで候補として使う平文の文字列配列です。CLI と Watch は展開に成功したパスワードを記録し、試行時に重複を除きます。
 
+`recent_success_history` は必須です。アップグレード時、インストーラーはこの項目がないパスワードファイルに空の配列を追加します。
+
 ```json
 {
   "passwords": [

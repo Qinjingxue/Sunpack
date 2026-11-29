@@ -50,7 +50,7 @@ class NativePackage:
             "watch": {"tray_enabled": False, "toast_enabled": False, "clipboard_monitor_enabled": False},
             "post_extract": {"archive_cleanup_mode": "k"},
         }), encoding="utf-8")
-        (self.data / "builtin_passwords.json").write_text('{"passwords":[]}', encoding="utf-8")
+        (self.data / "builtin_passwords.json").write_text('{"passwords":[],"recent_success_history":[]}', encoding="utf-8")
         self.launcher = self.install / "sunpack.exe"
         self.env = {**os.environ, "PROGRAMDATA": str(self.data.parent)}
         self.env.pop("SUNPACK_CONFIG_OVERRIDES", None)

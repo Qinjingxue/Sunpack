@@ -296,8 +296,8 @@ struct Document<'a> {
     passwords: &'a RawValue,
     #[serde(borrow, default, deserialize_with = "present_raw")]
     clipboard_history: Option<&'a RawValue>,
-    #[serde(borrow, default, deserialize_with = "present_raw")]
-    recent_success_history: Option<&'a RawValue>,
+    #[serde(borrow)]
+    recent_success_history: &'a RawValue,
 }
 
 fn present_raw<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
@@ -503,7 +503,7 @@ impl<'a> Document<'a> {
     fn history_value(&self, history: History) -> Option<&'a RawValue> {
         match history {
             History::Clipboard => self.clipboard_history,
-            History::RecentSuccess => self.recent_success_history,
+            History::RecentSuccess => Some(self.recent_success_history),
         }
     }
 

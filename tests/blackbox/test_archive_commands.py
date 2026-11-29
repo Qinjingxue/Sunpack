@@ -87,6 +87,7 @@ def test_password_candidates_apply_only_to_their_directory(package, tmp_path):
     (denied / encrypted.name).hardlink_to(encrypted)
     (unscoped / encrypted.name).hardlink_to(encrypted)
     (package.data / "builtin_passwords.json").write_text(json.dumps({
+        "recent_success_history": [],
         "passwords": [
             {"enabled": True, "value": "pinned secret"},
             {"enabled": False, "value": "pinned secret", "scopes": [str(denied)]},

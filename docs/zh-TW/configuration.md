@@ -147,6 +147,8 @@ GUI 按 Windows 本地時區編輯時間，儲存時轉成 UTC。大小單位支
 
 `builtin_passwords.json` 中的 `clipboard_history` 和 `recent_success_history` 是明文字串陣列，皆提供全域候選。CLI 和 Watch 在有密碼的壓縮檔成功解壓縮後記錄密碼，建立嘗試清單時會去除重複項目。密碼清單中的記錄必須帶布林欄位 `enabled`，停用的記錄保留在檔案中。在 `passwords` 中填寫 `value`，可用 `scopes` 指定一個或多個絕對目錄，對其子目錄也生效；省略 `scopes` 即全局生效。執行階段來源包括顯式輸入（`-p`、`-P` 或密碼提示框）與目前剪貼簿。
 
+`recent_success_history` 是必填欄位，升級時安裝程式會為缺少此欄位的密碼檔案補上空陣列。
+
 ```json
 {
   "passwords": [

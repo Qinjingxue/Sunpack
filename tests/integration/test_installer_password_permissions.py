@@ -194,6 +194,7 @@ end;
                     assert json.loads((data / "builtin_passwords.json").read_bytes()) == {
                         "passwords": [{"value": "old", "enabled": True}],
                         "clipboard_history": ["from clipboard"],
+                        "recent_success_history": [],
                     }
                     assert {p.name for p in data.iterdir()} == {
                         "sunpack_config.json", "builtin_passwords.json", "sunpack_watch_roots.txt"}

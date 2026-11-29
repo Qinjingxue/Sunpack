@@ -161,7 +161,7 @@ def package(tmp_path, repo_root):
         "post_extract": {"archive_cleanup_mode": "k"},
     }
     (data / "sunpack_config.json").write_text(json.dumps(overrides), encoding="utf-8")
-    (data / "builtin_passwords.json").write_text('{"passwords":[]}', encoding="utf-8")
+    (data / "builtin_passwords.json").write_text('{"passwords":[],"recent_success_history":[]}', encoding="utf-8")
     env = {**os.environ, "PROGRAMDATA": str(data.parent)}
     env.pop("SUNPACK_CONFIG_OVERRIDES", None)
     app = Package(staged / "bin" / "sunpack.exe", data, tool_root, env)

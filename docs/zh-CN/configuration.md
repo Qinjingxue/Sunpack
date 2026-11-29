@@ -147,6 +147,8 @@ GUI 按 Windows 本地时区编辑时间，保存时转成 UTC。大小单位支
 
 `builtin_passwords.json` 中的 `clipboard_history` 和 `recent_success_history` 是明文字符串数组，都提供全局候选。CLI 和 Watch 在带密码的归档成功解压后记录密码，构建尝试列表时统一去重。密码列表中的记录必须带布尔字段 `enabled`，停用的记录保留在文件中。在 `passwords` 中填写 `value`，可用 `scopes` 指定一个或多个绝对目录，对其子目录也生效；省略 `scopes` 即全局生效。运行时来源包括显式输入（`-p`、`-P` 或密码提示框）与当前剪贴板。
 
+`recent_success_history` 是必填字段，升级时安装器会为缺少该字段的密码文件补上空数组。
+
 ```json
 {
   "passwords": [

@@ -27,7 +27,7 @@ def test_source_runtime_watch_and_native_launcher_share_checkout_root(package, r
     (checkout / "sunpack" / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
     # The ordinary config alone is sufficient, even in a development build.
     (checkout / "sunpack_config.json").write_text('{"cli":{"language":"en"},"performance":{"persistent_server_idle_seconds":60}}', encoding="utf-8")
-    (checkout / "builtin_passwords.json").write_text('{"passwords":[]}', encoding="utf-8")
+    (checkout / "builtin_passwords.json").write_text('{"passwords":[],"recent_success_history":[]}', encoding="utf-8")
     observed = checkout / "input"
     observed.mkdir()
     (checkout / "sunpack_watch_roots.txt").write_text(

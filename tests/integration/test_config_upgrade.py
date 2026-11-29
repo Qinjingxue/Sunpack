@@ -248,6 +248,7 @@ def test_upgrade_boundary_and_current_projection(tmp_path, repo_root):
             assert json.loads(passwords.read_bytes()) == {
                 "passwords": [{"value": "  keep  ", "enabled": True}],
                 "clipboard_history": ["old"],
+                "recent_success_history": [],
             }
             assert {p.name for p in data.iterdir()} == {user.name, roots.name, passwords.name}
     missing = tmp_path / "missing" / "sunpack_config.json"

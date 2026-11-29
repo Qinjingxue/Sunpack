@@ -246,6 +246,7 @@ static bool accepts_password_history(std::string_view text) {
 void validate_passwords(const Json& j) {
     if (!j.is_object() || !j.contains("passwords") || !j["passwords"].is_array())
         throw std::runtime_error("passwordArrayRequired");
+    if (!j.contains(recent_success_history)) throw std::runtime_error("passwordHistoryArrayRequired");
     for (auto it=j.begin(); it!=j.end(); ++it) {
         if (it.key()=="passwords") continue;
         if (it.key()!=clipboard_history && it.key()!=recent_success_history)
