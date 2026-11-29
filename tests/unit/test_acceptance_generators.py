@@ -66,7 +66,8 @@ class AcceptanceGeneratorsTest(unittest.TestCase):
                 "sunpack_TEST_WINRAR": str(root / "rar/WinRAR.exe"),
                 "sunpack_TEST_ZSTD": str(root / "zstd/zstd.exe"),
             }
-            with patch.dict(tool_config.os.environ, overrides), patch.object(tool_config.shutil, "which", return_value=None):
+            environment = {**tool_config.os.environ, **overrides}
+            with patch.object(tool_config.os, "environ", environment), patch.object(tool_config.shutil, "which", return_value=None):
                 errors = tool_config.acceptance_generator_errors()
             self.assertEqual(len(errors), 9, errors)
             for name, path in overrides.items():

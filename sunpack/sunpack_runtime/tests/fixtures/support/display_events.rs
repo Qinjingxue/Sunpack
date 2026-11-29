@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
 #[link(name = "sunpack_lz4", kind = "static")]
 extern "C" {
@@ -20,10 +21,14 @@ struct Run {
     name: String,
     head: u64,
     count: u64,
+    #[serde(default)]
+    unordered: bool,
 }
 
 #[derive(Deserialize)]
 struct Manifest {
+    #[serde(default)]
+    task_revision: u64,
     runs: Vec<Run>,
     live: Option<Run>,
 }
@@ -54,8 +59,7 @@ fn decompress(
     Ok(())
 }
 
-fn read_run(folder: &Path, run: &Run) -> io::Result<Vec<Value>> {
-    let mut index = BufReader::new(File::open(folder.join(format!("{}.index", run.name)))?);
+fn read_rows(folder: &Path, run: &Run, mut index: BufReader<&File>) -> io::Result<Vec<Value>> {
     let mut data = BufReader::new(File::open(folder.join(format!("{}.data", run.name)))?);
     index.seek(SeekFrom::Start(run.head * 64))?;
     let mut rows = Vec::new();
@@ -99,16 +103,43 @@ fn read_run(folder: &Path, run: &Run) -> io::Result<Vec<Value>> {
     Ok(rows)
 }
 
+fn read_run(folder: &Path, run: &Run, revision: u64) -> io::Result<Vec<Value>> {
+    let index = File::open(folder.join(format!("{}.index", run.name)))?;
+    let read = || read_rows(folder, run, BufReader::new(&index));
+    if !run.unordered {
+        return read();
+    }
+    if run.head != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "missing Watch live index header"));
+    }
+    // The writer clears slot zero before reclaiming any live data. Read it
+    // directly from the same handle, outside the row reader's read-ahead.
+    let validate = || -> io::Result<()> {
+        let mut file = &index;
+        file.rewind()?;
+        let mut marker = [0; 8];
+        file.read_exact(&mut marker)?;
+        if revision == 0 || u64::from_le_bytes(marker) != revision {
+            return Err(io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32));
+        }
+        Ok(())
+    };
+    validate()?;
+    let rows = read();
+    validate()?;
+    rows
+}
+
 fn read_snapshot(folder: &Path, bytes: &[u8]) -> io::Result<Value> {
     let manifest: Manifest = serde_json::from_slice(bytes).map_err(io::Error::other)?;
     let mut history = Vec::new();
     for run in &manifest.runs {
-        history.extend(read_run(folder, run)?);
+        history.extend(read_run(folder, run, manifest.task_revision)?);
     }
     let live = manifest
         .live
         .as_ref()
-        .map(|run| read_run(folder, run))
+        .map(|run| read_run(folder, run, manifest.task_revision))
         .transpose()?;
     Ok(json!({"history":history,"live":live.unwrap_or_default()}))
 }

@@ -6218,7 +6218,6 @@ impl Scheduler {
         let mut quiet = std::mem::take(&mut active.quiet);
         let dirty = std::mem::take(&mut active.dirty);
         let root = active.root.clone();
-        let recovery = active.recovery.clone();
         let claimed = Arc::clone(&active.claimed);
         let result = self.apply_completion_blocking(batch, active, completed, &mut quiet)?;
         // Publish the old generation first. An interrupted blocker then
@@ -6232,8 +6231,9 @@ impl Scheduler {
                     self.check_volume_waiter(&entry, None)?;
                     continue;
                 }
-                let admission = CandidateAdmission::Observe;
-                self.observe_candidate_with_event(&root, path, admission, recovery.clone(), captured.as_ref(), tracker,
+                // A deferred filesystem change is a fresh observation. Only a
+                // surviving blocker can authorize a retry outside the watched root.
+                self.observe_candidate_with_event(&root, path, CandidateAdmission::Observe, None, captured.as_ref(), tracker,
                     Some(&CandidateEvent::Business("pipeline_claim_released")), None)?;
             }
         }

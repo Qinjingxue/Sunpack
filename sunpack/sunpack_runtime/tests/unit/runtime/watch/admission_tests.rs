@@ -1104,6 +1104,29 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
 mod display_events;
 
 #[test]
+fn watch_display_reader_requires_a_committed_live_revision() {
+    use crate::event_log::gui_contract::Directory;
+    use crate::io::display_store::{LiveEvent, Store};
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+
+    let root = Directory::new("watch_display_revision");
+    let path = root.0.join("events.json");
+    let mut store = Store::open(path.clone()).unwrap();
+    let update = |store: &mut Store, ts| {
+        let row = LiveEvent { ts, value: json!({"ts": ts}), group: None };
+        store.update_live(std::iter::once(Ok(("task".into(), Some(row)))), false, 0).unwrap();
+    };
+    update(&mut store, 1);
+    store.publish().unwrap();
+    update(&mut store, 2);
+    // The new row already decodes, but the manifest still describes the old one.
+    let error = display_events::read(&path).unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+    store.publish().unwrap();
+    assert_eq!(display_events::read(&path).unwrap()["live"], json!([{"ts": 2}]));
+}
+
+#[test]
 fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
     const CHILD: &str = "SUNPACK_WATCH_EVENT_PROVENANCE_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
