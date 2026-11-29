@@ -48,7 +48,7 @@ struct FailureReceipt {
 /// remains separate: a diagnostic output name need not name retained bytes.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct ReportState {
-    input_id: String,
+    input_id: Arc<str>,
     position: usize,
     input_count: usize,
     output: PathBuf,
@@ -120,9 +120,9 @@ impl InputCheckpoint {
     pub(super) fn input(&self) -> &ArchiveInput { &self.input }
     pub(super) fn failure(&self) -> Option<&Failure> { self.failure.as_ref().map(|receipt| &receipt.failure) }
 
-    pub(super) fn key(&self) -> CheckpointKey {
-        self.report.as_ref().map_or_else(|| CheckpointKey::for_input(&self.input),
-            |report| CheckpointKey(report.input_id.clone()))
+    pub(super) fn key(&self) -> Arc<str> {
+        self.report.as_ref().map_or_else(|| checkpoint_input_id(&self.input).into(),
+            |report| Arc::clone(&report.input_id))
     }
 
     pub(super) fn create(
@@ -193,8 +193,7 @@ impl InputCheckpoint {
             }
         }
         Some(ReportState {
-            input_id: old.map(|old| old.input_id.clone())
-                .unwrap_or_else(|| CheckpointKey::for_input(input).0),
+            input_id: old.map_or_else(|| checkpoint_input_id(input).into(), |old| Arc::clone(&old.input_id)),
             position: old.map_or(position, |old| old.position), input_count,
             output: result.output.as_deref().or(planned).unwrap_or(Path::new("")).to_path_buf(),
             files: result.files, bytes: result.bytes,
@@ -220,7 +219,7 @@ impl InputCheckpoint {
     /// differs. Main's ID deliberately excludes display name and open mode.
     pub(super) fn same_report_input(&self, input: &ArchiveInput) -> bool {
         let Some(report) = &self.report else { return false; };
-        report.input_id == CheckpointKey::for_input(input).0
+        report.input_id.as_ref() == checkpoint_input_id(input)
     }
 
     pub(super) fn has_recovered_members(&self) -> bool {
@@ -500,19 +499,14 @@ impl InputRecovery {
     }
 }
 
-#[derive(Hash, PartialEq, Eq)]
-pub(super) struct CheckpointKey(String);
-
-impl CheckpointKey {
-    pub(super) fn for_input(input: &ArchiveInput) -> Self {
-        let extent = input.physical_extents().next();
-        Self(crate::io::archive_state::logical_input_id(
-            &path_key(&input.entry_path), &input.format_hint, extent.map_or(0, |e| e.start),
-            extent.and_then(|e| e.view.as_deref()).map(Into::into).as_ref(),
-            input.analysis.zip_directory_id.as_deref(),
-            extent.filter(|_| input.analysis.distinguish_end).and_then(|e| e.end),
-        ))
-    }
+pub(super) fn checkpoint_input_id(input: &ArchiveInput) -> String {
+    let extent = input.physical_extents().next();
+    crate::io::archive_state::logical_input_id(
+        &path_key(&input.entry_path), &input.format_hint, extent.map_or(0, |e| e.start),
+        extent.and_then(|e| e.view.as_deref()).map(Into::into).as_ref(),
+        input.analysis.zip_directory_id.as_deref(),
+        extent.filter(|_| input.analysis.distinguish_end).and_then(|e| e.end),
+    )
 }
 
 fn layout_matches(saved: &ArchiveInput, input: &ArchiveInput) -> bool {

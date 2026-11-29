@@ -34,8 +34,9 @@ fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
         vec![0], [entry], Default::default(), Vec::new(),
     );
     let targets = FileTargets::new(vec![(path_str.to_owned(), "archive".into())]);
+    let selected = targets.selected_view(&filtered);
     let table = NativeCandidateTable::from_directory_with_shared_zip_scan(
-        &raw, &filtered, Some(&targets), false, true, false
+        &raw, &filtered, Some((&targets, &selected)), false, true, false
     );
     let prepared = table.prepared_zip_scan.as_ref().unwrap();
     assert!(prepared.zip_eocd_absent());
@@ -118,6 +119,7 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
     NativeEmbeddedBatch::scan_pages(vec![(&mut table, &mut batch)], 256).unwrap();
     assert_eq!(batch.supplemental.len(), 257);
     assert_eq!(batch.len(), 1);
+    assert!(batch.ids.capacity() <= 256, "processed page must release its queue capacity");
     // Only the unselected same-stem source remains indexed; 10,000 other
     // stems never allocate persistent buckets, and this scope cannot scan it.
     assert_eq!(batch.peer_rows.as_ref().unwrap().len(), 1);

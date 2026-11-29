@@ -27,7 +27,7 @@ struct NativeMemoryJob final {
     std::int64_t failed_headroom = -1;
     std::int64_t retry_headroom = INT64_MAX;
     std::size_t manager_index = SIZE_MAX; // index of a running job or its pending admission
-    bool running = false, wake_pending = false;
+    bool running = false;
 };
 
 // One arbitrator per worker. No Python scheduling or per-codec memory policy.
@@ -57,7 +57,7 @@ public:
     NativeMemoryManager(const NativeMemoryManager &) = delete;
     NativeMemoryManager &operator=(const NativeMemoryManager &) = delete;
 
-    void begin(NativeMemoryJob &job, std::function<void()> wake = {});
+    void begin(NativeMemoryJob &job);
     void set_wake(NativeMemoryJob &job, std::function<void()> wake);
     void end(NativeMemoryJob &job);
     void retry(NativeMemoryJob &job); // explicit allocation failure at the task boundary

@@ -40,7 +40,9 @@ fn sibling_blocks_keep_order_and_detach_only_the_carrier_batch() {
     assert_eq!(results.take_tail(), ["carrier-a", "carrier-b"]);
     assert_eq!(results.len(), 5);
     assert_eq!(results.iter().map(|item| item as *const String).collect::<Vec<_>>(), addresses);
-    assert_eq!(results.into_vec(), ["a", "b", "c", "d", "e"]);
+    results.retain_mut(|item| item.as_str() != "c");
+    assert_eq!(results.blocks.len(), 2);
+    assert_eq!(results.into_vec(), ["a", "b", "d", "e"]);
 }
 
 #[test]

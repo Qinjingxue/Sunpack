@@ -21,7 +21,10 @@ FindController::FindController(UiPage page,UiWindow window):page_(page),window_(
         if(auto* list=dynamic_cast<ui::VirtualListWidget*>(root()->FindById(s.list))) {
             s.hooked_list=std::static_pointer_cast<ui::VirtualListWidget>(list->shared_from_this());
             s.previous_on_range_changed=std::move(list->onRangeChanged);
-            list->onRangeChanged=[this,&s]{if(s.previous_on_range_changed) s.previous_on_range_changed(); Decorate();};
+            list->onRangeChanged=[this,&s]{
+                if(s.previous_on_range_changed) s.previous_on_range_changed();
+                if(!s.targets.empty() && visible(s)) decorate(s);
+            };
         }
         if(auto* scroll=dynamic_cast<ui::ScrollViewWidget*>(root()->FindById(s.scroll)))
             scroll->onDrawSearchMarkers=[this,&s](ui::Renderer& r){markers(s,r);};
@@ -181,14 +184,16 @@ void FindController::decorate(Search& s) {
         if(w->textHighlightRevision!=s.revision) {
             w->textHighlightRevision=s.revision;
             if(auto* collection=dynamic_cast<TagCollection*>(w)) {
-                std::map<size_t,std::vector<ui::TextHighlight>> tags;
+                std::vector<TagCollection::Highlight> tags;
                 int active_tag=-1;
                 if(found!=s.byId.end()) {
                     const auto& active=s.targets[s.current.target];
                     if(active.widget==&*found) active_tag=active.tag;
+                    tags.reserve(1+found->second.remaining.size());
+                    // searchSources emits each collection in tag-index order.
                     auto add=[&](size_t index) {
                         const auto& target=s.targets[index];
-                        if(target.tag>=0) tags.insert_or_assign(size_t(target.tag),target.ranges);
+                        if(target.tag>=0) tags.push_back({size_t(target.tag),target.ranges});
                     };
                     add(found->second.first);
                     for(size_t index:found->second.remaining) add(index);

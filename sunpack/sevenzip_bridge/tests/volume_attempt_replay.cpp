@@ -11,6 +11,12 @@
 
 using namespace sunpack::sevenzip;
 namespace {
+RequestOutcome run_fixture_request(WorkerRequest& request,
+    const std::shared_ptr<std::atomic<bool>>& cancel = {}) {
+    auto writer = request.scan_only ? nullptr : std::make_shared<AsyncFileWriter>();
+    return run_request(request, writer, cancel);
+}
+
 thread_local VolumeAttemptCursor* withdrawing_cursor = nullptr;
 thread_local NativeMemoryJob* withdrawing_job = nullptr;
 thread_local std::size_t withdrawing_domain = 0;
@@ -86,6 +92,7 @@ void check_chunked_request(const std::filesystem::path& archive) {
             wire::key("canonical_name") + wire::text(name) + wire::key("path") + wire::text(path);
     };
     const auto body = wire::object() + wire::key("job_id") + wire::text("chunked") +
+        wire::key("password") + wire::text("") +
         wire::key("archive_input") + wire::object() +
         wire::key("entry_path") + wire::text(path) +
         wire::key("open_mode") + wire::text("named_volumes") +
@@ -135,6 +142,7 @@ void check_chunked_request(const std::filesystem::path& archive) {
             plan.sources[1].start == 40 && plan.layouts.size() == 1 && plan.layouts[0][1].name == L"two" &&
             plan.domains == std::vector<std::vector<std::size_t>>{{0, 1}} &&
             plan.minimum_slots[0] == 2 && plan.tail_totals[1] == UINT64_C(0x123456789) &&
+            request.verified_password && request.verified_password->empty() &&
             request.password_candidates == std::vector<std::wstring>{L"\u8def"},
             "chunk boundary corrupted the request");
     const auto& archive_input = request.archive_input;
@@ -191,7 +199,7 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     withdrawing_job = &job;
     std::ostringstream output;
     auto* previous = std::cout.rdbuf(output.rdbuf());
-    auto outcome = run_request(request, nullptr, job.cancel);
+    auto outcome = run_fixture_request(request, job.cancel);
     std::cout.rdbuf(previous);
     require(injected, "did not reach cursor enumeration");
     require(outcome.code == kMemoryRetry && outcome.response.empty(), "withdrawal did not request a retry");
@@ -208,7 +216,7 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     if (user_cancel) job.cancel->store(true); // Same persistent-token projection as the executor.
     output.str("");
     previous = std::cout.rdbuf(output.rdbuf());
-    outcome = run_request(request, nullptr, job.cancel);
+    outcome = run_fixture_request(request, job.cancel);
     std::cout.rdbuf(previous);
     if (user_cancel) {
         require(outcome.code == -101, "user cancellation was mistaken for resource retry");
@@ -253,7 +261,7 @@ void rejected_composition_is_not_prepared(const std::filesystem::path& archive,
     plan.layouts = {slots, slots};
     request.password_domains = {{0, 1}, {1}};
     plan.layout_password_domains = {0, 1};
-    const auto outcome = run_request(request);
+    const auto outcome = run_fixture_request(request);
     require(outcome.code == 1 && replay.rejected_compositions == 1 && replay.prepared_compositions == 1 &&
         replay.volumes.layout == 1 && !replay.password_probe_done,
         "the rejected composition reached extraction or the sole remaining pair was probed again");
@@ -277,7 +285,7 @@ void sole_injective_composition_skips_member_probe(const std::filesystem::path& 
     plan.domains = {{0, 1}, {1}};
     plan.layouts = {{{1, L"v1", 0}, {2, L"v2", 1}}};
     plan.layout_password_domains = {0};
-    const auto outcome = run_request(request);
+    const auto outcome = run_fixture_request(request);
     std::ifstream member(destination / L"ok.txt", std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(member)), {});
     require(outcome.code == 0 && replay.volumes.attempts == 1 && replay.prepared_compositions == 1 &&
@@ -305,7 +313,7 @@ void sparse_layout_skips_password_probe(const std::filesystem::path& archive,
                     {archive.wstring(), 45, 46, true}};
     plan.domains = {{0}, {1, 2}, {1}};
     plan.layouts = {{{1, L"v1", 0}, {3, L"v3", 1}}, {{1, L"v1", 0}, {2, L"v2", 2}}};
-    const auto outcome = run_request(request);
+    const auto outcome = run_fixture_request(request);
     std::ifstream member(destination / L"ok.txt", std::ios::binary);
     const std::string contents((std::istreambuf_iterator<char>(member)), {});
     require(outcome.code == 0 && replay.volumes.attempts == 2 && replay.volumes.layout == 1 &&
@@ -325,7 +333,7 @@ void last_password_extracts_into_existing_destination(const std::filesystem::pat
     request.password_candidates = {L"incorrect", L"fixture-known"};
     request.archive_input.archive_path = archive.wstring();
     request.archive_input.format_hint = L"zip";
-    const auto outcome = run_request(request);
+    const auto outcome = run_fixture_request(request);
     require(outcome.code == 0 && replay.screened_candidates == std::vector<std::size_t>{1} &&
         replay.candidate_index == 1 && !replay.candidates_started,
         "the last password repeated read-only confirmation before extraction");
@@ -339,7 +347,7 @@ void last_password_extracts_into_existing_destination(const std::filesystem::pat
     ExtractionReplay gap_replay;
     ExtractionReplayScope gap_scope(&gap_replay);
     request.archive_input.missing_volume_number = 2;
-    const auto missing = run_request(request);
+    const auto missing = run_fixture_request(request);
     require(missing.code == 1 && !gap_replay.password_probe_done &&
         missing.response.find(wire::key("missing_volume_evidence") + wire::text("structured_volume_gap")) != std::string::npos,
         "fixed missing volume repeated password work before returning the known gap");
@@ -353,8 +361,7 @@ void scan_confirms_only_unproven_password(const std::filesystem::path& archive) 
     request.job_id = "scan-sole-composition";
     request.scan_only = true;
     request.encrypted = 1;
-    request.password = L"fixture-known";
-    request.password_candidates = {request.password};
+    request.verified_password = L"fixture-known";
     request.archive_input.archive_path = archive.wstring();
     request.archive_input.format_hint = L"zip";
     auto& plan = request.archive_input.volume_attempts;
@@ -363,8 +370,7 @@ void scan_confirms_only_unproven_password(const std::filesystem::path& archive) 
     plan.domains = {{0, 1}, {1}};
     plan.layouts = {{{1, L"v1", 0}, {2, L"v2", 1}}};
 
-    request.password_verified = true;
-    const auto verified = run_request(request);
+    const auto verified = run_fixture_request(request);
     auto selected = wire::key("volume_selection");
     append_volume_selection(selected, 0, {0, 1});
     const auto confirmed = wire::key("password_verified") + wire::boolean(true);
@@ -374,14 +380,15 @@ void scan_confirms_only_unproven_password(const std::filesystem::path& archive) 
         "Scan probed the proven password again or lost the sole composition");
 
     plan.layouts[0][1].number = 3;
-    const auto incomplete = run_request(request);
+    const auto incomplete = run_fixture_request(request);
     require(incomplete.code == 1 && incomplete.response.find(wire::text("structured_volume_gap")) != std::string::npos &&
         incomplete.response.find(selected) == std::string::npos,
         "Scan reported a gapped singleton as a complete composition");
     plan.layouts[0][1].number = 2;
 
-    request.password_verified = false;
-    const auto unverified = run_request(request);
+    request.password_candidates.push_back(std::move(*request.verified_password));
+    request.verified_password.reset();
+    const auto unverified = run_fixture_request(request);
     require(unverified.code == 0 && unverified.response.find(confirmed) != std::string::npos &&
         unverified.response.find(matched) != std::string::npos,
         "Scan failed to verify its last unproven password with the member CRC");
@@ -578,7 +585,7 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
 
     request.scan_only = true;
     request.archive_input.archive_path = path;
-    const auto scan = run_request(request);
+    const auto scan = run_fixture_request(request);
     require(scan.code == 0 && scan.response.find(wire::key("discarded_volume_paths")) == std::string::npos &&
         scan.response.find(wire::key("discarded_volume_prefixes")) == std::string::npos &&
         scan.response.find(wire::key("discarded_volume_layouts")) == std::string::npos &&
@@ -586,8 +593,8 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
         "Scan discarded a composition when its member proof was unavailable");
 
     if (std::thread::hardware_concurrency() > 1) {
-        request.password_verified = true;
-        request.password_candidates.resize(1);
+        request.verified_password = std::move(request.password_candidates.front());
+        request.password_candidates.clear();
         NativeCpuBudget budget(2);
         NativeCpuJobContext job(budget);
         NativeCpuContextScope cpu(&job);
@@ -680,14 +687,14 @@ void member_crc_rejects_a_bad_volume(const std::filesystem::path& carrier) {
     scan.archive_input.volume_attempts.layouts[0][0].name = L"carrier.zip";
     auto remaining = wire::key("first_remaining_volume");
     append_volume_selection(remaining, 0, {0, 1, 2});
-    const auto scanned = run_request(scan);
+    const auto scanned = run_fixture_request(scan);
     require(scanned.code == 0 && scanned.response.find(remaining) != std::string::npos &&
         scanned.response.find(wire::key("matched_index") + wire::number(1)) != std::string::npos,
         "Scan kept the contradictory ZIP composition or lost the correct password");
 
     auto verified_scan = scan;
-    verified_scan.password_candidates = {password};
-    verified_scan.password_verified = true;
+    verified_scan.password_candidates.clear();
+    verified_scan.verified_password = password;
     auto& verified_plan = verified_scan.archive_input.volume_attempts;
     verified_plan.prepare();
     for (const std::size_t credits : {1, 2}) {
@@ -725,7 +732,7 @@ void member_crc_rejects_a_bad_volume(const std::filesystem::path& carrier) {
     failed_plan.domains[1] = {3, 4};
     auto conflict_prefix = wire::key("discarded_volume_prefixes") + wire::array();
     append_volume_selection(conflict_prefix, 0, {0, 3});
-    const auto mixed = run_request(scan);
+    const auto mixed = run_fixture_request(scan);
     require(mixed.code == 1 && mixed.response.find(conflict_prefix) != std::string::npos &&
         mixed.response.find(wire::key("failure_kind") + wire::text("password_or_volume_inconclusive")) != std::string::npos,
         "an inconclusive scan restored a proven ZIP contradiction or discarded a password alternative");
@@ -905,7 +912,7 @@ void competing_volume_keeps_registered_root(const std::filesystem::path& archive
     plan.domains = {{0}, {1, 2}};
     plan.layouts = {{{1, L"v1", 0}, {2, L"v2", 1}}};
 
-    const auto result = run_request(request);
+    const auto result = run_fixture_request(request);
     require(result.code == 0 && replay.volumes.attempts == 2 &&
         replay.volumes.selected == std::vector<std::size_t>{0, 2}, "worker did not replace the damaged candidate");
     require(same_directory(id, output_directory_id(destination)), "candidate switch replaced the registered root");

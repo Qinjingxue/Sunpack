@@ -1,10 +1,9 @@
 //! Windows-only overlapped sequential reader used by the embedded scanner.
 //!
 //! This module deliberately owns a scan-local file handle and completion port.
-//! The normal reader, shared handle pool, and request cache remain synchronous
-//! and unchanged. A scan keeps a bounded read window, hands completed buffers
-//! to scoped scan workers, and immediately reissues the next sequential read with a
-//! separate pooled buffer.
+//! A scan keeps a bounded read window, hands completed buffers to scoped scan
+//! workers, and immediately reissues the next sequential read with a separate
+//! pooled buffer.
 
 use super::cancellation::Cancellation;
 use super::reader::{

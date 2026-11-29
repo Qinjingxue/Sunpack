@@ -50,7 +50,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     data.extend(salt);
     data.extend(ciphertext);
     let passwords = [Arc::from("secret")];
-    let reader = ManagedReader::from_bytes(data.clone(), Default::default());
+    let reader = ManagedReader::from_bytes(data.clone());
     let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 37, "rar").unwrap();
     let (anchor, matched) = resolve_encrypted_relation_anchor(&anchor, &reader, &passwords, true, None).unwrap();
     assert_eq!(matched, Some(0));
@@ -80,7 +80,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     assert!(matches!(proof, Some(RarProvenKey::Rar4 { .. })));
     let mut carrier = data.clone();
     carrier.resize(96 * 1024, 0x77);
-    let carrier = ManagedReader::from_bytes(carrier, Default::default());
+    let carrier = ManagedReader::from_bytes(carrier);
     assert!(matches!(probe_header_passwords(&carrier, 37, &passwords, true, proof.as_ref()).unwrap(),
         HeaderPassword::Matched(0, RarTerminalProof { terminal: Some(_), .. })));
     assert!(carrier.stats().read_bytes < 128, "verified key should read only the header");
@@ -105,7 +105,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     two_headers.extend(next_salt);
     two_headers.extend(seal(rar4_block(0x7b, 0, &[]), key2, iv2));
     let verify = |bytes: Vec<u8>| {
-        let reader = ManagedReader::from_bytes(bytes, Default::default());
+        let reader = ManagedReader::from_bytes(bytes);
         prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("RAR4 header proof"))
             .verify(&passwords, None).unwrap()
     };
@@ -168,7 +168,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
             .encrypt_padded::<NoPadding>(&mut header, size).unwrap();
         let mut bytes = data[..offset as usize + 8].to_vec();
         bytes.extend(header);
-        ManagedReader::from_bytes(bytes, Default::default())
+        ManagedReader::from_bytes(bytes)
     };
     let missing_tail = encrypted_fixture(rar4_block(0x75, 0, &[]));
     assert!(matches!(probe_header_passwords(&missing_tail, 37, &passwords, true, None).unwrap(),
@@ -185,11 +185,11 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
         .encrypt_padded::<NoPadding>(&mut broken, 16).unwrap();
     data.truncate(offset as usize + 8);
     data.extend(broken);
-    let incomplete = ManagedReader::from_bytes(data.clone(), Default::default());
+    let incomplete = ManagedReader::from_bytes(data.clone());
     assert!(matches!(probe_header_passwords(&incomplete, 37, &passwords, true, None).unwrap(),
         HeaderPassword::Matched(0, RarTerminalProof { password_matched: true, terminal: None, .. })));
     data.truncate(data.len() - 1);
-    let short = ManagedReader::from_bytes(data, Default::default());
+    let short = ManagedReader::from_bytes(data);
     assert!(matches!(probe_header_passwords(&short, 37, &passwords, true, None).unwrap(),
         HeaderPassword::Inconclusive));
 
@@ -218,7 +218,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     data.extend(rar5_block(&encryption));
     data.extend(iv);
     data.extend(ciphertext);
-    let reader = ManagedReader::from_bytes(data.clone(), Default::default());
+    let reader = ManagedReader::from_bytes(data.clone());
     let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
     let (anchor, matched) = resolve_encrypted_relation_anchor(&anchor, &reader, &passwords, true, None).unwrap();
     assert_eq!(matched, Some(0));
@@ -228,7 +228,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     // preparation or be retained for the password batch.
     let mut large = data.clone();
     large.resize(4 * 1024 * 1024, 0x65);
-    let bounded = ManagedReader::from_bytes(large, Default::default());
+    let bounded = ManagedReader::from_bytes(large);
     let context = prepare_rar_ranges(&[RangeSpec::entire(&bounded)]).unwrap_or_else(|_| panic!("no-check header proof"));
     let match_result = context.verify(&parallel, None).unwrap();
     assert_eq!(match_result.matched_index, Some(2));
@@ -329,7 +329,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     for path in paths { std::fs::remove_file(path).unwrap(); }
 
     data.truncate(300);
-    let reader = ManagedReader::from_bytes(data, Default::default());
+    let reader = ManagedReader::from_bytes(data);
     let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
     let (anchor, matched) = resolve_encrypted_relation_anchor(&anchor, &reader, &passwords, true, None).unwrap();
     assert!(matched.is_none() && anchor.needs_password);
@@ -368,7 +368,7 @@ fn rar5_no_check_stream_prefix_is_weak_and_requires_a_real_start() {
         bytes.extend(block); bytes.extend(rar5_block(&[5, 0, next])); bytes
     };
     let prepare = |bytes: Vec<u8>| {
-        let reader = ManagedReader::from_bytes(bytes, Default::default());
+        let reader = ManagedReader::from_bytes(bytes);
         prepare_rar(|offset, size, _| Ok(reader.read_at(offset, size).unwrap()))
     };
     let context = prepare(make(0, 1, 0, &block)).unwrap_or_else(|_| panic!("compressed first block"));
@@ -380,7 +380,7 @@ fn rar5_no_check_stream_prefix_is_weak_and_requires_a_real_start() {
     // A missing middle disk and a stored first member do not make a
     // later independent RAR7-compatible compressed member unreadable.
     let volumes = VolumeSet::new([make(0, 0, 0, &block), make(0, 1, 1, &block)].into_iter().enumerate().map(|(i, data)|
-        crate::password::input::VolumeSpec { reader: ManagedReader::from_bytes(data, Default::default()),
+        crate::password::input::VolumeSpec { reader: ManagedReader::from_bytes(data),
             number: 1 + (2 * i) as u32, start: 0, end: None }).collect());
     let later = native_volumes::prepare_fixed(&volumes, &[], &[]).unwrap_or_else(|_| panic!("independent later member"));
     assert_eq!(later.verify(&candidates, None).unwrap().matched_indices, [1, 2]);
@@ -442,7 +442,7 @@ fn rar5_no_check_stream_prefix_is_weak_and_requires_a_real_start() {
     plaintext[47..50].copy_from_slice(&[0x40, 0x1a, 0]);
     let mut valid = plaintext;
     encrypt(&mut valid);
-    let reader = ManagedReader::from_bytes(make(0, 1, 0, &valid), Default::default());
+    let reader = ManagedReader::from_bytes(make(0, 1, 0, &valid));
     let context = prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("second block"));
     assert_eq!(context.verify(&candidates, None).unwrap().matched_indices, [1, 2]);
 
@@ -506,7 +506,7 @@ fn rar5_no_check_stream_prefix_is_weak_and_requires_a_real_start() {
     plaintext[48] ^= 1;
     encrypt(&mut plaintext);
     let archive = make(0, 1, 0, &plaintext);
-    let reader = ManagedReader::from_bytes(archive.clone(), Default::default());
+    let reader = ManagedReader::from_bytes(archive.clone());
     let context = prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("invalid second block"));
     assert_eq!(context.verify(&candidates, None).unwrap().status, "no_match");
     // Missing optional follow-up evidence preserves the first-block survivors.
@@ -558,7 +558,7 @@ fn rar5_successor_blocks_and_first_level_table_filter_different_sources() {
     let prefix = [RAR5_SIGNATURE, &rar5_block(&[1, 0, 0]), &rar5_block(&file)].concat();
     let end = rar5_block(&[5, 0, 0]);
     let bad_archive = [&prefix[..], &bad_table[..], &end[..]].concat();
-    let reader = ManagedReader::from_bytes(bad_archive, Default::default());
+    let reader = ManagedReader::from_bytes(bad_archive);
     let context = prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("visible block"));
     let password = [Arc::from("secret")];
     assert_eq!(context.verify(&password, None).unwrap().status, "no_match");
@@ -643,7 +643,7 @@ pub(crate) fn empty_mac_fixture(blake: bool) -> Vec<u8> {
 fn rar5_empty_stored_member_can_prove_its_keyed_digest_without_payload() {
     for blake in [false, true] {
         let archive = empty_mac_fixture(blake);
-        let reader = ManagedReader::from_bytes(archive, Default::default());
+        let reader = ManagedReader::from_bytes(archive);
         let context = prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("keyed empty digest"));
         let result = context.verify(&[Arc::from("wrong"), Arc::from("secret")], None).unwrap();
         assert_eq!(result.match_evidence, Some("rar5_empty_member_mac"));

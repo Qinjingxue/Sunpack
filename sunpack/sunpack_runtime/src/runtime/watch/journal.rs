@@ -1,6 +1,6 @@
 use super::key;
 use crate::event_log::NativeEventLog;
-use crate::watch_journal::{NativeJournalStream, NativeJournalTicket};
+use crate::watch_journal::{JournalSegment, NativeJournalStream, NativeJournalTicket};
 use crate::watch_store::{NativeWatchOperations, NativeWatchState};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -47,14 +47,18 @@ const SNAPSHOT_TEMP_NAME: &str = "state.snapshot.tmp";
 
 struct Frontier {
     retired_source_cleanup: Vec<String>,
-    stream: Option<NativeJournalStream>,
+    open: Option<OpenJournal>,
     seq: u64,
-    segment: u64,
     records: u64,
     bytes: u64,
     observed_written_bytes: u64,
     fault: Option<String>,
     retirement: Option<u64>,
+}
+
+struct OpenJournal {
+    stream: NativeJournalStream,
+    segment: Arc<JournalSegment>,
 }
 
 impl Frontier {
@@ -137,15 +141,15 @@ impl Journal {
         };
         let mut frontier = Frontier {
             retired_source_cleanup: Vec::new(),
-            stream: None,
+            open: None,
             seq: checkpoint,
-            segment: checkpoint + 1,
             records: 0,
             bytes: 0,
             observed_written_bytes: 0,
             fault: None,
             retirement: None,
         };
+        let mut segment_start = checkpoint + 1;
         let mut tail = None;
         let mut retirement_boundary = checkpoint;
         for (start, path) in segments(dir)? {
@@ -163,14 +167,17 @@ impl Journal {
                 if let Some(valid_bytes) = truncate_to {
                     NativeWatchState::truncate_journal_tail(&path, valid_bytes)?;
                 }
-                frontier.segment = start;
+                segment_start = start;
             }
         }
         if retire_segments(dir, retirement_boundary) {
             frontier.retirement = Some(retirement_boundary);
         }
-        frontier.stream = Some(NativeJournalStream::open_seeded(key(&snapshot), frontier.seq)
-            .map_err(io::Error::other)?);
+        frontier.open = Some(OpenJournal {
+            stream: NativeJournalStream::open_seeded(key(&snapshot), frontier.seq)
+                .map_err(io::Error::other)?,
+            segment: journal_segment(dir, segment_start),
+        });
         Ok(frontier)
     }
 
@@ -196,11 +203,11 @@ impl Journal {
         let mut checkpoint = self.checkpoint.lock().unwrap();
         self.harvest_checkpoint(checkpoint.take())?;
         let mut frontier = self.frontier.lock().unwrap();
-        let Some(stream) = frontier.stream.as_ref() else { return Ok(()); };
+        let Some(active) = frontier.open.as_ref() else { return Ok(()); };
         // Foreground work can append between flush and acquiring the lock.
-        // Finish that prefix before releasing the idle stream and its handles.
-        stream.request_flush(frontier.seq)?.wait()?;
-        let released = frontier.stream.take().unwrap().close().map_err(io::Error::other);
+        // Preserve the resident projection if that prefix cannot be flushed.
+        active.stream.request_flush(frontier.seq)?.wait()?;
+        let released = frontier.open.take().unwrap().stream.close().map_err(io::Error::other);
         self.suspended.store(true, Ordering::Release);
         self.state.unload();
         released
@@ -208,7 +215,7 @@ impl Journal {
 
     pub(super) fn resume(&self) -> io::Result<bool> {
         let mut frontier = self.frontier.lock().unwrap();
-        if frontier.stream.is_some() { return Ok(false); }
+        if frontier.open.is_some() { return Ok(false); }
         // Load into a temporary state so an IO error cannot publish a partially
         // replayed generation to the live catalog or a later retry.
         let restored = NativeWatchState::new();
@@ -277,7 +284,7 @@ impl Journal {
             ensure_healthy(&frontier)?;
             // A foreground publication captured before the final root was
             // removed no longer belongs to an active Watch scheduler.
-            if frontier.stream.is_none() { return Ok(()); }
+            if frontier.open.is_none() { return Ok(()); }
             let mut operations = prepare(&self.state)?;
             if operations.is_empty() && frontier.retired_source_cleanup.is_empty() {
                 return Ok(());
@@ -291,12 +298,10 @@ impl Journal {
             for id in std::mem::take(&mut frontier.retired_source_cleanup) {
                 operations.set_runtime(id, None);
             }
-            let stream = frontier.stream.as_ref().unwrap();
+            let active = frontier.open.as_ref().unwrap();
             let operations = Arc::new(operations);
-            let segment = frontier.segment;
-            let ticket = stream.submit_task_append(
-                segment_path(self.snapshot.parent().unwrap(), segment),
-                segment,
+            let ticket = active.stream.submit_task_append(
+                Arc::clone(&active.segment),
                 seq,
                 Arc::clone(&operations),
                 durable,
@@ -359,7 +364,7 @@ impl Journal {
     fn wait_commits(&self, last: &NativeJournalTicket, durable: Option<&NativeJournalTicket>) -> io::Result<()> {
         let result = last.wait_append(durable);
         let mut frontier = self.frontier.lock().unwrap();
-        if !frontier.stream.as_ref().is_some_and(|stream| stream.owns(last)) {
+        if !frontier.open.as_ref().is_some_and(|active| active.stream.owns(last)) {
             return result.map(|_| ());
         }
         let bytes = result.inspect_err(|error| {
@@ -405,7 +410,7 @@ impl Journal {
         let ticket = {
             let frontier = self.frontier.lock().unwrap();
             ensure_healthy(&frontier)?;
-            frontier.stream.as_ref().map(|stream| stream.request_flush(frontier.seq)).transpose()?
+            frontier.open.as_ref().map(|active| active.stream.request_flush(frontier.seq)).transpose()?
         };
         if let Some(ticket) = ticket { ticket.wait()?; }
         self.wait_for_checkpoint()?;
@@ -436,7 +441,7 @@ impl Journal {
         let (checkpoint, seal, boundary, records, bytes) = {
             let mut frontier = self.frontier.lock().unwrap();
             ensure_healthy(&frontier)?;
-            let Some(stream) = frontier.stream.as_ref() else { return Ok(()); };
+            let Some(journal) = frontier.open.as_ref() else { return Ok(()); };
             if !frontier.needs_checkpoint() {
                 if let Some(boundary) = frontier.retirement {
                     let dir = self.snapshot.parent().unwrap().to_owned();
@@ -459,14 +464,13 @@ impl Journal {
                 }
                 return Ok(());
             }
-            let segment = frontier.segment;
-            let seal = stream.submit_seal(
-                segment_path(self.snapshot.parent().unwrap(), segment),
-                segment,
+            let seal = journal.stream.submit_seal(
+                Arc::clone(&journal.segment),
                 frontier.seq,
             )?;
             let checkpoint = self.state.capture(frontier.seq);
-            frontier.segment = frontier.seq + 1;
+            frontier.open.as_mut().unwrap().segment =
+                journal_segment(self.snapshot.parent().unwrap(), frontier.seq + 1);
             (checkpoint, seal, frontier.seq, frontier.records, frontier.bytes)
         };
         let snapshot = self.snapshot.clone();
@@ -578,6 +582,10 @@ fn retire_segments(dir: &Path, boundary: u64) -> bool {
         }
     }
     pending
+}
+
+fn journal_segment(dir: &Path, start: u64) -> Arc<JournalSegment> {
+    Arc::new(JournalSegment { start, path: segment_path(dir, start) })
 }
 
 fn segment_path(dir: &Path, start: u64) -> PathBuf {

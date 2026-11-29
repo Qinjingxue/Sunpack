@@ -314,30 +314,27 @@ impl PasswordProbe {
         self.header.params().unwrap().memory_blocks() as usize * std::mem::size_of::<Block>()
     }
     pub fn matches(&self, password: &[u16], workspace: &mut Workspace) -> Result<bool> {
-        match self.checked_keys(password, workspace, KeyPurpose::PasswordProof) {
+        match self.prepare_cipher(password, workspace, KeyPurpose::PasswordProof) {
             Ok(_) => Ok(true),
             Err(Error::Password) => Ok(false),
             Err(e) => Err(e),
         }
     }
-    fn quick_matches(&self, keys: &Keys) -> bool {
-        let mut quick = self.quick;
-        cipher::Stream::new(self.header.bytes[6], &keys.key, &keys.nonce).apply(&mut quick);
-        quick
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-    }
-
-    fn checked_keys(
+    fn prepare_cipher(
         &self,
         password: &[u16],
         workspace: &mut Workspace,
         purpose: KeyPurpose,
-    ) -> Result<Keys> {
+    ) -> Result<(Keys, cipher::Stream)> {
         let keys = workspace.derive(&self.header, password, purpose)?;
         #[cfg(test)]
         let study_start = std::time::Instant::now();
-        let matches = self.quick_matches(&keys);
+        let cipher = cipher::Stream::new(self.header.bytes[6], &keys.key, &keys.nonce);
+        let mut quick = self.quick;
+        cipher.apply_at(0, &mut quick);
+        let matches = quick
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
         #[cfg(test)]
         {
             workspace.study_seconds[4] += study_start.elapsed().as_secs_f64();
@@ -345,13 +342,15 @@ impl PasswordProbe {
         if !matches {
             return Err(Error::Password);
         }
-        Ok(keys)
+        Ok((keys, cipher))
     }
 }
 
 pub struct Decoder {
     header: Header,
-    keys: Keys,
+    cipher: cipher::Stream,
+    nonce: Zeroizing<Vec<u8>>,
+    auth: Zeroizing<[u8; 32]>,
     packed: u64,
     encrypted_end: u64,
     framing_error: Option<Error>,
@@ -365,7 +364,11 @@ impl Decoder {
         mut workspace: Workspace,
     ) -> Result<Self> {
         let probe = PasswordProbe::read(input, length)?;
-        let keys = probe.checked_keys(password, &mut workspace, KeyPurpose::Extraction)?;
+        let (mut keys, cipher) =
+            probe.prepare_cipher(password, &mut workspace, KeyPurpose::Extraction)?;
+        let nonce = Zeroizing::new(std::mem::take(&mut keys.nonce));
+        let auth = Zeroizing::new(keys.auth);
+        drop(keys);
         drop(workspace); // return large KDF memory before recovery/payload I/O
 
         // A password-only Test must succeed after a valid quick proof even if
@@ -378,7 +381,9 @@ impl Decoder {
         };
         Ok(Self {
             header: probe.header,
-            keys,
+            cipher,
+            nonce,
+            auth,
             packed: length,
             encrypted_end,
             framing_error,
@@ -401,11 +406,10 @@ impl Decoder {
             return Err(error);
         }
         input.seek(SeekFrom::Start(PREFIX))?;
-        let mut mac = Zeroizing::new(blake3::Hasher::new_keyed(&self.keys.auth));
-        mac.update(&self.keys.nonce);
+        let mut mac = Zeroizing::new(blake3::Hasher::new_keyed(&self.auth));
+        mac.update(&self.nonce);
         mac.update(&self.header.bytes);
         let code = self.header.bytes[6];
-        let cipher = cipher::Stream::new(code, &self.keys.key, &self.keys.nonce);
         let grain = cipher::payload_parallel_grain(code);
         let capacity = (self.packed - MAC - PREFIX).min(BUFFER as u64) as usize;
         let mut buffer = Zeroizing::new(vec![0u8; capacity]);
@@ -419,7 +423,7 @@ impl Decoder {
             let decrypt_n = self.encrypted_end.saturating_sub(position).min(n as u64) as usize;
             if decrypt_n != 0 {
                 compute(
-                    &cipher,
+                    &self.cipher,
                     position - PREFIX,
                     &mut buffer[..decrypt_n],
                     (decrypt_n / grain).saturating_sub(1),

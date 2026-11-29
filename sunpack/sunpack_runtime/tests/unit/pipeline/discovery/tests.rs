@@ -79,12 +79,12 @@ fn zip_retry_reuses_negative_tail_only_for_the_same_physical_generation() {
     let (filtered, raw) = options.scan_scope(&scope, None, true).unwrap();
     let rejects_peer = |snapshot: &NativeDirectorySnapshot| {
         let index = snapshot.rows().find(|&i| Path::new(&snapshot.table.paths[i]) == peer).unwrap();
-        crate::io::view::ViewProbes::has_view_rejection(snapshot.table.relation_anchors[index].as_ref().unwrap().reject_mask())
+        crate::io::view::ViewProbes::has_view_rejection(snapshot.table.relation_anchors[index].as_ref().unwrap().probe_evidence())
     };
     assert!(rejects_peer(&raw));
     let _ = NativeCandidateTable::from_directory(&raw, &filtered, None, false);
     let refresh = || {
-        options.refresh_relation_bucket(&scope, archive.to_str().unwrap(), &raw, None, false).unwrap()
+        options.refresh_relation_bucket(&scope, archive.to_str().unwrap(), Some(&raw), None, false).unwrap()
     };
     let has_negative = |snapshot: &NativeDirectorySnapshot| {
         snapshot.rows().any(|row| {
@@ -280,17 +280,17 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     // remain logical boundaries when only the ancestor was discovered.
     let mut scopes = vec![Arc::new(RetryScope {
         scope: Arc::new(outer.clone()),
-        snapshot: outer_raw,
+        snapshot: Some(outer_raw),
         bucket: String::new(),
     })];
     retain_logical_retry_scopes([outer, inner.clone(), inner.clone()], &mut scopes);
     assert_eq!(scopes.len(), 2);
     assert!(Arc::ptr_eq(
-        &scopes[0].snapshot.table,
-        &scopes[1].snapshot.table
+        &scopes[0].snapshot.as_ref().unwrap().table,
+        &scopes[1].snapshot.as_ref().unwrap().table
     ));
     let (_, refreshed) = options.refresh_relation_bucket(
-        &scopes[1].scope, &head.to_string_lossy(), &scopes[1].snapshot, None, false,
+        &scopes[1].scope, &head.to_string_lossy(), scopes[1].snapshot.as_ref(), None, false,
     ).unwrap();
     assert!(refreshed.records().any(|(path, _, _, _)| path == head.to_string_lossy()));
     assert!(refreshed.records().all(|(path, _, _, _)| inner.contains(path)));

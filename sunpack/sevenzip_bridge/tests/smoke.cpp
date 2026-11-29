@@ -174,7 +174,8 @@ bool check_rar5_password_probe_with_unknown_unpacked_size() {
 #endif
     auto output = path;
     output.replace_extension(L".out");
-    const auto extracted = extract_archive(path.wstring(), {}, {}, L"rar", candidates[2], output.wstring(), L"");
+    const auto extracted = extract_archive(path.wstring(), {}, {}, L"rar", candidates[2], output.wstring(), L"",
+        std::make_shared<AsyncFileWriter>());
     std::error_code error;
     std::filesystem::remove(path, error);
     std::filesystem::remove(output / L"x", error);

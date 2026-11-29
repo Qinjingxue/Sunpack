@@ -708,7 +708,6 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
                 1, None, None, &run.candidates, &mut shell, &mut outcome))
         }).unwrap().result;
         let submitted = responder.join().unwrap();
-        assert_eq!(submitted["password_verified"], true);
         assert_eq!(submitted["password"], "secret");
         assert_eq!(result.failure.unwrap().kind, kind);
         assert_eq!(result.password.as_deref(), expected);
@@ -2279,9 +2278,9 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     state.apply(&operations);
     state.record_volume_check(id.clone(), &entry, 1, Some(plan));
     let checkpoint = state.capture(1);
-    state.take_prepared_volumes(std::iter::once(path.as_ref()), &mut lookup.prepared_volumes);
+    state.take_prepared_volumes(std::iter::once(id.as_str()), &mut lookup.prepared_volumes);
     assert_eq!(lookup.prepared_volumes.len(), 1);
-    state.take_prepared_volumes(std::iter::once(path.as_ref()), &mut lookup.prepared_volumes);
+    state.take_prepared_volumes(std::iter::once(id.as_str()), &mut lookup.prepared_volumes);
     assert_eq!(lookup.prepared_volumes.len(), 1);
     state.record_volume_check(id.clone(), &entry, 2, lookup.prepared_volumes.pop());
     drop(state.apply(&crate::watch_store::NativeWatchOperations::retire_entries([id])));
@@ -3740,7 +3739,7 @@ fn cancelled_carrier_cannot_replace_committed_password_with_rolled_back_segment(
     ];
     CreatedOutputs::register(&run.created_outputs, &root, &archives[1]);
     for (cancelled, expected) in [(false, "rolled-back"), (true, "committed")] {
-        run.record_completed_passwords(&archives);
+        run.record_completed_passwords(archives.iter());
         let saved = std::mem::take(&mut *run.completed_passwords.lock().unwrap()).finish(cancelled);
         assert!(saved.keys().map(AsRef::as_ref).eq([expected]));
     }

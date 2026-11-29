@@ -29,8 +29,7 @@ fn native_worker_accepts_chunked_request_then_an_ordinary_request() {
                 archive_input: Arc::clone(&archive),
                 password_candidates: Some(Arc::new(vec![Arc::clone(&candidate); count])),
                 layout_passwords: Default::default(),
-                password: None,
-                password_verified: false,
+                verified_password: None,
                 encrypted: None,
                 codepage: None,
                 report_progress: false,
@@ -75,8 +74,7 @@ fn native_extraction_requests_inventory_rows_only_for_recursion() {
                 archive_input: Arc::clone(&archive),
                 password_candidates: None,
                 layout_passwords: Default::default(),
-                password: None,
-                password_verified: false,
+                verified_password: None,
                 encrypted: None,
                 codepage: None,
                 report_progress: false,
@@ -852,7 +850,7 @@ fn resource_wait_tracks_independent_episodes_through_binary_frames() {
         &shared,
         json!({
             "type": "progress", "event": "space_blocked", "job_id": "active", "episode_id": 1,
-            "volume_query_ok": false, "volume_query_error": 21,
+            "volume_query_error": 21,
         }),
     );
     dispatch(

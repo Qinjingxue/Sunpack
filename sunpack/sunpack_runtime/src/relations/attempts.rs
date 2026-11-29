@@ -823,20 +823,17 @@ pub(super) fn build(
                             ordered.extend_from_slice(candidates);
                         }
                     }
-                    ordered.sort_by(|&a, &b| {
-                        let remote = |i: usize| Path::new(&view.rows[i].path).parent() != head_parent;
-                        remote(a).cmp(&remote(b)).then_with(|| {
-                            let Some(number) = width_number else {
-                                return std::cmp::Ordering::Equal;
-                            };
-                            let width = |i: usize| view.features.get(&i).and_then(|features| {
+                    ordered.sort_by_cached_key(|&i| {
+                        let remote = Path::new(&view.rows[i].path).parent() != head_parent;
+                        let width = width_number.and_then(|number| {
+                            view.features.get(&i).and_then(|features| {
                                 features.numbers.iter()
                                     .filter(|n| n.value == number && profile.active(n))
                                     .map(|n| n.width)
                                     .min()
-                            }).unwrap_or(usize::MAX);
-                            width(a).cmp(&width(b))
-                        }).then_with(|| view.rows[a].path_key.cmp(&view.rows[b].path_key)).then_with(|| a.cmp(&b))
+                            })
+                        }).unwrap_or(usize::MAX);
+                        (remote, width, view.rows[i].path_key.as_str(), i)
                     });
                     ordered.dedup();
                     let ordered = domains.intern(ordered);
@@ -976,7 +973,7 @@ pub(super) fn build(
         }
         // Contiguous layouts get first chance; stable sort retains evidence
         // tier priority. Incomplete layouts remain useful for partial recovery.
-        layouts.sort_by_key(|AttemptLayout { slots: layout, .. }| {
+        layouts.sort_by_cached_key(|AttemptLayout { slots: layout, .. }| {
             (
                 !layout
                     .iter()

@@ -1,6 +1,7 @@
 #include "tag_collection.hpp"
 #include "model.hpp"
 #include <ui/event.h>
+#include <algorithm>
 #include <cmath>
 
 namespace spg {
@@ -63,10 +64,14 @@ void TagCollection::OnDraw(ui::Renderer& r) {
     // Intersect scroll ancestors before searching the first visible row.
     float top=rect.top,bottom=rect.bottom;
     for(auto* p=Parent();p;p=p->Parent()) if(dynamic_cast<ui::ScrollViewWidget*>(p)) { top=std::max(top,p->rect.top); bottom=std::min(bottom,p->rect.bottom); }
+    if(top>=bottom) return;
     auto first=std::lower_bound(tags_.begin(),tags_.end(),top-rect.top-chipHeight,[](const Tag& tag,float y){return tag.bounds.bottom<y;});
+    auto match=std::lower_bound(highlights_.begin(),highlights_.end(),size_t(first-tags_.begin()),
+        [](const Highlight& highlight,size_t tag){return highlight.tag<tag;});
     std::wstring scratch;
     for(auto it=first;it!=tags_.end() && it->bounds.top<=bottom-rect.top+chipHeight;++it) {
         auto index=size_t(it-tags_.begin()); auto box=bounds(index);
+        while(match!=highlights_.end() && match->tag<index) ++match;
         if(r.IsCulled(box)) continue;
         auto bg=theme::IsDark()?theme::Rgba(255,255,255,0.08f):theme::Rgba(0,0,0,0.055f);
         auto fg=theme::kBtnText();
@@ -76,25 +81,25 @@ void TagCollection::OnDraw(ui::Renderer& r) {
         }
         r.FillRoundedRect(box,4,4,bg);
         if(int(index)==hovered_ && hovered_close_) r.FillRoundedRect({box.right-closeWidth,box.top,box.right,box.bottom},4,4,theme::IsDark()?theme::Rgba(255,255,255,0.12f):theme::Rgba(0,0,0,0.08f));
-        auto match=highlights_.find(index);
         auto* previous=r.textHighlights;
-        r.textHighlights=match==highlights_.end()?nullptr:&match->second;
+        r.textHighlights=match!=highlights_.end() && match->tag==index?&match->ranges:nullptr;
         r.DrawText(label(*it,scratch),{box.left+textInset,box.top,box.right-closeWidth-closeGap,box.bottom},fg,font);
         r.textHighlights=previous;
         float cx=box.right-closeWidth/2,cy=(box.top+box.bottom)/2;
         r.DrawLine(cx-3,cy-3,cx+3,cy+3,fg,1); r.DrawLine(cx+3,cy-3,cx-3,cy+3,fg,1);
     }
 }
-void TagCollection::SetHighlights(std::map<size_t,std::vector<ui::TextHighlight>> highlights,int active_tag) {
+void TagCollection::SetHighlights(std::vector<Highlight> highlights,int active_tag) {
     highlights_=std::move(highlights);
     active_tag_=active_tag>=0 && size_t(active_tag)<tags_.size()?active_tag:-1;
     tick_height_=-1;
     if(highlights_.empty()) decltype(ticks_)().swap(ticks_);
 }
 void TagCollection::SetActiveHighlight(size_t tag,size_t range,bool active) {
-    auto found=highlights_.find(tag);
-    if(found==highlights_.end() || range>=found->second.size()) return;
-    found->second[range].active=active;
+    auto found=std::lower_bound(highlights_.begin(),highlights_.end(),tag,
+        [](const Highlight& highlight,size_t index){return highlight.tag<index;});
+    if(found==highlights_.end() || found->tag!=tag || range>=found->ranges.size()) return;
+    found->ranges[range].active=active;
     active_tag_=active?int(tag):-1;
 }
 void TagCollection::DrawSearchMarkers(ui::Renderer& r,const ui::ScrollViewWidget& scroll) const {
@@ -103,8 +108,8 @@ void TagCollection::DrawSearchMarkers(ui::Renderer& r,const ui::ScrollViewWidget
     const float height=box.bottom-box.top;
     if(tick_height_!=height) {
         tick_height_=height; ticks_.clear();
-        for(const auto& item:highlights_) if(item.first<tags_.size()) {
-            const float y=tags_[item.first].bounds.top+chipHeight/2;
+        for(const auto& item:highlights_) if(item.tag<tags_.size()) {
+            const float y=tags_[item.tag].bounds.top+chipHeight/2;
             float at=std::floor(y/std::max(1.0f,height_)*(height-2));
             if(ticks_.empty() || ticks_.back()!=at) ticks_.push_back(at);
         }

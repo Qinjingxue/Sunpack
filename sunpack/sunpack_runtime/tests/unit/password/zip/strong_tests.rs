@@ -192,7 +192,7 @@ fn pkware_strong_deflate_checks_successor_after_cbc_seek() {
 #[test]
 fn pkware_strong_structural_proof_across_disk_and_damage() {
     use super::super::{prepare_zip_stream_from, prepare_zip_volumes, RangeSpec, ZipReadInput};
-    use crate::io::reader::{ManagedReader, ReaderConfig};
+    use crate::io::reader::ManagedReader;
     use crate::password::input::{VolumeSet, VolumeSpec};
     for (mut bytes, flags, validation) in [
         archive::<Aes128>(0x660e, 16, false),
@@ -202,7 +202,7 @@ fn pkware_strong_structural_proof_across_disk_and_damage() {
         let password = [Arc::from("wrong"), Arc::from("secret"), Arc::from("other")];
         let split = validation + 9;
         let part = |data: &[u8], number| VolumeSpec {
-            reader: ManagedReader::from_bytes(data.to_vec(), ReaderConfig::default()),
+            reader: ManagedReader::from_bytes(data.to_vec()),
             number,
             start: 0,
             end: None,
@@ -224,7 +224,7 @@ fn pkware_strong_structural_proof_across_disk_and_damage() {
 
         bytes[validation] ^= 1;
         let prepare = |bytes: &[u8]| {
-            let reader = ManagedReader::from_bytes(bytes.to_vec(), ReaderConfig::default());
+            let reader = ManagedReader::from_bytes(bytes.to_vec());
             let input = ZipReadInput::Ranges(Arc::from([RangeSpec::entire(&reader)]));
             prepare_zip_stream_from(&mut reader.cursor(), reader.len(), None, Some(&input))
         };

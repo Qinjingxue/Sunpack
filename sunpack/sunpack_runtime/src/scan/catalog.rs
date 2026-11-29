@@ -156,7 +156,7 @@ impl CatalogRow {
         file_id: &str,
         change_usn: i64,
         phase_boundary: bool,
-    ) {
+    ) -> bool {
         let file_id = FileId::new(file_id);
         let unchanged = self.observation.as_ref().is_some_and(|old| {
             old.size == size
@@ -168,19 +168,20 @@ impl CatalogRow {
             self.cheap_anchor = None;
             crate::io::reader::invalidate_reader_path(Path::new(&self.path()));
         }
-        if let Some(observation) = self.observation.as_mut() {
-            observation.update(size, mtime, file_id, change_usn);
-        } else {
-            self.observation = Some(Box::new(NativeWatchObservation::new(
-                size, mtime, file_id, change_usn,
-            )));
-        }
-        if phase_boundary {
-            if let Some(observation) = self.observation.as_mut() {
-                observation.last_content_event_at = None;
-                observation.pending_interval_seconds = 0.0;
+        let observation = match self.observation.as_mut() {
+            Some(observation) => {
+                observation.update(size, mtime, file_id, change_usn);
+                observation
             }
+            None => self.observation.insert(Box::new(NativeWatchObservation::new(
+                size, mtime, file_id, change_usn,
+            ))),
+        };
+        if phase_boundary {
+            observation.last_content_event_at = None;
+            observation.pending_interval_seconds = 0.0;
         }
+        !unchanged
     }
     pub fn path(&self) -> String {
         let mut path = String::with_capacity(self.parent.len() + self.name.len());

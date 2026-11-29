@@ -146,9 +146,18 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     let limited_scope = NativeDiscoveryScope::new(scope.root.clone(), Some(0), Vec::new());
     assert!(catalog.candidate_paths(&limited_scope).is_empty());
 
+    catalog.commit(false);
+    catalog.set_cursor(&scope, "root-id".into(), "volume".into(), 42, 99);
+    let file_path = file.to_str().unwrap();
+    let observation = catalog.observation(file_path).unwrap();
+    catalog.remember_observation(file_path, observation.size, observation.mtime,
+        &observation.file_id(), observation.change_usn, true);
+    assert!(!catalog.commit_pending());
+
     catalog.close();
     assert!(catalog.error().is_none());
     let reopened = NativeWatchCatalog::new(&state, Some(cache_path.to_owned()));
+    assert_eq!(reopened.cursor(&scope, "root-id"), Some(("volume".into(), 42, 99)));
     assert!(reopened.generated_under(&scope, &path.to_ascii_uppercase()));
     assert!(reopened.generated_under(&scope, file.to_str().unwrap()));
     assert!(!reopened.generated_under(&scope, root.join("out").to_str().unwrap()));

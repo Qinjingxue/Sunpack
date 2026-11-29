@@ -673,13 +673,13 @@ impl PasswordPlan {
         }
     }
 
-    pub(super) fn resolved_password(&self, index: Option<usize>) -> Option<&str> {
+    pub(super) fn resolved_password(&self, index: Option<usize>) -> Option<Arc<str>> {
         let candidates = self.candidates();
         match index {
             Some(index) => candidates.get(index),
             None if candidates.len() <= 1 => self.verified_password.as_ref().or_else(|| candidates.first()),
             None => None,
-        }.map(AsRef::as_ref)
+        }.cloned()
     }
 }
 

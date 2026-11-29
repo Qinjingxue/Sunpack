@@ -41,7 +41,8 @@ void admission_and_recovery() {
     auto revoke = revoked.get_future();
     std::mutex producer_mutex;
     std::unique_lock<std::mutex> producer(producer_mutex);
-    manager.begin(large, [&] {
+    manager.begin(large);
+    manager.set_wake(large, [&] {
         revoked.set_value(true);
         std::lock_guard<std::mutex> lock(producer_mutex);
     });
@@ -197,7 +198,8 @@ void recovery_margin() {
     manager.begin(peer);
     require(!manager.allocate(peer, 4 * MiB, true), "new work spent the replay margin");
     manager.end(peer);
-    manager.begin(replay, [&] { withdrawn.set_value(true); });
+    manager.begin(replay);
+    manager.set_wake(replay, [&] { withdrawn.set_value(true); });
     require(!manager.allocate(replay, 4 * MiB, true), "optional workspace spent the replay margin");
     auto *dictionary = manager.allocate(replay, 32 * MiB);
     require(dictionary, "small workspace growth invalidated a funded replay");
@@ -337,7 +339,8 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     auto writer = std::make_shared<AsyncFileWriter>(state);
     state->space_gate->register_job("combined");
     writer->set_write_fault_for_test(ERROR_DISK_FULL, 1000, 1);
-    manager.begin(memory, [writer] { writer->wake_waiters(); });
+    manager.begin(memory);
+    manager.set_wake(memory, [writer] { writer->wake_waiters(); });
     void *dictionary = manager.allocate(memory, 16 * MiB);
     require(dictionary, "test dictionary was not admitted");
     ExtractionReplay replay;
@@ -382,7 +385,8 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
         capacity = 64 * MiB; manager.changed();
     }
     require(ready(available), "memory did not recover while disk remained full");
-    manager.begin(memory, [writer] { writer->wake_waiters(); });
+    manager.begin(memory);
+    manager.set_wake(memory, [writer] { writer->wake_waiters(); });
     // Disk recovers independently; its real successful write settles the probe.
     state->space_gate->poll(64 * MiB);
     {

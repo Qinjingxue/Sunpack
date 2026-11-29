@@ -92,8 +92,8 @@ void check_extract_to_disk_callback()
     std::printf("ExtractToDiskCallback\n");
     ExtractOutputTrace trace;
     auto *raw = new ExtractToDiskCallback(
-        nullptr, L"", std::filesystem::temp_directory_path().wstring(),
-        ExtractProgressCallback{}, trace, 0);
+        nullptr, L"", win32_extended_path(std::filesystem::temp_directory_path().wstring()),
+        ExtractProgressCallback{}, trace, 0, std::make_shared<AsyncFileWriter>());
     CMyComPtr<IArchiveExtractCallback> callback(raw);
     auto *probe = raw;
 
@@ -168,8 +168,9 @@ void check_archive_root_directory_entries()
         std::vector<std::string> events;
         ExtractOutputTrace trace;
         auto *raw = new ExtractToDiskCallback(
-            archive.Interface(), L"", output.wstring(),
-            [&events](const ExtractProgressEvent &event) { events.emplace_back(event.event); }, trace, 1);
+            archive.Interface(), L"", win32_extended_path(output.wstring()),
+            [&events](const ExtractProgressEvent &event) { events.emplace_back(event.event); },
+            trace, 1, std::make_shared<AsyncFileWriter>());
         CMyComPtr<IArchiveExtractCallback> callback(raw);
         CMyComPtr<ISequentialOutStream> stream;
         const HRESULT hr = callback->GetStream(0, &stream, kExtractMode);
@@ -211,11 +212,11 @@ void check_completed_outputs_release_past_decoder_failure()
     {
         AsyncWriterConfig config;
         config.threads_per_volume = 1;
-        auto writer = std::make_shared<AsyncFileWriter>(nullptr, config);
+        auto writer = std::make_shared<AsyncFileWriter>(config);
         CMyComPtr<IInArchive> archive(new EntryArchive(L"entry", false));
         ExtractOutputTrace trace;
         auto *raw = new ExtractToDiskCallback(
-            archive.Interface(), L"", root.wstring(), {}, trace, 65, writer);
+            archive.Interface(), L"", win32_extended_path(root.wstring()), {}, trace, 65, writer);
         CMyComPtr<IArchiveExtractCallback> callback(raw);
         for (UInt32 index = 0; index < 64; ++index)
         {
@@ -504,7 +505,9 @@ void check_archive_open_start_and_carrier_fallback()
 #ifdef SUP7Z_DEBUG
         observed_logical_read_bytes = 0;
 #endif
-        const auto result = extract_archive(path.wstring(), {path.wstring()}, {}, L"rar", L"", (root / L"output").wstring(), L"");
+        const auto writer = std::make_shared<AsyncFileWriter>();
+        const auto result = extract_archive(path.wstring(), {path.wstring()}, {}, L"rar", L"",
+            (root / L"output").wstring(), L"", writer);
         check(result.status == PasswordTestStatus::Ok && result.archive_type == L"rar4",
               "RAR4 opens with a generic family hint, including carrier prefix fallback");
 #ifdef SUP7Z_DEBUG
@@ -518,7 +521,8 @@ void check_archive_open_start_and_carrier_fallback()
 #ifdef SUP7Z_DEBUG
             observed_logical_read_bytes = 0;
 #endif
-            const auto carved = extract_archive(path.wstring(), {}, ranges, L"rar", L"", (root / L"carved").wstring(), L"");
+            const auto carved = extract_archive(path.wstring(), {}, ranges, L"rar", L"",
+                (root / L"carved").wstring(), L"", writer);
             check(carved.status == PasswordTestStatus::Ok && carved.archive_type == L"rar4",
                   "canonical carrier range opens as RAR4");
 #ifdef SUP7Z_DEBUG
@@ -813,13 +817,14 @@ void check_output_path_reservations()
 
     ExtractionReplay interrupted;
     interrupted.initialized = true;
-    interrupted.directories.emplace(L"logs", L"logs(1)");
+    interrupted.directories = std::make_unique<DirectoryReservations>();
+    interrupted.directories->emplace(L"logs", L"logs(1)");
     interrupted.files[0].path = (root / L"logs(1)" / L"A.txt").native();
     OutputPathAllocator resumed(root, &interrupted);
     check(resumed.allocate(L"LOGS/a.txt", true) == std::filesystem::path(L"logs(1)\\a(1).txt"),
         "resumed allocation keeps the directory and protects an existing file receipt");
     resumed.allocate(L"new/b.txt", true);
-    check(interrupted.directories.count(L"new") == 1,
+    check(interrupted.directories && interrupted.directories->count(L"new") == 1,
         "resumed allocation updated the existing reservation table directly");
 
     std::filesystem::create_directories(root / L"logs");
@@ -841,7 +846,8 @@ void check_tentative_output_reservations()
     // Root directory markers generate trace rows without writing files.
     CMyComPtr<IInArchive> archive(new EntryArchive(L".", true));
     ExtractOutputTrace trace;
-    auto *callback = new ExtractToDiskCallback(archive, L"", root.wstring(), {}, trace, items);
+    auto *callback = new ExtractToDiskCallback(archive, L"", win32_extended_path(root.wstring()),
+        {}, trace, items, std::make_shared<AsyncFileWriter>());
     CMyComPtr<IArchiveExtractCallback> owner(callback);
     check(trace.items.capacity() < items && callback->path_buckets_for_test() < items,
         "tentative volume reserved the whole archive before any item was decoded");

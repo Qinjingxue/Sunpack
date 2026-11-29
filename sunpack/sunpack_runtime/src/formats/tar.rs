@@ -72,21 +72,9 @@ pub(crate) fn header_size(header: &[u8]) -> Result<u64, &'static str> {
     if header.len() != BLOCK as usize {
         return Err("short_tar_header");
     }
-    checked_header_size(
-        number(&header[148..156]),
-        number(&header[124..136]),
-        checksum(header),
-    )
-}
-
-pub(crate) fn checked_header_size(
-    stored_checksum: Option<u64>,
-    member_size: Option<u64>,
-    computed_checksum: u64,
-) -> Result<u64, &'static str> {
-    let stored = stored_checksum.ok_or("invalid_checksum_field")?;
-    let size = member_size.ok_or("invalid_size_field")?;
-    if stored != computed_checksum {
+    let stored = number(&header[148..156]).ok_or("invalid_checksum_field")?;
+    let size = number(&header[124..136]).ok_or("invalid_size_field")?;
+    if stored != checksum(header) {
         return Err("checksum_mismatch");
     }
     Ok(size)

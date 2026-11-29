@@ -265,7 +265,7 @@ namespace sunpack::sevenzip
             // has returned, the caller owns the finalized output state.
             FileSnapshot take_drained_snapshot() noexcept
             {
-                assert(closed);
+                assert(closed.load(std::memory_order_relaxed));
                 return take_snapshot();
             }
 
@@ -281,7 +281,7 @@ namespace sunpack::sevenzip
                 snapshot.has_mtime_ns = has_mtime_ns;
                 snapshot.mtime_ns = mtime_ns;
                 snapshot.magic = std::move(magic);
-                snapshot.closed = closed;
+                snapshot.closed = closed.load(std::memory_order_relaxed);
 #ifdef SUP7Z_DEBUG
                 snapshot.metadata_errors = metadata_errors;
                 snapshot.accepted_bytes = accepted_bytes;
@@ -312,7 +312,7 @@ namespace sunpack::sevenzip
             bool has_mtime_ns = false;
             UInt64 mtime_ns = 0;
             std::vector<unsigned char> magic;
-            bool closed = false;
+            std::atomic<bool> closed{false};
             bool close_requested = false;
             bool close_enqueued = false;
             std::size_t active_index = 0;
@@ -372,7 +372,7 @@ namespace sunpack::sevenzip
         AsyncFileWriter(
             VolumeStatePtr state,
             AsyncWriterConfig config = {})
-            : state_(state ? std::move(state) : std::make_shared<VolumeState>(std::string{}, false)),
+            : state_(std::move(state)),
               writer_count_((std::max)(std::size_t{1}, config.threads_per_volume)),
               queue_limit_((std::max)(std::size_t{1}, config.queue_limit)),
               write_through_(config.write_through)
@@ -380,10 +380,12 @@ namespace sunpack::sevenzip
             initialize((std::max)(std::size_t{4}, config.buffer_count));
         }
 
-        AsyncFileWriter()
+#ifdef SUP7Z_DEBUG
+        explicit AsyncFileWriter(AsyncWriterConfig config = configured_async_writer_config())
             : AsyncFileWriter(
-                  nullptr,
-                  configured_async_writer_config()) {}
+                  std::make_shared<VolumeState>(std::string{}, false),
+                  config) {}
+#endif
 
         ~AsyncFileWriter() { finish(); }
 
@@ -427,9 +429,9 @@ namespace sunpack::sevenzip
             , ReplayFile *replay = nullptr
             )
         {
+            assert(job);
             auto file = std::make_shared<FileState>(
-                job ? job : make_job(),
-                std::move(path), item_index, trace_index, metadata);
+                job, std::move(path), item_index, trace_index, metadata);
             file->replay = replay;
             file->track_replay = replay || current_extraction_replay;
             if (replay) {
@@ -451,10 +453,10 @@ namespace sunpack::sevenzip
         HRESULT skip_written(const FileStatePtr &file, UInt32 size) {
             std::lock_guard<std::mutex> producer_lock(file->producer_mutex);
             std::lock_guard<std::mutex> lock(mutex_);
-            const auto error = terminal_result_locked(file->job);
+            const auto error = terminal_result(file->job);
             if (error != S_OK) return error;
             if (file->staging_buffer && file->staging_buffer->size && !enqueue_staging_locked(file, true))
-                return terminal_result_locked(file->job);
+                return terminal_result(file->job);
             file->next_write_offset += size;
 #ifdef SUP7Z_DEBUG
             file->accepted_bytes += size;
@@ -463,7 +465,7 @@ namespace sunpack::sevenzip
         }
 
         static void save_drained_receipt(FileState &file, ExtractionReplay &saved) {
-            assert(file.closed);
+            assert(file.closed.load(std::memory_order_relaxed));
             save_file_receipt(file, saved.files[file.item_index]);
         }
 
@@ -550,10 +552,10 @@ namespace sunpack::sevenzip
                     std::unique_lock<std::mutex> lock(mutex_);
 
                     producer_cv_.wait(lock, [this, &job, &file]
-                                      { return terminal_result_locked(job) != S_OK || file->close_requested ||
+                                      { return terminal_result(job) != S_OK || file->close_requested ||
                                                can_accept_locked(job, file); });
 
-                    const HRESULT error = terminal_result_locked(job);
+                    const HRESULT error = terminal_result(job);
                     if (error != S_OK || file->close_requested)
                     {
                         if (processed_size)
@@ -566,7 +568,7 @@ namespace sunpack::sevenzip
                     if (file->staging_buffer && file->staging_buffer->size == kBufferSize &&
                         !enqueue_staging_locked(file, false))
                     {
-                        const HRESULT enqueue_error = terminal_result_locked(job);
+                        const HRESULT enqueue_error = terminal_result(job);
                         if (enqueue_error != S_OK)
                         {
                             if (processed_size)
@@ -623,7 +625,7 @@ namespace sunpack::sevenzip
                     if (allocation_failed) {
                         fail_file_locked(file, E_OUTOFMEMORY);
                     }
-                    const HRESULT error = terminal_result_locked(job);
+                    const HRESULT error = terminal_result(job);
                     if (error != S_OK || file->close_requested)
                     {
                         job->inflight_bytes -= chunk;
@@ -659,7 +661,7 @@ namespace sunpack::sevenzip
                         {
                             // Peers can fill the queue while we copy the payload.
                             // Plain backpressure keeps the accepted buffer staged.
-                            enqueue_result = terminal_result_locked(job);
+                            enqueue_result = terminal_result(job);
                         }
                     }
                 }
@@ -704,7 +706,7 @@ namespace sunpack::sevenzip
                 assert(file->job->unsealed_files != 0);
                 --file->job->unsealed_files;
                 if (magic) file->magic = std::move(*magic);
-                if (terminal_result_locked(file->job) != S_OK)
+                if (terminal_result(file->job) != S_OK)
                 {
                     discard_staging_locked(file);
                     wake_producers = true;
@@ -752,7 +754,7 @@ namespace sunpack::sevenzip
                 const auto drained = [&job] { return job->pending_files == 0; };
                 bool handed_off = false;
                 if (!drained() && cpu && cpu->may_handoff_output_drain() &&
-                    terminal_result_locked(job) == S_OK)
+                    terminal_result(job) == S_OK)
                 {
                     // Neither the scheduler nor credit reacquisition owns the writer mutex.
                     lock.unlock();
@@ -768,7 +770,7 @@ namespace sunpack::sevenzip
                 }
             }
 
-            const HRESULT result = terminal_result_locked(job);
+            const HRESULT result = terminal_result(job);
             unregister_job_locked(job);
 #ifdef SUP7Z_DEBUG
             if (result == S_OK)
@@ -825,22 +827,23 @@ namespace sunpack::sevenzip
 
         HRESULT current_error(const JobStatePtr &job) noexcept
         {
-            if (!job)
+            // The usual post-item check only reads the published status.
+            // Take the writer lock when cancellation needs to set first_error.
+            if (job && job->cancel_token && job->cancel_token->load(std::memory_order_acquire))
             {
-                return E_FAIL;
+                std::lock_guard<std::mutex> lock(mutex_);
+                synchronize_cancellation_locked(job);
             }
-            std::lock_guard<std::mutex> lock(mutex_);
-            synchronize_cancellation_locked(job);
-            return terminal_result_locked(job);
+            return terminal_result(job);
         }
 
+#ifdef SUP7Z_DEBUG
         bool is_quiescent() const noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
             return work_queue_.empty() && active_files_.empty() && !has_active_jobs_locked();
         }
 
-#ifdef SUP7Z_DEBUG
         std::size_t active_file_slots_for_test() const noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -868,12 +871,18 @@ namespace sunpack::sevenzip
 
         FileSnapshot try_take_completed_snapshot(FileState &file) const noexcept
         {
-            std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
-            if (!lock || !file.closed || file.hresult != S_OK || !file.decoder_succeeded)
+            // Close publishes the last output state. GetStream serializes
+            // harvesting with the decoder's SetOperationResult callbacks.
+            if (!file.closed.load(std::memory_order_acquire) || file.hresult != S_OK || !file.decoder_succeeded)
                 return {};
-            // Keep newly confirmed ranges in the receipt even if the caller
-            // releases this file and a later item triggers another retry.
-            if (file.replay) save_file_receipt(file, *file.replay);
+            if (file.replay)
+            {
+                // A replay receipt can also be read by the writer. Keep its
+                // confirmed ranges even if a later item triggers another retry.
+                std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+                if (!lock) return {};
+                save_file_receipt(file, *file.replay);
+            }
             return file.take_snapshot();
         }
 
@@ -917,7 +926,7 @@ namespace sunpack::sevenzip
             if (receipt.path.empty()) receipt.path = std::move(file.path);
             receipt.created = receipt.created || file.output_created;
             receipt.written = std::move(file.written_ranges_);
-            receipt.complete = receipt.complete || (file.closed && file.hresult == S_OK && file.decoder_succeeded);
+            receipt.complete = receipt.complete || (file.hresult == S_OK && file.decoder_succeeded);
             receipt.has_mtime = file.has_mtime_ns;
             receipt.mtime = file.mtime_ns;
         }
@@ -1045,15 +1054,16 @@ namespace sunpack::sevenzip
             }
         }
 
-        HRESULT terminal_result_locked(const JobStatePtr &job) const noexcept
+        HRESULT terminal_result(const JobStatePtr &job) const noexcept
         {
             if (!job)
             {
                 return E_FAIL;
             }
-            const HRESULT hr = job->first_error.load(std::memory_order_relaxed);
+            const bool stopped = stopping();
+            const HRESULT hr = job->first_error.load(std::memory_order_acquire);
             if (hr != S_OK) return hr;
-            return stopping_.load(std::memory_order_acquire) ? E_ABORT : S_OK;
+            return stopped ? E_ABORT : S_OK;
         }
 
         bool can_accept_locked(const JobStatePtr &job, const FileStatePtr &file) const noexcept
@@ -1068,11 +1078,13 @@ namespace sunpack::sevenzip
                    (file->staging_buffer || !free_buffers_.empty());
         }
 
+#ifdef SUP7Z_DEBUG
         bool has_active_jobs_locked() const noexcept
         {
             return std::any_of(active_jobs_.begin(), active_jobs_.end(),
                 [](const auto &job) { return !job.expired(); });
         }
+#endif
 
         void unregister_job_locked(const JobStatePtr &job) noexcept
         {
@@ -1213,7 +1225,7 @@ namespace sunpack::sevenzip
 
         bool enqueue_close_locked(const FileStatePtr &file, bool *direct_close) noexcept
         {
-            if (!file || !file->close_requested || file->close_enqueued || file->closed ||
+            if (!file || !file->close_requested || file->close_enqueued ||
                 file->outstanding_data != 0)
             {
                 return false;
@@ -1442,7 +1454,7 @@ namespace sunpack::sevenzip
                 synchronize_cancellation_locked(file->job);
                 // Start admission for the first item in a queue and always
                 // wake for terminal cleanup.
-                wake = retry_queue_.size() == 1 || terminal_result_locked(file->job) != S_OK;
+                wake = retry_queue_.size() == 1 || terminal_result(file->job) != S_OK;
             }
             catch (...)
             {
@@ -1481,7 +1493,7 @@ namespace sunpack::sevenzip
                             }
                             lease = std::move(decision.lease);
                         }
-                        else if (terminal_result_locked(file->job) == S_OK) continue;
+                        else if (terminal_result(file->job) == S_OK) continue;
                         item = std::move(*it);
                         retry_queue_.erase(it);
                         found = true;
@@ -1607,7 +1619,7 @@ namespace sunpack::sevenzip
         {
             std::lock_guard<std::mutex> lock(mutex_);
             synchronize_cancellation_locked(file->job);
-            const HRESULT error = terminal_result_locked(file->job);
+            const HRESULT error = terminal_result(file->job);
             if (error != S_OK) return error;
             if (file->hresult != S_OK) return file->hresult;
             handle = file->handle;
@@ -1789,7 +1801,7 @@ namespace sunpack::sevenzip
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 synchronize_cancellation_locked(job);
-                global_error = terminal_result_locked(job);
+                global_error = terminal_result(job);
                 handle = file->handle;
                 ready_to_flush = global_error == S_OK && file->hresult == S_OK;
                 should_open = ready_to_flush && handle == INVALID_HANDLE_VALUE &&
@@ -1811,7 +1823,7 @@ namespace sunpack::sevenzip
                     std::lock_guard<std::mutex> lock(mutex_);
                     synchronize_cancellation_locked(job);
                     handle = file->handle;
-                    ready_to_flush = file->hresult == S_OK && terminal_result_locked(job) == S_OK;
+                    ready_to_flush = file->hresult == S_OK && terminal_result(job) == S_OK;
                 }
             }
 #ifdef SUP7Z_DEBUG
@@ -1885,7 +1897,6 @@ namespace sunpack::sevenzip
                     file->mtime_ns = *mtime_ns;
                     file->has_mtime_ns = true;
                 }
-                file->closed = true;
 #ifdef SUP7Z_DEBUG
                 if (file->hresult == S_OK)
                 {
@@ -1895,6 +1906,7 @@ namespace sunpack::sevenzip
                 assert(job->pending_files != 0);
                 job_drained = --job->pending_files == 0;
                 unregister_file_locked(file);
+                file->closed.store(true, std::memory_order_release);
             }
             if (job_drained || result.kind != AttemptResult::Kind::Succeeded) producer_cv_.notify_all();
         }

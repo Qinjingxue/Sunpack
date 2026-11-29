@@ -5,7 +5,7 @@ use crate::io::archive_state::{ArchiveInput, OpenMode, VolumeCompleteness};
 use crate::io::view::{ConfiguredViews, ReadView, Span};
 use crate::io::reader::{physical_file_generation_from_metadata, PhysicalFileGeneration};
 use crate::collections::{trim_map, SmallOrderedSet};
-use crate::path_keys::{path_ancestors, path_key};
+use crate::path_keys::{path_ancestors, path_key, path_key_into};
 use crate::postprocess::watch_usn_content_changed;
 use crate::scan::scope::NativeDiscoveryScope;
 use crate::wal::{self, Kind};
@@ -169,6 +169,11 @@ impl Record {
                 left.path == right.path && left.usn == right.usn && left.generation == right.generation
             })
     }
+
+    fn matches_input(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.layout == other.layout && self.identities == other.identities
+            && (self.same_source_paths_and_versions(other) || self.current())
+    }
 }
 #[derive(Serialize, Deserialize)]
 enum Delta<'a> {
@@ -233,13 +238,17 @@ pub(super) fn consider(
     }
 }
 
-pub(super) fn invalidate<'a>(
+pub(super) fn invalidate(
     index: &Mutex<Index>,
-    paths: impl IntoIterator<Item = &'a str>,
+    paths: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> io::Result<()> {
     invalidate_records(index, None, |index| {
+        let mut key = String::new();
         paths.into_iter()
-            .filter_map(|path| index.paths.get(path_key(path).as_str()))
+            .filter_map(|path| {
+                path_key_into(path.as_ref(), &mut key);
+                index.paths.get(key.as_str())
+            })
             .flat_map(RecordIds::iter).copied().collect()
     })
 }
@@ -420,10 +429,9 @@ impl Index {
         // Removing a scope with no resident entries can retire its journal
         // without bumping the epoch.
         if self.admission_epoch(&record.scope, None) != Some(epoch) { return None; }
-        if let Some(saved) = self.owners.get(&record.owner).and_then(|id| self.records.get(id)).filter(|r| {
-            r.bytes == record.bytes && r.layout == record.layout && r.identities == record.identities
-                && (r.same_source_paths_and_versions(&record) || r.current())
-        }) {
+        if let Some(saved) = self.owners.get(&record.owner).and_then(|id| self.records.get(id))
+            .filter(|saved| saved.matches_input(&record))
+        {
             if saved.admitted && saved.scope == record.scope { return None; }
             record.digest = saved.digest;
         }
@@ -434,9 +442,10 @@ impl Index {
         Some(Prepared { epoch, record, representative: None, baseline })
     }
     fn other_sized(&self, record: &Record) -> bool {
-        self.sizes.get(&self.signature(record)).is_some_and(|bucket| {
+        let signature = self.signature(record);
+        self.sizes.get(&signature).is_some_and(|bucket| {
             let own = self.owners.get(&record.owner).and_then(|id| self.records.get(id))
-                .is_some_and(|old| self.signature(old) == self.signature(record));
+                .is_some_and(|old| self.signature(old) == signature);
             bucket.count > usize::from(own)
         })
     }
@@ -487,11 +496,8 @@ impl Index {
             return Ok(Admission::Finished(false));
         }
         // A retry by its original owner is never suppressed by an alias that arrived later.
-        let replaced = self.owners.get(&record.owner).copied();
-        let own = replaced.and_then(|id| self.records.get(&id)).is_some_and(|r| {
-            r.admitted && r.scope == record.scope && r.bytes == record.bytes
-                && r.layout == record.layout && r.identities == record.identities
-                && (r.same_source_paths_and_versions(record) || r.current())
+        let own = self.owners.get(&record.owner).and_then(|id| self.records.get(id)).is_some_and(|saved| {
+            saved.admitted && saved.scope == record.scope && saved.matches_input(record)
         });
         self.publish_representative(&mut prepared)?;
         if own { return Ok(Admission::Finished(false)); }
@@ -689,9 +695,10 @@ impl Index {
         }
         self.remove(r.id); self.next_id = self.next_id.max(r.id + 1);
         self.owners.insert(Arc::clone(&r.owner), r.id);
-        for s in r.sources.iter() {
-            let path = path_key(&s.path);
-            let path = if path == r.owner.as_ref() { Arc::clone(&r.owner) } else { Arc::from(path) };
+        let mut key = String::new();
+        for source in r.sources.iter() {
+            path_key_into(&source.path, &mut key);
+            let path = if key == r.owner.as_ref() { Arc::clone(&r.owner) } else { Arc::from(key.as_str()) };
             self.paths.entry(path).or_insert(RecordIds::One(r.id)).insert(r.id);
         }
         if self.mode == WatchDeduplication::Hash {
@@ -710,8 +717,9 @@ impl Index {
         let Some(r) = self.records.remove(&id) else { return; };
         let signature = self.signature(&r);
         self.owners.remove(&r.owner);
-        for s in r.sources.iter() {
-            let key = path_key(&s.path);
+        let mut key = String::new();
+        for source in r.sources.iter() {
+            path_key_into(&source.path, &mut key);
             if self.paths.get_mut(key.as_str()).is_some_and(|ids| ids.remove(&id)) {
                 self.paths.remove(key.as_str());
             }

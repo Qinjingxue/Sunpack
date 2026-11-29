@@ -3,6 +3,7 @@
 #include "background.hpp"
 #include "ui_defaults_json.h"
 #include "registry_fixture.hpp"
+#include "tag_collection.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cwchar>
@@ -14,6 +15,7 @@
 #include <ui/controls.h>
 #include <ui/ui_debug.h>
 #include <ui/overlay_service.h>
+#include <ui/renderer.h>
 #include <ui/uix/script_runtime.h>
 
 using namespace spg;
@@ -118,6 +120,25 @@ void settings_action_contract(const wchar_t* layout) {
     assert(requests.size()==2 && requests[0]["op"]=="cli" && requests[1]["op"]=="contextMenu");
     ui_widget_destroy(handle);
     ui_page_destroy(page);
+
+    // Markers select by tag index, including when earlier tags have no match.
+    TagCollection tags;
+    tags.rect={0,0,90,0};
+    tags.SetItems(R"(["first","second","third","fourth"])");
+    tags.DoLayout();
+    tags.SetHighlights({{1,{{0,2,false}}},{3,{{0,2,false}}}},-1);
+    tags.SetActiveHighlight(3,0,true);
+    ui::ScrollViewWidget scroll;
+    scroll.rect={0,0,100,160};
+    ui::Renderer renderer;
+    ui::DisplayListRecorder recorder;
+    renderer.SetDisplayListRecorder(&recorder);
+    tags.DrawSearchMarkers(renderer,scroll);
+    renderer.SetDisplayListRecorder(nullptr);
+    const auto list=recorder.Finish();
+    assert(list.commands.size()==3);
+    assert(list.commands[0].rect.top<list.commands[1].rect.top);
+    assert(list.commands[0].rect.top<list.commands[2].rect.top);
 }
 
 void script_error_contracts() {

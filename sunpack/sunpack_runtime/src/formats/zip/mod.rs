@@ -36,11 +36,10 @@ pub(crate) const EOCD_SEARCH_BYTES: u64 = 22 + u16::MAX as u64;
 /// Read the standard EOCD search window, reusing an existing prefix.
 /// The common comment-free case needs only the final 22 bytes.
 pub(crate) fn read_eocd_tail(
-    reader: &crate::io::reader::ManagedReader,
     archive_start: u64,
     file_size: u64,
     prefix: &[u8],
-    bytes_read: &mut u64,
+    mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> std::io::Result<(Vec<u8>, u64)> {
     let remaining = file_size.saturating_sub(archive_start);
     let tail_len = remaining.min(EOCD_SEARCH_BYTES);
@@ -59,8 +58,7 @@ pub(crate) fn read_eocd_tail(
     const EOCD_MIN_SIZE: u64 = 22;
     let fast_len = tail_len.min(EOCD_MIN_SIZE);
     let fast_start = file_size - fast_len;
-    let fast = reader.read_at(fast_start, fast_len as usize)?;
-    *bytes_read += fast.len() as u64;
+    let fast = read(fast_start, fast_len as usize)?;
 
     let exact_eocd = fast.len() == EOCD_MIN_SIZE as usize
         && fast.starts_with(EOCD_SIG)
@@ -71,8 +69,7 @@ pub(crate) fn read_eocd_tail(
 
     let preceding_len = tail_len - fast_len;
     let full_start = file_size - tail_len;
-    let mut tail = reader.read_at(full_start, preceding_len as usize)?;
-    *bytes_read += tail.len() as u64;
+    let mut tail = read(full_start, preceding_len as usize)?;
     tail.extend_from_slice(&fast);
     Ok((tail, remaining - tail_len))
 }

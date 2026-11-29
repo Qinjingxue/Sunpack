@@ -33,17 +33,14 @@ fn full_pad_refills_match_independent_single_block_counters() {
                 }
             }
             expected.truncate(8197);
+            let cipher = Ctr::new(code, &key, &nonce);
             for chunk in [32, 2047, 2048, 2049, 8197] {
-                let mut state = Ctr::new(code, &key, &nonce);
                 let mut actual = vec![0; expected.len()];
-                for part in actual.chunks_mut(chunk) {
-                    state.apply(part);
+                for (index, part) in actual.chunks_mut(chunk).enumerate() {
+                    cipher.apply_at((index * chunk) as u64, part);
                 }
                 assert_eq!(actual, expected, "cipher {code}, chunk {chunk}");
             }
-            let mut proof = Ctr::new(code, &key, &nonce);
-            proof.apply(&mut [0; 32]);
-            assert_eq!(proof.state.available, 32usize.div_ceil(size) * size);
         }
     }
 }

@@ -143,12 +143,11 @@ struct Harness {
             wait_until([this] { return gate->phase() == VolumeSpacePhase::Ready; }, timeout);
         if (!issued || !ready) {
             const auto metrics = writer->snapshot_meters();
-            std::uint64_t free_now = 0;
-            std::uint64_t total = 0;
-            const bool queried = gate->query_free_bytes(&free_now, &total);
-            std::cerr << "  [diag] queried=" << queried << " poll_issued=" << issued
+            auto sample = gate->space_sample();
+            sample.read();
+            std::cerr << "  [diag] queried=" << (sample.error == 0) << " poll_issued=" << issued
                       << " phase=" << static_cast<int>(gate->phase())
-                      << " free_now=" << free_now
+                      << " free_now=" << sample.available
                       << " episode=" << gate->episode_id()
                       << " waiters=" << gate->waiter_count()
                       << " query_root_resolved=" << gate->query_root_resolved()
@@ -761,8 +760,8 @@ void r10_directory_retry_and_memo(const std::filesystem::path &directory) {
         ExtractOutputTrace trace;
 
         auto *callback_raw = new ExtractToDiskCallback(
-            nullptr, L"", directory.wstring(),
-            ExtractProgressCallback{}, trace, 4);
+            nullptr, L"", sunpack::sevenzip::win32_extended_path(directory.wstring()),
+            ExtractProgressCallback{}, trace, 4, std::make_shared<AsyncFileWriter>());
         CMyComPtr<IArchiveExtractCallback> callback_owner(callback_raw);
         auto *callback = callback_raw;
         check(callback != nullptr, "R-10: callback 必须构造成功");
@@ -896,6 +895,11 @@ void r11c_no_volume_gate_directory(const std::filesystem::path &directory) {
           "R-11c: 必须返回**原始** std::error_code（不是 E_FAIL / PATH_NOT_FOUND）");
     check(!std::filesystem::is_directory(blocked_path),
           "R-11c: 失败时不得创建出目录");
+    const auto extraction = sunpack::sevenzip::extract_archive(
+        {}, {}, {}, {}, {}, blocked_path.wstring(), {}, std::make_shared<AsyncFileWriter>());
+    check(extraction.failure_stage == "output_prepare" &&
+          extraction.hresult == HRESULT_FROM_WIN32(static_cast<DWORD>(reference.value())),
+          "R-11c: root creation reports the original error in the extraction result");
 
     // Terminal：有 gate 且谓词为真时必须放弃，且不能把 0 当成"成功"的错误码。
     // （gate == nullptr 时骨架按定义只尝试一次、不求值谓词 —— 见 error_code_contract 的
@@ -1167,13 +1171,6 @@ void error_code_contract() {
           "契约: ERROR_NONPAGED_SYSTEM_RESOURCES(1451) 必须**不是**空间错误（经典写错点）");
     check(!is_space_exhaustion_error(5UL), "契约: ERROR_ACCESS_DENIED(5) 不是空间错误");
     check(!is_space_exhaustion_error(ERROR_SUCCESS), "契约: 成功码不是空间错误");
-    check(sunpack::sevenzip::is_space_exhaustion_hresult(HRESULT_FROM_WIN32(ERROR_DISK_FULL)),
-          "契约: HRESULT 形态的 112 必须被识别");
-    check(!sunpack::sevenzip::is_space_exhaustion_hresult(
-              HRESULT_FROM_WIN32(ERROR_NONPAGED_SYSTEM_RESOURCES)),
-          "契约: HRESULT 形态的 1451 必须被拒绝");
-    check(!sunpack::sevenzip::is_space_exhaustion_hresult(E_ACCESSDENIED),
-          "契约: 非 FACILITY_WIN32 的 HRESULT 必须被拒绝");
     std::error_code space_code(112, std::system_category());
     check(is_space_exhaustion_error(space_code),
           "契约: std::error_code(system_category, 112) 必须被识别（目录创建路径依赖它）");

@@ -16,18 +16,20 @@ fn empty_operations() -> JournalPayload {
 #[test]
 fn journal_frontiers_do_not_revive_closed_streams() {
     let runtime = runtime();
-    let stream = unique_path("flush_retire").to_string_lossy().into_owned();
+    let segment = Arc::new(JournalSegment { start: 2, path: unique_path("flush_retire") });
+    let stream = segment.path.to_string_lossy().into_owned();
     let owner = runtime.open(stream.clone()).unwrap();
     runtime.seed(&stream, 1).unwrap();
-    let ticket = owner.request_flush(1).unwrap();
+    let ticket = runtime.submit_append(owner.id(), Arc::clone(&segment), 2, empty_operations(), false).unwrap();
     owner.close().unwrap();
 
-    assert!(runtime.request_flush(&ticket.stream, 1).is_err());
+    assert!(runtime.request_flush(&ticket.stream, 2).is_err());
     assert!(runtime.seed(&stream, 1).is_err());
     assert!(!lock_state(&runtime.shared)
         .streams
         .contains_key(stream.as_str()));
     ticket.wait_for(TicketGoal::Durable).unwrap();
+    fs::remove_file(&segment.path).unwrap();
 }
 
 #[test]
@@ -65,12 +67,12 @@ fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
 #[test]
 fn clean_flush_does_not_issue_another_physical_sync() {
     let runtime = runtime();
-    let path = unique_path("clean_flush");
-    let next_path = unique_path("dirty_flush");
-    let stream = path.to_string_lossy().to_string();
+    let segment = Arc::new(JournalSegment { start: 1, path: unique_path("clean_flush") });
+    let next_segment = Arc::new(JournalSegment { start: 2, path: unique_path("dirty_flush") });
+    let stream = segment.path.to_string_lossy().to_string();
     let owner = runtime.open(stream.clone()).unwrap();
     let ticket = runtime
-        .submit_append(owner.id(), path.clone(), 1, 1, empty_operations(), false)
+        .submit_append(owner.id(), Arc::clone(&segment), 1, empty_operations(), false)
         .unwrap();
     ticket.wait_for(TicketGoal::Written).unwrap();
     owner
@@ -95,8 +97,7 @@ fn clean_flush_does_not_issue_another_physical_sync() {
     runtime
         .submit_append(
             owner.id(),
-            next_path.clone(),
-            2,
+            Arc::clone(&next_segment),
             2,
             empty_operations(),
             true,
@@ -110,21 +111,21 @@ fn clean_flush_does_not_issue_another_physical_sync() {
     };
     assert_eq!(third, second + 1);
     owner.close().unwrap();
-    let _ = fs::remove_file(path);
-    let _ = fs::remove_file(next_path);
+    let _ = fs::remove_file(&segment.path);
+    let _ = fs::remove_file(&next_segment.path);
 }
 
 #[test]
 fn seal_waits_for_durable_boundary_and_releases_segment() {
     let runtime = runtime();
-    let path = unique_path("seal");
-    let stream = path.to_string_lossy().to_string();
+    let segment = Arc::new(JournalSegment { start: 1, path: unique_path("seal") });
+    let stream = segment.path.to_string_lossy().to_string();
     let owner = runtime.open(stream.clone()).unwrap();
     let append = runtime
-        .submit_append(owner.id(), path.clone(), 1, 1, empty_operations(), false)
+        .submit_append(owner.id(), Arc::clone(&segment), 1, empty_operations(), false)
         .unwrap();
     append.wait_for(TicketGoal::Written).unwrap();
-    let seal = runtime.submit_seal(owner.id(), path.clone(), 1, 1).unwrap();
+    let seal = runtime.submit_seal(owner.id(), Arc::clone(&segment), 1).unwrap();
     seal.wait_for(TicketGoal::Sealed).unwrap();
     let state = lock_state(&runtime.shared);
     let stream_state = state.streams.get(stream.as_str()).unwrap();
@@ -133,15 +134,15 @@ fn seal_waits_for_durable_boundary_and_releases_segment() {
     assert!(!stream_state.segments.contains_key(&1));
     drop(state);
     owner.close().unwrap();
-    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(&segment.path);
 }
 
 #[test]
 fn writer_batches_already_queued_appends_without_waiting() {
     let shared = Arc::new(Shared::new());
     let (tx, rx) = mpsc::channel();
-    let path = unique_path("writer_batch");
-    let stream: Arc<str> = path.to_string_lossy().as_ref().into();
+    let segment = Arc::new(JournalSegment { start: 1, path: unique_path("writer_batch") });
+    let stream: Arc<str> = segment.path.to_string_lossy().as_ref().into();
     let stream_state = StreamState::new(stream.clone());
     let id = stream_state.id.clone();
     lock_state(&shared)
@@ -150,12 +151,10 @@ fn writer_batches_already_queued_appends_without_waiting() {
     for seq in 1..=32u64 {
         tx.send(WriterCommand::Append(AppendWorkItem {
             stream: id.clone(),
-            path: path.clone(),
-            segment_start: 1,
+            segment: Arc::clone(&segment),
             seq,
             operations: empty_operations(),
             durable: false,
-            bytes_written: None,
         }))
         .unwrap();
     }
@@ -165,8 +164,8 @@ fn writer_batches_already_queued_appends_without_waiting() {
     let state = lock_state(&shared);
     let stream_state = state.streams.get(stream.as_ref()).unwrap();
     assert_eq!(stream_state.frontier.written_seq, 32);
-    assert_eq!(stream_state.frontier.written_bytes, fs::metadata(&path).unwrap().len() - wal::FILE_HEADER_BYTES);
+    assert_eq!(stream_state.frontier.written_bytes, fs::metadata(&segment.path).unwrap().len() - wal::FILE_HEADER_BYTES);
     assert_eq!(stream_state.write_calls, 1);
     drop(state);
-    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(&segment.path);
 }

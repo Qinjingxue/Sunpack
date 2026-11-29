@@ -55,6 +55,11 @@ fn fragmented_replay_releases_consumed_payload_and_commits_only_complete_transac
     let large = vec![0x5a; crate::io::scratch::MEMORY_BYTES + 17];
     append_frame(&mut bytes, &mut buffer, 2, |out| out.write_all(&large)).unwrap();
     let large_end = bytes.len();
+    let mut framed = Vec::new();
+    append_payload(&mut framed, 2, &large).unwrap();
+    assert_eq!(framed_payload_bytes(large.len()), (large_end - first_end) as u64);
+    assert!(framed == bytes[first_end..large_end]);
+    drop(framed);
     append_frame(&mut bytes, &mut buffer, 3, |out| out.write_all(b"last")).unwrap();
 
     let mut reader = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();

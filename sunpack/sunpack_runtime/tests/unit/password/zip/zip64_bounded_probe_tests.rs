@@ -58,7 +58,6 @@ fn ordinary_unencrypted_zip_is_still_not_required() {
 
 #[test]
 fn zip64_password_probe_resolves_disk_relative_entry_and_end_records() {
-    use crate::io::reader::ReaderConfig;
     use crate::password::input::VolumeSpec;
 
     let mut prefix = vec![0; 64 * 1024];
@@ -124,7 +123,7 @@ fn zip64_password_probe_resolves_disk_relative_entry_and_end_records() {
                     .into_iter()
                     .enumerate()
                     .map(|(disk, bytes)| VolumeSpec {
-                        reader: ManagedReader::from_bytes(bytes, ReaderConfig::default()),
+                        reader: ManagedReader::from_bytes(bytes),
                         number: if disk == 0 { 1 } else { disk_number + 1 },
                         start: 0,
                         end: None,

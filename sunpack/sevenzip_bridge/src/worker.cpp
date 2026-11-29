@@ -76,21 +76,23 @@ std::wstring utf8_to_wide(std::string_view value) {
 #endif
 }
 
-std::string wide_to_utf8(const std::wstring& value) {
+void wide_to_utf8(std::wstring_view value, std::string& out) {
 #ifdef _WIN32
-    if (value.empty()) {
-        return "";
+    const int bytes = value.empty() ? 0 : WideCharToMultiByte(CP_UTF8, 0, value.data(),
+        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
+    out.resize(bytes);
+    if (bytes != 0) {
+        WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), bytes, nullptr, nullptr);
     }
-    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    if (bytes <= 0) {
-        return "";
-    }
-    std::string out(static_cast<std::size_t>(bytes), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), bytes, nullptr, nullptr);
-    return out;
 #else
-    return std::string(value.begin(), value.end());
+    out.assign(value.begin(), value.end());
 #endif
+}
+
+std::string wide_to_utf8(std::wstring_view value) {
+    std::string out;
+    wide_to_utf8(value, out);
+    return out;
 }
 
 using sunpack::sevenzip::ArchiveOpenMode;
@@ -249,7 +251,6 @@ void read_volume_plan(wire::RequestReader& reader, WorkerArchiveInput& input) {
             read_array(reader, [&] {
                 auto& slots = plan.layouts.emplace_back();
                 std::uint64_t minimum = 0, previous = 0;
-                std::unordered_set<std::wstring> names;
                 read_object(reader, [&](auto field) {
                     if (field == "minimum_slots") minimum = reader.number();
                     else if (field == "slots") {
@@ -263,7 +264,7 @@ void read_volume_plan(wire::RequestReader& reader, WorkerArchiveInput& input) {
                                 else reader.skip();
                             });
                             if (number <= previous || number > INT_MAX || (slots.empty() && number != 1) ||
-                                slot.name.empty() || !names.insert(slot.name).second || domain == UINT64_MAX) {
+                                slot.name.empty() || domain == UINT64_MAX) {
                                 input.validation_error = "invalid volume attempt slot";
                                 return;
                             }
@@ -275,7 +276,16 @@ void read_volume_plan(wire::RequestReader& reader, WorkerArchiveInput& input) {
                     } else reader.skip();
                 });
                 if (slots.empty() || (minimum && (minimum < 2 || minimum > slots.size() ||
-                    slots.back().number != slots.size()))) input.validation_error = "invalid volume attempt layout";
+                    slots.back().number != slots.size()))) {
+                    input.validation_error = "invalid volume attempt layout";
+                } else if (input.validation_error.empty()) {
+                    // Slot strings are stable after parsing the layout.
+                    std::unordered_set<std::wstring_view> names;
+                    names.reserve(slots.size());
+                    if (std::any_of(slots.begin(), slots.end(), [&](const auto& slot) {
+                        return !names.insert(slot.name).second;
+                    })) input.validation_error = "invalid volume attempt slot";
+                }
                 plan.minimum_slots.push_back(static_cast<std::size_t>(minimum));
             });
         } else reader.skip();
@@ -388,11 +398,10 @@ struct WorkerRequest {
     std::string output_volume_key;
     std::string process_mode = "normal";
     std::wstring output_dir;
-    std::wstring password;
+    std::optional<std::wstring> verified_password;
     std::wstring codepage;
     bool report_progress = false;
     bool output_inventory = true;
-    bool password_verified = false;
     bool scan_only = false;
     int encrypted = -1;
     std::vector<std::wstring> password_candidates;
@@ -422,11 +431,10 @@ WorkerRequest parse_worker_request(wire::RequestReader& reader) {
         else if (key == "output_volume_key") request.output_volume_key = reader.text();
         else if (key == "mode") request.process_mode = reader.text();
         else if (key == "output_dir") request.output_dir = utf8_to_wide(reader.text());
-        else if (key == "password") request.password = utf8_to_wide(reader.text());
+        else if (key == "password") request.verified_password = utf8_to_wide(reader.text());
         else if (key == "codepage") request.codepage = utf8_to_wide(reader.text());
         else if (key == "report_progress") request.report_progress = reader.boolean();
         else if (key == "output_inventory") request.output_inventory = reader.boolean();
-        else if (key == "password_verified") request.password_verified = reader.boolean();
         else if (key == "operation") request.scan_only = reader.text() == "scan";
         else if (key == "encrypted") request.encrypted = reader.boolean() ? 1 : 0;
         else if (key == "password_candidates") {
@@ -573,7 +581,7 @@ std::string verified_manifest_wire(const std::string& job_id, sunpack::sevenzip:
     unsigned int file_count = 0;
     unsigned long long total_size = 0;
     bool complete = true;
-    std::string row;
+    std::string row, path;
     if (chunks) row.reserve(256);
     auto& items = result.output_trace.items;
     for (auto& item : items) {
@@ -584,7 +592,8 @@ std::string verified_manifest_wire(const std::string& job_id, sunpack::sevenzip:
         if (!chunks) continue;
         row.clear();
         row += wire::array();
-        wire::append_text(row, wide_to_utf8(item.output_path));
+        wide_to_utf8(item.output_path, path);
+        wire::append_text(row, path);
         wire::append_number(row, item.has_expected_size ? item.expected_size : item.bytes_written);
         if (partial) {
             const bool verified = verified_file(item);
@@ -922,12 +931,14 @@ sunpack::sevenzip::PasswordTestResult probe_input(const WorkerRequest& request, 
         truncate(input.canonical_names);
     }
     const auto& candidates = request.password_candidates;
+    const std::wstring empty_password;
+    const auto& password = request.verified_password ? *request.verified_password : empty_password;
     const auto count = (std::max)(request.password_count(domain), std::size_t{1});
     const auto& plan = request.archive_input.volume_attempts;
     auto proof = test_password_batch(input.archive_path, input.part_paths, input.ranges, request.archive_input.format_hint,
-        candidates.empty() ? &request.password : candidates.data(), count, input.canonical_names, request.scan_only, false,
+        candidates.empty() ? &password : candidates.data(), count, input.canonical_names, request.scan_only, false,
         domain ? domain->data() : nullptr, plan.layouts.empty() ? nullptr : &plan, final_volume_choice,
-        request.password_verified && count == 1, request.archive_input.mode);
+        request.verified_password.has_value() && count == 1, request.archive_input.mode);
     if (gap) {
         proof.missing_volume = true;
         proof.rejects_fixed_geometry = false;
@@ -999,7 +1010,7 @@ std::vector<PreparedAttempt> probe_volume_wave(const WorkerRequest& request,
         } else pending.push_back(i);
     }
     std::optional<std::size_t> scan_last;
-    if (request.scan_only && request.password_verified && preceding_rejected && !pending.empty() &&
+    if (request.scan_only && request.verified_password && preceding_rejected && !pending.empty() &&
         pending.back() + 1 == prepared_attempts.size()) {
         // Reserve the last possible scan composition until the preceding
         // probes finish. They still run as a normal parallel wave.
@@ -1106,7 +1117,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
     const bool ambiguous = !input.volume_attempts.layouts.empty();
     PasswordTestResult probe;
     bool tested = false;
-    bool verified = request.password_verified;
+    bool verified = request.verified_password.has_value();
     bool ok = true;
     std::string fields;
     if (input.missing_volume_number) {
@@ -1321,7 +1332,8 @@ RequestExecution execute_request(
 
     const std::wstring& archive_path = request.archive_input.archive_path;
     const std::wstring& output_dir = request.output_dir;
-    const std::wstring& password = request.password;
+    const std::wstring empty_password;
+    const std::wstring& password = request.verified_password ? *request.verified_password : empty_password;
     const std::wstring& format_hint = request.archive_input.format_hint;
     const std::wstring& codepage = request.codepage;
     const std::vector<std::wstring>& password_candidates = request.password_candidates;
@@ -1416,9 +1428,9 @@ RequestExecution execute_request(
         // password/composition keeps its own progress counters on this stack.
         auto attempt_progress = progress;
         return extract_archive(archive_input.archive_path, archive_input.part_paths, archive_input.ranges,
-            format_hint, selected_password, output_dir, codepage,
+            format_hint, selected_password, output_dir, codepage, shared_writer,
             request.report_progress ? ExtractProgressCallback{std::ref(attempt_progress)} : ExtractProgressCallback{},
-            archive_input.canonical_names, request.archive_input.mode, shared_writer, cancel_token,
+            archive_input.canonical_names, request.archive_input.mode, cancel_token,
             request.output_inventory);
     };
 
@@ -1508,7 +1520,7 @@ RequestExecution execute_request(
                 ++volume_replay->rejected_compositions;
 #endif
                 volume_replay->volume_password_ambiguous |=
-                    !request.password_verified && selected_probe->status == PasswordTestStatus::WrongPassword;
+                    !request.verified_password && selected_probe->status == PasswordTestStatus::WrongPassword;
                 auto& cursor = volume_replay->volumes;
                 const auto& plan = request.archive_input.volume_attempts;
                 const auto prefix = observed_prefix_size(*selected_probe, cursor.selected.size());
@@ -1700,7 +1712,7 @@ RequestExecution execute_request(
                     }
                     result.password_candidates_all_rejected =
                         result.password_candidates_all_rejected || result.wrong_password || result.password_rejected;
-                    const bool decoder_uncertain = count > 1 && !request.password_verified && !result.missing_volume &&
+                    const bool decoder_uncertain = count > 1 && !request.verified_password && !result.missing_volume &&
                         result.status == PasswordTestStatus::Unsupported &&
                         result.operation_result == kSunpackEncryptedDecoderUnsupported;
                     if (direct_ok || (replay && replay->confirmed_candidate_index >= 0) ||
@@ -1742,7 +1754,7 @@ RequestExecution execute_request(
 
         if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
 
-        const bool password_verified = request.password_verified || (volume_replay && volume_replay->confirmed_candidate_index >= 0);
+        const bool password_verified = request.verified_password || (volume_replay && volume_replay->confirmed_candidate_index >= 0);
         membership_failure = volume_replay && unconfirmed_volume_failure(result, *volume_replay, password_verified);
         if (volume_trials && (uncertain_volume_password(result, *volume_replay) ||
             (volume_replay->volume_password_uncertain && result.password_candidates_all_rejected))) {
@@ -1820,8 +1832,8 @@ RequestExecution execute_request(
 
 RequestOutcome run_request(
     WorkerRequest& request,
-    const std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>& shared_writer = nullptr,
-    const std::shared_ptr<std::atomic<bool>>& cancel_token = nullptr,
+    const std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>& shared_writer,
+    const std::shared_ptr<std::atomic<bool>>& cancel_token,
     const std::function<void()>& retire_extraction = {}
 ) {
     using namespace sunpack::sevenzip;
@@ -1972,20 +1984,17 @@ public:
           writer_registry_(
               writer_config_,
               [this](const sunpack::sevenzip::VolumeSpaceTransition &transition) {
-                  on_space_transition(transition);
+                  on_space_event(transition);
               },
-              [this] { request_monitor_recheck(); }),
+              [this] { space_monitor_.wake(); }),
           memory_(memory_reserve_bytes, [this] { writer_registry_.reclaim_idle_memory(); }),
           space_monitor_(
               sunpack::sevenzip::VolumeSpaceMonitor::Options{
                   writer_config_.space_poll_interval,
                   writer_config_.space_status_report_interval},
               [this] { return writer_registry_.blocked_volumes(); },
-              [this](const sunpack::sevenzip::VolumeStatePtr &state,
-                     std::uint64_t free_bytes,
-                     bool query_ok,
-                     unsigned long query_error) {
-                  print_volume_space_status(state, free_bytes, query_ok, query_error);
+              [this](const sunpack::sevenzip::VolumeSpaceTransition &transition) {
+                  on_space_event(transition);
               }),
           worker_count_(worker_count),
           queue_capacity_(4096),
@@ -2156,15 +2165,10 @@ public:
             }
             for (const auto &writer : writers) writer->wake_waiters();
         }
-        {
-            std::lock_guard<std::mutex> monitor_lock(monitor_mutex_);
-            monitor_stopping_ = true;
-            monitor_recheck_ = true;
-        }
+        space_monitor_.stop();
         condition_.notify_all();
         spare_condition_.notify_all();
         memory_.stop();
-        monitor_condition_.notify_all();
 #ifdef _WIN32
         // Must run before join(): gate waiters would otherwise never see the terminal conditions set above. It only broadcasts and changes no gate state.
         writer_registry_.abort_all_space_gates();
@@ -2389,19 +2393,10 @@ private:
         }
     }
 
-    void request_monitor_recheck() noexcept {
-        {
-            std::lock_guard<std::mutex> lock(monitor_mutex_);
-            monitor_recheck_ = true;
-        }
-        monitor_condition_.notify_one();
-    }
-
     static std::string space_event_payload(
         const char* event,
         const std::string& job_id,
         std::uint64_t episode_id,
-        bool query_ok,
         unsigned long query_error
 #ifdef SUP7Z_DEBUG
         , const std::string& volume_key,
@@ -2413,7 +2408,6 @@ private:
             (wire::object() + wire::key("type") + wire::text("progress") + wire::key("job_id")) + wire::text(job_id) +
             wire::key("event") + wire::text(event) +
             wire::key("episode_id") + wire::number(episode_id) +
-            wire::key("volume_query_ok") + wire::boolean(query_ok) +
             wire::key("volume_query_error") + wire::number(query_error)
 #ifdef SUP7Z_DEBUG
             + wire::key("volume_key") + wire::text(volume_key) +
@@ -2423,50 +2417,20 @@ private:
             + wire::end();
     }
 
-    void print_volume_space_status(
-        const sunpack::sevenzip::VolumeStatePtr& state,
-        [[maybe_unused]] std::uint64_t free_bytes,
-        bool query_ok,
-        unsigned long query_error
-    ) noexcept {
-        if (!state || !state->space_gate) {
-            return;
-        }
-        const auto& gate = *state->space_gate;
-        const auto job_ids = gate.affected_job_ids();
-        if (job_ids.empty()) {
-            return;
-        }
-        const std::uint64_t episode_id = gate.episode_id();
-        for (const auto& job_id : job_ids) {
-            print_frame(space_event_payload(
-                "space_status",
-                job_id,
-                episode_id,
-                query_ok,
-                query_error
-#ifdef SUP7Z_DEBUG
-                , state->key, query_ok ? 0UL : query_error, free_bytes
-#endif
-            ));
-        }
-    }
-
-    // ChangeSink landing: keeps the volume-space monitor active and fans the event out to affected jobs.
-    void on_space_transition(
-        const sunpack::sevenzip::VolumeSpaceTransition& transition
-    ) noexcept {
-        const bool blocked = transition.kind == sunpack::sevenzip::VolumeSpaceTransition::Kind::Blocked;
-        if (blocked) {
+    void on_space_event(const sunpack::sevenzip::VolumeSpaceTransition& transition) {
+        using Kind = sunpack::sevenzip::VolumeSpaceTransition::Kind;
+        const char* event = "space_status";
+        if (transition.kind == Kind::Blocked) {
+            event = "space_blocked";
             space_monitor_.note_blocked();
-            request_monitor_recheck();
+        } else if (transition.kind == Kind::Resumed) {
+            event = "space_resumed";
         }
         for (const auto& job_id : transition.job_ids) {
             print_frame(space_event_payload(
-                blocked ? "space_blocked" : "space_resumed",
+                event,
                 job_id,
                 transition.episode_id,
-                transition.query_ok,
                 transition.query_error
 #ifdef SUP7Z_DEBUG
                 , transition.volume_key, transition.win32_error, transition.free_bytes
@@ -2482,7 +2446,6 @@ private:
             auto deadline = writer_registry_.reap_idle(std::chrono::steady_clock::now());
             space_monitor_.tick(std::chrono::steady_clock::now());
             std::vector<std::thread> retired;
-            std::unique_lock<std::mutex> lock(monitor_mutex_);
             const auto now = std::chrono::steady_clock::now();
             {
                 std::lock_guard<std::mutex> jobs_lock(mutex_);
@@ -2504,18 +2467,12 @@ private:
             if (!retired.empty()) {
                 // Retire only scheduler waiters. Joining must leave both
                 // scheduler and monitor notifications free to advance.
-                lock.unlock();
                 for (auto& worker : retired) worker.join();
                 continue;
             }
             if (const auto space = space_monitor_.next_poll_deadline();
                 space && (!deadline || *space < *deadline)) deadline = space;
-            if (deadline) monitor_condition_.wait_until(lock, *deadline,
-                [this] { return monitor_stopping_ || monitor_recheck_; });
-            else monitor_condition_.wait(lock,
-                [this] { return monitor_stopping_ || monitor_recheck_; });
-            if (monitor_stopping_) return;
-            monitor_recheck_ = false;
+            if (!space_monitor_.wait_for_work(deadline)) return;
         }
     }
 
@@ -2568,7 +2525,7 @@ private:
                     ++spare_waiters_;
                     if (arm_idle_cleanup_locked()) {
                         lock.unlock();
-                        request_monitor_recheck();
+                        space_monitor_.wake();
                         lock.lock();
                     }
                 }
@@ -2720,7 +2677,7 @@ private:
                     idle_cleanup_armed = finish_attempt_locked();
                     ++parked_jobs_;
                 }
-                if (idle_cleanup_armed) request_monitor_recheck();
+                if (idle_cleanup_armed) space_monitor_.wake();
 #ifdef SUP7Z_DEBUG
                 print_frame((wire::object() + wire::key("type") + wire::text("native_memory") + wire::key("job_id")) + wire::text(job_id) +
                     (wire::key("event") + wire::text("memory_reclaimed") + wire::key("required_bytes")) + wire::number(memory_job.required) + wire::end());
@@ -2763,7 +2720,7 @@ private:
             if (!job_id.empty()) erase_cancel_token(job_id);
             const auto finished_job_id = std::move(job.request.job_id);
             job = {};
-            if (idle_cleanup_armed) request_monitor_recheck();
+            if (idle_cleanup_armed) space_monitor_.wake();
 
             // cpu_budget_.release(1) wakes at most one queued admission waiter.
             // Drain waiters use a separate condition variable, while the
@@ -2816,10 +2773,6 @@ private:
 
     // The controller has its own wait domain. Worker admission never takes
     // this mutex except on the 0->1 / 1->0 activity edges.
-    std::mutex monitor_mutex_;
-    std::condition_variable monitor_condition_;
-    bool monitor_recheck_ = false;
-    bool monitor_stopping_ = false;
 
     const std::size_t worker_count_;
     const std::size_t queue_capacity_;

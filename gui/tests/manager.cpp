@@ -631,19 +631,29 @@ void password_history_refresh() {
     Json document;
     const std::string first=R"({"clipboard_history":["old"],"passwords":[{"value":"manual","enabled":true}],"recent_success_history":["first"]})";
     assert(spans.refresh({},first,"@all",document));
+    assert(!document.contains("clipboard_history") && !document.contains("recent_success_history"));
     const auto* record=&document.at("passwords").at(0);
+    spans.select(first,"@recent",document);
     auto copied=first;
     copied.replace(copied.find("\"old\""),5,"\"longer clipboard value\"");
     assert(!spans.refresh(first,copied,"@recent",document));
-    assert(document.at("clipboard_history").at(0)=="longer clipboard value");
+    assert(!document.contains("clipboard_history"));
     auto extracted=copied;
     extracted.replace(extracted.find("\"first\""),7,"\"second\"");
     assert(spans.refresh(copied,extracted,"@recent",document));
     assert(document.at("recent_success_history").at(0)=="second" && &document.at("passwords").at(0)==record);
+    spans.select(extracted,"@history",document);
+    assert(document.at("clipboard_history").at(0)=="longer clipboard value" && !document.contains("recent_success_history"));
 
     auto invalid=extracted;
     invalid.insert(invalid.find("\"second\"")+8,1,'\0');
     fails([&]{spans.refresh(extracted,invalid,"@recent",document);});
+    for(const auto* entry:{R"("bad\u0000value")",R"(["nested"])","42","null","{}"}) {
+        auto hidden=extracted;
+        const std::string old="\"longer clipboard value\"";
+        hidden.replace(hidden.find(old),old.size(),entry);
+        fails([&]{spans.refresh(extracted,hidden,"@all",document);});
+    }
     auto manual=extracted;
     manual.replace(manual.find("\"manual\""),8,"\"updated\"");
     assert(spans.refresh(extracted,manual,"@all",document));

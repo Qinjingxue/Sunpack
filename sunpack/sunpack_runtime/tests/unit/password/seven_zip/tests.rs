@@ -112,7 +112,7 @@ fn encoded_header_reads_packed_remainder_only_for_prefix_survivors() {
     descriptor.extend(crc32fast::hash(&plain).to_le_bytes());
     descriptor.extend([0, 0]);
     let archive = archive_with_descriptor(&encrypted, &descriptor);
-    let reader = ManagedReader::from_bytes(archive.clone(), Default::default());
+    let reader = ManagedReader::from_bytes(archive.clone());
     let evidence = FixedSevenZipEvidence(Arc::new([RangeSpec::entire(&reader)]));
     let context = prepare_seven_zip(reader.stream_cursor(), reader.len(), &evidence).ok().unwrap();
     let before = reader.stats().direct_read_bytes;
@@ -155,7 +155,7 @@ fn alternate_short_prefix_rejects_without_reading_first_stream_successor() {
     for (plain, expected, expected_reads) in [([0xff; 32], [1], 16), (valid, [0], 32)] {
         let mut body = first.clone();
         body.extend(encrypt_payload_fixture(&plain, &key));
-        let reader = ManagedReader::from_bytes(archive_with_descriptor(&body, &header), Default::default());
+        let reader = ManagedReader::from_bytes(archive_with_descriptor(&body, &header));
         let evidence = FixedSevenZipEvidence(Arc::new([RangeSpec::entire(&reader)]));
         let context = prepare_seven_zip(reader.stream_cursor(), reader.len(), &evidence).ok().unwrap();
         let before = reader.stats().read_bytes;
@@ -197,7 +197,7 @@ fn fixed_layout_leaves_last_prefix_survivor_to_final_confirmation() {
             header.extend([12, stream.len() as u8, 90, 0, 0, 0]);
             (first.clone(), header)
         };
-        let reader = ManagedReader::from_bytes(archive_with_descriptor(&body, &header), Default::default());
+        let reader = ManagedReader::from_bytes(archive_with_descriptor(&body, &header));
         let evidence = FixedSevenZipEvidence(Arc::new([RangeSpec::entire(&reader)]));
         let context = prepare_seven_zip(reader.stream_cursor(), reader.len(), &evidence).ok().unwrap();
         let before = reader.stats().read_bytes;

@@ -7,28 +7,18 @@
 #include "7zip/Common/StreamUtils.h"
 #include "stream.h"
 #include "decoder_memory.h"
-#include <algorithm>
 namespace NArchive { namespace NSunpackLz4 {
 Z7_CLASS_IMP_CHandler_IInArchive_0
     CMyComPtr<IInStream> stream;
-    sup_lz4_result receipt{};
-    bool decoded = false;
     UInt64 packed = 0;
 };
-static const Byte kProps[] = {kpidSize, kpidPackSize};
-static const Byte kArcProps[] = {kpidNumStreams};
+static const Byte kProps[] = {kpidPackSize};
 IMP_IInArchive_Props
-IMP_IInArchive_ArcProps
+IMP_IInArchive_ArcProps_NO
 Z7_COM7F_IMF(CHandler::GetNumberOfItems(UInt32 *n)) { *n = 1; return S_OK; }
 Z7_COM7F_IMF(CHandler::GetProperty(UInt32, PROPID id, PROPVARIANT *value)) {
     NWindows::NCOM::CPropVariant prop;
     if (id == kpidPackSize) prop = packed;
-    if (id == kpidSize && decoded) prop = static_cast<UInt64>(receipt.output_bytes);
-    prop.Detach(value); return S_OK;
-}
-Z7_COM7F_IMF(CHandler::GetArchiveProperty(PROPID id, PROPVARIANT *value)) {
-    NWindows::NCOM::CPropVariant prop;
-    if (decoded && id == kpidNumStreams) prop = static_cast<UInt64>(receipt.frames);
     prop.Detach(value); return S_OK;
 }
 Z7_COM7F_IMF(CHandler::Open(IInStream *input, const UInt64 *, IArchiveOpenCallback *)) {
@@ -43,25 +33,26 @@ Z7_COM7F_IMF(CHandler::Open(IInStream *input, const UInt64 *, IArchiveOpenCallba
     stream = input; return S_OK;
     COM_TRY_END
 }
-Z7_COM7F_IMF(CHandler::Close()) { stream.Release(); decoded = false; receipt = {}; packed = 0; return S_OK; }
+Z7_COM7F_IMF(CHandler::Close()) { stream.Release(); packed = 0; return S_OK; }
 struct Context {
     IInStream *input;
     ISequentialOutStream *output;
     IArchiveExtractCallback *progress;
     HRESULT error = S_OK;
     UInt64 packed;
+    UInt64 position = 0;
 };
 static ptrdiff_t read(void *p, void *dst, size_t n) {
     auto &c = *static_cast<Context *>(p); UInt32 got = 0;
     c.error = c.input->Read(dst, static_cast<UInt32>(n), &got);
-    return c.error == S_OK ? static_cast<ptrdiff_t>(got) : -1;
+    if (c.error != S_OK) return -1;
+    c.position += got;
+    return static_cast<ptrdiff_t>(got);
 }
 static int skip(void *p, uint64_t n) {
-    auto &c = *static_cast<Context *>(p); UInt64 position = 0;
-    c.error = c.input->Seek(0, STREAM_SEEK_CUR, &position);
-    if (c.error != S_OK) return -1;
-    if (n > c.packed - (std::min)(position, c.packed)) return 1;
-    c.error = c.input->Seek(static_cast<Int64>(n), STREAM_SEEK_CUR, nullptr);
+    auto &c = *static_cast<Context *>(p);
+    if (c.position > c.packed || n > c.packed - c.position) return 1;
+    c.error = c.input->Seek(static_cast<Int64>(n), STREAM_SEEK_CUR, &c.position);
     return c.error == S_OK ? 0 : -1;
 }
 static int write(void *p, const void *src, size_t n) {
@@ -86,9 +77,9 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 count, Int32 test, 
     RINOK(callback->PrepareOperation(ask))
     RINOK(InStream_SeekToBegin(stream))
     Context c{stream, output, callback, S_OK, packed};
+    sup_lz4_result receipt{};
     const int rc = sup_lz4_decode_with_memory(&c, read, skip, write, progress, &receipt,
         sunpack_decoder_allocate, sunpack_decoder_free);
-    decoded = true;
     output.Release();
     if (c.error != S_OK) return c.error;
     if (rc == SUP_LZ4_MEMORY) return E_OUTOFMEMORY;

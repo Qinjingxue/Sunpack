@@ -5,6 +5,4 @@ use crate::scan::compression_stream::{
 use std::borrow::Cow;
 use std::io;
 
-include!("constants.rs");
-include!("api.rs");
 include!("compression.rs");

@@ -8,7 +8,7 @@ fn view_policy_keeps_independent_rejections_boundaries_and_saved_depths() {
         ConfiguredViews::parse([Some("apate:+02"), Some("plain"), Some("apate:1")].into_iter())
             .unwrap();
     let previous = rmp_serde::to_vec(&(true, [1u32, 2])).unwrap();
-    assert!(rmp_serde::from_slice::<ConfiguredViews>(&previous).unwrap() == policy);
+    assert!(rmp_serde::from_slice::<ConfiguredViews>(&previous).is_err());
     assert!(
         rmp_serde::from_slice::<ConfiguredViews>(&rmp_serde::to_vec(&policy).unwrap()).unwrap()
             == policy
@@ -39,7 +39,7 @@ fn view_policy_keeps_independent_rejections_boundaries_and_saved_depths() {
 
 fn check_view_reads(seed: u32, cases: RangeInclusive<usize>) {
     let physical: Vec<u8> = (0..128).collect();
-    let backing = ManagedReader::from_bytes(physical.clone(), ReaderConfig { cache_bytes: 128 });
+    let backing = ManagedReader::from_bytes(physical.clone());
 
     for case in cases {
         let mut state = (seed ^ (case as u32).wrapping_mul(0x9e37_79b9)).max(1);

@@ -389,7 +389,7 @@ pub struct ArchiveResult {
     pub(crate) volume_completeness: Option<VolumeCompleteness>,
     pub(crate) volume_attempts: Option<Arc<crate::io::archive_state::VolumeAttemptPlan>>,
     pub source_paths: Vec<PathBuf>,
-    pub password: Option<String>,
+    pub password: Option<Arc<str>>,
     pub discovery_source: DiscoverySource,
     pub partial: bool,
     pub retained: bool,
@@ -481,69 +481,6 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    fn settled(&self) -> bool {
-        !self.uncommitted && !self.archives.iter().any(|archive| archive.failure.as_ref()
-            .is_some_and(|failure| failure.kind == FailureKind::Cancelled))
-    }
-
-    /// After the physical root's publication and relocation are finished, keep
-    /// main's physical task summary rather than every successful segment. Scan
-    /// and durable observers consume the detailed results before this boundary.
-    fn compact_completed_extract(&mut self) {
-        if !self.settled() { return; }
-        // A blocked descendant needs its ancestors and successful siblings on
-        // the next attempt. Release receipts only when this entire root is done.
-        if !self.scan_incomplete && self.errors.is_empty() && self.cleanup_results.is_empty()
-            && self.archives.iter().all(|archive| archive.failure.is_none())
-        {
-            self.checkpoints = Vec::new();
-            self.generated_sources = Vec::new();
-        }
-        if self.archives.len() <= 1 {
-            if let Some(entry) = self.archives.first_mut() {
-                if entry.failure.is_none() && !entry.partial {
-                    entry.output = entry.output.as_deref().and_then(|path| std::path::absolute(path).ok());
-                }
-                entry.release_extract_provenance();
-            }
-            return;
-        }
-        // Most physical archives have a single result. Keep their first result
-        // inline and allocate a sibling vector only for multi-segment inputs.
-        let mut positions = HashMap::new();
-        let mut groups: Vec<(ArchiveResult, Vec<ArchiveResult>)> = Vec::new();
-        for mut archive in std::mem::take(&mut self.archives) {
-            let key = (crate::path_keys::path_key(&archive.path.to_string_lossy()), archive.depth);
-            archive.release_extract_provenance();
-            match positions.entry(key) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(groups.len());
-                    groups.push((archive, Vec::new()));
-                }
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    groups[*entry.get()].1.push(archive);
-                }
-            }
-        }
-        drop(positions);
-        self.archives.reserve(groups.len());
-        for (mut first, siblings) in groups {
-            let entries = std::iter::once(&first).chain(&siblings);
-            let succeeded = entries.clone().all(|entry| entry.failure.is_none() && !entry.partial);
-            if succeeded {
-                first.output = common_ancestor(entries.filter_map(|entry| entry.output.as_deref()));
-                for entry in siblings {
-                    first.files += entry.files;
-                    first.bytes += entry.bytes;
-                }
-                self.archives.push(first);
-            } else {
-                self.archives.push(first);
-                self.archives.extend(siblings);
-            }
-        }
-    }
-
     pub(crate) fn input_failures(&self) -> HashMap<String, InputFailure<'_>> {
         let mut inputs: HashMap<String, InputFailure<'_>> = HashMap::new();
         for archive in &self.archives {

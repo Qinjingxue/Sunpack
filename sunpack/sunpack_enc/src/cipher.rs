@@ -75,7 +75,6 @@ struct Ctr {
     primitive: Primitive,
     size: usize,
     initial: [u8; 128],
-    state: CtrState,
 }
 #[derive(Zeroize, ZeroizeOnDrop)]
 struct CtrState {
@@ -93,16 +92,15 @@ impl Ctr {
             primitive,
             size,
             initial: counter,
-            state: CtrState::new(counter),
         }
-    }
-    fn apply(&mut self, bytes: &mut [u8]) {
-        self.state.apply(&self.primitive, self.size, bytes);
     }
     fn apply_at(&self, offset: u64, bytes: &mut [u8]) {
         let mut state = CtrState::new(self.initial);
         let mut carry = offset / self.size as u64;
         for byte in state.counter[..self.size].iter_mut().rev() {
+            if carry == 0 {
+                break;
+            }
             let sum = *byte as u64 + (carry & 0xff);
             *byte = sum as u8;
             carry = (carry >> 8) + (sum >> 8);
@@ -216,11 +214,6 @@ impl Stream {
             n += nonce_len;
         }
         Self { stages }
-    }
-    pub fn apply(&mut self, bytes: &mut [u8]) {
-        for stage in &mut self.stages {
-            stage.apply(bytes);
-        }
     }
     pub fn apply_at(&self, offset: u64, bytes: &mut [u8]) {
         for stage in &self.stages {

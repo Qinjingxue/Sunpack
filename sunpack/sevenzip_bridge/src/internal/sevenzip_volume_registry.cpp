@@ -46,8 +46,8 @@ namespace sunpack::sevenzip
             const bool new_volume = found == entries_.end();
             if (new_volume)
             {
-                const bool persistent = !key.empty() && key.rfind("job:", 0) != 0;
-                auto gate = key.empty() ? nullptr : std::make_shared<VolumeSpaceGate>(key, sink_);
+                const bool persistent = key.rfind("job:", 0) != 0;
+                auto gate = std::make_shared<VolumeSpaceGate>(key, sink_);
                 auto state = std::make_shared<VolumeState>(key, persistent, std::move(gate));
                 const std::string_view state_key = state->key;
                 found = entries_.emplace(state_key, Entry{std::move(state)}).first;
@@ -152,7 +152,9 @@ namespace sunpack::sevenzip
                     ++it;
                     continue;
                 }
-                if (now < entry.reap_deadline || !entry.writer->is_quiescent())
+                // A job drains and unregisters from the writer before
+                // releasing its lease. No writer lock is needed here.
+                if (now < entry.reap_deadline)
                 {
                     if (!earliest || entry.reap_deadline < *earliest) earliest = entry.reap_deadline;
                     ++it;
@@ -249,9 +251,13 @@ namespace sunpack::sevenzip
             for (const auto &entry : entries_) if (entry.second.writer) writers.push_back(entry.second.writer);
         }
         std::size_t bytes = 0;
-        for (const auto &writer : writers) bytes += writer->idle_memory_bytes();
-        if (bytes >= (8U << 20))
-            for (const auto &writer : writers) writer->reclaim_idle_memory();
+        for (const auto &writer : writers)
+        {
+            bytes += writer->idle_memory_bytes();
+            if (bytes < (8U << 20)) continue;
+            for (const auto &candidate : writers) candidate->reclaim_idle_memory();
+            return;
+        }
     }
 
     void VolumeWriterRegistry::abort_all_space_gates() noexcept

@@ -95,10 +95,6 @@ void check_com_activation() {
 
 void check_snapshot_and_actions() {
     using toast_test::require;
-    const std::wstring original = L"C:\\测试\\failed & log.txt";
-    const auto decoded = hex_decode(hex_encode(original));
-    require(decoded && *decoded == original);
-    require(xml_escape(L"<&\"'>") == L"&lt;&amp;&quot;&apos;&gt;");
     std::vector<std::uint8_t> payload(36, 0);
     payload[0] = static_cast<std::uint8_t>(SnapshotKind::success);
     payload[1] = static_cast<std::uint8_t>(ProgressMode::determinate);
@@ -117,20 +113,19 @@ void check_snapshot_and_actions() {
     require(wrong_thread == RPC_E_WRONG_THREAD);
 
     Snapshot snapshot;
-    snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop & clean", L"0123456789abcdef0123456789abcdef"});
+    snapshot.actions.push_back({ActionKind::cancel_batch, L"<Stop & clean> \"'", "0123456789abcdef0123456789abcdef"});
     XmlDocument document;
     document.LoadXml(progress_xml(snapshot));
     const auto actions = document.GetElementsByTagName(L"action");
     require(actions.Length() == 1);
     const auto action = actions.Item(0).as<winrt::Windows::Data::Xml::Dom::XmlElement>();
-    require(action.GetAttribute(L"placement").empty() && action.GetAttribute(L"content") == L"Stop & clean");
+    require(action.GetAttribute(L"placement").empty() && action.GetAttribute(L"content") == snapshot.actions.front().label);
     const auto arguments = action.GetAttribute(L"arguments");
-    require(arguments == action_arguments(snapshot.actions.front()));
     ActivationCallback callback;
     winrt::check_hresult(callback.Activate(kAppId, arguments.c_str(), nullptr, 0));
     wchar_t batch[33]{};
     winrt::check_hresult(sunpack_toast_cancel_batch(batch, 33));
-    require(std::wstring_view(batch) == snapshot.actions.front().target);
+    require(std::wstring_view(batch) == L"0123456789abcdef0123456789abcdef");
     winrt::check_hresult(sunpack_toast_cancel_batch(batch, 33));
     require(batch[0] == L'\0');
     snapshot.actions.clear();
@@ -149,7 +144,7 @@ int main() {
         snapshot.batch_id = L"first";
         snapshot.title = L"Extracting";
         snapshot.progress_mode = ProgressMode::determinate;
-        snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", L"first"});
+        snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", "first"});
         {
             ToastPresenter presenter;
             presenter.show(snapshot, 1);
@@ -163,7 +158,7 @@ int main() {
             presenter.show(snapshot, 3);
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);
             toast_test::require(toast_test::banner.Content().GetElementsByTagName(L"action").Length() == 1);
-            snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", L"first"});
+            snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", "first"});
             presenter.show(snapshot, 4);
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);
 
@@ -223,7 +218,13 @@ int main() {
         ToastContext context;
         toast_test::require(SUCCEEDED(sunpack_toast_show(&context, payload.data(),
             static_cast<std::uint32_t>(payload.size()), 10)));
-        toast_test::require(toast_test::banner.Content().GetElementsByTagName(L"action").Length() == 1);
+        const auto actions = toast_test::banner.Content().GetElementsByTagName(L"action");
+        toast_test::require(actions.Length() == 1);
+        const auto arguments = actions.Item(0).as<winrt::Windows::Data::Xml::Dom::XmlElement>().GetAttribute(L"arguments");
+        const std::wstring_view argument_text(arguments);
+        toast_test::require(argument_text.starts_with(L"log|"));
+        toast_test::require(hex_decode(argument_text.substr(4)) == utf8_to_utf16(path));
+        toast_test::require(!hex_decode(L"410042")); // Embedded NUL cannot name a Windows path.
         toast_test::banner = nullptr;
         toast_test::history.clear();
         return 0;

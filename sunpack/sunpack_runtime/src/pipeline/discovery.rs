@@ -9,10 +9,10 @@ use crate::io::archive_state::{
 use crate::io::directory_errors::{DirectoryReadError, DirectoryReadErrors};
 use crate::io::reader::{ManagedReader, NativeArchiveSession};
 use crate::password::rar::resolve_embedded_rar_boundaries;
-use crate::path_keys::{component_root, path_ancestors, path_components, path_key};
+use crate::path_keys::{component_root, path_ancestors, path_components, path_key, path_key_into};
 use crate::scan::directory::{
     classify_scan_targets, filesystem_logical_name, walk_reachable_keys, NativeDirectoryScanOptions,
-    NativeDirectorySnapshot, NativeOutputInventory,
+    NativeDirectorySnapshot, NativeOutputInventory, NativeWatchCatalog,
 };
 use crate::scan::discovery::{
     CandidateProjection, EmbeddedAdmission, EmbeddedPageRow, EmbeddedVolumeOutcome, FileTargets, NativeCandidateTable,
@@ -42,8 +42,7 @@ pub(super) struct Task {
     pub context: Option<TaskContext>,
 }
 
-// A retry snapshot already owns its report scope. Scope-only tasks can drop
-// the snapshot as soon as discovery is complete.
+// Scope-only tasks can drop the retry inventory as soon as discovery is complete.
 pub(super) enum TaskContext {
     Report(Arc<NativeDiscoveryScope>),
     Retry(Arc<RetryScope>),
@@ -122,8 +121,23 @@ impl Default for Discovered {
 
 pub(super) struct RetryScope {
     scope: Arc<NativeDiscoveryScope>,
-    snapshot: NativeDirectorySnapshot,
+    snapshot: Option<NativeDirectorySnapshot>,
     bucket: String,
+}
+
+impl RetryScope {
+    fn new(scope: NativeDiscoveryScope, snapshot: NativeDirectorySnapshot, bucket: String, request: &Request) -> Self {
+        Self {
+            snapshot: retry_catalog(request, &scope).is_none().then_some(snapshot),
+            scope: Arc::new(scope),
+            bucket,
+        }
+    }
+}
+
+fn retry_catalog<'a>(request: &'a Request, scope: &NativeDiscoveryScope) -> Option<&'a NativeWatchCatalog> {
+    request.watch_catalog.as_deref().filter(|_| request.discovery_scope.as_ref()
+        .is_some_and(|active| active.key() == scope.key()))
 }
 
 type InputHeadKey = (String, u64, Option<Arc<crate::io::view::ReadView>>);
@@ -140,12 +154,11 @@ fn scope_view(
     snapshot: &NativeDirectorySnapshot,
     scope: &NativeDiscoveryScope,
 ) -> NativeDirectorySnapshot {
-    snapshot.view(
-        snapshot
-            .rows()
-            .filter(|&row| scope.contains(&snapshot.table.paths[row]))
-            .collect(),
-    )
+    let mut key = String::new();
+    snapshot.view(snapshot.rows().filter(|&row| {
+        path_key_into(&snapshot.table.paths[row], &mut key);
+        scope.contains_key(&key)
+    }).collect())
 }
 
 fn scan_discovery_scope(
@@ -402,7 +415,7 @@ pub(super) fn discover(
         if retain_task_context {
             retry_scopes.push(Arc::new(RetryScope {
                 scope: Arc::new(scope.clone()),
-                snapshot: raw,
+                snapshot: Some(raw),
                 bucket: String::new(),
             }));
         }
@@ -454,11 +467,7 @@ pub(super) fn discover(
             Err(error) => return Err(error),
         }
         if retain_task_context {
-            retry_scopes.push(Arc::new(RetryScope {
-                scope: Arc::new(scope),
-                snapshot: raw,
-                bucket,
-            }));
+            retry_scopes.push(Arc::new(RetryScope::new(scope, raw, bucket, request)));
         }
     }
     for (filtered, _) in shared_snapshots.values() {
@@ -644,7 +653,7 @@ impl OutputDiscovery {
             &mut result.tasks,
             &[Arc::new(RetryScope {
                 scope: Arc::new(NativeDiscoveryScope::new(root, None, Vec::new())),
-                snapshot: raw,
+                snapshot: Some(raw),
                 bucket: String::new(),
             })],
         );
@@ -765,13 +774,8 @@ pub(super) fn retry_volume(
     let (filtered, raw) = options.refresh_relation_bucket(
         &context.scope,
         &seed,
-        &context.snapshot,
-        request.watch_catalog.as_deref().filter(|_| {
-            request
-                .discovery_scope
-                .as_ref()
-                .is_some_and(|scope| path_key(&scope.root) == path_key(&context.scope.root))
-        }),
+        context.snapshot.as_ref(),
+        retry_catalog(request, &context.scope),
         request.origin == Origin::Watch,
     )?;
     let mut verified = HashMap::new();
@@ -807,8 +811,11 @@ pub(super) fn retry_volume(
                 return false;
             }
         }
+        if required.len() == 1 {
+            return input.physical_paths().any(|path| required.contains(&path_key(path)));
+        }
         let mut matched = HashSet::new();
-        required.is_empty() || input.physical_paths().any(|path| {
+        input.physical_paths().any(|path| {
             required.get(&path_key(path)).is_some_and(|key| {
                 matched.insert(key) && matched.len() == required.len()
             })
@@ -870,8 +877,9 @@ pub(super) fn find_watch_volume(
             || logical.input.parts.len() > 1 || logical.input.volume_attempts.is_some()))) {
         return Ok(None);
     }
-    let context = Arc::new(RetryScope { scope: Arc::new(scope.clone()), snapshot: raw,
-        bucket: crate::scan::catalog::catalog_stem(&path) });
+    let context = Arc::new(RetryScope::new(
+        scope.clone(), raw, crate::scan::catalog::catalog_stem(&path), request,
+    ));
     let mut seen = HashSet::new();
     let mut generations = Vec::new();
     for task in &mut discovered.tasks {
@@ -910,11 +918,13 @@ fn configured_table(
     // ordinary batch and its IOCP scan free of view evidence when all rows reject.
     let probes = config.probes();
     let mapped = probes.enabled() && raw.rows().any(|row| raw.table.could_derive_view(row, probes));
+    let targets = targets.filter(|_| config.plain || mapped)
+        .map(|targets| (targets, targets.selected_view(filtered)));
     let mut table = if config.plain {
         NativeCandidateTable::from_directory_with_shared_zip_scan(
             raw,
             filtered,
-            targets,
+            targets.as_ref().map(|(targets, rows)| (*targets, rows)),
             request.deep,
             reuse_zip,
             mapped && (request.deep || request.config.embedded_scan.enabled),

@@ -20,7 +20,6 @@
 #include <cmath>
 #include "toast.h"
 #include <limits>
-#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -39,6 +38,7 @@ using winrt::Windows::UI::Notifications::ToastNotificationManager;
 
 constexpr wchar_t kAppId[] = L"SunPack.Watch.Toast";
 constexpr wchar_t kToastGroup[] = L"SunPack";
+constexpr std::wstring_view kProgressTagSuffix = L"-p";
 constexpr CLSID kToastActivatorClsid = {
     0xc5a6b4e9, 0x3184, 0x44e2, {0x9f, 0x15, 0x6a, 0x71, 0x80, 0x4f, 0x7a, 0x36}
 };
@@ -86,7 +86,8 @@ enum class ActionKind : std::uint8_t {
 struct Action {
     ActionKind kind{};
     std::wstring label;
-    std::wstring target;
+    // Borrow the UTF-8 payload until the synchronous presenter call returns.
+    std::string_view target;
 };
 
 struct Snapshot {
@@ -102,9 +103,7 @@ struct Snapshot {
     std::vector<Action> actions;
 };
 
-std::wstring xml_escape(std::wstring_view text) {
-    std::wstring result;
-    result.reserve(text.size());
+void append_xml_text(std::wstring& result, std::wstring_view text) {
     for (const wchar_t ch : text) {
         switch (ch) {
         case L'&': result += L"&amp;"; break;
@@ -118,33 +117,36 @@ std::wstring xml_escape(std::wstring_view text) {
             }
         }
     }
-    return result;
 }
 
-std::wstring utf8_to_utf16(const std::uint8_t* data, std::size_t size) {
-    if (size == 0) {
-        return {};
-    }
-    if (size > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+int utf16_size(std::string_view text) {
+    if (text.empty()) return 0;
+    if (text.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         throw std::runtime_error("UTF-8 field is too large");
     }
     const int required = MultiByteToWideChar(
         CP_UTF8,
         MB_ERR_INVALID_CHARS,
-        reinterpret_cast<const char*>(data),
-        static_cast<int>(size),
+        text.data(),
+        static_cast<int>(text.size()),
         nullptr,
         0
     );
     if (required <= 0) {
         winrt::throw_last_error();
     }
+    return required;
+}
+
+std::wstring utf8_to_utf16(std::string_view text) {
+    const int required = utf16_size(text);
+    if (required == 0) return {};
     std::wstring result(static_cast<std::size_t>(required), L'\0');
     if (MultiByteToWideChar(
         CP_UTF8,
         MB_ERR_INVALID_CHARS,
-        reinterpret_cast<const char*>(data),
-        static_cast<int>(size),
+        text.data(),
+        static_cast<int>(text.size()),
         result.data(),
         required
     ) != required) {
@@ -153,53 +155,8 @@ std::wstring utf8_to_utf16(const std::uint8_t* data, std::size_t size) {
     return result;
 }
 
-std::string utf16_to_utf8(std::wstring_view value) {
-    if (value.empty()) {
-        return {};
-    }
-    const int required = WideCharToMultiByte(
-        CP_UTF8,
-        WC_ERR_INVALID_CHARS,
-        value.data(),
-        static_cast<int>(value.size()),
-        nullptr,
-        0,
-        nullptr,
-        nullptr
-    );
-    if (required <= 0) {
-        winrt::throw_last_error();
-    }
-    std::string result(static_cast<std::size_t>(required), '\0');
-    if (WideCharToMultiByte(
-        CP_UTF8,
-        WC_ERR_INVALID_CHARS,
-        value.data(),
-        static_cast<int>(value.size()),
-        result.data(),
-        required,
-        nullptr,
-        nullptr
-    ) != required) {
-        winrt::throw_last_error();
-    }
-    return result;
-}
-
-std::wstring hex_encode(std::wstring_view value) {
-    constexpr wchar_t digits[] = L"0123456789ABCDEF";
-    const std::string utf8 = utf16_to_utf8(value);
-    std::wstring result;
-    result.reserve(utf8.size() * 2);
-    for (const unsigned char byte : utf8) {
-        result.push_back(digits[byte >> 4]);
-        result.push_back(digits[byte & 0x0f]);
-    }
-    return result;
-}
-
 std::optional<std::wstring> hex_decode(std::wstring_view value) {
-    if (value.empty() || value.size() % 2 != 0 || value.size() > 65534) {
+    if (value.empty() || value.size() % 2 != 0 || value.size() / 2 > std::numeric_limits<int>::max()) {
         return std::nullopt;
     }
     auto digit = [](wchar_t ch) -> int {
@@ -208,17 +165,17 @@ std::optional<std::wstring> hex_decode(std::wstring_view value) {
         if (ch >= L'A' && ch <= L'F') return ch - L'A' + 10;
         return -1;
     };
-    std::vector<std::uint8_t> bytes(value.size() / 2);
+    std::string bytes(value.size() / 2, '\0');
     for (std::size_t index = 0; index < bytes.size(); ++index) {
         const int high = digit(value[index * 2]);
         const int low = digit(value[index * 2 + 1]);
-        if (high < 0 || low < 0) {
+        if (high < 0 || low < 0 || (high == 0 && low == 0)) {
             return std::nullopt;
         }
-        bytes[index] = static_cast<std::uint8_t>((high << 4) | low);
+        bytes[index] = static_cast<char>((high << 4) | low);
     }
     try {
-        return utf8_to_utf16(bytes.data(), bytes.size());
+        return utf8_to_utf16(bytes);
     } catch (...) {
         return std::nullopt;
     }
@@ -397,12 +354,12 @@ public:
         return value;
     }
 
-    std::wstring string() {
+    std::string_view text() {
         const std::uint32_t length = uint32();
         require(length);
-        std::wstring result = utf8_to_utf16(payload_.data() + offset_, length);
+        auto* start = reinterpret_cast<const char*>(payload_.data() + offset_);
         offset_ += length;
-        return result;
+        return {start, length};
     }
 
     bool finished() const noexcept { return offset_ == payload_.size(); }
@@ -429,20 +386,22 @@ Snapshot parse_snapshot(std::span<const std::uint8_t> payload) {
     }
     const double progress = reader.floating();
     result.progress_value = std::isfinite(progress) ? std::clamp(progress, 0.0, 1.0) : 0.0;
-    result.batch_id = reader.string();
-    result.title = reader.string();
-    result.body = reader.string();
-    result.progress_title = reader.string();
-    result.progress_status = reader.string();
-    result.progress_value_text = reader.string();
+    result.batch_id = utf8_to_utf16(reader.text());
+    result.title = utf8_to_utf16(reader.text());
+    result.body = utf8_to_utf16(reader.text());
+    result.progress_title = utf8_to_utf16(reader.text());
+    result.progress_status = utf8_to_utf16(reader.text());
+    result.progress_value_text = utf8_to_utf16(reader.text());
     if (result.progress_mode < ProgressMode::none || result.progress_mode > ProgressMode::indeterminate) {
         throw std::runtime_error("invalid Toast progress mode");
     }
+    result.actions.reserve(action_count);
     for (std::uint8_t index = 0; index < action_count; ++index) {
         Action action;
         action.kind = static_cast<ActionKind>(reader.byte());
-        action.label = reader.string();
-        action.target = reader.string();
+        action.label = utf8_to_utf16(reader.text());
+        action.target = reader.text();
+        utf16_size(action.target); // Validate before using the original bytes in XML.
         if (action.kind != ActionKind::open_directory && action.kind != ActionKind::open_log && action.kind != ActionKind::cancel_batch) {
             throw std::runtime_error("invalid Toast action kind");
         }
@@ -457,22 +416,28 @@ Snapshot parse_snapshot(std::span<const std::uint8_t> payload) {
     return result;
 }
 
-std::wstring action_arguments(const Action& action) {
-    return std::wstring(action.kind == ActionKind::cancel_batch ? L"cancel|" : action.kind == ActionKind::open_directory ? L"dir|" : L"log|") + hex_encode(action.target);
-}
-
 void append_actions_xml(std::wstring& xml, const std::vector<Action>& actions, bool progress) {
-    if (actions.empty()) return;
-    xml += L"<actions>";
+    bool added = false;
     for (const auto& action : actions) {
         if (progress && action.kind != ActionKind::cancel_batch) continue;
+        if (!added) {
+            xml += L"<actions>";
+            added = true;
+        }
         xml += L"<action activationType=\"background\" content=\"";
-        xml += xml_escape(action.label);
+        append_xml_text(xml, action.label);
         xml += L"\" arguments=\"";
-        xml += action_arguments(action); // Fixed prefix and a hex-encoded target.
+        xml += action.kind == ActionKind::cancel_batch ? L"cancel|" : action.kind == ActionKind::open_directory ? L"dir|" : L"log|";
+        constexpr wchar_t digits[] = L"0123456789ABCDEF";
+        constexpr std::wstring_view suffix = L"\"/></actions></toast>";
+        xml.reserve(xml.size() + action.target.size() * 2 + suffix.size());
+        for (const unsigned char byte : action.target) {
+            xml.push_back(digits[byte >> 4]);
+            xml.push_back(digits[byte & 0x0f]);
+        }
         xml += L"\"/>";
     }
-    xml += L"</actions>";
+    if (added) xml += L"</actions>";
 }
 
 std::wstring progress_xml(const Snapshot& snapshot) {
@@ -514,7 +479,16 @@ private:
         if (snapshot.batch_id.empty() || snapshot.batch_id.size() + suffix.size() > 64) {
             throw std::runtime_error("invalid Toast batch id");
         }
-        return snapshot.batch_id + std::wstring(suffix);
+        std::wstring tag;
+        tag.reserve(snapshot.batch_id.size() + suffix.size());
+        tag.append(snapshot.batch_id);
+        tag.append(suffix);
+        return tag;
+    }
+
+    bool has_progress_for(std::wstring_view batch_id) const noexcept {
+        return !progress_tag_.empty() &&
+            std::wstring_view(progress_tag_).substr(0, progress_tag_.size() - kProgressTagSuffix.size()) == batch_id;
     }
 
     void remove(std::wstring_view tag) noexcept {
@@ -535,7 +509,10 @@ private:
     }
 
     void show_progress(const Snapshot& snapshot, std::uint64_t sequence) {
-        const std::wstring tag = toast_tag(snapshot, L"-p");
+        const bool same_batch = has_progress_for(snapshot.batch_id);
+        std::wstring new_tag;
+        if (!same_batch) new_tag = toast_tag(snapshot, kProgressTagSuffix);
+        const auto& tag = same_batch ? progress_tag_ : new_tag;
         NotificationData data;
         const auto values = data.Values();
         values.Insert(L"title", snapshot.title);
@@ -552,7 +529,6 @@ private:
         // Keep the original controls throughout a batch. NotificationData
         // cannot change buttons; replacing XML just to hide Stop would show
         // another popup. Late clicks are checked against the active batch.
-        const bool same_batch = progress_tag_ == tag;
         if (same_batch) {
             const auto updated = notifier_.Update(data, tag, kToastGroup);
             if (updated == NotificationUpdateResult::Succeeded) {
@@ -576,28 +552,30 @@ private:
         hide_progress_popup();
         notifier_.Show(toast);
         progress_popup_ = toast;
-        progress_tag_ = tag;
+        if (!same_batch) progress_tag_ = std::move(new_tag);
     }
 
     void show_final(const Snapshot& snapshot) {
-        const std::wstring progress_tag = toast_tag(snapshot, L"-p");
         const std::wstring final_tag = toast_tag(snapshot, L"-f");
+        const auto stale_progress_tag = has_progress_for(snapshot.batch_id)
+            ? std::wstring{} : toast_tag(snapshot, kProgressTagSuffix);
 
         // History.Remove alone leaves the on-screen banner alive. Hide it
         // before Show so Windows need not queue completion behind that banner.
-        const bool current_batch = progress_tag_ == progress_tag;
         clear();
-        if (!current_batch) {
-            remove(progress_tag);
+        if (!stale_progress_tag.empty()) {
+            remove(stale_progress_tag);
         }
 
         // Terminal notifications intentionally use their own per-batch tag.
         // Windows owns their banner lifetime and keeps them in Notification Center.
         std::wstring xml = L"<toast launch=\"noop\"><visual><binding template=\"ToastGeneric\"><text>";
-        xml += xml_escape(snapshot.title);
+        append_xml_text(xml, snapshot.title);
         xml += L"</text>";
         if (!snapshot.body.empty()) {
-            xml += L"<text>" + xml_escape(snapshot.body) + L"</text>";
+            xml += L"<text>";
+            append_xml_text(xml, snapshot.body);
+            xml += L"</text>";
         }
         xml += L"</binding></visual>";
         append_actions_xml(xml, snapshot.actions, false);
@@ -621,7 +599,7 @@ struct ToastContext {
     // Only the activation helper registers the COM callback. A presenter in
     // the resident runtime must not consume an activation that only the
     // helper forwards through the existing command pipe.
-    std::unique_ptr<ToastPresenter> presenter;
+    std::optional<ToastPresenter> presenter;
     DWORD owner_thread = GetCurrentThreadId();
 };
 
@@ -663,7 +641,7 @@ HRESULT sunpack_toast_show(void* raw, const std::uint8_t* data,
         if (!data) winrt::throw_hresult(E_INVALIDARG);
         const auto snapshot = parse_snapshot(std::span<const std::uint8_t>(data, size));
         if (!context.presenter) {
-            context.presenter = std::make_unique<ToastPresenter>();
+            context.presenter.emplace();
         }
         context.presenter->show(snapshot, sequence);
     });

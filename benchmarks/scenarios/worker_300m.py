@@ -226,7 +226,7 @@ def main(argv=None):
                         started = time.perf_counter()
                         request = {'job_id': 'benchmark', 'operation':'extract', 'origin':'foreground', 'output_dir':str(output), 'archive_input':archive, 'password_candidates':[], 'report_progress':False}
                         if item.get('password'):
-                            request.update(password=item['password'], password_verified=True, encrypted=True)
+                            request.update(password=item['password'], encrypted=True)
                         send(proc.stdin, request)
                         while True:
                             event = read_frame(proc.stdout)

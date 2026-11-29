@@ -1063,13 +1063,14 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
     };
     let passwords = crate::core::passwords::PasswordSnapshot::default();
     let user_signature = user_password_signature(&[]);
+    let password_signature = password_source_signature(&user_signature, &passwords.scope_signature(b));
     for kind in [FailureKind::WrongPassword, FailureKind::MissingVolume] {
         let mut outcome = Outcome::default();
         outcome.archives.push(completion_archive(path, 1, Some(kind)));
         let failures = outcome.input_failures();
         let failure = &failures[&crate::path_keys::path_key(path)];
         let entry = make_blocker(&candidate, "blocked", failure,
-            &passwords, &user_signature, None, None, b);
+            &password_signature, None, None, b);
         assert_eq!(entry.failure_payload["password_scope_dir"], json!(b));
         if failure.password.is_some() {
             assert_eq!(entry.failure_payload["password_signature"],
@@ -1141,8 +1142,10 @@ fn retained_carrier_segments_share_blockers_without_hiding_independent_terminal_
         },
     };
     let passwords = crate::core::passwords::PasswordSnapshot::default();
+    let directory = Path::new(retained_path).parent().unwrap();
+    let password_signature = password_source_signature(&user_password_signature(&[]), &passwords.scope_signature(directory));
     let entry = make_blocker(&candidate, "carrier blocked", carrier,
-        &passwords, &user_password_signature(&[]), None, None, Path::new(retained_path).parent().unwrap());
+        &password_signature, None, None, directory);
     assert_eq!(entry.status, "suspended_missing_volume");
     assert_eq!(entry.failure_payload["blockers"], json!(["missing_volume", "password"]));
     assert_eq!(entry.failure_payload["password_signature"],
@@ -1654,9 +1657,9 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         Active {
             max_depth: usize::MAX,
             deep: false, root: String::new(), recovery: None, password_scope: base.clone(),
-            passwords: Arc::default(),
+            password_signature: Arc::default(),
             groups: Arc::new(Mutex::new(SourceGroups {
-                owners: names.iter().map(|path| (watch_path_key(path), path.clone())).collect(),
+                owners: names.iter().map(|path| (watch_path_key(path), path.as_str().into())).collect(),
                 ..SourceGroups::default()
             })),
             inputs: names.into_iter().map(|path| (watch_path_key(&path), AdmittedInput {
@@ -1849,7 +1852,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
             (key(other_output), other.to_string_lossy().into_owned())]))),
         batch: Arc::from("batch"), toast: None, hub: Arc::clone(&hub),
         groups: Arc::new(Mutex::new({
-            let owners = HashMap::from([(key(alias), alias.to_string_lossy().into_owned())]);
+            let owners = HashMap::from([(key(alias), SourceOwner::from(alias.to_string_lossy().as_ref()))]);
             let mut groups = SourceGroups { owners, ..SourceGroups::default() };
             groups.insert(Arc::clone(&group));
             groups
@@ -1888,16 +1891,18 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     drop(deferred);
     assert_eq!(observer.outputs.lock().unwrap().paths.len(), 2);
     assert!(observer.claimed.lock().unwrap().finished.is_empty());
+    {
+        let mut groups = observer.groups.lock().unwrap();
+        groups.take(&key(head));
+        assert!(!groups.can_finish_alias(&key(other)));
+    }
 
     // A single head can finish independently when only the tail was
     // admitted and the unrelated root remains active.
     let mut unique = SourceGroups::default();
     unique.insert(Arc::clone(&group));
-    {
-        let mut groups = observer.groups.lock().unwrap();
-        unique.owners = std::mem::take(&mut groups.owners);
-        *groups = unique;
-    }
+    unique.owners.insert(key(alias), alias.to_string_lossy().as_ref().into());
+    *observer.groups.lock().unwrap() = unique;
     let mut early = Box::pin(observer.root_finished(2, head, outcome, 1));
     assert!(early.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     let root = hub.wait(None).roots.into_iter().next().unwrap();
@@ -1913,8 +1918,8 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
 
     // Directly admitted roots still settle independently of their peers.
     observer.groups.lock().unwrap().owners.extend([
-        (key(head), head.to_string_lossy().into_owned()),
-        (key(other), other.to_string_lossy().into_owned()),
+        (key(head), head.to_string_lossy().as_ref().into()),
+        (key(other), other.to_string_lossy().as_ref().into()),
     ]);
     observer.roots_planned([
         (head.to_str().unwrap(), &[][..]),
@@ -2062,7 +2067,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
             toast: None,
             hub: Arc::new(Hub::new()),
             groups: Arc::new(Mutex::new(SourceGroups {
-                owners: HashMap::from([(key(&source), owner.to_owned())]),
+                owners: HashMap::from([(key(&source), owner.into())]),
                 ..SourceGroups::default()
             })),
             claimed: Arc::default(),

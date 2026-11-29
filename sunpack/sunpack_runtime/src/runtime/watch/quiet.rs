@@ -174,10 +174,8 @@ impl Activity {
     pub(super) fn metadata(&self, candidate: &WatchCandidateRow, now: Instant) {
         let mut state = self.0.state.lock().unwrap();
         if state.observed.is_some_and(|previous| previous > now) { return; }
-        state.observed = Some(now);
         if is_boundary(candidate) { state.quiet.end_phase(); }
-        state.baseline = Some((candidate.size, candidate.mtime,
-            candidate.observation.file_id.clone(), candidate.observation.change_usn));
+        state.remember(candidate, now);
     }
     pub(super) fn boundary_observation(&self, candidate: &WatchCandidateRow,
         now: Instant, at: f64, confirmation: f64) {
@@ -186,9 +184,7 @@ impl Activity {
         let reset = state.baseline.as_ref().is_some_and(|(size, _, id, _)|
             *size > candidate.size || *id != candidate.observation.file_id);
         state.quiet.observe(at, is_boundary(candidate), reset, false);
-        state.observed = Some(now);
-        state.baseline = Some((candidate.size, candidate.mtime,
-            candidate.observation.file_id.clone(), candidate.observation.change_usn));
+        state.remember(candidate, now);
         state.due = Some(state.quiet.boundary_deadline(now, confirmation));
     }
     #[cfg(test)]
@@ -202,10 +198,21 @@ impl Activity {
 }
 
 impl ActivityState {
+    fn remember(&mut self, candidate: &WatchCandidateRow, now: Instant) {
+        self.observed = Some(now);
+        let observation = &candidate.observation;
+        let (size, mtime, id, usn) = self.baseline.get_or_insert_with(Default::default);
+        *size = candidate.size;
+        *mtime = candidate.mtime;
+        if *id != observation.file_id {
+            id.clone_from(&observation.file_id);
+        }
+        *usn = observation.change_usn;
+    }
+
     fn record(&mut self, candidate: &WatchCandidateRow, now: Instant, at: f64, reset: bool,
         forced_content_change: Option<bool>) {
         if self.observed.is_some_and(|previous| previous > now) { return; }
-        self.observed = Some(now);
         let changed = forced_content_change.unwrap_or_else(||
             self.baseline.as_ref().is_none_or(|(size, mtime, id, usn)|
                 content_changed(*size, *mtime, id, *usn, candidate)));
@@ -220,8 +227,7 @@ impl ActivityState {
         if changed || forced_content_change.is_some() {
             self.due = Some(after(now, self.quiet.content_wait(changed && boundary)));
         }
-        self.baseline = Some((candidate.size, candidate.mtime,
-            candidate.observation.file_id.clone(), candidate.observation.change_usn));
+        self.remember(candidate, now);
     }
 }
 
@@ -260,16 +266,6 @@ impl Quiet {
             last: value.last_content_event_at,
             samples: None,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn content_deadline(
-        &mut self, now: Instant, observed_at: f64, boundary: bool, reset: bool,
-        retry_unchanged: bool,
-    ) -> Instant {
-        if retry_unchanged { return now; }
-        self.observe(observed_at, boundary, reset, true);
-        after(now, self.content_wait(boundary))
     }
 
     #[inline]

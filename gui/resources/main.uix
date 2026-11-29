@@ -211,9 +211,9 @@ export default {
       if(patch.scope!==this.passwordScope) return;
       // The writer already committed a verified replacement. Keep the rest of
       // the saved-password list (and its mounted virtual rows) intact.
-      let rows=this.passwords.rows.slice();
-      let i=rows.findIndex(row=>row.original===patch.original);
+      let i=this.passwords.rows.findIndex(row=>row.original===patch.original);
       if(i<0) { this.filterPasswords(); return; } // Recover from stale UI state.
+      let rows=this.passwords.rows.slice();
       let replacement=patch.row;
       replacement.id=rows[i].id;
       rows[i]=replacement;
@@ -539,9 +539,15 @@ export default {
       this.rootRows=this.rootRows.filter(r=>!removed.has(r.id)).map(r=>renamed.has(r.id)?Object.assign({},r,renamed.get(r.id)):r);
     },
     pruneRootDrafts() {
-      let ids=new Set(this.rootRows.map(r=>r.id)),drafts=Object.assign({},this.rootDrafts);
-      for(let d of Object.values(drafts)) if(d.original&&!d.pending&&this.rootCell!==d.id&&ids.has(d.id)&&JSON.stringify(this.rootValue(d))===d.baseline) delete drafts[d.id];
-      this.rootDrafts=drafts;
+      let ids,drafts;
+      for(let d of Object.values(this.rootDrafts)) {
+        if(!d.original||d.pending||this.rootCell===d.id||JSON.stringify(this.rootValue(d))!==d.baseline) continue;
+        if(!ids) ids=new Set(this.rootRows.map(r=>r.id));
+        if(!ids.has(d.id)) continue;
+        if(!drafts) drafts=Object.assign({},this.rootDrafts);
+        delete drafts[d.id];
+      }
+      if(drafts) this.rootDrafts=drafts;
     },
     commitField(f) {
       let draft=this.drafts[f.id]||this.toggleDrafts[f.id];
@@ -744,15 +750,19 @@ export default {
       this.putPasswordDraft(d);
     },
     prunePasswordDrafts() {
-      this.passwordNew=this.passwordNew.filter(p=>!this.passwordDrafts[p.id]||!this.passwordDrafts[p.id].original);
-      let drafts=Object.assign({},this.passwordDrafts),changed=false;
-      for(let id of Object.keys(drafts)) {
-        let d=drafts[id];
+      let saved=p=>this.passwordDrafts[p.id]?.original;
+      if(this.passwordNew.some(saved)) this.passwordNew=this.passwordNew.filter(p=>!saved(p));
+      let drafts;
+      for(let d of Object.values(this.passwordDrafts)) {
+        let id=d.id;
         if(id===this.passwordCell||d.pending||d.error||!d.original) continue;
         let baseline=JSON.parse(d.original);
-        if(d.value===baseline.value&&d.enabled===baseline.enabled) { delete drafts[id]; changed=true; }
+        if(d.value===baseline.value&&d.enabled===baseline.enabled) {
+          if(!drafts) drafts=Object.assign({},this.passwordDrafts);
+          delete drafts[id];
+        }
       }
-      if(changed) this.passwordDrafts=drafts;
+      if(drafts) this.passwordDrafts=drafts;
     },
     isDirectoryValue(value) { return typeof value==='string'&&/^(?:[a-zA-Z]:[\\/]|[\\/]{2}|\.{1,2}(?:[\\/]|$)|~[\\/])/.test(value); },
     entryLabel(value) { return value.split(String.fromCharCode(13)).join('␍').split(String.fromCharCode(10)).join('↵'); },

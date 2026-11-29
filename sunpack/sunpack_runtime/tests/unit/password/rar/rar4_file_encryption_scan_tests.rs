@@ -55,7 +55,7 @@ fn rar4_aes_compressed_member_uses_its_table_only_at_an_independent_start() {
         ], Some(0))
     };
     let verify = |bytes| {
-        let reader = ManagedReader::from_bytes(bytes, Default::default());
+        let reader = ManagedReader::from_bytes(bytes);
         prepare_rar_ranges(&[RangeSpec::entire(&reader)]).unwrap_or_else(|_| panic!("readable compressed start"))
             .verify(&candidates, None).unwrap()
     };
@@ -166,13 +166,13 @@ fn local_header_password_evidence_does_not_require_contiguous_volumes() {
     // A RAR byte split inside its plaintext main header must assemble the
     // exact contiguous prefix before parsing the first password evidence.
     let split = VolumeSet::new([&head[..12], &head[12..]].into_iter().enumerate().map(|(i, data)| VolumeSpec {
-        reader: ManagedReader::from_bytes(data.to_vec(), Default::default()),
+        reader: ManagedReader::from_bytes(data.to_vec()),
         number: i as u32 + 1, start: 0, end: None,
     }).collect());
     assert!(matches!(prepare_rar_ranges(&split.contiguous_ranges()), Ok(RarPasswordContext { material: RarPasswordMaterial::Header(_) })));
     let volumes = VolumeSet::new(vec![
-        VolumeSpec { reader: ManagedReader::from_bytes(head, Default::default()), number: 1, start: 0, end: None },
-        VolumeSpec { reader: ManagedReader::from_bytes(vec![], Default::default()), number: 3, start: 0, end: None },
+        VolumeSpec { reader: ManagedReader::from_bytes(head), number: 1, start: 0, end: None },
+        VolumeSpec { reader: ManagedReader::from_bytes(vec![]), number: 3, start: 0, end: None },
     ]);
     let result = native_volumes::prepare_fixed(&volumes, &[], &[]);
     assert!(matches!(result, Ok(PasswordContext::Rar(context)) if matches!(context.material, RarPasswordMaterial::Header(_))));

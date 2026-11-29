@@ -515,7 +515,7 @@ fn open_views(
     let probes = request.config.filesystem.read_views.probes();
     let screened = scope.raw.table.relation_anchors[row]
         .as_ref()
-        .is_some_and(|anchor| ViewProbes::was_probed(anchor.reject_mask()));
+        .is_some_and(|anchor| ViewProbes::was_probed(anchor.probe_evidence()));
     if !screened && !probes.could_derive(Some(size), probes.probe_evidence(&file, size, &[])) {
         return Ok(None);
     }

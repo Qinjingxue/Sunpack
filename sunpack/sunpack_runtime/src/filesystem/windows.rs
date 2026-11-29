@@ -258,6 +258,17 @@ pub(super) fn watch_volume_device(path: &Path) -> io::Result<String> {
     }
 }
 
+pub(super) fn watch_root_checkpoint(path: &Path) -> (Option<crate::io::reader::DirectoryIdentity>, io::Result<String>) {
+    match open_watch_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, true) {
+        Ok(file) => (
+            crate::io::reader::capture_directory_identity_from(&file, true).ok(),
+            volume_for_handle(&file, path),
+        ),
+        // A volume lookup can still succeed when the directory denies read attributes.
+        Err(_) => (None, watch_volume_device(path)),
+    }
+}
+
 fn volume_for_handle(file: &File, path: &Path) -> io::Result<String> {
     // VOLUME_NAME_GUID returns \\?\Volume{GUID}\, including through a mount
     // point. The opened name can skip normalization because only the prefix matters.

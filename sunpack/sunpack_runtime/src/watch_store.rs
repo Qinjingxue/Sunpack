@@ -7,7 +7,6 @@ use crate::collections::trim_map;
 use crate::io::resource_lifecycle::TrackedFile;
 use crate::path_keys::descendant_key_range;
 use crate::wal::{self, Kind};
-use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,24 +26,26 @@ pub(crate) fn recorded_file_is_absent(path: &str) -> bool {
     }
 }
 
-// Serialize the existing path list schema; index canonical keys only in memory.
+// Serialize the original spelling and store it only when it differs from the key.
 // Ancestor lookup and subtree retirement do not scan unrelated sibling outputs.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PathSet(BTreeMap<String, String>);
+pub(crate) struct PathSet(BTreeMap<String, Option<String>>);
 impl Serialize for PathSet {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.values())
+        serializer.collect_seq(self.iter())
     }
 }
 impl<'de> Deserialize<'de> for PathSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let paths = Vec::<String>::deserialize(deserializer)?;
-        Ok(Self(paths.into_iter().map(|p| (watch_path_key(&p), p)).collect()))
+        let mut set = Self::default();
+        for path in paths { set.insert(path); }
+        Ok(set)
     }
 }
 impl PathSet {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
-        self.0.values()
+        self.0.iter().map(|(key, spelling)| spelling.as_ref().unwrap_or(key))
     }
     pub(crate) fn contains(&self, path: &str) -> bool {
         self.0.contains_key(&watch_path_key(path))
@@ -58,13 +59,15 @@ impl PathSet {
             .any(|ancestor| self.0.contains_key(ancestor))
     }
     fn drain_under(&mut self, key: &str) -> impl Iterator<Item = String> + '_ {
-        let root = self.0.remove(key);
+        let root = self.0.remove_entry(key);
         self.0.extract_if(descendant_key_range(key), |_, _| true)
-            .map(|(_, path)| path)
             .chain(root)
+            .map(|(key, spelling)| spelling.unwrap_or(key))
     }
     fn insert(&mut self, path: String) {
-        self.0.insert(watch_path_key(&path), path);
+        let key = watch_path_key(&path);
+        let spelling = (path != key).then_some(path);
+        self.0.insert(key, spelling);
     }
     fn retain_root(&mut self, path: &str) -> Vec<String> {
         let key = watch_path_key(path);
@@ -72,7 +75,8 @@ impl PathSet {
             return Vec::new();
         }
         let removed = self.drain_under(&key).collect();
-        self.0.insert(key, path.to_owned());
+        let spelling = (path != key).then(|| path.to_owned());
+        self.0.insert(key, spelling);
         removed
     }
 }
@@ -120,9 +124,17 @@ impl ActiveOutputs {
         }
     }
 
-    fn relocate(&mut self, relocate: impl Fn(&str) -> String) {
+    fn relocate(&mut self, relocate: impl Fn(&str) -> Option<String>) {
         self.0 = std::mem::take(&mut self.0).into_iter()
-            .map(|(task, outputs)| (relocate(&task), outputs.iter().map(|output| relocate(output)).collect()))
+            .map(|(task, mut outputs)| {
+                let task = relocate(&task).unwrap_or(task);
+                for output in &mut outputs {
+                    if let Some(path) = relocate(output) {
+                        *output = path;
+                    }
+                }
+                (task, outputs)
+            })
             .collect();
     }
 }
@@ -147,7 +159,7 @@ enum OutputChange {
         identity: String,
     },
     Protect {
-        sources: Vec<String>,
+        sources: [String; 1],
     },
     ExcludeRecovery { paths: Vec<String> },
 }
@@ -214,16 +226,13 @@ impl PendingRecord {
                 for path in paths { self.completed_sources.insert(path.clone()); }
             }
             OutputChange::Protect {
-                sources,
+                sources: [source],
             } => {
                 self.durable_owner = true;
-                let source_keys: Vec<_> = sources.iter().map(|p| watch_path_key(p)).collect();
+                let source = watch_path_key(source);
                 for output in self.active_outputs.values() {
                     let root = watch_path_key(output);
-                    if source_keys
-                        .iter()
-                        .any(|key| *key == root || is_path_under(key, &root))
-                    {
+                    if source == root || is_path_under(&source, &root) {
                         for path in self.committed_roots.retain_root(output) {
                             if !self.active_outputs.values().any(|p| p == &path) {
                                 self.output_identities.remove(&path);
@@ -241,29 +250,27 @@ impl PendingRecord {
         let leaf_depth = Path::new(leaf).components().count();
         let relocate = |path: &str| {
             let key = watch_path_key(path);
-            if key == leaf_key {
-                destination.to_owned()
-            } else if is_path_under(&key, &leaf_key) {
-                Path::new(destination)
-                    .join(Path::new(path).components().skip(leaf_depth).collect::<std::path::PathBuf>())
-                    .to_string_lossy()
-                    .into_owned()
-            } else if (key == source_key || is_path_under(&key, &source_key))
+            if is_path_under(&key, &leaf_key) {
+                let mut rebased = std::path::PathBuf::from(destination);
+                rebased.extend(Path::new(path).components().skip(leaf_depth));
+                Some(rebased.to_string_lossy().into_owned())
+            } else if key == leaf_key || (key == source_key || is_path_under(&key, &source_key))
                 && is_path_under(&leaf_key, &key)
             {
-                destination.to_owned()
+                (path != destination).then(|| destination.to_owned())
             } else {
-                path.to_owned()
+                None
             }
         };
         self.active_outputs.relocate(&relocate);
         let committed: Vec<_> = self.committed_roots.drain_under(&source_key).collect();
         for path in committed {
-            self.committed_roots.retain_root(&relocate(&path));
+            let relocated = relocate(&path).unwrap_or(path);
+            self.committed_roots.retain_root(&relocated);
         }
         let completed: Vec<_> = self.completed_sources.drain_under(&source_key).collect();
         for path in completed {
-            self.completed_sources.insert(relocate(&path));
+            self.completed_sources.insert(relocate(&path).unwrap_or(path));
         }
         // Remove the source receipts before inserting any rebased path, since
         // a promoted child can reuse the spelling of one of the old wrappers.
@@ -274,7 +281,7 @@ impl PendingRecord {
             moved.push((source.to_owned(), id));
         }
         for (path, id) in moved {
-            self.output_identities.insert(relocate(&path), id);
+            self.output_identities.insert(relocate(&path).unwrap_or(path), id);
         }
         if self.committed_roots.contains(destination)
             || self.active_outputs.values().any(|p| p == destination)
@@ -337,6 +344,10 @@ pub(crate) struct EntryRecord {
 }
 
 impl EntryRecord {
+    fn displays_blocker(&self) -> bool {
+        matches!(self.status.as_str(), "failed_password" | "suspended_missing_volume")
+    }
+
     pub(crate) fn is_missing_volume(&self) -> bool {
         self.status == "suspended_missing_volume"
     }
@@ -587,26 +598,20 @@ impl StateData {
                     ..
                 } = change
                 {
-                    let output_key = watch_path_key(output);
-                    let retired: Vec<_> = self
-                        .runtime
-                        .range("flatten|".to_owned()..)
-                        .take_while(|(runtime_key, _)| runtime_key.starts_with("flatten|"))
-                        .filter(|(_, record)| {
-                            record["owner"]
-                                .as_str()
-                                .is_some_and(|p| watch_path_key(p) == *key)
-                                && ["root", "work"].iter().any(|field| {
-                                    record[*field]
-                                        .as_str()
-                                        .is_some_and(|p| watch_path_key(p) == output_key)
-                                })
-                        })
-                        .map(|(runtime_key, _)| runtime_key.clone())
-                        .collect();
-                    for key in retired {
-                        self.runtime.remove(&key);
-                    }
+                    let mut output_key = None;
+                    for _ in self.runtime.extract_if(
+                        "flatten|".to_owned().."flatten}".to_owned(),
+                        |_, record| {
+                            if !record["owner"].as_str().is_some_and(|path| watch_path_key(path) == *key) {
+                                return false;
+                            }
+                            let output_key = output_key.get_or_insert_with(|| watch_path_key(output));
+                            ["root", "work"].iter().any(|field| {
+                                record[*field].as_str()
+                                    .is_some_and(|path| watch_path_key(path) == *output_key)
+                            })
+                        },
+                    ) {}
                 }
             }
             Operation::Runtime(key, value) => {
@@ -769,22 +774,18 @@ impl NativeWatchOperations {
 }
 
 /// Frozen checkpoint view; writing it never touches the live maps.
+#[derive(Serialize)]
 pub(crate) struct NativeWatchSnapshot {
+    #[serde(skip)]
     checkpoint_seq: u64,
-    data: StateData,
-}
-
-// Serialize map values directly: derived path keys never reach disk, and no
-// sorted pointer map is allocated for a checkpoint.
-struct Records<'a, T>(&'a HashMap<String, Arc<T>>);
-impl<T: Serialize> Serialize for Records<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
-        for record in self.0.values() {
-            seq.serialize_element(record)?;
-        }
-        seq.end()
-    }
+    password_generation: i64,
+    password_source_signature: String,
+    watch_cursors: BTreeMap<String, Cursor>,
+    // Only records go on disk. Keep the immutable records without their
+    // derived map keys, retry counters or look-up tables.
+    pending_work: Vec<Arc<PendingRecord>>,
+    entries: Vec<Arc<EntryRecord>>,
+    runtime: BTreeMap<String, Arc<Value>>,
 }
 
 trait RecordPath {
@@ -831,16 +832,6 @@ where
     deserializer.deserialize_seq(Visitor(std::marker::PhantomData))
 }
 
-#[derive(Serialize)]
-struct SnapshotDocument<'a> {
-    password_generation: i64,
-    password_source_signature: &'a str,
-    watch_cursors: &'a BTreeMap<String, Cursor>,
-    pending_work: Records<'a, PendingRecord>,
-    entries: Records<'a, EntryRecord>,
-    runtime: &'a BTreeMap<String, Arc<Value>>,
-}
-
 #[derive(Deserialize)]
 struct SnapshotInput {
     password_generation: i64,
@@ -854,17 +845,8 @@ struct SnapshotInput {
 }
 
 impl NativeWatchSnapshot {
-
     /// Encode, write and fsync the snapshot to a temporary file.
     pub(crate) fn write(&self, path: &Path) -> std::io::Result<u64> {
-        let document = SnapshotDocument {
-            password_generation: self.data.password_generation,
-            password_source_signature: &self.data.password_source_signature,
-            watch_cursors: &self.data.cursors,
-            pending_work: Records(&self.data.pending),
-            entries: Records(&self.data.entries),
-            runtime: &self.data.runtime,
-        };
         let mut file = TrackedFile::open_with(path, |options| {
             options.write(true).create(true).truncate(true);
             #[cfg(windows)]
@@ -878,7 +860,7 @@ impl NativeWatchSnapshot {
             &mut file,
             Kind::TaskSnapshot,
             self.checkpoint_seq,
-            &document,
+            self,
         )?;
         file.sync_all()?;
         Ok(bytes)
@@ -921,12 +903,7 @@ impl NativeWatchState {
             let data = self.lock();
             data.entries
                 .values()
-                .filter(|record| {
-                    matches!(
-                        record.status.as_str(),
-                        "failed_password" | "suspended_missing_volume"
-                    )
-                })
+                .filter(|record| record.displays_blocker())
                 .cloned()
                 .collect()
         };
@@ -983,10 +960,19 @@ impl NativeWatchState {
         {
             let mut data = self.lock();
             let mut removed = Vec::new();
+            let mut blockers = Vec::new();
             for operation in operations.0.iter() {
-                if let (Some(_), Operation::Delete(Collection::Entries | Collection::SettledEntries, path)) = (&events, operation) {
-                    if let Some(record) = data.entries.get(path) {
-                        removed.push(Arc::clone(record));
+                if events.is_some() {
+                    match operation {
+                        Operation::Delete(Collection::Entries | Collection::SettledEntries, path) => {
+                            if let Some(record) = data.entries.get(path) {
+                                removed.push(Arc::clone(record));
+                            }
+                        }
+                        Operation::PutEntry(path, record) if record.displays_blocker() => {
+                            blockers.push((path, record));
+                        }
+                        _ => {}
                     }
                 }
                 retired_plans.extend(data.apply(operation));
@@ -1012,12 +998,9 @@ impl NativeWatchState {
                         notifications.push(Notification::Cleared(record));
                     }
                 }
-                for operation in operations.0.iter() {
-                    if let Operation::PutEntry(path, record) = operation {
-                        if data.entries.get(path).is_some_and(|current| Arc::ptr_eq(current, record))
-                            && matches!(record.status.as_str(), "failed_password" | "suspended_missing_volume") {
-                            notifications.push(Notification::Blocked(Arc::clone(record)));
-                        }
+                for (path, record) in blockers {
+                    if data.entries.get(path).is_some_and(|current| Arc::ptr_eq(current, record)) {
+                        notifications.push(Notification::Blocked(Arc::clone(record)));
                     }
                 }
             }
@@ -1099,7 +1082,7 @@ impl NativeWatchState {
     pub(crate) fn protect_output_operation(
         &self,
         owner: &str,
-        sources: Vec<String>,
+        source: String,
     ) -> Option<NativeWatchOperations> {
         let key = watch_path_key(owner);
         self.lock()
@@ -1107,7 +1090,7 @@ impl NativeWatchState {
             .contains_key(&key)
             .then(|| NativeWatchOperations(vec![Operation::Output(
                 key,
-                OutputChange::Protect { sources },
+                OutputChange::Protect { sources: [source] },
             )]))
     }
     /// Build a bounded WAL delta without exporting a growing pending record.
@@ -1289,14 +1272,14 @@ impl NativeWatchState {
         }
     }
 
-    pub(crate) fn take_prepared_volumes<'a>(&self, paths: impl Iterator<Item = &'a str>,
+    pub(crate) fn take_prepared_volumes<'a>(&self, keys: impl Iterator<Item = &'a str>,
         plans: &mut Vec<Arc<crate::pipeline::PreparedVolume>>,
     ) -> u64 {
         let mut revision = crate::scan::catalog::current_revision();
         let mut data = self.lock();
         if data.volume_checks.is_empty() { return revision; }
-        for path in paths {
-            if let Some(check) = data.volume_checks.get_mut(&watch_path_key(path)) {
+        for key in keys {
+            if let Some(check) = data.volume_checks.get_mut(key) {
                 if let Some(plan) = check.prepared.take() {
                     revision = revision.min(check.revision);
                     plans.push(plan);
@@ -1451,17 +1434,12 @@ impl NativeWatchState {
         let data = self.lock();
         NativeWatchSnapshot {
             checkpoint_seq,
-            data: StateData {
-                pending: data.pending.clone(),
-                entries: data.entries.clone(),
-                volume_wait_count: data.volume_wait_count,
-                missing_volume_count: data.missing_volume_count,
-                password_generation: data.password_generation,
-                password_source_signature: data.password_source_signature.clone(),
-                cursors: data.cursors.clone(),
-                runtime: data.runtime.clone(),
-                ..StateData::default()
-            },
+            password_generation: data.password_generation,
+            password_source_signature: data.password_source_signature.clone(),
+            watch_cursors: data.cursors.clone(),
+            pending_work: data.pending.values().cloned().collect(),
+            entries: data.entries.values().cloned().collect(),
+            runtime: data.runtime.clone(),
         }
     }
 

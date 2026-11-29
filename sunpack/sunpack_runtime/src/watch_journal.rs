@@ -6,7 +6,6 @@ use std::fs;
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread;
 
@@ -24,7 +23,6 @@ pub(crate) struct NativeJournalTicket {
     stream: Arc<StreamId>,
     seq: u64,
     goal: TicketGoal,
-    bytes_written: Option<Arc<AtomicU64>>,
 }
 
 impl NativeJournalTicket {
@@ -34,7 +32,6 @@ impl NativeJournalTicket {
             stream,
             seq,
             goal,
-            bytes_written: None,
         }
     }
 
@@ -93,6 +90,12 @@ pub(crate) struct NativeJournalStream {
     stream: Option<Arc<StreamId>>,
 }
 
+#[derive(Eq, PartialEq)]
+pub(crate) struct JournalSegment {
+    pub(crate) start: u64,
+    pub(crate) path: PathBuf,
+}
+
 impl NativeJournalStream {
     pub(crate) fn open_seeded(stream: String, seq: u64) -> Result<Self, String> {
         let handle = runtime().open(stream)?;
@@ -110,8 +113,7 @@ impl NativeJournalStream {
 
     pub(crate) fn submit_task_append(
         &self,
-        path: PathBuf,
-        segment_start: u64,
+        segment: Arc<JournalSegment>,
         seq: u64,
         operations: Arc<NativeWatchOperations>,
         durable: bool,
@@ -119,8 +121,7 @@ impl NativeJournalStream {
         self.runtime
             .submit_append(
                 self.id(),
-                path,
-                segment_start,
+                segment,
                 seq,
                 JournalPayload::Task(operations),
                 durable,
@@ -130,12 +131,11 @@ impl NativeJournalStream {
 
     pub(crate) fn submit_seal(
         &self,
-        path: PathBuf,
-        segment_start: u64,
+        segment: Arc<JournalSegment>,
         boundary: u64,
     ) -> io::Result<NativeJournalTicket> {
         self.runtime
-            .submit_seal(self.id(), path, segment_start, boundary)
+            .submit_seal(self.id(), segment, boundary)
             .map_err(io::Error::other)
     }
 
@@ -147,23 +147,22 @@ impl NativeJournalStream {
 
     pub(crate) fn append_catalog(
         &self,
-        path: PathBuf,
+        segment: Arc<JournalSegment>,
         seq: u64,
         value: crate::io::scratch::Blob,
     ) -> io::Result<u64> {
-        let ticket = self
-            .runtime
+        let bytes = wal::framed_payload_bytes(value.len());
+        self.runtime
             .submit_append(
                 self.id(),
-                path,
-                1,
+                segment,
                 seq,
                 JournalPayload::Catalog(value),
                 false,
             )
-            .map_err(io::Error::other)?;
-        ticket.wait()?;
-        Ok(ticket.bytes_written())
+            .map_err(io::Error::other)?
+            .wait()?;
+        Ok(bytes)
     }
 
     pub(crate) fn close(mut self) -> Result<(), String> {
@@ -199,15 +198,10 @@ impl NativeJournalTicket {
         self.wait_for(self.goal).map_err(io::Error::other)
     }
 
-    fn bytes_written(&self) -> u64 {
-        self.bytes_written
-            .as_ref()
-            .map_or(0, |bytes| bytes.load(Ordering::Acquire))
-    }
 }
 
 struct SegmentState {
-    path: PathBuf,
+    segment: Arc<JournalSegment>,
     file: Arc<TrackedFile>,
     last_seq: u64,
     sealed_end: Option<u64>,
@@ -275,8 +269,7 @@ enum WriterCommand {
     Append(AppendWorkItem),
     Seal {
         stream: Arc<StreamId>,
-        old_path: PathBuf,
-        old_start: u64,
+        segment: Arc<JournalSegment>,
         boundary: u64,
     },
 }
@@ -348,8 +341,7 @@ impl JournalRuntime {
     fn submit_append(
         &self,
         stream: &Arc<StreamId>,
-        path: PathBuf,
-        segment_start: u64,
+        segment: Arc<JournalSegment>,
         seq: u64,
         operations: JournalPayload,
         durable: bool,
@@ -359,19 +351,14 @@ impl JournalRuntime {
         } else {
             TicketGoal::Written
         };
-        let mut ticket = NativeJournalTicket::new(self.shared.clone(), stream.clone(), seq, goal);
-        let bytes_written = matches!(&operations, JournalPayload::Catalog(_))
-            .then(|| Arc::new(AtomicU64::new(0)));
-        ticket.bytes_written = bytes_written.clone();
+        let ticket = NativeJournalTicket::new(self.shared.clone(), stream.clone(), seq, goal);
         self.writer_tx
             .send(WriterCommand::Append(AppendWorkItem {
                 stream: stream.clone(),
-                path,
-                segment_start,
+                segment,
                 seq,
                 operations,
                 durable,
-                bytes_written,
             }))
             .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
         Ok(ticket)
@@ -380,8 +367,7 @@ impl JournalRuntime {
     fn submit_seal(
         &self,
         stream: &Arc<StreamId>,
-        old_path: PathBuf,
-        old_start: u64,
+        segment: Arc<JournalSegment>,
         boundary: u64,
     ) -> Result<NativeJournalTicket, String> {
         let ticket = NativeJournalTicket::new(
@@ -393,8 +379,7 @@ impl JournalRuntime {
         self.writer_tx
             .send(WriterCommand::Seal {
                 stream: stream.clone(),
-                old_path,
-                old_start,
+                segment,
                 boundary,
             })
             .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
@@ -517,8 +502,7 @@ fn open_segment(path: &Path, kind: Kind) -> io::Result<TrackedFile> {
 fn segment_file(
     shared: &Shared,
     stream: &str,
-    segment_start: u64,
-    path: &Path,
+    descriptor: &Arc<JournalSegment>,
     kind: Kind,
 ) -> io::Result<Arc<TrackedFile>> {
     {
@@ -526,9 +510,9 @@ fn segment_file(
         if let Some(segment) = state
             .streams
             .get(stream)
-            .and_then(|stream_state| stream_state.segments.get(&segment_start))
+            .and_then(|stream_state| stream_state.segments.get(&descriptor.start))
         {
-            if segment.path != path {
+            if &segment.segment != descriptor {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "Watch journal segment start was reused for a different path",
@@ -538,19 +522,17 @@ fn segment_file(
         }
     }
 
-    let file = Arc::new(open_segment(path, kind)?);
+    let file = Arc::new(open_segment(&descriptor.path, kind)?);
     let mut state = lock_state(shared);
     let stream_state = state
         .streams
         .get_mut(stream)
         .ok_or_else(|| io::Error::other("Watch journal stream is unavailable"))?;
-    if let Some(existing) = stream_state.segments.get(&segment_start) {
-        return Ok(existing.file.clone());
-    }
+    // Only the writer inserts segments. The flusher can retire existing ones.
     stream_state.segments.insert(
-        segment_start,
+        descriptor.start,
         SegmentState {
-            path: path.to_path_buf(),
+            segment: Arc::clone(descriptor),
             file: file.clone(),
             last_seq: 0,
             sealed_end: None,
@@ -570,22 +552,14 @@ impl JournalPayload {
             Self::Catalog(_) => Kind::CatalogWal,
         }
     }
-    fn encode(&self, output: &mut dyn Write) -> io::Result<()> {
-        match self {
-            Self::Task(ops) => rmp_serde::encode::write(output, ops.as_ref()).map_err(wal::invalid),
-            Self::Catalog(bytes) => output.write_all(bytes),
-        }
-    }
 }
 
 struct AppendWorkItem {
     stream: Arc<StreamId>,
-    path: PathBuf,
-    segment_start: u64,
+    segment: Arc<JournalSegment>,
     seq: u64,
     operations: JournalPayload,
     durable: bool,
-    bytes_written: Option<Arc<AtomicU64>>,
 }
 
 fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<()> {
@@ -619,14 +593,11 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
         if item.operations.kind() != first.operations.kind() {
             return Err(wal::invalid("mixed WAL types"));
         }
-        let start = item.bytes_written.as_ref().map(|_| payload.len()).transpose()?;
-        wal::append_frame(&mut payload, &mut frame_buffer, item.seq, |out| {
-            item.operations.encode(out)
-        })?;
-        if let Some((bytes, start)) = item.bytes_written.as_ref().zip(start) {
-            // The catalog needs its individual frame size. Task consumers
-            // share the stream's cumulative counter instead.
-            bytes.store(payload.len()? - start, Ordering::Release);
+        match &item.operations {
+            JournalPayload::Task(ops) => wal::append_frame(&mut payload, &mut frame_buffer, item.seq, |out| {
+                rmp_serde::encode::write(out, ops.as_ref()).map_err(wal::invalid)
+            })?,
+            JournalPayload::Catalog(bytes) => wal::append_payload(&mut payload, item.seq, bytes)?,
         }
         if item.durable {
             requested = item.seq;
@@ -637,8 +608,7 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     let file = segment_file(
         shared,
         &first.stream.key,
-        first.segment_start,
-        &first.path,
+        &first.segment,
         first.operations.kind(),
     )?;
     let written_bytes = payload.len()?;
@@ -653,7 +623,7 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     {
         let segment = stream_state
             .segments
-            .get_mut(&first.segment_start)
+            .get_mut(&first.segment.start)
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "Watch journal segment disappeared")
             })?;
@@ -716,8 +686,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     match rx.try_recv() {
                         Ok(WriterCommand::Append(next))
                             if Arc::ptr_eq(&next.stream, &batch[0].stream)
-                                && next.path == batch[0].path
-                                && next.segment_start == batch[0].segment_start =>
+                                && next.segment == batch[0].segment =>
                         {
                             batch.push(next);
                         }
@@ -742,8 +711,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
             }
             WriterCommand::Seal {
                 stream,
-                old_path,
-                old_start,
+                segment: sealed,
                 boundary,
             } => {
                 let mut state = lock_state(&shared);
@@ -755,8 +723,8 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     continue;
                 };
                 let frontier = &mut stream_state.frontier;
-                if let Some(segment) = stream_state.segments.get_mut(&old_start) {
-                    if segment.path != old_path {
+                if let Some(segment) = stream_state.segments.get_mut(&sealed.start) {
+                    if segment.segment != sealed {
                         drop(state);
                         fail_stream(
                             &shared,
@@ -768,7 +736,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     segment.sealed_end = Some(boundary);
                     let required = segment.last_seq.max(boundary);
                     if required <= frontier.durable_seq {
-                        stream_state.segments.remove(&old_start);
+                        stream_state.segments.remove(&sealed.start);
                         frontier.sealed_seq = frontier.sealed_seq.max(boundary);
                     } else {
                         stream_state.requested_seq = stream_state.requested_seq.max(required);

@@ -467,8 +467,9 @@ namespace sunpack::sevenzip
                 for (const auto &item : replay_->files)
                     if (!item.second.path.empty())
                         names_->used.insert(normalized_output_path_key(std::filesystem::path(item.second.path).lexically_relative(root_)));
-                for (const auto &directory : directories_)
-                    names_->used.insert(normalized_output_path_key(directory.second));
+                if (directories_)
+                    for (const auto &directory : *directories_)
+                        names_->used.insert(normalized_output_path_key(directory.second));
             }
         }
         void reserve(std::size_t count) { names_->used.reserve(count); }
@@ -481,7 +482,7 @@ namespace sunpack::sevenzip
             return units;
         }
 #endif
-        void preserve_replay() {
+        void preserve_replay() noexcept {
             if (replay_ && &directories_ == &local_directories_)
                 replay_->directories = std::move(local_directories_);
         }
@@ -490,6 +491,7 @@ namespace sunpack::sevenzip
         // to this allocator's root until they reach the filesystem.
         std::filesystem::path allocate(std::filesystem::path requested, bool initially_empty, bool is_directory = false)
         {
+            requested.make_preferred();
             if (is_directory) { return directory(requested, initially_empty); }
             if (!requested.has_parent_path()) return allocate_name(std::move(requested), initially_empty, false);
             auto resolved = directory(requested.parent_path(), initially_empty);
@@ -500,26 +502,34 @@ namespace sunpack::sevenzip
     private:
         std::filesystem::path directory(const std::filesystem::path &requested, bool initially_empty)
         {
-            std::vector<std::filesystem::path> missing;
+            if (!directories_) directories_ = std::make_unique<DirectoryReservations>();
+            auto &directories = *directories_;
+            struct MissingDirectory
+            {
+                std::wstring key;
+                std::filesystem::path name;
+            };
+            std::vector<MissingDirectory> missing;
             auto cursor = requested;
             std::filesystem::path parent;
             for (;;)
             {
                 if (cursor.empty()) break;
-                const auto found = directories_.find(normalized_output_path_key(cursor));
-                if (found != directories_.end()) { parent = found->second; break; }
+                auto key = lower_text(cursor.native());
+                const auto found = directories.find(key);
+                if (found != directories.end()) { parent = found->second; break; }
                 auto ancestor = cursor.parent_path();
                 if (cursor == ancestor)
                 {
                     throw std::invalid_argument("output path is outside its allocation root");
                 }
-                missing.push_back(std::move(cursor));
+                missing.push_back({std::move(key), cursor.filename()});
                 cursor = std::move(ancestor);
             }
             for (auto item = missing.rbegin(); item != missing.rend(); ++item)
             {
-                parent = allocate_name(parent / item->filename(), initially_empty, true);
-                directories_.emplace(normalized_output_path_key(*item), parent);
+                parent = allocate_name(parent / item->name, initially_empty, true);
+                directories.emplace(std::move(item->key), parent);
             }
             return parent;
         }
@@ -547,7 +557,8 @@ namespace sunpack::sevenzip
                     return requested;
                 }
             }
-            auto &next = names_->next_numbers[key];
+            auto &numbers = names_->next_numbers;
+            auto &next = (numbers ? *numbers : numbers.emplace())[key];
             if (next == 0) { next = 1; }
             const auto parent = requested.parent_path();
             const auto stem = (is_directory ? requested.filename() : requested.stem()).wstring();
@@ -577,12 +588,12 @@ namespace sunpack::sevenzip
 
         struct ReservedNames {
             std::unordered_set<std::wstring> used;
-            std::unordered_map<std::wstring, std::size_t> next_numbers;
+            std::optional<std::unordered_map<std::wstring, std::size_t>> next_numbers;
         };
         std::optional<ReservedNames> names_{std::in_place};
-        std::unordered_map<std::wstring, std::filesystem::path> local_directories_;
+        std::unique_ptr<DirectoryReservations> local_directories_;
         decltype(local_directories_) &directories_;
-        std::filesystem::path root_;
+        const std::filesystem::path &root_;
         ExtractionReplay *replay_;
     };
 
@@ -713,15 +724,15 @@ namespace sunpack::sevenzip
 
             std::wstring password,
 
-            const std::wstring &output_dir,
+            std::filesystem::path output_root,
 
             ExtractProgressCallback progress,
 
             ExtractOutputTrace &output_trace,
 
-            UInt32 estimated_items = 0,
+            UInt32 estimated_items,
 
-            std::shared_ptr<AsyncFileWriter> shared_writer = nullptr,
+            std::shared_ptr<AsyncFileWriter> shared_writer,
 
             std::shared_ptr<std::atomic<bool>> cancel_token = nullptr,
             bool output_inventory = true,
@@ -744,7 +755,7 @@ namespace sunpack::sevenzip
 
                 cancel_token_(std::move(cancel_token)),
 
-                output_root_(win32_extended_path(output_dir)),
+                output_root_(std::move(output_root)),
 
                 replay_(current_extraction_replay),
                 output_root_initially_empty_(
@@ -773,7 +784,6 @@ namespace sunpack::sevenzip
             reserve_output_items(deferred_item_reservation_ ? kSnapshotBatch : estimated_items);
             // Register only after callback setup succeeds. A failed
             // constructor cannot unregister a writer job in its destructor.
-            if (!async_writer_) async_writer_ = std::make_shared<AsyncFileWriter>();
             async_job_ = async_writer_->make_job(0, cancel_token_, output_inventory && output_root_initially_empty_
 #ifdef SUP7Z_DEBUG
                 , pipeline_timing
@@ -1263,7 +1273,9 @@ namespace sunpack::sevenzip
         void reserve_output_items(std::size_t count)
         {
             output_trace_.items.reserve(count);
-            output_paths_->reserve(count * 2U + 1U);
+            // Each decoded entry reserves one name. Missing parent entries
+            // can grow the set only when the archive actually needs them.
+            output_paths_->reserve(count);
             if (supports_hard_links_) hard_link_names_.reserve(count);
         }
 
@@ -1753,7 +1765,7 @@ namespace sunpack::sevenzip
 
         mutable std::recursive_mutex state_mutex_;
 
-        std::deque<AsyncFileWriter::FileStatePtr> async_files_;
+        std::vector<AsyncFileWriter::FileStatePtr> async_files_;
         static constexpr std::size_t kSnapshotBatch = 64;
         std::size_t next_snapshot_sweep_ = kSnapshotBatch;
         std::size_t deferred_item_reservation_ = 0;

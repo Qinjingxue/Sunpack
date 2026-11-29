@@ -1,4 +1,5 @@
 use super::*;
+use crate::formats::zip::RelationLocalFields;
 
 /// No I/O and no Python conversions: validate the unique mapping against the
 /// head/tail/role facts that the collector already acquired.
@@ -7,20 +8,16 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
         return;
     }
     if validation.reason.is_some() {
-        if validation
-            .facts
-            .anchors
-            .values()
-            .any(|a| !a.error.is_empty())
-        {
-            validation.status = ProposalStatus::Reject;
-            validation.reason = Some(RelationFailureReason::CorruptArchive);
-        } else if validation
-            .facts
-            .anchors
-            .values()
-            .any(|a| a.needs_password || a.wrong_password)
-        {
+        let mut needs_password = false;
+        for anchor in validation.facts.anchors.values() {
+            if !anchor.error.is_empty() {
+                validation.status = ProposalStatus::Reject;
+                validation.reason = Some(RelationFailureReason::CorruptArchive);
+                return;
+            }
+            needs_password |= anchor.needs_password || anchor.wrong_password;
+        }
+        if needs_password {
             validation.status = ProposalStatus::NeedsPassword;
             validation.reason = Some(RelationFailureReason::NeedsPassword);
         }
@@ -45,25 +42,7 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
     }
     let anchors = &validation.facts.anchors;
     let get = |path: &str| anchors.get(&path_key(path)).map(Arc::as_ref);
-    if proposal
-        .volumes
-        .iter()
-        .any(|p| get(&p.0).is_some_and(|a| !a.error.is_empty()))
-    {
-        validation.status = ProposalStatus::Reject;
-        validation.reason = Some(RelationFailureReason::CorruptArchive);
-        return;
-    }
-    if proposal
-        .volumes
-        .iter()
-        .any(|p| get(&p.0).is_some_and(|a| a.needs_password || a.wrong_password))
-    {
-        validation.status = ProposalStatus::NeedsPassword;
-        validation.reason = Some(RelationFailureReason::NeedsPassword);
-        return;
-    }
-    validation.status = assignment_status(
+    (validation.status, validation.reason) = assignment_status(
         proposal.format,
         proposal.style == "zip_spanned",
         proposal.volumes.iter().map(|p| (p.1, get(&p.0))),
@@ -84,27 +63,18 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
                     }
                     validation.status = ProposalStatus::Inconclusive;
                     validation.reason = Some(RelationFailureReason::MissingVolume);
-                    return;
+                } else {
+                    validation.status = ProposalStatus::Reject;
+                    validation.reason = Some(RelationFailureReason::StructuralConflict);
                 }
-                validation.status = ProposalStatus::Reject;
-                validation.reason = Some(RelationFailureReason::StructuralConflict);
-                return;
             }
             Err(_) => {
                 validation.status = ProposalStatus::Inconclusive;
                 validation.reason = Some(RelationFailureReason::MissingVolume);
-                return;
             }
             Ok(None) => {}
         }
     }
-    validation.reason = match validation.status {
-        ProposalStatus::Valid => None,
-        ProposalStatus::Inconclusive => Some(RelationFailureReason::MissingVolume),
-        ProposalStatus::Reject => Some(RelationFailureReason::StructuralConflict),
-        ProposalStatus::NeedsPassword => Some(RelationFailureReason::NeedsPassword),
-        ProposalStatus::Unsupported => Some(RelationFailureReason::Unsupported),
-    };
 }
 
 fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<Option<bool>> {
@@ -157,27 +127,27 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
 }
 
 pub(super) fn raw_zip_directory_heads(
-    heads: &HashMap<&[u8], Vec<(usize, crate::formats::zip::RelationLocalFields)>>,
+    heads: &HashMap<(&[u8], RelationLocalFields), Vec<usize>>,
     tail: &VolumeAnchor,
     directory: crate::formats::zip::RelationDirectory,
     competing_views: bool,
 ) -> Option<(Vec<usize>, HashMap<usize, Option<u64>>)> {
-    use crate::formats::zip::{visit_relation_directory, RelationLocalFields};
+    use crate::formats::zip::visit_relation_directory;
     let directory = directory.in_raw_tail()?;
     let mut matched = Vec::new();
     let mut members = HashMap::new();
     let complete = visit_relation_directory(&tail.open().ok()?, directory, |record, values| {
         if values.disk == 0 && (competing_views || values.local_offset == 0) {
-            let Some(locals) = heads.get(record.name) else { return };
             let fields = RelationLocalFields::new(record.method, record.flags, record.crc32,
                 values.compressed, values.uncompressed);
-            for &(i, local) in locals {
-                if fields == local {
-                    if values.local_offset == 0 { matched.push(i); } else {
-                        members.entry(i).and_modify(|old| {
-                            if *old != Some(values.local_offset) { *old = None; }
-                        }).or_insert(Some(values.local_offset));
-                    }
+            let Some(locals) = heads.get(&(record.name, fields)) else { return };
+            for &i in locals {
+                if values.local_offset == 0 {
+                    matched.push(i);
+                } else {
+                    members.entry(i).and_modify(|old| {
+                        if *old != Some(values.local_offset) { *old = None; }
+                    }).or_insert(Some(values.local_offset));
                 }
             }
         }
@@ -261,32 +231,41 @@ pub(super) fn assignment_status<'a>(
     format: &str,
     spanned: bool,
     parts: impl Iterator<Item = (u32, Option<&'a VolumeAnchor>)> + Clone,
-) -> ProposalStatus {
-    if parts
-        .clone()
-        .any(|(_, a)| a.is_some_and(|a| !a.error.is_empty()))
-    {
-        return ProposalStatus::Reject;
+) -> (ProposalStatus, Option<RelationFailureReason>) {
+    let mut head = None;
+    let mut last = None;
+    let mut previous = 0u32;
+    let mut gap = false;
+    let mut needs_password = false;
+    let mut rar_conflict = false;
+    let mut terminal_count = 0;
+    for (number, anchor) in parts.clone() {
+        if let Some(anchor) = anchor {
+            if !anchor.error.is_empty() {
+                return (ProposalStatus::Reject, Some(RelationFailureReason::CorruptArchive));
+            }
+            needs_password |= anchor.needs_password || anchor.wrong_password;
+            match format {
+                "rar" => rar_conflict |= anchor.format != "rar" || anchor.standalone
+                    || anchor.internal_volume_number.is_some_and(|n| n != number),
+                "zip" => terminal_count += usize::from(anchor.has_any(TERMINAL)),
+                _ => {}
+            }
+        }
+        if number == 1 && head.is_none() {
+            head = Some(anchor);
+        }
+        last = anchor;
+        gap |= previous.checked_add(1) != Some(number);
+        previous = number;
     }
-    if parts
-        .clone()
-        .any(|(_, a)| a.is_some_and(|a| a.needs_password || a.wrong_password))
-    {
-        return ProposalStatus::NeedsPassword;
+    if needs_password {
+        return (ProposalStatus::NeedsPassword, Some(RelationFailureReason::NeedsPassword));
     }
-    let head = parts.clone().find(|(n, _)| *n == 1).and_then(|(_, a)| a);
-    let last_part = parts.clone().last();
-    let last = last_part.and_then(|(_, a)| a);
-    let status = match format {
+    let head = head.flatten();
+    let mut status = match format {
         "rar" => {
-            let conflict = parts.clone().any(|(number, anchor)| {
-                anchor.is_some_and(|a| {
-                    a.format != "rar"
-                        || a.standalone
-                        || a.internal_volume_number.is_some_and(|n| n != number)
-                })
-            });
-            if conflict {
+            if rar_conflict {
                 ProposalStatus::Reject
             } else if head.is_some_and(|a| a.has_any(FIRST))
                 && last.is_some_and(|a| a.relation_has_next == Some(false))
@@ -321,10 +300,6 @@ pub(super) fn assignment_status<'a>(
             }
         }
         "zip" => {
-            let terminal_count = parts
-                .clone()
-                .filter(|(_, a)| a.is_some_and(|a| a.has_any(TERMINAL)))
-                .count();
             if terminal_count != 1 {
                 ProposalStatus::Inconclusive
             } else if spanned {
@@ -333,7 +308,7 @@ pub(super) fn assignment_status<'a>(
                         || a.has_any(ZIP_LOCAL_HEADER)
                 }) && last.is_some_and(|a| {
                     a.has_any(ZIP_SPLIT_END)
-                        && a.internal_volume_number == last_part.map(|(n, _)| n)
+                        && a.internal_volume_number == Some(previous)
                 }) {
                     ProposalStatus::Valid
                 } else {
@@ -351,15 +326,15 @@ pub(super) fn assignment_status<'a>(
         }
         _ => ProposalStatus::Unsupported,
     };
-    let mut previous = 0u32;
-    let gap = parts.clone().any(|(n, _)| {
-        let gap = previous.checked_add(1) != Some(n);
-        previous = n;
-        gap
-    });
     if status == ProposalStatus::Valid && gap {
-        ProposalStatus::Inconclusive
-    } else {
-        status
+        status = ProposalStatus::Inconclusive;
     }
+    let reason = match status {
+        ProposalStatus::Valid => None,
+        ProposalStatus::Inconclusive => Some(RelationFailureReason::MissingVolume),
+        ProposalStatus::Reject => Some(RelationFailureReason::StructuralConflict),
+        ProposalStatus::NeedsPassword => Some(RelationFailureReason::NeedsPassword),
+        ProposalStatus::Unsupported => Some(RelationFailureReason::Unsupported),
+    };
+    (status, reason)
 }

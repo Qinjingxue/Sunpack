@@ -111,10 +111,14 @@ def test_config_and_password_subcommands_and_append_scopes(package):
     password = '  -密"码  '
     first_scope = package.data / "first folder"
     second_scope = package.data / "second"
+    third_scope = package.data / "third"
     assert package.json("pw", "add", "-p", first_scope.name, password)["summary"]["added"]
     assert password not in package.json("password", "s")["items"][0]["combined_passwords"]
 
-    report = package.json("password", "add", password, "-p", first_scope, "-p", second_scope)
+    report = package.json(
+        "password", "add", password, "-p", first_scope, "-p", second_scope,
+        "-p", third_scope, "-p", second_scope.with_name("SECOND"),
+    )
     assert report["summary"]["added"] and password not in json.dumps(report, ensure_ascii=False)
     assert not package.json("pw", "add", password, "-p", second_scope)["summary"]["added"]
     assert package.json("password", "add", password)["summary"]["added"]
@@ -125,7 +129,7 @@ def test_config_and_password_subcommands_and_append_scopes(package):
         **contents,
         "passwords": [
             {"value": password, "enabled": True, "scopes": [str(first_scope)]},
-            {"value": password, "enabled": True, "scopes": [str(second_scope)]},
+            {"value": password, "enabled": True, "scopes": [str(second_scope), str(third_scope)]},
             {"value": password, "enabled": True},
         ],
     }

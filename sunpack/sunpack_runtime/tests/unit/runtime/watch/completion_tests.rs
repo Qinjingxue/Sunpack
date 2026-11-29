@@ -79,7 +79,8 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     let context = CompletionContext {
             max_depth: usize::MAX,
         deep: true, root: key(&base), recovery: None, password_scope: base.clone(),
-        passwords: scheduler.passwords.snapshot(),
+        password_signature: password_source_signature(&scheduler.user_password_signature,
+            &scheduler.passwords.snapshot().scope_signature(&base)).into(),
         inputs: [head, tail, other].into_iter().map(|path|
             watch_candidate_for_path(path, None).unwrap().unwrap()).collect(),
         quiet: HashMap::new(), dirty: HashSet::new(), claimed: Arc::default(),

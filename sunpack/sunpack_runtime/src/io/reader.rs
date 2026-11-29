@@ -9,13 +9,12 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::SystemTime;
 
 #[cfg(test)]
 thread_local! {
     static THREAD_PHYSICAL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    static THREAD_REQUEST_COALESCES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 const BLOCK_SIZE: usize = 64 * 1024;
@@ -44,21 +43,12 @@ impl CachedSlice {
         Self::from_shared(Arc::new(data), 0, end)
     }
 
-    fn retained_bytes(&self) -> usize {
-        self.data.capacity()
-    }
-
     fn slice(&self, start: usize, len: usize) -> Self {
         Self {
             data: self.data.clone(),
             start: self.start + start,
             end: self.start + start + len,
         }
-    }
-
-    #[cfg(test)]
-    fn shares_backing(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data)
     }
 }
 
@@ -78,6 +68,13 @@ pub(crate) enum CachedBytes {
 impl CachedBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         self
+    }
+
+    fn into_shared(self) -> CachedSlice {
+        match self {
+            Self::Slice(slice) => slice,
+            Self::Owned(bytes) => CachedSlice::from_vec(bytes),
+        }
     }
 }
 
@@ -127,12 +124,8 @@ pub(crate) trait ByteSource: Send + Sync {
         buffer[..data.len()].copy_from_slice(&data);
         Ok(data.len())
     }
-    fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
-        let data = self.read_at(offset, len)?;
-        Ok((!data.is_empty())
-            .then(|| CachedSlice::from_vec(data))
-            .into_iter()
-            .collect())
+    fn read_cached_at(&self, offset: u64, len: usize) -> io::Result<CachedBytes> {
+        self.read_at(offset, len).map(CachedBytes::Owned)
     }
     fn read_direct_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         self.read_at(offset, len)
@@ -149,23 +142,16 @@ pub(crate) trait ByteSource: Send + Sync {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-pub(crate) struct ReaderConfig {
-    pub(crate) cache_bytes: usize,
-}
-
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ReaderStats {
     pub(crate) read_bytes: u64,
     pub(crate) direct_read_bytes: u64,
-    pub(crate) cache_hits: u64,
 }
 
 #[derive(Clone)]
 pub(crate) struct ManagedReader {
     source: Arc<dyn ByteSource>,
-    cache: Option<Arc<RequestCache>>,
     shared_blocks: bool,
     #[cfg(test)]
     counters: Arc<ReaderCounters>,
@@ -212,18 +198,19 @@ impl ByteSource for ProbeSource {
         self.reader.iocp_path()
     }
     fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let slices = self.read_slices_at(offset, len)?;
-        let mut out =
-            crate::io::resource_error::bytes_with_capacity(slices.iter().map(|s| s.len()).sum())?;
-        for slice in slices {
-            out.extend_from_slice(&slice);
+        match self.read_cached_at(offset, len)? {
+            CachedBytes::Owned(bytes) => Ok(bytes),
+            CachedBytes::Slice(slice) => {
+                let mut bytes = crate::io::resource_error::bytes_with_capacity(slice.len())?;
+                bytes.extend_from_slice(&slice);
+                Ok(bytes)
+            }
         }
-        Ok(out)
     }
-    fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
+    fn read_cached_at(&self, offset: u64, len: usize) -> io::Result<CachedBytes> {
         let read_len = len.min(self.len().saturating_sub(offset) as usize);
         if read_len != 0 && read_len <= BLOCK_SIZE {
-            let mut window = self
+            let window = self
                 .window
                 .lock()
                 .map_err(|_| io::Error::other("probe window lock poisoned"))?;
@@ -233,74 +220,78 @@ impl ByteSource for ProbeSource {
                     .and_then(|n| usize::try_from(n).ok())
                 {
                     if relative <= data.len() && read_len <= data.len() - relative {
+                        let slice = data.slice(relative, read_len);
+                        drop(window);
                         self.validate_cached_range(offset, read_len)?;
-                        return Ok(vec![data.slice(relative, read_len)]);
+                        return Ok(CachedBytes::Slice(slice));
                     }
                 }
             }
             let block = offset / BLOCK_SIZE as u64;
             let start = block * BLOCK_SIZE as u64;
+            let previous_hit = window.previous_hit;
             // Only distinct nearby signature facts establish density. Several
             // fields of one sparse header must remain exact reads.
-            if window.read_ahead
-                && window
-                    .previous_hit
-                    .is_some_and(|hit| hit / BLOCK_SIZE as u64 == block)
+            let read_ahead = window.read_ahead
+                && previous_hit.is_some_and(|hit| hit / BLOCK_SIZE as u64 == block)
                 && read_len <= 512
-                && offset - start + read_len as u64 <= BLOCK_SIZE as u64
-            {
+                && offset - start + read_len as u64 <= BLOCK_SIZE as u64;
+            drop(window);
+            if read_ahead {
                 let length = BLOCK_SIZE.min((self.len() - start) as usize);
                 // Speculative faults/short reads outside the requested range
                 // fall back to its original IO path, including split volumes.
+                let relative = (offset - start) as usize;
                 if let Ok(data) = self.reader.read_cached_at(start, length) {
-                    let data = match data {
-                        CachedBytes::Slice(data) => data,
-                        CachedBytes::Owned(data) => CachedSlice::from_vec(data),
-                    };
-                    let relative = (offset - start) as usize;
-                    if relative <= data.len() && read_len <= data.len() - relative {
+                    if relative + read_len <= data.len() {
+                        let data = data.into_shared();
                         let result = data.slice(relative, read_len);
-                        window.cached = Some((start, data));
-                        return Ok(vec![result]);
+                        self.remember_window(previous_hit, start, data)?;
+                        return Ok(CachedBytes::Slice(result));
                     }
                 }
             }
             // Reuse bulk reads as the single scan window without another
             // payload buffer. Tiny fields must not evict a wider window.
-            let slices = self.reader.read_slices_at(offset, read_len)?;
-            if read_len > 512 && slices.len() == 1 {
-                window.cached = Some((offset, slices[0].clone()));
+            let bytes = self.reader.read_cached_at(offset, read_len)?;
+            if read_len > 512 && !bytes.is_empty() {
+                let shared = bytes.into_shared();
+                self.remember_window(previous_hit, offset, shared.clone())?;
+                return Ok(CachedBytes::Slice(shared));
             }
-            return Ok(slices);
+            return Ok(bytes);
         }
-        self.reader.read_slices_at(offset, read_len)
+        self.reader.read_cached_at(offset, read_len)
     }
     fn read_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         if buffer.len() > BLOCK_SIZE {
             return self.reader.read_into_at(offset, buffer);
         }
-        let mut written = 0;
-        for slice in self.read_slices_at(offset, buffer.len())? {
-            buffer[written..written + slice.len()].copy_from_slice(&slice);
-            written += slice.len();
-        }
-        Ok(written)
+        let bytes = self.read_cached_at(offset, buffer.len())?;
+        buffer[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
     }
     fn read_direct_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         self.reader.read_direct_into_at(offset, buffer)
     }
 }
 
-struct RequestCache {
-    capacity: usize,
-    inner: Mutex<ReaderInner>,
-}
-
-impl RequestCache {
-    fn lock(&self) -> io::Result<MutexGuard<'_, ReaderInner>> {
-        self.inner
+impl ProbeSource {
+    fn remember_window(
+        &self,
+        previous_hit: Option<u64>,
+        start: u64,
+        data: CachedSlice,
+    ) -> io::Result<()> {
+        let mut window = self
+            .window
             .lock()
-            .map_err(|_| io::Error::other("managed reader lock poisoned"))
+            .map_err(|_| io::Error::other("probe window lock poisoned"))?;
+        // A slower read must not replace the window for a newer signature.
+        if window.previous_hit == previous_hit {
+            window.cached = Some((start, data));
+        }
+        Ok(())
     }
 }
 
@@ -309,14 +300,6 @@ impl RequestCache {
 struct ReaderCounters {
     read_bytes: AtomicU64,
     direct_read_bytes: AtomicU64,
-    cache_hits: AtomicU64,
-}
-
-#[derive(Default)]
-struct ReaderInner {
-    cache: HashMap<(u64, usize), CachedSlice>,
-    order: VecDeque<(u64, usize)>,
-    cache_size: usize,
 }
 
 impl ManagedReader {
@@ -327,40 +310,26 @@ impl ManagedReader {
     pub(crate) fn with_view(self, view: Option<&Arc<super::view::ReadView>>) -> io::Result<Self> {
         match view { Some(view) => view.bind(&self), None => Ok(self) }
     }
-    pub(crate) fn new(source: Arc<dyn ByteSource>, config: ReaderConfig) -> Self {
+    pub(crate) fn new(source: Arc<dyn ByteSource>) -> Self {
         Self {
             source,
             shared_blocks: true,
-            cache: (config.cache_bytes > 0).then(|| {
-                Arc::new(RequestCache {
-                    capacity: config.cache_bytes,
-                    inner: Mutex::default(),
-                })
-            }),
             #[cfg(test)]
             counters: Arc::default(),
         }
     }
 
     pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open_with_config(path, ReaderConfig::default())
-    }
-
-    pub(crate) fn open_with_config(
-        path: impl AsRef<Path>,
-        config: ReaderConfig,
-    ) -> io::Result<Self> {
         let source = manager().open_file(path.as_ref())?;
-        Ok(Self::new(source, config))
+        Ok(Self::new(source))
     }
 
-    pub(crate) fn from_bytes(data: Vec<u8>, config: ReaderConfig) -> Self {
-        Self::new(Arc::new(BytesSource(CachedSlice::from_vec(data))), config)
+    pub(crate) fn from_bytes(data: Vec<u8>) -> Self {
+        Self::new(Arc::new(BytesSource(CachedSlice::from_vec(data))))
     }
 
-    /// One analysis borrows the same generation, budget and request
-    /// cache. Its transient reads use the existing direct source path, so
-    /// search/validation windows do not become process-wide retained blocks.
+    /// Read the same generation without retaining transient analysis windows
+    /// in the shared block cache.
     pub(crate) fn probe_reader(&self) -> Self {
         let mut probe = self.clone();
         probe.shared_blocks = false;
@@ -368,13 +337,10 @@ impl ManagedReader {
     }
 
     pub(crate) fn windowed_probe_reader(&self) -> Self {
-        Self::new(
-            Arc::new(ProbeSource {
-                reader: self.probe_reader(),
-                window: Mutex::default(),
-            }),
-            ReaderConfig::default(),
-        )
+        Self::new(Arc::new(ProbeSource {
+            reader: self.probe_reader(),
+            window: Mutex::default(),
+        }))
     }
 
     pub(crate) fn hint_probe_window(&self, offset: u64) {
@@ -402,34 +368,26 @@ impl ManagedReader {
 
     /// Reads a range into caller-owned storage and shortens it at EOF.
     ///
-    /// Request-state users should prefer `read_cached_at` when they only need
-    /// immutable bytes. This owned boundary deliberately performs the one copy
-    /// needed to hand independent storage to its caller.
+    /// Use `read_cached_at` when borrowing immutable bytes is sufficient.
     pub(crate) fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
         Cancellation::check_current_io()?;
         if offset >= self.len() || len == 0 {
             return Ok(Vec::new());
         }
         let read_len = len.min((self.len() - offset) as usize);
-        if self.cache.is_none() {
-            let result = if self.shared_blocks {
-                self.source.read_at(offset, read_len)
-            } else {
-                self.source.read_direct_at(offset, read_len)
-            };
-            let data = result.map_err(|error| {
-                ReadFault::physical("read_at", offset, read_len, 0, self.len(), &error)
-                    .into_io_error()
-            })?;
-            #[cfg(test)]
-            self.counters
-                .read_bytes
-                .fetch_add(data.len() as u64, Ordering::Relaxed);
-            return Ok(data);
-        }
-        let cached = self.read_cached_at(offset, read_len)?;
-        let mut data = crate::io::resource_error::bytes_with_capacity(cached.len())?;
-        data.extend_from_slice(cached.as_slice());
+        let result = if self.shared_blocks {
+            self.source.read_at(offset, read_len)
+        } else {
+            self.source.read_direct_at(offset, read_len)
+        };
+        let data = result.map_err(|error| {
+            ReadFault::physical("read_at", offset, read_len, 0, self.len(), &error)
+                .into_io_error()
+        })?;
+        #[cfg(test)]
+        self.counters
+            .read_bytes
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
         Ok(data)
     }
 
@@ -449,52 +407,28 @@ impl ManagedReader {
         Ok(data)
     }
 
-    /// Reads through the shared cache directly into a caller-owned buffer.
-    /// Without request state this remains the allocation-free `SourceCursor`
-    /// hot path. With request state, the cache owns shared immutable data and
-    /// this boundary performs only the required copy into the caller buffer.
+    /// Reads directly into a caller-owned buffer.
     pub(crate) fn read_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
         Cancellation::check_current_io()?;
         if offset >= self.len() || buffer.is_empty() {
             return Ok(0);
         }
         let read_len = buffer.len().min((self.len() - offset) as usize);
-        if self.cache.is_none() {
-            let result = if self.shared_blocks {
-                self.source.read_into_at(offset, &mut buffer[..read_len])
-            } else {
-                self.source
-                    .read_direct_into_at(offset, &mut buffer[..read_len])
-            };
-            let count = result.map_err(|error| {
-                ReadFault::physical("read_into_at", offset, read_len, 0, self.len(), &error)
-                    .into_io_error()
-            })?;
-            #[cfg(test)]
-            self.counters
-                .read_bytes
-                .fetch_add(count as u64, Ordering::Relaxed);
-            return Ok(count);
-        }
-
-        if let Some(cache) = self.cache.as_deref().filter(|cache| read_len <= cache.capacity) {
-            let data = self.read_request_cached_slice_at(cache, offset, read_len)?;
-            buffer[..data.len()].copy_from_slice(&data);
-            return Ok(data.len());
-        }
-
-        let slices = self.read_source_slices_at(offset, read_len)?;
-        let mut written = 0usize;
-        for slice in slices {
-            let remaining = read_len.saturating_sub(written);
-            if remaining == 0 {
-                break;
-            }
-            let chunk = &slice[..slice.len().min(remaining)];
-            buffer[written..written + chunk.len()].copy_from_slice(chunk);
-            written += chunk.len();
-        }
-        Ok(written)
+        let result = if self.shared_blocks {
+            self.source.read_into_at(offset, &mut buffer[..read_len])
+        } else {
+            self.source
+                .read_direct_into_at(offset, &mut buffer[..read_len])
+        };
+        let count = result.map_err(|error| {
+            ReadFault::physical("read_into_at", offset, read_len, 0, self.len(), &error)
+                .into_io_error()
+        })?;
+        #[cfg(test)]
+        self.counters
+            .read_bytes
+            .fetch_add(count as u64, Ordering::Relaxed);
+        Ok(count)
     }
 
     #[cfg(test)]
@@ -505,97 +439,25 @@ impl ManagedReader {
         self.read_at(0, len)
     }
 
-    /// Returns shared slices without copying payload bytes on request-cache hits.
-    ///
-    /// Requests that fit the request-cache capacity are coalesced at most once
-    /// so repeated reads can clone shared ownership. Oversized requests retain
-    /// the source's native slice layout instead of paying for an uncacheable
-    /// contiguous allocation.
-    pub(crate) fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
-        Cancellation::check_current_io()?;
-        if offset >= self.len() || len == 0 {
-            return Ok(Vec::new());
-        }
-        let read_len = len.min((self.len() - offset) as usize);
-        if let Some(cache) = self.cache.as_deref().filter(|cache| read_len <= cache.capacity) {
-            return Ok(vec![self.read_request_cached_slice_at(cache, offset, read_len)?]);
-        }
-        self.read_source_slices_at(offset, read_len)
-    }
-
+    /// Borrow a shared block or return the contiguous bytes from the source.
     pub(crate) fn read_cached_at(&self, offset: u64, len: usize) -> io::Result<CachedBytes> {
         Cancellation::check_current_io()?;
         if offset >= self.len() || len == 0 {
             return Ok(CachedBytes::Owned(Vec::new()));
         }
         let read_len = len.min((self.len() - offset) as usize);
-        if let Some(cache) = self.cache.as_deref().filter(|cache| read_len <= cache.capacity) {
-            return Ok(CachedBytes::Slice(
-                self.read_request_cached_slice_at(cache, offset, read_len)?,
-            ));
-        }
-
-        let mut slices = self.read_source_slices_at(offset, read_len)?;
-        if slices.len() == 1 {
-            return Ok(CachedBytes::Slice(slices.remove(0)));
-        }
-        let total = slices.iter().map(|slice| slice.len()).sum();
-        let mut data = crate::io::resource_error::bytes_with_capacity(total)?;
-        for slice in slices {
-            data.extend_from_slice(&slice);
-        }
-        Ok(CachedBytes::Owned(data))
-    }
-
-    fn read_request_cached_slice_at(
-        &self,
-        cache: &RequestCache,
-        offset: u64,
-        read_len: usize,
-    ) -> io::Result<CachedSlice> {
-        let key = (offset, read_len);
-        {
-            let inner = cache.lock()?;
-            if let Some(data) = inner.cache.get(&key).cloned() {
-                #[cfg(test)]
-                self.counters.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(data);
-            }
-        }
-
-        let slices = self.read_source_slices_at(offset, read_len)?;
-        let data = coalesce_cached_slices(slices)?;
-        cache.lock()?.store_cache_entry(key, data.clone(), cache.capacity);
-        Ok(data)
-    }
-
-    fn read_source_slices_at(
-        &self,
-        offset: u64,
-        read_len: usize,
-    ) -> io::Result<Vec<CachedSlice>> {
-        let slices = self.source_slices_at(offset, read_len).map_err(|error| {
-            ReadFault::physical("read_slices_at", offset, read_len, 0, self.len(), &error)
+        let result = if self.shared_blocks {
+            self.source.read_cached_at(offset, read_len)
+        } else {
+            self.source.read_direct_at(offset, read_len).map(CachedBytes::Owned)
+        };
+        let bytes = result.map_err(|error| {
+            ReadFault::physical("read_cached_at", offset, read_len, 0, self.len(), &error)
                 .into_io_error()
         })?;
         #[cfg(test)]
-        self.counters.read_bytes.fetch_add(
-            slices.iter().map(|slice| slice.len() as u64).sum(),
-            Ordering::Relaxed,
-        );
-        Ok(slices)
-    }
-
-    fn source_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
-        if self.shared_blocks {
-            self.source.read_slices_at(offset, len)
-        } else {
-            let data = self.source.read_direct_at(offset, len)?;
-            Ok((!data.is_empty())
-                .then(|| CachedSlice::from_vec(data))
-                .into_iter()
-                .collect())
-        }
+        self.counters.read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     #[cfg(test)]
@@ -603,7 +465,6 @@ impl ManagedReader {
         ReaderStats {
             read_bytes: self.counters.read_bytes.load(Ordering::Relaxed),
             direct_read_bytes: self.counters.direct_read_bytes.load(Ordering::Relaxed),
-            cache_hits: self.counters.cache_hits.load(Ordering::Relaxed),
         }
     }
 
@@ -662,7 +523,7 @@ impl NativeArchiveSession {
 
     pub(crate) fn from_open_file(path: &str, file: TrackedFile) -> io::Result<Self> {
         let source = manager().adopt_file(Path::new(path), file)?;
-        Ok(Self { path: path.to_owned(), reader: ManagedReader::new(source, ReaderConfig::default()) })
+        Ok(Self { path: path.to_owned(), reader: ManagedReader::new(source) })
     }
 
     pub(crate) fn reader(&self) -> &ManagedReader {
@@ -684,48 +545,6 @@ impl NativeArchiveSession {
     }
 }
 
-fn coalesce_cached_slices(mut slices: Vec<CachedSlice>) -> io::Result<CachedSlice> {
-    if slices.len() == 1 {
-        return Ok(slices.remove(0));
-    }
-
-    #[cfg(test)]
-    if slices.len() > 1 {
-        THREAD_REQUEST_COALESCES.with(|count| count.set(count.get() + 1));
-    }
-
-    let total = slices.iter().map(|slice| slice.len()).sum();
-    let mut data = crate::io::resource_error::bytes_with_capacity(total)?;
-    for slice in slices {
-        data.extend_from_slice(&slice);
-    }
-    Ok(CachedSlice::from_vec(data))
-}
-
-impl ReaderInner {
-    fn store_cache_entry(&mut self, key: (u64, usize), data: CachedSlice, capacity: usize) {
-        let retained = data.retained_bytes();
-        if data.is_empty() || retained > capacity {
-            return;
-        }
-        // A concurrent miss may already have populated this immutable range.
-        // Keep its FIFO position and reuse the existing entry for later reads.
-        let std::collections::hash_map::Entry::Vacant(entry) = self.cache.entry(key) else {
-            return;
-        };
-        entry.insert(data);
-        self.cache_size += retained;
-        self.order.push_back(key);
-        while self.cache_size > capacity {
-            let Some(old_key) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(old) = self.cache.remove(&old_key) {
-                self.cache_size = self.cache_size.saturating_sub(old.retained_bytes());
-            }
-        }
-    }
-}
 
 pub(crate) struct SourceCursor {
     reader: ManagedReader,
@@ -786,12 +605,12 @@ impl ByteSource for BytesSource {
         Ok(count)
     }
 
-    fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
+    fn read_cached_at(&self, offset: u64, len: usize) -> io::Result<CachedBytes> {
         if offset >= self.len() || len == 0 {
-            return Ok(Vec::new());
+            return Ok(CachedBytes::default());
         }
         let start = offset as usize;
-        Ok(vec![self.0.slice(start, len.min(self.0.len() - start))])
+        Ok(CachedBytes::Slice(self.0.slice(start, len.min(self.0.len() - start))))
     }
 }
 
@@ -883,12 +702,18 @@ impl DirectoryIdentity {
 
 #[cfg(windows)]
 pub(crate) fn capture_directory_identity(path: &Path, follow_reparse: bool) -> io::Result<DirectoryIdentity> {
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .access_mode(0x0080) // FILE_READ_ATTRIBUTES
         .share_mode(0x0007) // read, write, delete
         .custom_flags(0x02000000 | if follow_reparse { 0 } else { 0x00200000 })
         .open(path)?;
+    capture_directory_identity_from(&file, follow_reparse)
+}
+
+#[cfg(windows)]
+pub(crate) fn capture_directory_identity_from(file: &File, follow_reparse: bool) -> io::Result<DirectoryIdentity> {
+    use std::os::windows::fs::MetadataExt;
     let metadata = file.metadata()?;
     if !metadata.is_dir() || (!follow_reparse && metadata.file_attributes() & 0x0400 != 0) {
         return Err(io::Error::new(
@@ -896,7 +721,7 @@ pub(crate) fn capture_directory_identity(path: &Path, follow_reparse: bool) -> i
             "checkpoint output is not a regular directory",
         ));
     }
-    let generation = windows_file_generation(&file)?;
+    let generation = windows_file_generation(file)?;
     Ok(DirectoryIdentity {
         volume: generation.volume,
         file_id: generation.file_id,
@@ -918,7 +743,6 @@ struct FileSource {
     cached_shards: AtomicU64,
     file: RwLock<Option<TrackedFile>>,
     closed: AtomicBool,
-    block_loads: Mutex<HashMap<u64, Arc<BlockLoad>>>,
     attempts: OnceLock<Box<AttemptCache>>,
 }
 
@@ -1118,23 +942,20 @@ impl ByteSource for FileSource {
         Ok(written)
     }
 
-    fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
+    fn read_cached_at(&self, offset: u64, len: usize) -> io::Result<CachedBytes> {
         self.ensure_open()?;
         if offset >= self.len() || len == 0 {
-            return Ok(Vec::new());
+            return Ok(CachedBytes::default());
         }
         let len = len.min((self.len() - offset) as usize);
-        if len > MAX_CACHEABLE_READ_BYTES {
-            return Ok(vec![CachedSlice::from_vec(
-                self.read_direct_at(offset, len)?,
-            )]);
+        if len > BLOCK_SIZE - (offset % BLOCK_SIZE as u64) as usize {
+            return self.read_at(offset, len).map(CachedBytes::Owned);
         }
-        let blocks = (offset as usize % BLOCK_SIZE + len).div_ceil(BLOCK_SIZE);
-        let mut slices = Vec::with_capacity(blocks);
+        let mut bytes = CachedBytes::default();
         self.read_cached_chunks(offset, len, |block, range| {
-            slices.push(CachedSlice::from_shared(block, range.start, range.end));
+            bytes = CachedBytes::Slice(CachedSlice::from_shared(block, range.start, range.end));
         })?;
-        Ok(slices)
+        Ok(bytes)
     }
 
     fn read_direct_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -1224,6 +1045,7 @@ impl CacheQueue {
 
 struct CacheShard {
     entries: HashMap<BlockKey, CacheEntry>,
+    loads: HashMap<BlockKey, Arc<BlockLoad>>,
     by_source: HashMap<u64, CachedSource>,
     hot: CacheQueue,
     general: CacheQueue,
@@ -1246,6 +1068,7 @@ impl CacheShard {
     fn new(hot_capacity: usize, general_capacity: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            loads: HashMap::new(),
             by_source: HashMap::new(),
             hot: CacheQueue::new(hot_capacity),
             general: CacheQueue::new(general_capacity),
@@ -1257,6 +1080,29 @@ impl CacheShard {
         match tier {
             CacheTier::Hot => &mut self.hot,
             CacheTier::General => &mut self.general,
+        }
+    }
+
+    fn claim_block_load(&mut self, key: BlockKey) -> BlockLoadClaim {
+        if let Some(entry) = self.entries.get(&key) {
+            return BlockLoadClaim::Cached(Arc::clone(&entry.data));
+        }
+        match self.loads.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                BlockLoadClaim::Waiting(Arc::clone(entry.get()))
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let load = Arc::new(BlockLoad::new());
+                entry.insert(Arc::clone(&load));
+                BlockLoadClaim::Owned(load)
+            }
+        }
+    }
+
+    fn retire_block_load(&mut self, key: &BlockKey) {
+        self.loads.remove(key);
+        if self.loads.capacity() > 256 {
+            crate::collections::trim_map(&mut self.loads);
         }
     }
 
@@ -1432,7 +1278,6 @@ impl ReaderManager {
             cached_shards: AtomicU64::new(0),
             file: RwLock::new(Some(file)),
             closed: AtomicBool::new(false),
-            block_loads: Mutex::new(HashMap::new()),
             attempts: OnceLock::new(),
         });
         handles.insert(Arc::clone(&source.identity.path), Arc::downgrade(&source));
@@ -1444,93 +1289,56 @@ impl ReaderManager {
         Ok(source)
     }
 
-    fn claim_block_load(&self, source: &FileSource, key: &BlockKey) -> io::Result<BlockLoadClaim> {
-        let mut loads = source
-            .block_loads
-            .lock()
-            .map_err(|_| io::Error::other("reader block-load lock poisoned"))?;
-
-        // Recheck the cache while holding the load registry. A loader publishes
-        // the block before removing its registry entry, so this closes the
-        // cache-check/claim race without holding any lock across physical I/O.
-        if let Some(block) = self.cached_block(key)? {
-            return Ok(BlockLoadClaim::Cached(block));
-        }
-        if let Some(load) = loads.get(&key.index) {
-            return Ok(BlockLoadClaim::Waiting(Arc::clone(load)));
-        }
-
-        let load = Arc::new(BlockLoad::new());
-        loads.insert(key.index, Arc::clone(&load));
-        Ok(BlockLoadClaim::Owned(load))
-    }
-
-    fn finish_block_load(
-        &self,
-        source: &FileSource,
-        index: u64,
-        load: &Arc<BlockLoad>,
-    ) -> io::Result<()> {
-        let mut loads = match source.block_loads.lock() {
-            Ok(loads) => loads,
-            Err(_) => {
-                load.finish();
-                return Err(io::Error::other("reader block-load lock poisoned"));
-            }
-        };
-        if loads
-            .get(&index)
-            .is_some_and(|current| Arc::ptr_eq(current, load))
-        {
-            loads.remove(&index);
-            if loads.capacity() > 256 {
-                crate::collections::trim_map(&mut loads);
-            }
-        }
-        // Keep the registry locked until waiters are notified so a failed load
-        // cannot be immediately re-observed as the same completed entry.
-        load.finish();
-        Ok(())
-    }
-
     fn read_block(&self, source: &FileSource, index: u64) -> io::Result<Arc<Vec<u8>>> {
         let key = BlockKey::new(source, index);
-        let tier = cache_tier(source, index);
+        let shard_index = cache_shard_index(&key);
+        let shard = &self.cache_shards[shard_index];
 
         loop {
-            if let Some(block) = self.cached_block(&key)? {
-                return Ok(block);
-            }
-
-            match self.claim_block_load(source, &key)? {
+            // The shard owns both cached data and in-flight claims. Release it
+            // before waiting or reading so independent blocks can progress.
+            let claim = shard
+                .lock()
+                .map_err(|_| io::Error::other("shared reader cache shard poisoned"))?
+                .claim_block_load(key);
+            match claim {
                 BlockLoadClaim::Cached(block) => return Ok(block),
                 BlockLoadClaim::Waiting(load) => {
                     load.wait()?;
-                    continue;
                 }
                 BlockLoadClaim::Owned(load) => {
                     let offset = index * BLOCK_SIZE as u64;
                     let len = BLOCK_SIZE.min(source.len().saturating_sub(offset) as usize);
                     let result = source.with_file(|file| {
                         let data = read_file_at(file, offset, len)?;
-                        self.insert_block(source, key, Arc::new(data), tier)
+                        let mut cache = shard
+                            .lock()
+                            .map_err(|_| io::Error::other("shared reader cache shard poisoned"))?;
+                        source
+                            .cached_shards
+                            .fetch_or(1 << shard_index, Ordering::Relaxed);
+                        let block = cache.insert(
+                            key,
+                            &source.identity.path,
+                            Arc::new(data),
+                            cache_tier(source, index),
+                        );
+                        cache.retire_block_load(&key);
+                        Ok(block)
                     });
-                    let finish_result = self.finish_block_load(source, index, &load);
-                    return match result {
-                        Ok(data) => {
-                            finish_result?;
-                            Ok(data)
+                    if result.is_err() {
+                        if let Ok(mut cache) = shard.lock() {
+                            cache.retire_block_load(&key);
                         }
-                        Err(error) => {
-                            let _ = finish_result;
-                            Err(error)
-                        }
-                    };
+                    }
+                    load.finish();
+                    return result;
                 }
             }
         }
     }
 
+    #[cfg(test)]
     fn cached_block(&self, key: &BlockKey) -> io::Result<Option<Arc<Vec<u8>>>> {
         let shard_index = cache_shard_index(key);
         let shard = self.cache_shards[shard_index]
@@ -1540,6 +1348,7 @@ impl ReaderManager {
         Ok(block)
     }
 
+    #[cfg(test)]
     fn insert_block(
         &self,
         source: &FileSource,

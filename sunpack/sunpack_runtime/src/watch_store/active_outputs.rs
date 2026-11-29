@@ -29,10 +29,12 @@ impl OutputReservation {
 }
 
 pub(crate) fn covers_path(state: &OutputReservations, path: &str) -> bool {
-    let key = watch_path_key(path);
+    covers_key(state, &watch_path_key(path))
+}
+
+pub(crate) fn covers_key(state: &OutputReservations, key: &str) -> bool {
     let data = state.lock().unwrap_or_else(|e| e.into_inner());
-    let owned = crate::path_keys::path_ancestors(&key).any(|key| data.contains_key(key));
-    owned
+    crate::path_keys::path_ancestors(key).any(|key| data.contains_key(key))
 }
 
 pub(crate) fn owned_roots(state: &Mutex<ReservationMap>, under: &str) -> Vec<String> {

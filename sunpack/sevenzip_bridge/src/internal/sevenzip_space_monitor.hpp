@@ -5,24 +5,27 @@
 
 #ifdef _WIN32
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
 
 namespace sunpack::sevenzip
 {
-    // 纯采样器：每次 tick 直接从 registry 拉仍有 affected job 的 blocked volumes，不维护自己的 membership，
-    // 不缓存、不 re-arm；只采样可用空间，发放试探许可由 gate.poll() 决定。
-    //
-    // tick() 由唯一的 monitor 线程在 executor mutex_ 之外调用：它会取 registry mutex_ 并
-    // 可能执行一次很慢的 GetDiskFreeSpaceExW（离线 UNC / 坏盘可能卡几秒），放在 mutex_ 内
-    // 会把 submit() / cancel() / admission 全部堵住。
+    // The maintenance thread owns deadlines and publishes results. Potentially
+    // blocking volume queries run on the Windows thread pool.
     class VolumeSpaceMonitor final
     {
+        using Clock = std::chrono::steady_clock;
+
     public:
         struct Options
         {
@@ -31,50 +34,89 @@ namespace sunpack::sevenzip
         };
 
         using BlockedProvider = std::function<std::vector<VolumeStatePtr>()>;
-        using StatusSink = std::function<void(const VolumeStatePtr &, std::uint64_t free_bytes,
-                                              bool query_ok,
-                                              unsigned long query_error)>;
-
-        VolumeSpaceMonitor(Options options, BlockedProvider provider, StatusSink status)
-            : options_(options),
-              provider_(std::move(provider)),
-              status_(std::move(status))
+#ifdef SUP7Z_DEBUG
+        using Query = std::function<void(VolumeSpaceSample &)>;
+#endif
+        VolumeSpaceMonitor(Options options, BlockedProvider provider, VolumeSpaceChangeSink status
+#ifdef SUP7Z_DEBUG
+                           , std::shared_ptr<const Query> query = {}
+#endif
+                           )
+            : options_(options), provider_(std::move(provider)), status_(std::move(status))
+#ifdef SUP7Z_DEBUG
+              , query_(std::move(query))
+#endif
         {
             if (options_.poll_interval <= std::chrono::milliseconds::zero())
-            {
                 options_.poll_interval = std::chrono::milliseconds{1000};
-            }
-            if (options_.status_report_interval < options_.poll_interval)
-            {
-                options_.status_report_interval = options_.poll_interval;
-            }
+            options_.status_report_interval = (std::max)(options_.poll_interval, options_.status_report_interval);
         }
 
-        void tick(std::chrono::steady_clock::time_point now) noexcept
+        ~VolumeSpaceMonitor() { stop(); }
+
+        void wake() noexcept
         {
-            // Low bit: sampling active. Upper bits: blocked-event generation.
-            // An empty snapshot may stop only the generation it observed; a
-            // concurrent Blocked event must survive that stale snapshot.
-            auto generation = sampling_generation_.load(std::memory_order_relaxed);
-            if ((generation & 1) == 0 || now < next_poll_at_)
             {
-                return;
+                std::lock_guard<std::mutex> lock(notifications_->mutex);
+                notifications_->recheck = true;
             }
+            notifications_->changed.notify_one();
+        }
+
+        void stop() noexcept
+        {
+            std::unique_ptr<Request> completed;
+            {
+                std::lock_guard<std::mutex> lock(notifications_->mutex);
+                notifications_->stopping.store(true, std::memory_order_relaxed);
+                completed = std::move(notifications_->completed);
+            }
+            notifications_->changed.notify_one();
+            while (completed) pop(completed);
+        }
+
+        bool wait_for_work(std::optional<Clock::time_point> deadline) noexcept
+        {
+            auto &signal = *notifications_;
+            std::unique_lock<std::mutex> lock(signal.mutex);
+            const auto ready = [&] {
+                return signal.stopping.load(std::memory_order_relaxed) || signal.recheck || signal.completed;
+            };
+            if (deadline) signal.changed.wait_until(lock, *deadline, ready);
+            else signal.changed.wait(lock, ready);
+            signal.recheck = false;
+            return !signal.stopping.load(std::memory_order_relaxed);
+        }
+
+        void tick(Clock::time_point now) noexcept
+        {
+            std::unique_ptr<Request> completed;
+            {
+                std::lock_guard<std::mutex> lock(notifications_->mutex);
+                if (notifications_->stopping.load(std::memory_order_relaxed)) return;
+                completed = std::move(notifications_->completed);
+            }
+            while (completed)
+            {
+                const auto result = pop(completed);
+                if (auto state = result->volume.lock())
+                {
+                    state->space_sample_pending = false;
+                    publish(*state->space_gate, result->sample, now);
+                }
+            }
+
+            // An empty snapshot can retire only the blocked generation it observed.
+            auto generation = sampling_generation_.load(std::memory_order_relaxed);
+            if ((generation & 1) == 0 || now < next_poll_at_) return;
             next_poll_at_ = now + options_.poll_interval;
 
             std::vector<VolumeStatePtr> states;
-            try
-            {
-                states = provider_();
-            }
-            catch (...)
-            {
-                return;
-            }
+            try { states = provider_(); }
+            catch (...) { return; }
 
             if (states.empty())
             {
-                // 异常状态已完全消除：停止采样，下一 episode 的第一拍立即可采样。
                 next_poll_at_ = {};
                 sampling_generation_.compare_exchange_strong(
                     generation, generation & ~std::uint64_t{1}, std::memory_order_relaxed);
@@ -83,72 +125,127 @@ namespace sunpack::sevenzip
 
             for (const auto &state : states)
             {
-                if (!state || !state->space_gate)
+                if (notifications_->stopping.load(std::memory_order_relaxed)) return;
+                if (!state || !state->space_gate || state->space_sample_pending) continue;
+                try
                 {
-                    continue;
+                    auto sample = state->space_gate->space_sample();
+                    // An unresolved volume has no filesystem query to run.
+                    if (sample.root.empty())
+                    {
+                        publish(*state->space_gate, sample, now);
+                        continue;
+                    }
+                    auto *request = new Request{state, notifications_, std::move(sample), {}
+#ifdef SUP7Z_DEBUG
+                                                , query_
+#endif
+                                                };
+                    if (TrySubmitThreadpoolCallback(read_sample, request, nullptr))
+                        state->space_sample_pending = true;
+                    else
+                        delete request;
                 }
-                VolumeSpaceGate &gate = *state->space_gate;
-
-                std::uint64_t free_bytes = 0;
-                if (!gate.query_free_bytes(&free_bytes, nullptr))
-                {
-                    // 卷暂时不可查询（拔盘 / UNC 断开 / 权限变化 / query_root 未解析）：
-                    // query_free_bytes 已撤销任何在途 probe；保留诊断并等待下一次
-                    // 成功且可用空间大于 0 的采样，绝不直接转 Ready。
-                    const unsigned long error = gate.last_query_error();
-                    maybe_emit_status(state, 0, false, error, now);
-                    continue;
-                }
-
-                gate.poll(free_bytes);
-                maybe_emit_status(state, free_bytes, true, 0, now);
+                catch (const std::bad_alloc &) { /* Retry on the next scheduled sample. */ }
             }
         }
 
-        // Read by the same thread that owns tick(). Producers only set the generation.
-        std::optional<std::chrono::steady_clock::time_point> next_poll_deadline() const noexcept
+        std::optional<Clock::time_point> next_poll_deadline() const noexcept
         {
             if ((sampling_generation_.load(std::memory_order_relaxed) & 1) == 0) return std::nullopt;
             return next_poll_at_;
         }
 
-        // 由 ChangeSink 在收到 space_blocked transition 时调用（开始采样的唯一驱动点）。
         void note_blocked() noexcept
         {
             auto generation = sampling_generation_.load(std::memory_order_relaxed);
             while (!sampling_generation_.compare_exchange_weak(
                 generation, (generation + 2) | std::uint64_t{1}, std::memory_order_relaxed)) {}
+            wake();
         }
 
     private:
-        void maybe_emit_status(const VolumeStatePtr &state,
-                               std::uint64_t free_bytes,
-                               bool query_ok,
-                               unsigned long query_error,
-                               std::chrono::steady_clock::time_point now) noexcept
+        struct Notifications;
+        struct Request
         {
-            if (!status_ || !state->space_gate->take_status_report(
-                                now, options_.status_report_interval))
+            std::weak_ptr<VolumeState> volume;
+            std::weak_ptr<Notifications> notifications;
+            VolumeSpaceSample sample;
+            std::unique_ptr<Request> next;
+#ifdef SUP7Z_DEBUG
+            std::shared_ptr<const Query> query;
+#endif
+        };
+
+        struct Notifications
+        {
+            std::mutex mutex;
+            std::condition_variable changed;
+            std::unique_ptr<Request> completed;
+            bool recheck = false;
+            std::atomic_bool stopping{false};
+        };
+
+        static std::unique_ptr<Request> pop(std::unique_ptr<Request> &list) noexcept
+        {
+            auto result = std::move(list);
+            list = std::move(result->next);
+            return result;
+        }
+
+        static void CALLBACK read_sample(PTP_CALLBACK_INSTANCE instance, void *context) noexcept
+        {
+            auto result = std::unique_ptr<Request>(static_cast<Request *>(context));
             {
-                return;
+                const auto signal = result->notifications.lock();
+                if (!signal || signal->stopping.load(std::memory_order_relaxed) || result->volume.expired()) return;
             }
+            // Neither the volume nor the monitor is kept alive across the Win32 call.
+            CallbackMayRunLong(instance);
+#ifdef SUP7Z_DEBUG
+            if (result->query)
+            {
+                try { (*result->query)(result->sample); }
+                catch (...) { result->sample.error = ERROR_GEN_FAILURE; }
+                result->query.reset();
+            }
+            else
+#endif
+                result->sample.read();
+            if (result->volume.expired()) return;
+            if (const auto signal = result->notifications.lock())
+            {
+                {
+                    std::lock_guard<std::mutex> lock(signal->mutex);
+                    if (signal->stopping.load(std::memory_order_relaxed)) return;
+                    result->next = std::move(signal->completed);
+                    signal->completed = std::move(result);
+                }
+                signal->changed.notify_one();
+            }
+        }
+
+        void publish(VolumeSpaceGate &gate, const VolumeSpaceSample &sample, Clock::time_point now) noexcept
+        {
+            if (!gate.apply_space_sample(sample) || !status_) return;
             try
             {
-                status_(state, free_bytes, query_ok, query_error);
+                if (const auto status = gate.take_status_report(sample.episode, now, options_.status_report_interval))
+                    status_(*status);
             }
-            catch (...)
-            {
-                // 诊断输出失败绝不影响采样循环。
-            }
+            catch (...) { /* Status delivery cannot interrupt sampling. */ }
         }
 
         Options options_;
         BlockedProvider provider_;
-        StatusSink status_;
+        VolumeSpaceChangeSink status_;
+        const std::shared_ptr<Notifications> notifications_ = std::make_shared<Notifications>();
+#ifdef SUP7Z_DEBUG
+        std::shared_ptr<const Query> query_;
+#endif
         std::atomic<std::uint64_t> sampling_generation_{0};
-        std::chrono::steady_clock::time_point next_poll_at_{};
+        Clock::time_point next_poll_at_{};
     };
-
 }
 
 #endif

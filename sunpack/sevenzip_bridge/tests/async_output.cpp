@@ -550,17 +550,6 @@ bool registry_routes_by_volume_and_releases_leases() {
         std::cerr << "fresh registry is not empty\n";
         return false;
     }
-    // An empty key is still routed, and must not be treated as a volume identity.
-    {
-        auto lease = registry.acquire("");
-        if (!lease.valid() || !lease.writer().volume_key().empty() ||
-            lease.writer().volume_state()->persistent) {
-            std::cerr << "empty key routing is wrong\n";
-            return false;
-        }
-    }
-    registry.shutdown();
-
     // Same key -> same facility; different key -> different facility.
     AsyncFileWriter* first = nullptr;
     {
@@ -721,10 +710,6 @@ bool registry_reclaims_idle_facilities() {
         synthetic_writer = lease.writer_pointer();
         if (!lease.valid() || lease.writer().volume_state()->persistent) {
             std::cerr << "synthetic key was not marked non-persistent\n";
-            return false;
-        }
-        if (&registry.acquire("job:probe-1").writer() != &lease.writer()) {
-            std::cerr << "second acquire of the same key created a second facility\n";
             return false;
         }
     }

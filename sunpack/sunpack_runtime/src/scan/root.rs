@@ -104,7 +104,7 @@ impl RootRoute {
             }
             if VolumeAnchor::is_stream_format(anchor.format) { return FILE_ROUTE_DETECTION; }
         }
-        if fact.bytes_read() >= 512 && fact.reject_mask() & super::directory::FORMAT_REJECT_TAR == 0 {
+        if fact.has_tar_header() {
             FILE_ROUTE_DETECTION
         } else { FILE_ROUTE_RESIDUAL }
     }

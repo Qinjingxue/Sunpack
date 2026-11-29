@@ -190,10 +190,14 @@ void Application::request_stop() {
     cv_.notify_all();
 }
 void Application::publish(Json patch) {
+    Json retired_password_delta;
     std::lock_guard<std::mutex> lock(mutex_);
     if(stopping_) return;
     // A later full snapshot supersedes previous incremental updates.
-    if(patch.contains("passwords")) pending_.erase("passwordDelta");
+    if(patch.contains("passwords")) if(auto delta=pending_.find("passwordDelta");delta!=pending_.end()) {
+        retired_password_delta.swap(*delta);
+        pending_.erase(delta);
+    }
     if(patch.contains("tasks") && pending_.contains("tasks") &&
         patch["tasks"]["generation"]==pending_["tasks"]["generation"] && pending_["tasks"].value("reset",false))
         patch["tasks"]["reset"]=true;
@@ -306,10 +310,15 @@ void Application::acknowledge_save(const Json& ack) {
                 auto path=edit.at("original").get<std::string>();
                 removed_scopes.push_back(path); removed.insert(path_key(wide(path)));
             }
-            std::unordered_map<std::string,std::string> rebased;
-            if(ack.contains("passwordRebases") && ack["passwordRebases"].is_array())
-                for(auto& group:ack["passwordRebases"]) if(!group["record"].is_null())
-                    for(auto& previous:group["originals"]) rebased.emplace(previous.get<std::string>(),group["record"].dump());
+            std::unordered_map<std::string_view,size_t> rebased;
+            std::vector<std::string> rebased_records;
+            if(!saves_.empty() && ack.contains("passwordRebases")) {
+                for(const auto& group:ack.at("passwordRebases")) if(!group.at("record").is_null()) {
+                    for(const auto& previous:group.at("originals"))
+                        rebased.emplace(previous.get_ref<const std::string&>(),rebased_records.size());
+                    rebased_records.push_back(group.at("record").dump());
+                }
+            }
             for(auto it=saves_.begin();it!=saves_.end();) {
                 if((*it)["kind"]!="passwords") { ++it; continue; }
                 auto& edit=(*it)["edit"];
@@ -317,8 +326,8 @@ void Application::acknowledge_save(const Json& ack) {
                 if(!scope.empty() && removed.count(path_key(wide(scope)))) {
                     it=saves_.erase(it); continue;
                 }
-                auto found=rebased.find(edit.value("original",std::string()));
-                if(found!=rebased.end()) edit["original"]=found->second;
+                auto found=rebased.find(edit.at("original").get_ref<const std::string&>());
+                if(found!=rebased.end()) edit["original"]=rebased_records[found->second];
                 ++it;
             }
         }
@@ -1027,7 +1036,6 @@ LRESULT CALLBACK Application::subclass(HWND hwnd,UINT message,WPARAM wparam,LPAR
     return DefSubclassProc(hwnd,message,wparam,lparam);
 }
 void Application::open() {
-    auto language=startup_language(options_.data_dir);
     const auto theme_choice=load_theme_choice();
     const auto initial_theme=selected_theme(theme_choice);
     const char* stage="stageRenderer";
@@ -1047,8 +1055,6 @@ void Application::open() {
     stage="stageLayout";
     page_=ui_page_load_string(kMainUix);
     if(!page_) throw std::runtime_error("layoutLoadFailed");
-    auto texts=interface_texts(language).dump(); ui_page_set_json(page_,"texts",texts.c_str());
-    set_text(page_,"language",language);
     ui_page_set_int(page_,"themeChoice",int(theme_choice));
     set_text(page_,"theme",theme_name(theme_choice));
     apply_theme(page_,initial_theme);
@@ -1059,8 +1065,6 @@ void Application::open() {
     if(!window_) throw std::runtime_error(ui_page_last_error(page_));
     stage="stageEvents";
     hwnd_=static_cast<HWND>(ui_window_hwnd(window_));
-    ui::GetContext().GetWindow(window_)->GetRenderer().SetTextLocale(gui_text_locale(language));
-    ui_window_set_title(window_,wide(tr("title",language)).c_str());
     style_frame(hwnd_,initial_theme);
     update_icons(GetDpiForWindow(hwnd_));
     SetPropW(hwnd_,mutex_name(options_.data_dir,L"SunPack.GUI").c_str(),reinterpret_cast<HANDLE>(1));
@@ -1084,13 +1088,13 @@ void Application::open() {
         // The lifecycle API registers an owning handle; release it on every dispatch.
         if(widget) ui_widget_destroy(widget);
     },nullptr);
-    rebuild_theme(language);
     ui_window_on_close(window_,[](UiWindow,void* context){
         auto* self=static_cast<Application*>(context);
         self->request_stop(); ui_quit(0);
     },this);
     ui_page_set_bool(page_,"cliAllowed",options_.allow_cli);
     stage="stageWatchers";
+    // The worker supplies the locale and builds the translated UI before reveal.
     worker_=std::thread([this]{ work(); });
     registry_=std::thread([this]{
         HKEY key{};
@@ -1256,7 +1260,12 @@ void Application::work() {
                         password_delta=Json(); // Filter changes require the whole result set.
                         if(!edit_feedback.contains("resetScroll")) edit_feedback["resetScroll"]=Json::array();
                         edit_feedback["resetScroll"].push_back("passwordListScroll");
-                        view.password_query=p.value("query",std::string()); view.password_scope=p.value("scope",std::string("@all"));
+                        view.password_query=p.value("query",std::string());
+                        auto scope=p.value("scope",std::string("@all"));
+                        if(scope!=view.password_scope) {
+                            password_spans.select(last_passwords,scope,passwords);
+                            view.password_scope=std::move(scope);
+                        }
                         passwords_changed=true;
                     } else if(op=="commit") {
                         auto kind=p.at("kind").get<std::string>();
@@ -1308,6 +1317,7 @@ void Application::work() {
                                 passwords=std::move(saved_passwords.document);
                                 last_passwords=std::move(saved_passwords.file_text);
                                 password_spans={};
+                                password_spans.select(last_passwords,view.password_scope,passwords);
                                 passwords_read=true;
                                 flags&=~Passwords;
                                 retries.erase(Passwords);
@@ -1542,10 +1552,13 @@ void Application::work() {
                     changed_patch[it.key()]=std::move(it.value());
                 }
             }
-            changed_patch.update(edit_feedback);
+            for(auto it=edit_feedback.begin();it!=edit_feedback.end();++it)
+                changed_patch[it.key()]=std::move(it.value());
             if(!changed_patch.empty()) publish(std::move(changed_patch));
         }
-    } catch(const std::exception& e) { publish({{"actionError",e.what()},{"ready",true}}); }
+    } catch(const std::exception& e) {
+        publish({{"language",language},{"texts",interface_texts(language)},{"actionError",e.what()},{"ready",true}});
+    }
     CoUninitialize();
 }
 }

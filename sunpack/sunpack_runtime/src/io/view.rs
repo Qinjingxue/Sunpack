@@ -1,6 +1,6 @@
 //! Exact logical-to-physical mappings. File ownership always stays with the backing reader.
 use super::reader::{
-    ByteSource, FileIdentity, ManagedReader, PhysicalFileGeneration, ReaderConfig,
+    ByteSource, FileIdentity, ManagedReader, PhysicalFileGeneration,
 };
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
@@ -264,14 +264,11 @@ impl ReadView {
             })
             .filter(|n| *n <= self.physical_size)
             .ok_or_else(|| io::Error::other("invalid file view"))?;
-        Ok(ManagedReader::new(
-            Arc::new(ViewSource {
-                file: physical.clone(),
-                view: self.clone(),
-                len,
-            }),
-            ReaderConfig::default(),
-        ))
+        Ok(ManagedReader::new(Arc::new(ViewSource {
+            file: physical.clone(),
+            view: self.clone(),
+            len,
+        })))
     }
 }
 
@@ -367,7 +364,7 @@ const fn maximum_probe() -> ProbeShape {
 pub(crate) struct ViewProbes(u32);
 
 impl ViewProbes {
-    // The directory word also carries format rejections below the method bits.
+    // The directory probe word also carries TAR header evidence below the view bits.
     const PROBED: u32 = 1 << 15;
 
     pub(crate) fn enabled(self) -> bool { self.0 != 0 }
@@ -440,29 +437,18 @@ pub(crate) struct ConfiguredViews {
     probes: ViewProbes,
 }
 
-// Earlier Watch indexes stored just the Apate depths in their second field.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum StoredSelection { Method(Selection), ApateDepth(u32) }
 #[derive(Deserialize)]
 struct StoredViews {
     plain: bool,
-    #[serde(alias = "apate_depths")]
-    methods: Vec<StoredSelection>,
+    methods: Vec<Selection>,
 }
 impl TryFrom<StoredViews> for ConfiguredViews {
     type Error = &'static str;
     fn try_from(stored: StoredViews) -> Result<Self, Self::Error> {
-        let mut methods = Vec::with_capacity(stored.methods.len());
-        for selection in stored.methods {
-            let pair = match selection {
-                StoredSelection::Method(pair) => pair,
-                StoredSelection::ApateDepth(depth) => (ViewMethod::Apate, depth),
-            };
-            if pair.0 == ViewMethod::Plain || pair.1 == 0 { return Err("invalid saved mapped view"); }
-            methods.push(pair);
+        if stored.methods.iter().any(|&(method, depth)| method == ViewMethod::Plain || depth == 0) {
+            return Err("invalid saved mapped view");
         }
-        Ok(Self::from_methods(stored.plain, methods))
+        Ok(Self::from_methods(stored.plain, stored.methods))
     }
 }
 impl Default for ConfiguredViews {

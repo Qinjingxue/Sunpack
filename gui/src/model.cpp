@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <ctime>
 #include <cmath>
+#include <utility>
 
 namespace spg {
 // Shared by filtering and paint-only find ranges. Non-expanding Windows case
@@ -143,7 +144,7 @@ struct JsonTokens {
             ++at; space();
             while(source.at(at)!='}') {
                 auto begin=at; string();
-                auto key=parse_json(source.substr(begin,at-begin)).get<std::string>();
+                auto key=parse_json(std::string_view(source).substr(begin,at-begin)).get<std::string>();
                 auto child=path+"/"+pointer_escape(key);
                 space(); ++at; value(ranges.find(child));
                 space();
@@ -170,7 +171,7 @@ bool password_matches_scope(const Json& record,const std::string& scope) {
         return scope_key(wide(path))==selected;
     });
 }
-Json parse_json(const std::string& text) {
+Json parse_json(std::string_view text) {
     using Input=decltype(nlohmann::detail::input_adapter(text));
     using DomParser=nlohmann::detail::json_sax_dom_parser<Json,Input>;
     // The callback DOM parser scans the accumulated array for discarded
@@ -214,7 +215,7 @@ std::string read_password_file(const fs::path& path) {
     return read_file(path,std::string().max_size());
 }
 
-static Json parse_password_json(const std::string& text) {
+static Json parse_password_json(std::string_view text) {
     const auto nul=text.find('\0');
     if(nul!=std::string::npos) throw std::runtime_error(error_text("invalidJson",{{"byte",nul+1}}));
     return parse_json(text);
@@ -223,6 +224,23 @@ static Json parse_password_json(const std::string& text) {
 static void validate_password_history(const Json& history) {
     if (!history.is_array()) throw std::runtime_error("passwordHistoryArrayRequired");
     for (const auto& item : history) validate_password_text(item);
+}
+
+static bool accepts_password_history(std::string_view text) {
+    // The JSON lexer validates UTF-8. A hidden history needs only the shape
+    // and decoded NUL checks, so keep at most the lexer's current string.
+    struct History : nlohmann::detail::json_sax_acceptor<Json> {
+        bool started = false;
+        bool start_array(size_t) { return !std::exchange(started,true); }
+        bool start_object(size_t) { return false; }
+        bool null() { return false; }
+        bool boolean(bool) { return false; }
+        bool number_integer(number_integer_t) { return false; }
+        bool number_unsigned(number_unsigned_t) { return false; }
+        bool number_float(number_float_t,const string_t&) { return false; }
+        bool string(string_t& value) { return value.find('\0')==std::string::npos; }
+    } history;
+    return text.find('\0')==std::string_view::npos && Json::sax_parse(text,&history);
 }
 
 void validate_passwords(const Json& j) {
@@ -237,6 +255,30 @@ void validate_passwords(const Json& j) {
     for (const auto& record : j["passwords"]) validate_password_record(record);
 }
 
+void PasswordHistorySpans::index(const std::string& text) {
+    JsonTokens tokens(text);
+    for(const auto* key:history_keys) tokens.select(std::string("/")+key);
+    tokens.scan();
+    auto& fields=fields_.emplace();
+    for(size_t i=0;i<fields.size();++i) {
+        const auto& range=tokens.ranges.at(std::string("/")+history_keys[i]);
+        fields[i]={range.start,range.length};
+    }
+}
+
+void PasswordHistorySpans::select(const std::string& text, const std::string& scope, Json& document) {
+    const auto* history=password_history_key(scope);
+    for(size_t i=0;i<history_keys.size();++i) {
+        const auto* key=history_keys[i];
+        if(key!=history) document.erase(key);
+        else if(!text.empty() && !document.contains(key)) {
+            if(!fields_) index(text);
+            const auto range=(*fields_)[i];
+            if(range.length) document[key]=parse_password_json(std::string_view(text).substr(range.start,range.length));
+        }
+    }
+}
+
 bool PasswordHistorySpans::refresh(const std::string& previous, const std::string& text,
     const std::string& scope, Json& document) {
     const auto* history=password_history_key(scope);
@@ -244,8 +286,8 @@ bool PasswordHistorySpans::refresh(const std::string& previous, const std::strin
     const std::string_view before=previous, after=text;
     // Rust history writes splice one JSON value. Reuse the parsed document
     // only when every byte outside that value is still identical.
-    for(size_t i=0;i<fields.size();++i) {
-        auto& range=fields[i];
+    if(fields_) for(size_t i=0;i<fields_->size();++i) {
+        auto& range=(*fields_)[i];
         if(!range.length) continue;
         const auto old_end=range.start+range.length;
         const auto tail=before.size()-old_end;
@@ -255,18 +297,21 @@ bool PasswordHistorySpans::refresh(const std::string& previous, const std::strin
            before.substr(0,range.start)!=after.substr(0,range.start)) continue;
         const auto replacement=after.substr(range.start,new_end-range.start);
         if(replacement.empty() || replacement.front()!='[' || replacement.back()!=']') break;
-        Json value;
-        try {
-            value=parse_password_json(std::string(replacement));
-            validate_password_history(value);
-        } catch(const std::runtime_error&) {
-            // The matched surroundings can also enclose structural edits.
-            break;
-        }
-        auto& current=document.at(history_keys[i]);
-        const bool changed=history==history_keys[i] && current!=value;
-        current=std::move(value);
-        for(auto& field:fields)
+        bool changed=false;
+        if(history==history_keys[i]) {
+            Json value;
+            try {
+                value=parse_password_json(replacement);
+                validate_password_history(value);
+            } catch(const std::runtime_error&) {
+                // The matched surroundings can also enclose structural edits.
+                break;
+            }
+            auto& current=document[history];
+            changed=current!=value;
+            current=std::move(value);
+        } else if(!accepts_password_history(replacement)) break;
+        for(auto& field:*fields_)
             if(field.length && field.start>range.start) field.start=new_end+(field.start-old_end);
         range.length=new_end-range.start;
         return changed;
@@ -275,22 +320,19 @@ bool PasswordHistorySpans::refresh(const std::string& previous, const std::strin
     validate_passwords(value);
     const auto old=document.find(visible), next=value.find(visible);
     const bool changed=old==document.end()?next!=value.end():next==value.end() || *old!=*next;
-    JsonTokens tokens(text);
-    for(const auto* key:history_keys) tokens.select(std::string("/")+key);
-    tokens.scan();
-    for(size_t i=0;i<fields.size();++i) {
-        const auto& range=tokens.ranges.at(std::string("/")+history_keys[i]);
-        fields[i]={range.start,range.length};
-    }
+    index(text);
+    select(text,scope,value);
     document=std::move(value);
     return changed;
 }
 
 static std::string format_password_document(const Json& document) {
     std::string text="{\n";
+    nlohmann::detail::serializer<Json> serializer(nlohmann::detail::output_adapter<char>{text},' ');
     for(auto it=document.begin();it!=document.end();++it) {
         if(it!=document.begin()) text+=",\n";
-        text.append("  \"").append(it.key()).append("\": ").append(it->dump());
+        text.append("  \"").append(it.key()).append("\": ");
+        serializer.dump(*it,false,false,0);
     }
     text+="\n}\n";
     return text;
@@ -632,12 +674,12 @@ Json save_changes(const fs::path& dir,const Json& field,const Json& passwords,co
             auto updated=read_roots(dir/"sunpack_watch_roots.txt",&root_text,base);
             apply_root_changes(updated,base,roots);
             if(deleting_roots) {
-                std::unordered_set<std::wstring> remaining;
-                remaining.reserve(updated.size());
-                for(const auto& entry:updated) remaining.insert(scope_key(entry.input));
                 for(const auto& edit:roots) if(edit.at("operation")=="delete" && !edit.value("original",std::string()).empty()) {
-                    auto key=scope_key(resolve_path(wide(edit.at("original").get<std::string>()),base));
-                    if(!remaining.count(key)) removed_scopes.insert(std::move(key));
+                    removed_scopes.insert(scope_key(resolve_path(wide(edit.at("original").get_ref<const std::string&>()),base)));
+                }
+                for(const auto& entry:updated) {
+                    if(removed_scopes.empty()) break;
+                    removed_scopes.erase(scope_key(entry.input));
                 }
             }
             append_roots(root_text,updated);

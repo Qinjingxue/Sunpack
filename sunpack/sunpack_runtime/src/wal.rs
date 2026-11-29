@@ -41,6 +41,22 @@ pub(crate) fn file_header(kind: Kind) -> [u8; 16] {
 // MORE fragments share one sequence. Only the final CRC commits the transaction.
 const MORE: u32 = 1 << 31;
 const WRITE_FRAME_BYTES: usize = 1024 * 1024;
+
+fn write_fragment(
+    output: &mut impl Write, seq: u64, bytes: &[u8], more: bool,
+) -> io::Result<()> {
+    let mut header = [0; FRAME_HEADER_BYTES];
+    let len = bytes.len() as u32 | if more { MORE } else { 0 };
+    header[..4].copy_from_slice(&len.to_le_bytes());
+    header[4..12].copy_from_slice(&seq.to_le_bytes());
+    let mut hash = Hasher::new();
+    hash.update(&header[..12]);
+    hash.update(bytes);
+    header[12..].copy_from_slice(&hash.finalize().to_le_bytes());
+    output.write_all(&header)?;
+    output.write_all(bytes)
+}
+
 struct Fragments<'a, W> {
     output: &'a mut W,
     seq: u64,
@@ -51,16 +67,7 @@ impl<W: Write> Fragments<'_, W> {
         if self.buffer.is_empty() {
             return Err(invalid("empty WAL transaction"));
         }
-        let mut header = [0; FRAME_HEADER_BYTES];
-        let len = self.buffer.len() as u32 | if more { MORE } else { 0 };
-        header[..4].copy_from_slice(&len.to_le_bytes());
-        header[4..12].copy_from_slice(&self.seq.to_le_bytes());
-        let mut hash = Hasher::new();
-        hash.update(&header[..12]);
-        hash.update(self.buffer);
-        header[12..].copy_from_slice(&hash.finalize().to_le_bytes());
-        self.output.write_all(&header)?;
-        self.output.write_all(self.buffer)?;
+        write_fragment(self.output, self.seq, self.buffer, more)?;
         self.buffer.clear();
         Ok(())
     }
@@ -92,6 +99,22 @@ pub(crate) fn append_frame<W: Write>(
     let mut writer = Fragments { output, seq, buffer };
     encode(&mut writer)?;
     writer.emit(false)
+}
+
+pub(crate) fn framed_payload_bytes(bytes: usize) -> u64 {
+    bytes as u64 + bytes.div_ceil(WRITE_FRAME_BYTES) as u64 * FRAME_HEADER_BYTES as u64
+}
+
+/// Frame an already serialized payload directly from its resident or mapped storage.
+pub(crate) fn append_payload(output: &mut impl Write, seq: u64, bytes: &[u8]) -> io::Result<()> {
+    if bytes.is_empty() {
+        return Err(invalid("empty WAL transaction"));
+    }
+    let mut fragments = bytes.chunks(WRITE_FRAME_BYTES);
+    while let Some(fragment) = fragments.next() {
+        write_fragment(output, seq, fragment, fragments.len() != 0)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {

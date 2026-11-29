@@ -804,13 +804,14 @@ impl Summary {
         }
         if summary.succeeded != 0 {
             let containers = super::watch::completion_output_containers(outcome);
-            let outputs = outcome.archives.iter().filter(|archive| {
-                let root = archive_owner(archive, owner);
-                roots.get(&root).is_some_and(|completion| completion.accepted
+            let outputs = outcome.archives.iter().filter_map(|archive| {
+                let output = archive.output.as_deref()?;
+                let root = result_owner(&archive.path, owner);
+                let accepted = roots.get(&root).is_some_and(|completion| completion.accepted
                     && !completion.terminal && !completion.retry)
-                    && started.is_none_or(|started| started.contains(&root))
-            }).filter_map(|archive| archive.output.as_deref())
-                .map(|output| containers.get(output).copied().unwrap_or(output));
+                    && started.is_none_or(|started| started.contains(&root));
+                accepted.then(|| containers.get(output).copied().unwrap_or(output))
+            });
             summary.output = existing_output_target(outputs);
         }
         summary.cleanup_failed = outcome.cleanup_results.iter()
@@ -857,13 +858,6 @@ fn result_owner(path: &Path, owner: &impl Fn(&Path) -> Option<String>) -> String
     owner(path).unwrap_or_else(|| crate::path_keys::path_key(&path.to_string_lossy()))
 }
 
-fn archive_owner(
-    archive: &crate::pipeline::ArchiveResult,
-    owner: &impl Fn(&Path) -> Option<String>,
-) -> String {
-    result_owner(&archive.path, owner)
-}
-
 fn completion_roots(
     outcome: &Outcome,
     owner: &impl Fn(&Path) -> Option<String>,
@@ -871,11 +865,15 @@ fn completion_roots(
     let failures = outcome.input_failures();
     let mut roots: HashMap<String, RootCompletion> = HashMap::new();
     for archive in &outcome.archives {
-        let root = roots.entry(archive_owner(archive, owner)).or_default();
+        let root = roots.entry(result_owner(&archive.path, owner)).or_default();
         root.accepted |= archive.failure.is_none() || archive.partial;
-        if let Some(input) = failures.get(&crate::path_keys::path_key(&archive.path.to_string_lossy())) {
-            root.retry |= input.retryable();
-            root.terminal |= input.failed && !input.retryable();
+        if !failures.is_empty() {
+            let path_key = crate::path_keys::path_key(&archive.path.to_string_lossy());
+            if let Some(input) = failures.get(&path_key) {
+                let retry = input.retryable();
+                root.retry |= retry;
+                root.terminal |= input.failed && !retry;
+            }
         }
     }
     for error in outcome.errors.iter().filter(|error| is_terminal_input_error(error)) {
@@ -1424,7 +1422,7 @@ impl Reports {
                     if inputs.get(&key).is_some_and(|input| input.failed && !input.retryable())
                         && archive.failure.as_ref().is_none_or(|failure| failure.kind != FailureKind::Cancelled)
                     {
-                        let root = archive_owner(archive, owner);
+                        let root = result_owner(&archive.path, owner);
                         if visible(&root) {
                             roots.entry(root).or_default().archives.push(archive);
                         }

@@ -42,13 +42,6 @@ macro_rules! signatures {
         pub(crate) enum StreamFormat { $($( $stream, )?)+ }
         impl StreamFormat {
             pub(crate) const COUNT: usize = [$( $(Self::$stream,)? )+].len();
-            pub(crate) const MAX_PREFIX: usize = {
-                let mut len = 0;
-                $($(if !matches!(Self::$stream, Self::Tar | Self::Enc) && $magic.len() > len {
-                    len = $magic.len();
-                })?)+
-                len
-            };
             pub(crate) fn from_name(name: &str) -> Option<Self> {
                 match name { $($( $kind => Some(Self::$stream), )?)+ _ => None }
             }

@@ -7,7 +7,7 @@ use crate::core::config::{self, Config, Snapshot};
 use crate::core::passwords::{BuiltinStore, History};
 use crate::core::resources::{self, FileMutex};
 use crate::filesystem;
-use crate::filesystem::WatchSnapshotResult;
+use crate::filesystem::{directory_identity as output_identity, WatchSnapshotResult};
 use crate::io::config_changes::{DirectoryChange, NativeConfigChanges};
 use crate::io::reader::PhysicalFileGeneration;
 use crate::pipeline::cleanup::{CleanupReceipt, CleanupSource};
@@ -1838,8 +1838,9 @@ impl RootObserver {
             directory, recursive, 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x40 | 0x100, 64_000, move |names| {
             let mut password_changed = false;
             let paths = names.map(|names| {
-                let mut changes = HashMap::<_, PathChange>::new();
+                let mut changes = HashMap::<_, (PathChange, bool)>::new();
                 let mut rename_source = None;
+                let mut scope_key = String::new();
                 for change in names {
                     let path = watched_dir.join(&change.name);
                     let event = CandidateEvent::native(change.action, &path, &mut rename_source);
@@ -1849,27 +1850,29 @@ impl RootObserver {
                         password_changed = true;
                         continue;
                     }
-                    let ordinary = scope.contains(&path.to_string_lossy());
+                    let spelling = path.to_string_lossy();
+                    crate::path_keys::path_key_into(&spelling, &mut scope_key);
+                    let ordinary = scope.contains_key(&scope_key);
                     if dependency_only && ordinary { continue; }
-                    if !ordinary && !catalog.generated_under(&scope, &path.to_string_lossy())
-                        && journal.state().entry(&path.to_string_lossy()).is_none() { continue; }
+                    if !ordinary && !catalog.generated_under(&scope, &spelling)
+                        && journal.state().entry(&spelling).is_none() { continue; }
                     let modified = change.action == 3;
                     match changes.entry(path) {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            let change = entry.get_mut();
+                            let (change, _) = entry.get_mut();
                             change.modified_only &= modified;
                             if change.event.is_none() { change.event = event; }
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(PathChange { modified_only: modified, event, observation: None });
+                            entry.insert((PathChange { modified_only: modified, event, observation: None }, ordinary));
                         }
                     }
                 }
                 if let Some(filter) = journal.owned_event_filter(changes.keys().map(PathBuf::as_path), &watched_dir) {
                     changes.retain(|path, _| !filter.contains(path));
                 }
-                for (path, change) in &mut changes {
-                    if !scope.contains(&path.to_string_lossy()) { continue; }
+                for (path, (change, ordinary)) in &mut changes {
+                    if !*ordinary { continue; }
                     let key = key(path);
                     if hub.claims.lock().unwrap().contains_key(&key) { continue; }
                     let activity = hub.activities.bind(&key, || {
@@ -1888,7 +1891,7 @@ impl RootObserver {
                     signals.password_changed |= password_changed;
                     if !root_changed { return; }
                     if let Some(paths) = paths {
-                        signals.changes.root_changed(&id, paths);
+                        signals.changes.root_changed(&id, paths.into_iter().map(|(path, (change, _))| (path, change)));
                     } else if dependency_only {
                         signals.changes.root_changed(&id, [(watched_dir.clone(), PathChange { modified_only: false, event: None, observation: None })]);
                     } else {
@@ -2362,7 +2365,7 @@ struct Active {
     root: String,
     recovery: Option<Arc<Recovery>>,
     password_scope: PathBuf,
-    passwords: Arc<crate::core::passwords::PasswordSnapshot>,
+    password_signature: Arc<str>,
     inputs: HashMap<String, AdmittedInput>,
     dirty: HashSet<String>,
     cancel: Cancellation,
@@ -2409,7 +2412,7 @@ struct CompletionContext {
     root: String,
     recovery: Option<Arc<Recovery>>,
     password_scope: PathBuf,
-    passwords: Arc<crate::core::passwords::PasswordSnapshot>,
+    password_signature: Arc<str>,
     inputs: Vec<WatchCandidateRow>,
     quiet: HashMap<String, quiet::Activity>,
     dirty: HashSet<String>,
@@ -2453,11 +2456,22 @@ fn source_group_record<'a, T: serde::Serialize>(
 #[derive(Default)]
 struct SourceGroups {
     // Original admissions still needed for output ownership or failure reports.
-    owners: HashMap<String, String>,
+    owners: HashMap<String, SourceOwner>,
     planned: HashMap<String, Vec<String>>,
     roots: HashMap<String, Arc<SourceGroup>>,
     members: HashMap<String, usize>,
-    shared_owners: HashSet<String>,
+}
+
+struct SourceOwner {
+    path: Box<str>,
+    // Keep the aggregate when one of several consumers has already settled.
+    shared: bool,
+}
+
+impl From<&str> for SourceOwner {
+    fn from(path: &str) -> Self {
+        Self { path: path.into(), shared: false }
+    }
 }
 
 impl SourceGroups {
@@ -2486,8 +2500,8 @@ impl SourceGroups {
         let mut has_owner = false;
         for member in &group.members {
             let member = watch_path_key(member);
-            if self.owners.contains_key(&member) {
-                if self.shared_owners.contains(&member) || self.members.get(&member) != Some(&1) {
+            if let Some(owner) = self.owners.get(&member) {
+                if owner.shared || self.members.get(&member) != Some(&1) {
                     return false;
                 }
                 has_owner = true;
@@ -2528,12 +2542,18 @@ impl SourceGroups {
     fn take(&mut self, root: &str) -> HashMap<String, Arc<SourceGroup>> {
         self.release_plan(root);
         let Some(group) = self.roots.remove(root) else { return HashMap::new(); };
-        self.release(&group);
-        group.members.iter().map(|member| watch_path_key(member))
+        let aliases = group.members.iter().filter_map(|member| {
+            let member = watch_path_key(member);
+            self.release_member(&member);
             // A discovered task retains its durable owner even before claim.
-            // An admitted tail with no independent task belongs to its head.
-            .filter(|member| member == root || (!self.planned.contains_key(member) && !self.members.contains_key(member)))
-            .map(|member| (member, Arc::clone(&group))).collect()
+            // A tail belongs to this head only after its last consumer settles.
+            (member == root || (!self.planned.contains_key(&member) && !self.members.contains_key(&member)))
+                .then(|| (member, Arc::clone(&group)))
+        }).collect();
+        if self.planned.capacity() > 256 { crate::collections::trim_map(&mut self.planned); }
+        if self.roots.capacity() > 256 { crate::collections::trim_map(&mut self.roots); }
+        if self.members.capacity() > 256 { crate::collections::trim_map(&mut self.members); }
+        aliases
     }
 }
 
@@ -3931,6 +3951,7 @@ impl Scheduler {
         // Match main's ordinary file-event path: enqueue in memory without
         // refreshing the durable inventory or advancing its USN stamp. The
         // captured burst is reconciled once at admission/recovery instead.
+        // observe_root_changes has already filtered these paths by scope.
         let mut retried = HashSet::new();
         let retry_volumes = self.journal.state().has_missing_volume_blockers();
         for (id, paths) in changed {
@@ -3942,15 +3963,15 @@ impl Scheduler {
                 // invalidation. Departures already retire their exact inverse
                 // index entries below; check only the remaining named changes.
                 let changed: Vec<_> = paths.iter().filter(|path| !departed.contains(*path))
-                    .map(|path| path.to_string_lossy().into_owned())
-                    .filter(|path| scope.contains(path) && !self.catalog.is_owned(path)).collect();
-                dedup::invalidate(&self.dedup, changed.iter().map(String::as_str))?;
+                    .map(|path| path.to_string_lossy())
+                    .filter(|path| !self.catalog.is_owned(path)).collect();
+                dedup::invalidate(&self.dedup, changed)?;
             }
             let mut stems = HashSet::new();
             let mut root_available = None;
             for path in paths {
                 let source = path.to_string_lossy();
-                if !scope.contains(&source) || self.catalog.is_owned(&source) { continue; }
+                if self.catalog.is_owned(&source) { continue; }
                 if departed.contains(path) && *root_available.get_or_insert_with(|| Path::new(&scope.root).is_dir()) {
                     // Like main's file departure, update only the named path.
                     // A missing Broker must not turn a delete into a root scan.
@@ -3963,9 +3984,9 @@ impl Scheduler {
                     None => (None, None),
                 };
                 let event = change.and_then(|change| change.event.as_ref());
-                self.observe_candidate_with_event(id, source.to_string(), CandidateAdmission::Observe,
-                    None, None, tracker, event, observation)?;
                 if retry_volumes { stems.insert(crate::scan::catalog::catalog_stem(&source)); }
+                self.observe_candidate_with_event(id, source.into_owned(), CandidateAdmission::Observe,
+                    None, None, tracker, event, observation)?;
             }
             // Check a stem once against the inventory after this event burst.
             for stem in stems {
@@ -4067,20 +4088,23 @@ impl Scheduler {
             }
             // Use the same directory generation to validate and publish this
             // cursor. A rename may replace its path while recovery is running.
-            let identity = output_identity(&scope.root).ok();
-            let volume = filesystem::watch_volume_device(&scope.root);
+            let (identity, volume) = filesystem::watch_root_checkpoint(&scope.root);
             probes.push((id.clone(), root.clone(), scope.clone(), identity, volume));
         }
         // Mount aliases share one checkpoint boundary per physical volume.
         let volumes: HashSet<_> = probes.iter()
             .filter_map(|(_, _, _, _, volume)| volume.as_deref().ok()).collect();
+        let state = self.journal.state();
         let volume_cursors: HashMap<_, _> = volumes.into_par_iter()
-            .map(|volume| (volume.to_owned(), filesystem::watch_volume_cursor(volume).map_err(Arc::new)))
+            .map(|volume| {
+                let current = filesystem::watch_volume_cursor(volume).map_err(Arc::new);
+                (volume.to_owned(), (current, state.watch_cursor(volume)))
+            })
             .collect();
         if self.settings.watch.deduplication != config::WatchDeduplication::None {
             let stamps = probes.iter().map(|(_, _, scope, _, volume)| {
                 let stamp = volume.as_ref().ok().and_then(|volume|
-                    volume_cursors.get(volume).and_then(|cursor| cursor.as_ref().ok()).map(|(journal, _)| (volume.clone(), *journal)))
+                    volume_cursors.get(volume).and_then(|(cursor, _)| cursor.as_ref().ok()).map(|(journal, _)| (volume.clone(), *journal)))
                     .unwrap_or_default();
                 (scope.key().to_owned(), stamp.0, stamp.1)
             }).collect::<Vec<_>>();
@@ -4103,14 +4127,14 @@ impl Scheduler {
         }
         let probes = probes.into_iter().map(|(id, root, scope, identity, volume)| {
             let current = volume.map_err(Arc::new).and_then(|volume| {
-                volume_cursors[volume.as_str()].clone().map(|(journal, end)| (volume, journal, end))
+                volume_cursors[volume.as_str()].0.clone().map(|(journal, end)| (volume, journal, end))
             });
             let cached = identity.as_deref().and_then(|identity| self.catalog.cursor(&scope, identity));
             if let (Ok((volume, journal, end)), Some((old_volume, old_journal, old_end))) =
                 (&current, &cached)
             {
                 if volume == old_volume && journal == old_journal && (0..=*end).contains(old_end) {
-                    let start = self.journal.state().watch_cursor(volume)
+                    let start = volume_cursors[volume.as_str()].1
                         .filter(|cursor| {
                             cursor.journal_id == i128::from(*journal)
                                 && (0..=i128::from(*end)).contains(&cursor.next_usn)
@@ -4125,9 +4149,6 @@ impl Scheduler {
             (id, root, scope, identity, current, cached)
         }).collect::<Vec<_>>();
         if !self.resuming && !reopened.is_empty() {
-            // Old snapshots can have only an outside literal name while its
-            // physical watched volume is offline. Resolve those legacy names
-            // once when a root returns, before catalog recovery or admission.
             // A returning root can have durable work with the same inventory
             // and no USN delta. Resume only the affected ownership scopes.
             self.recover_pending(Some(&reopened))?;
@@ -4380,9 +4401,7 @@ impl Scheduler {
                     next_usn: end,
                 });
         }
-        operations.retain(|volume, cursor| {
-            self.journal.state().watch_cursor(volume).as_ref() != Some(cursor)
-        });
+        operations.retain(|volume, cursor| volume_cursors[volume.as_str()].1.as_ref() != Some(cursor));
         // Recovery/admission owns the durable cursor, never ordinary file
         // notifications. Publish candidates and cursor in one transaction.
         self.persist_candidates(operations, true)?;
@@ -4597,15 +4616,18 @@ impl Scheduler {
         let Some((_, scope)) = self.roots.get(root_id) else {
             return Ok(());
         };
-        if recovery.as_ref().map_or_else(
-            || !scope.contains(&path) || self.catalog.is_owned(&path),
-            |recovery| !recovery.scope.contains(&path),
-        ) {
+        let lexical_key = crate::path_keys::path_key(&path);
+        if !recovery.as_ref().map_or(scope, |recovery| &recovery.scope).contains_key(&lexical_key) {
             return Ok(());
         }
         let id = watch_path_key(&path);
+        if recovery.is_none()
+            && crate::watch_store::active_outputs::covers_key(&self.journal.state().outputs, &id)
+        {
+            return Ok(());
+        }
         if self.defer_claimed_path(&id) { return Ok(()); }
-        let previous = self.catalog.observation(&path);
+        let previous = self.catalog.observation_by_key(&lexical_key);
         let blocked = self.journal.state().entry_by_key(&id);
         let interrupted = blocked
             .as_ref()
@@ -5420,10 +5442,6 @@ fn missing_path(error: &io::Error) -> bool {
     )
 }
 
-fn output_identity(path: &str) -> io::Result<String> {
-    filesystem::directory_identity(path)
-}
-
 fn user_password_signature(user: &[Arc<str>]) -> String {
     let mut hash = crate::fast_hash_core::Hash128::new();
     hash.update(serde_json::to_string(user).unwrap().as_bytes());
@@ -5780,10 +5798,7 @@ impl Scheduler {
         let mut token = windows::random_bytes::<16>()?;
         // The other half of the token space is reserved for Toast groups.
         token[0] &= 0x7f;
-        let batch = token
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>();
+        let batch = super::hex(&token);
         let cancel = Cancellation::new();
         let mut request = Request::with_config(
             candidates.iter().map(|(_, input)| PathBuf::from(&input.candidate.path)).collect(),
@@ -5809,8 +5824,9 @@ impl Scheduler {
         request.start_depth = recovery.as_deref().map_or(1, Recovery::start_depth);
         request.deep = root.deep;
         let passwords = self.passwords.snapshot();
+        let password_signature = password_source_signature(&self.user_password_signature, &passwords.scope_signature(&password_scope));
         request.passwords = Arc::clone(&self.settings.user_passwords);
-        request.password_snapshot = Some(Arc::clone(&passwords));
+        request.password_snapshot = Some(passwords);
         request.password_store = Some(Arc::clone(&self.passwords));
         request.password_scope = Some(password_scope.clone());
         if let Some(recovery) = local_recovery {
@@ -5825,7 +5841,7 @@ impl Scheduler {
                 self.journal.state(), &input.candidate.path, &mut outputs, &mut request.generated_sources,
             )?);
         }
-        let layout_checked_at = self.journal.state().take_prepared_volumes(candidates.iter().map(|(_, input)| input.candidate.path.as_str()),
+        let layout_checked_at = self.journal.state().take_prepared_volumes(candidates.iter().map(|(key, _)| key.as_str()),
             &mut request.prepared_volumes);
         let engine = Arc::clone(&self.engine);
         let journal = Arc::clone(&self.journal);
@@ -5835,7 +5851,7 @@ impl Scheduler {
         let worker_batch = Arc::clone(&batch_id);
         let owners = candidates
             .iter()
-            .map(|(key, input)| (key.clone(), input.candidate.path.clone()))
+            .map(|(key, input)| (key.clone(), SourceOwner::from(input.candidate.path.as_str())))
             .collect();
 
         let toast = self
@@ -5884,7 +5900,8 @@ impl Scheduler {
                     let mut reported = HashSet::new();
                     let sources = groups.owners.iter().filter_map(|(source_key, source)| {
                         if claimed.finished.contains(source_key) { return None; }
-                        let source = groups.roots.get(source_key).map_or(Path::new(source), |group| group.path.as_path());
+                        let source = groups.roots.get(source_key)
+                            .map_or(Path::new(source.path.as_ref()), |group| group.path.as_path());
                         reported.insert(key(source)).then_some(source)
                     });
                     toast.record(sources, &result, cancelled,
@@ -5921,7 +5938,7 @@ impl Scheduler {
                 root: id,
                 recovery,
                 password_scope,
-                passwords,
+                password_signature: password_signature.into(),
                 inputs: candidates.into_iter().collect(),
                 dirty: HashSet::new(),
                 cancel,
@@ -6082,7 +6099,8 @@ impl Scheduler {
         let context = CompletionContext {
             max_depth: active.max_depth,
             deep: active.deep,
-            root: active.root.clone(), recovery: active.recovery.clone(), password_scope: active.password_scope.clone(), passwords: Arc::clone(&active.passwords),
+            root: active.root.clone(), recovery: active.recovery.clone(), password_scope: active.password_scope.clone(),
+            password_signature: Arc::clone(&active.password_signature),
             inputs, quiet, dirty, claimed: Arc::clone(&active.claimed), groups: root.groups, toast: active.toast.clone(), task: Some(root.id),
         };
         let result = self.apply_completion(&root.batch, context, root.completed);
@@ -6158,7 +6176,8 @@ impl Scheduler {
                 self.apply_completion(batch, CompletionContext {
                     max_depth: active.max_depth,
                     deep: active.deep,
-                    root: active.root, recovery: active.recovery, password_scope: active.password_scope, passwords: active.passwords,
+                    root: active.root, recovery: active.recovery, password_scope: active.password_scope,
+                    password_signature: active.password_signature,
                     inputs, quiet, dirty: active.dirty, claimed: active.claimed, groups, toast: active.toast, task: None,
                 }, completed).map(|(_, finish)| finish)
             });
@@ -6442,8 +6461,7 @@ impl Scheduler {
                 &candidate,
                 &super::failure::message(failure, self.settings.cli.language),
                 input_failure,
-                &active.passwords,
-                &self.user_password_signature,
+                &active.password_signature,
                 Some(&group),
                 Some(&recovery),
                 &active.password_scope,
@@ -6661,8 +6679,7 @@ impl Scheduler {
                         &candidate,
                         record_error.as_deref().unwrap_or(error),
                         blocker,
-                        &active.passwords,
-                        &self.user_password_signature,
+                        &active.password_signature,
                         group.map(Arc::as_ref),
                         recovery,
                         &active.password_scope,
@@ -7291,8 +7308,7 @@ fn make_blocker(
     candidate: &WatchCandidateRow,
     error: &str,
     failure: &InputFailure<'_>,
-    passwords: &crate::core::passwords::PasswordSnapshot,
-    user_signature: &str,
+    password_signature: &str,
     group: Option<&SourceGroup>,
     recovery: Option<&Recovery>,
     password_scope: &Path,
@@ -7317,7 +7333,7 @@ fn make_blocker(
     }
     payload.insert("password_scope_dir".into(), json!(password_scope));
     if password {
-        payload.insert("password_signature".into(), json!(password_source_signature(user_signature, &passwords.scope_signature(password_scope))));
+        payload.insert("password_signature".into(), json!(password_signature));
     }
     let mut entry = observed_entry(candidate, status);
     entry.last_error = error.to_owned();
@@ -7415,6 +7431,7 @@ impl ObservedOutputs {
                 if let Some(owner) = self.paths.remove(&path) { outputs.insert(path, owner); }
             }
         }
+        if self.owners.capacity() > 256 { crate::collections::trim_map(&mut self.owners); }
         outputs
     }
 }
@@ -7444,7 +7461,7 @@ impl WatchObserver {
             let groups = self.groups.lock().unwrap();
             std::iter::once(path)
                 .chain(sources.iter().map(PathBuf::as_path))
-                .find_map(|path| groups.owners.get(&key(path)).cloned())
+                .find_map(|path| groups.owners.get(&key(path)).map(|owner| owner.path.to_string()))
         };
         owner.or_else(|| self.owner_for_path(path))
     }
@@ -7516,9 +7533,11 @@ impl Observer for WatchObserver {
             groups.plan(watch_path_key(path), members.iter().map(|path| watch_path_key(path)).collect());
         }
         let groups = &mut *groups;
-        groups.shared_owners.extend(groups.members.iter().filter_map(|(path, &count)| {
-            (count > 1 && groups.owners.contains_key(path)).then(|| path.clone())
-        }));
+        for (path, &count) in &groups.members {
+            if count > 1 {
+                if let Some(owner) = groups.owners.get_mut(path) { owner.shared = true; }
+            }
+        }
     }
 
     async fn root_finished(
@@ -7727,7 +7746,7 @@ impl Observer for WatchObserver {
                 let owner_key = watch_path_key(&owner);
                 for path in &archive.source_paths {
                     let peer = key(path);
-                    if peer == owner_key || groups.shared_owners.contains(&peer)
+                    if peer == owner_key || groups.owners.get(&peer).is_some_and(|owner| owner.shared)
                         || groups.members.get(&peer) != Some(&1) { continue; }
                     if let Some(Some(row)) = claimed.candidates.get(&peer) {
                         if state.pending(&row.path).is_some_and(|p| !p.has_output_work() && p.matches_observation(row)) {
@@ -7808,7 +7827,7 @@ fn prepare_flatten(
         operations.set_runtime(format!("flatten|{}", key(root)), Some(record));
         if !owner.is_empty() {
             if let Some(checkpoint) = state.protect_output_operation(
-                owner, vec![root.to_string_lossy().into_owned()],
+                owner, root.to_string_lossy().into_owned(),
             ) {
                 operations.extend(checkpoint);
                 if let Some((batch, Some(receipt))) = publication.filter(|(_, receipt)| receipt.is_some_and(|r| !r.sources.is_empty())) {

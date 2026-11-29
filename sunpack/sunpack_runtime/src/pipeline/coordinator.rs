@@ -1,5 +1,5 @@
 use super::results::RunOutcome as Outcome;
-use super::checkpoint::{CheckpointKey, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
+use super::checkpoint::{checkpoint_input_id, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
 use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
 use super::passwords::CandidateSet;
@@ -448,7 +448,7 @@ impl<O> std::ops::Deref for ObserverRef<'_, O> {
     }
 }
 
-type RecoveryCheckpointIndex = HashMap<Arc<str>, HashMap<CheckpointKey, usize>>;
+type RecoveryCheckpointIndex = HashMap<Arc<str>, HashMap<Arc<str>, usize>>;
 type RecoveryAnchor = (String, u64, Option<Arc<crate::io::view::ReadView>>);
 type RecoveryAnchorIndex = HashMap<String, HashMap<RecoveryAnchor, Vec<(Arc<str>, usize)>>>;
 type SourceGenerations = HashMap<String, PhysicalFileGeneration>;
@@ -1161,7 +1161,7 @@ struct CompletedPasswords {
 }
 
 impl CompletedPasswords {
-    fn record(&mut self, password: &str, committed: bool, limit: usize) {
+    fn record(&mut self, password: &Arc<str>, committed: bool, limit: usize) {
         // Only roots that still own rollback output need a separate order.
         // Their hits must be unable to evict an earlier committed password.
         if !committed && self.committed.is_none() {
@@ -1171,11 +1171,9 @@ impl CompletedPasswords {
             }
             self.committed = Some(earlier);
         }
-        let mut shared = None;
-        let mut record = |order: &mut CacheOrder<Arc<str>, ()>| {
-            if order.get_mut(password).is_none() {
-                let key = Arc::clone(shared.get_or_insert_with(|| Arc::from(password)));
-                order.insert(key, (), limit);
+        let record = |order: &mut CacheOrder<Arc<str>, ()>| {
+            if order.get_mut(password.as_ref()).is_none() {
+                order.insert(Arc::clone(password), (), limit);
             }
         };
         record(&mut self.all);
@@ -1276,7 +1274,7 @@ impl CreatedOutputs {
             let removed = crate::path_keys::path_ancestors(&key).any(|ancestor| roots.contains(ancestor));
             removed
         };
-        for archive in &mut outcome.archives {
+        outcome.archives.retain_mut(|archive| {
             if archive.output.as_deref().is_some_and(&discarded) {
                 archive.output = None;
                 archive.files = 0;
@@ -1285,9 +1283,9 @@ impl CreatedOutputs {
                 archive.recovered_complete_files = 0;
                 archive.failure = Some(Failure::new(FailureKind::Cancelled, "Operation interrupted"));
             }
-        }
-        outcome.archives.refresh();
-        outcome.checkpoints.retain(|checkpoint| !checkpoint.has_output() || !discarded(checkpoint.output()));
+            true
+        });
+        outcome.checkpoints.retain_mut(|checkpoint| !checkpoint.has_output() || !discarded(checkpoint.output()));
         // Only retire recovery/WAL ownership for trees actually removed. A
         // journal failure is not a filesystem cleanup failure: propagate it,
         // but still finish independent notifications and outcome accounting.
@@ -1665,29 +1663,28 @@ impl<'run, O: Observer> Run<'run, O> {
         if !compact && !O::PUBLISHES_ROOTS {
             return result;
         }
-        if result.as_ref().is_ok_and(Outcome::settled) {
-            stage("report", &Cancellation::default()).await?;
-            let mut outcome: PublicOutcome = result.unwrap().into();
-            if compact && self.request.password_store.is_some() {
-                self.record_completed_passwords(&outcome.archives);
-            }
-            if O::PUBLISHES_ROOTS {
-                outcome = self.observer.root_finished(id, path, outcome, self.output_names.owner).await?;
-            }
-            if compact {
-                outcome.compact_completed_extract();
-            }
-            Ok(outcome.into())
-        } else { result }
+        let mut outcome = result?;
+        if !outcome.settled() { return Ok(outcome); }
+        stage("report", &Cancellation::default()).await?;
+        if compact && self.request.password_store.is_some() {
+            self.record_completed_passwords(outcome.archives.iter());
+        }
+        if O::PUBLISHES_ROOTS {
+            outcome = self.observer.root_finished(id, path, outcome.into(), self.output_names.owner).await?.into();
+        }
+        if compact {
+            outcome.compact_completed_extract();
+        }
+        Ok(outcome)
     }
 
-    fn record_completed_passwords(&self, archives: &[ArchiveResult]) {
+    fn record_completed_passwords<'a>(&self, archives: impl Iterator<Item = &'a ArchiveResult>) {
         // Retained receipts already completed on an earlier request.
-        let mut passwords = archives.iter()
+        let mut passwords = archives
             .filter(|archive| archive.failure.is_none() && !archive.partial
                 && !archive.retained && archive.encrypted == Some(true))
             .filter_map(|archive| {
-                let password = archive.password.as_deref().filter(|value| !value.contains('\0'))?;
+                let password = archive.password.as_ref().filter(|value| !value.contains('\0'))?;
                 Some((password, archive.output.as_deref()))
             })
             .peekable();
@@ -1913,7 +1910,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             if this.request.mode == Mode::Scan || this.watch_view_layout() {
                                 result.scan_layout = super::ScanLayout::from_input(&logical.input, this.request.mode);
                             }
-                            result.password = logical.password.as_deref().map(str::to_owned);
+                            result.password = logical.password.clone();
                             result.volume_attempts = logical.input.volume_attempts.clone();
                             // scan_items gives the original node failure precedence
                             // over the terminal task's admission failure.
@@ -2372,14 +2369,14 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Finish every logical parent before prompting or descending into
                     // any segment. Independent output trees share the existing request
                     // consumer budget rather than serializing behind the first subtree.
-                    let parent_output_count = parent_outputs.len();
                     let mut recursive = Vec::new();
-                    let mut descendants = Vec::with_capacity(count);
+                    let mut descendants: Vec<_> =
+                        std::iter::repeat_with(|| None).take(parent_outputs.len()).collect();
                     for (index, (result, inventory, id)) in parent_outputs.enumerate() {
                         if let Some(inventory) = inventory.filter(|_| depth <= this.request.max_depth && !cancel.cancelled()) {
                             recursive.push(((index, result, id), inventory));
                         } else {
-                            descendants.push((index, Ok((result, Outcome::default(), false))));
+                            descendants[index] = Some(Ok((result, Outcome::default(), false)));
                         }
                     }
                     let recursive_spawner = spawner.clone();
@@ -2416,21 +2413,28 @@ impl<'run, O: Observer> Run<'run, O> {
                         // Single-output archives keep their consumer. Carrier branches
                         // share the request's existing recursive consumer budget.
                         if recursive.len() == 1 {
-                            descendants.push(descend(recursive.into_iter().next().unwrap()).await);
+                            let (index, branch) = descend(recursive.into_iter().next().unwrap()).await;
+                            descendants[index] = Some(branch);
                         } else {
-                            descendants.extend(spawner.bounded_map(recursive.into_iter(), descend).await);
+                            for (index, branch) in spawner.bounded_map(recursive.into_iter(), descend).await {
+                                descendants[index] = Some(branch);
+                            }
                         }
                     }
                     // Cancellation may leave recursive outputs undispatched. Their
                     // existing carrier receipts must stay owned for request rollback.
-                    // Join every writer before committing or cleaning up, then restore
-                    // logical segment order, including segments with no recursive work.
-                    descendants.sort_unstable_by_key(|(index, _)| *index);
+                    // Every writer has joined before commit, and the slots already
+                    // preserve logical segment order including skipped recursion.
                     let mut completed = Vec::with_capacity(count);
-                    let mut outputs_committed = descendants.len() == parent_output_count;
-                    let mut carrier_children_complete = outputs_committed;
+                    let mut outputs_committed = true;
+                    let mut carrier_children_complete = true;
                     let mut children = Outcome::default();
-                    for (index, descendant) in descendants {
+                    for (index, descendant) in descendants.into_iter().enumerate() {
+                        let Some(descendant) = descendant else {
+                            outputs_committed = false;
+                            carrier_children_complete = false;
+                            continue;
+                        };
                         let (mut result, mut descendants, ran_recursive_children) = descendant?;
                         stage("output_state", &Cancellation::default()).await?;
                         let mut children_complete = !cancel.cancelled() && descendants.subtree_complete();
@@ -2901,7 +2905,10 @@ impl<'run, O: Observer> Run<'run, O> {
         // A fallback anchor can be shared by several views or directories.
         // Reserve exact identities first so input order cannot steal a receipt.
         let exact: Vec<_> = inputs.iter().map(|logical|
-            group.get(&CheckpointKey::for_input(&logical.input)).copied()).collect();
+            group.get(checkpoint_input_id(&logical.input).as_str()).copied()).collect();
+        if exact.iter().all(Option::is_some) {
+            return exact.into_iter().map(|index| index.map(|index| &self.request.checkpoints[index])).collect();
+        }
         let mut used: HashSet<_> = exact.iter().flatten().copied().collect();
         inputs.iter().zip(exact).map(|(logical, exact)| {
             let input = &logical.input;
@@ -3090,7 +3097,7 @@ impl<'run, O: Observer> Run<'run, O> {
             failure,
         } = logical;
         let mut result = receipt(&input, source, depth);
-        result.password = password.as_deref().map(str::to_owned);
+        result.password = password.clone();
         let truncated = input.analysis.standalone_truncated;
         let requirement = self.request.config.extraction.content_requirement;
         if let Some(failure) = failure {
@@ -3200,7 +3207,7 @@ impl<'run, O: Observer> Run<'run, O> {
              plan.verified_password.is_some(), plan.encrypted)
         });
         if let Some(password) = &plan.verified_password {
-            result.password = Some(password.to_string());
+            result.password = Some(Arc::clone(password));
             if self.request.mode == Mode::Scan && !truncated && complete_verified_scan_layout(&mut input, &mut result) {
                 #[cfg(debug_assertions)]
                 if let Some((ready_at, _, _, _)) = resolution_plan {
@@ -3270,8 +3277,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     archive_input: Arc::clone(&input),
                     password_candidates: plan.candidates.clone(),
                     layout_passwords: std::mem::take(&mut plan.layout_passwords),
-                    password: plan.verified_password.clone(),
-                    password_verified: plan.verified_password.is_some(),
+                    verified_password: plan.verified_password.clone(),
                     encrypted: plan.encrypted,
                     codepage,
                     report_progress: false,
@@ -3380,9 +3386,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 if succeeded && result.encrypted == Some(true) && (self.request.mode == Mode::Extract
                     || plan.verified_password.is_some() || flag(value, "password_verified"))
                 {
-                    result.password = plan
-                        .resolved_password(matched_index)
-                        .map(str::to_owned);
+                    result.password = plan.resolved_password(matched_index);
                 }
                 #[cfg(debug_assertions)]
                 if let Some((ready_at, fixed_complete, password_verified, encrypted)) = resolution_plan {
@@ -3442,9 +3446,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let proven_on_scan = self.request.mode == Mode::Scan && failure.kind == FailureKind::MissingVolume
                         && flag(value, "password_verified");
                     if proven_on_scan || (failure.kind == FailureKind::Damaged && worker::number(value, "password_crc_proven_items") != 0) {
-                        result.password = plan
-                            .resolved_password(matched_index)
-                            .map(str::to_owned);
+                        result.password = plan.resolved_password(matched_index);
                     }
                     if let Some((output, verified_files)) = output.as_ref().zip(
                         (failure.kind != FailureKind::PasswordInconclusive)

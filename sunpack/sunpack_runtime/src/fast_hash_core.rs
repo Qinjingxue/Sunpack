@@ -1,6 +1,5 @@
 //! Streaming identities backed by the same bundled XXH64 as the one-shot API.
 use std::ffi::c_void;
-use std::io::{self, Read};
 
 // Layout of XXH64_state_t in the bundled sunpack/third_party/lz4/xxhash.h.
 // Inline states own no pointers or buffers outside this object.
@@ -72,19 +71,5 @@ impl Hash128 {
 
     pub(crate) fn hexdigest(&self) -> String {
         String::from_utf8(self.hex_digest().to_vec()).expect("hex digits are valid UTF-8")
-    }
-}
-
-pub(crate) fn hash_reader(mut reader: impl Read, mut update: impl FnMut(&[u8])) -> io::Result<()> {
-    let mut buffer = vec![0u8; 1024 * 1024];
-    loop {
-        let count = match reader.read(&mut buffer) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Ok(());
-        }
-        update(&buffer[..count]);
     }
 }

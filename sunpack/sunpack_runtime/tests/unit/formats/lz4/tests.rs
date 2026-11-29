@@ -1,5 +1,4 @@
 use super::*;
-use crate::io::reader::ReaderConfig;
 pub(super) fn frame(
     payload: &[u8],
     flags: u8,
@@ -30,7 +29,7 @@ pub(super) fn frame(
     out
 }
 pub(super) fn index(data: Vec<u8>, start: u64) -> Index {
-    let reader = ManagedReader::from_bytes(data, ReaderConfig::default());
+    let reader = ManagedReader::from_bytes(data);
     walk(&reader, start, reader.len())
 }
 // Small codec fixtures cannot expose archive-wide count quotas. These
@@ -51,7 +50,7 @@ fn long_streams_end_on_structure_instead_of_record_quotas() {
     let skip = [0x50, 0x2a, 0x4d, 0x18, 0, 0, 0, 0];
     let mut bytes = skip.repeat(65_537);
     bytes.extend(empty.repeat(65_537));
-    let source = ManagedReader::from_bytes(bytes, ReaderConfig::default());
+    let source = ManagedReader::from_bytes(bytes);
     let head = source.read_direct_at(0, 512).unwrap();
     assert_eq!(
         first_frame(&head, source.len(), |at, len| source.read_direct_at(at, len))

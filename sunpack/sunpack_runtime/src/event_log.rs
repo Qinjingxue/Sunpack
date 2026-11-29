@@ -115,11 +115,15 @@ struct Task {
     status: TaskStatus,
     stamp: i64,
     blocked: bool,
-    owner: String,
-    owners: HashSet<String>,
+    owner: Option<Arc<str>>,
+    owners: HashSet<Arc<str>>,
     order: u64,
 }
 impl Task {
+    fn owner_name(&self) -> &str {
+        self.owner.as_deref().unwrap_or_default()
+    }
+
     fn processing(&self) -> bool {
         !matches!(self.status, TaskStatus::Unpublished) && !self.blocked
     }
@@ -131,7 +135,7 @@ impl Task {
 }
 struct Retiring {
     members: Box<[Arc<str>]>,
-    owners: HashSet<String>,
+    owners: HashSet<Arc<str>>,
 }
 #[derive(Default)]
 struct Alias {
@@ -146,7 +150,7 @@ struct Projection {
     // Completion removes the live task; only routing metadata may retire later.
     tasks: HashMap<Arc<str>, Task>,
     retiring: HashMap<Arc<str>, Retiring>,
-    owner_tasks: HashMap<String, HashSet<Arc<str>>>,
+    owner_tasks: HashMap<Arc<str>, HashSet<Arc<str>>>,
     aliases: HashMap<Arc<str>, Alias>,
     order: u64,
     dirty: HashSet<Arc<str>>,
@@ -173,7 +177,7 @@ impl Projection {
     fn changed(&self) -> bool {
         self.full_dirty || !self.dirty.is_empty()
     }
-    fn unbind(&mut self, id: &str, owners: &HashSet<String>) {
+    fn unbind(&mut self, id: &str, owners: &HashSet<Arc<str>>) {
         for owner in owners {
             self.unbind_owner(id, owner);
         }
@@ -207,7 +211,7 @@ impl Projection {
                     if task.owners.is_empty() {
                         self.drop_expired(id);
                     }
-                } else if !task.blocked && task.owner == owner {
+                } else if !task.blocked && task.owner_name() == owner {
                     self.remove(id);
                 }
             }
@@ -298,6 +302,11 @@ impl Projection {
         crate::collections::trim_map(&mut self.retiring);
         crate::collections::trim_map(&mut self.owner_tasks);
     }
+    fn owner_key(&self, owner: &str) -> Option<Arc<str>> {
+        (!owner.is_empty()).then(|| self.owner_tasks.get_key_value(owner)
+            .map_or_else(|| Arc::from(owner), |(key, _)| Arc::clone(key)))
+    }
+
     fn instance_id(&self, owner: &str, physical: &str) -> Arc<str> {
         // Watch supplies a UUID per submission. Ownerless recovery must also
         // avoid IDs already present in history from an earlier writer.
@@ -316,7 +325,7 @@ impl Projection {
         self.order += 1;
         let event = field(value, "event");
         if event == "pipeline_sources_claimed" {
-            let owner = field(value, "owner").to_owned();
+            let owner = self.owner_key(field(value, "owner"));
             let processing = value["processing"].as_bool().unwrap_or(false);
             let ts = value["ts"].clone();
             if let Some(groups) = value["groups"].as_array_mut() {
@@ -351,7 +360,7 @@ impl Projection {
                         .min()
                         .or_else(|| previous.iter().min())
                         .cloned()
-                        .unwrap_or_else(|| self.instance_id(&owner, &key(path)));
+                        .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(path)));
                     let mut task = Task::default();
                     let mut owners = HashSet::new();
                     for old in previous {
@@ -379,15 +388,15 @@ impl Projection {
                             task.status = TaskStatus::publish(&value);
                         }
                     }
-                    if !owner.is_empty() {
-                        task.owners.insert(owner.clone());
-                        task.owner = owner.clone();
+                    if let Some(owner) = &owner {
+                        task.owners.insert(Arc::clone(owner));
+                        task.owner = Some(Arc::clone(owner));
                     }
                     task.members = members;
                     if processing {
                         task.stamp = (ts.as_f64().unwrap_or(0.0) * 1_000_000.0) as i64;
                         let mut status = json!({"event":"processing_started","path":group["path"],
-                            "ts":ts,"owner":task.owner,"task_id":id});
+                            "ts":ts,"owner":task.owner_name(),"task_id":id});
                         if let Some(segments) = take_segments(group) {
                             status["segments"] = Value::Array(segments);
                         }
@@ -487,7 +496,7 @@ impl Projection {
         if event == "no_tasks_found" || event == "pipeline_request_coalesced" {
             if let Some(id) = self.alias_id(&physical).cloned() {
                 if self.tasks.get(&id).is_some_and(|t| {
-                    (field(value, "owner").is_empty() || t.owner == field(value, "owner"))
+                    (field(value, "owner").is_empty() || t.owner_name() == field(value, "owner"))
                         && (t.group.is_none()
                             || (event == "no_tasks_found"
                                 && (t.members.len() == 1
@@ -532,7 +541,7 @@ impl Projection {
                 && self
                     .tasks
                     .get(&id)
-                    .is_some_and(|t| !t.owner.is_empty() && t.owner != owner)
+                    .is_some_and(|t| t.owner.as_deref().is_some_and(|current| current != owner))
             {
                 return false;
             }
@@ -552,7 +561,7 @@ impl Projection {
             task.stamp = timestamp(value);
             task.blocked = blocked;
             if !terminal && !field(value, "owner").is_empty() {
-                task.owner = field(value, "owner").to_owned();
+                task.owner = self.owner_key(field(value, "owner"));
             }
             task.order = self.order;
             if terminal {

@@ -1,5 +1,4 @@
 use super::*;
-use crate::io::reader::ReaderConfig;
 use crate::password::input::VolumeSpec;
 
 fn local_crypto_header() -> Vec<u8> {
@@ -24,7 +23,7 @@ fn fixed_zip_rejects_single_zipcrypto_collision_before_lzma_or_ppmd_decoder() {
     ];
     // Encryption headers and packed prefixes from valid ZipCrypto members.
     for (method, header, packed, collision) in variants {
-        let reader = ManagedReader::from_bytes(packed.to_vec(), ReaderConfig::default());
+        let reader = ManagedReader::from_bytes(packed.to_vec());
         let mut prefix = ZipPrefix::new(method, 1, 0, 12, None).unwrap();
         prefix.bind(ZipRead {
             input: ZipReadInput::Ranges(Arc::new([RangeSpec::entire(&reader)])),
@@ -58,8 +57,8 @@ fn rejected_zip_anchor_does_not_prepare_alternative_tails() {
 fn local_anchor_never_reads_across_a_missing_disk_or_unknown_descriptor() {
     let material = local_crypto_header();
     let make = |first: Vec<u8>, tail: Vec<u8>| Arc::new(VolumeSet::new(vec![
-        VolumeSpec { reader: ManagedReader::from_bytes(first, ReaderConfig::default()), number: 1, start: 0, end: None },
-        VolumeSpec { reader: ManagedReader::from_bytes(tail, ReaderConfig::default()), number: 3, start: 0, end: None },
+        VolumeSpec { reader: ManagedReader::from_bytes(first), number: 1, start: 0, end: None },
+        VolumeSpec { reader: ManagedReader::from_bytes(tail), number: 3, start: 0, end: None },
     ]));
     // Missing middle/tail does not invalidate proof already wholly in disk 1.
     let volumes = make(material.clone(), vec![0; 50]);
@@ -174,15 +173,15 @@ fn fixed_zip_reads_descriptor_sizes_only_for_header_collisions() {
         directory.extend([0, 0]);
 
         let (context, measured) = if spanned {
-            let head = ManagedReader::from_bytes(local.clone(), Default::default());
-            let tail = ManagedReader::from_bytes(directory, Default::default());
+            let head = ManagedReader::from_bytes(local.clone());
+            let tail = ManagedReader::from_bytes(directory);
             let volumes = Arc::new(VolumeSet::new(vec![
                 VolumeSpec { reader: head, number: 1, start: 0, end: None },
                 VolumeSpec { reader: tail.clone(), number: 2, start: 0, end: None },
             ]));
             (prepare_zip_volumes(&volumes, Some(eocd_offset)).ok().unwrap(), tail)
         } else {
-            let reader = ManagedReader::from_bytes([local.as_slice(), directory.as_slice()].concat(), Default::default());
+            let reader = ManagedReader::from_bytes([local.as_slice(), directory.as_slice()].concat());
             let input = ZipReadInput::Ranges(Arc::new([RangeSpec::entire(&reader)]));
             let context = prepare_zip_stream_from(&mut reader.stream_cursor(), reader.len(), Some(eocd_offset), Some(&input)).ok().unwrap();
             (context, reader)
@@ -301,7 +300,7 @@ fn aes_strength_drives_the_weak_screen_for_supported_versions() {
             assert!(result.final_confirmation_required.unwrap_or(true));
             local[6] |= 0x40;
             assert!(prepare_zip_local_chain(|offset, size, _| local.get(offset as usize..offset as usize + size).map(<[u8]>::to_vec).ok_or_else(invalid_password_directory)).is_err());
-            let volumes = Arc::new(VolumeSet::new(vec![VolumeSpec { reader: ManagedReader::from_bytes(local, ReaderConfig::default()), number: 1, start: 0, end: None }]));
+            let volumes = Arc::new(VolumeSet::new(vec![VolumeSpec { reader: ManagedReader::from_bytes(local), number: 1, start: 0, end: None }]));
             assert!(prepare_zip_volume_entry(&volumes, 0, 0).is_err());
         }
     }
@@ -348,7 +347,7 @@ fn zipcrypto_deflate_uses_dynamic_tables_with_unknown_descriptor_sizes() {
     }).expect("a check-byte collision with a reserved Deflate block type");
     let mut fixed = local.clone();
     fixed.extend_from_slice(&body);
-    let reader = ManagedReader::from_bytes(fixed, Default::default());
+    let reader = ManagedReader::from_bytes(fixed);
     let input = ZipReadInput::Ranges(Arc::new([RangeSpec::entire(&reader)]));
     let context = prepare_zip_stream_from(&mut reader.stream_cursor(), reader.len(), None, Some(&input)).ok().unwrap();
     let before = reader.stats().direct_read_bytes;

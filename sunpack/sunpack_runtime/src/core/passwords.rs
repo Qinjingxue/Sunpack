@@ -405,7 +405,8 @@ fn directory_scope_key(path: &Path) -> String {
 struct PasswordAddition<'a> {
     value: &'a str,
     global: bool,
-    scopes: Vec<(&'a Path, String)>,
+    scopes: Vec<Option<&'a Path>>,
+    pending_scopes: HashMap<String, usize>,
 }
 
 struct Passwords<'a, 'b> {
@@ -464,9 +465,10 @@ impl<'de> Visitor<'de> for Passwords<'_, '_> {
                             .or_default();
                         let target = if record.enabled { &mut entries.values } else { &mut entries.disabled };
                         target.push(password.clone());
-                    } else if let Some(addition) = addition.as_deref_mut().filter(|addition| !addition.scopes.is_empty()) {
-                        let key = directory_scope_key(path);
-                        addition.scopes.retain(|(_, pending)| *pending != key);
+                    } else if let Some(addition) = addition.as_deref_mut().filter(|addition| !addition.pending_scopes.is_empty()) {
+                        if let Some(index) = addition.pending_scopes.remove(&directory_scope_key(path)) {
+                            addition.scopes[index] = None;
+                        }
                     }
                 }
             } else if let (Some(index), Some(password)) = (self.index.as_deref_mut(), password) {
@@ -763,19 +765,25 @@ impl BuiltinStore {
 
     pub(crate) fn append_password(&self, value: &str, scopes: &[PathBuf]) -> io::Result<bool> {
         valid_text(value).map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-        let mut addition = PasswordAddition { value, global: scopes.is_empty(), scopes: Vec::new() };
+        let mut addition = PasswordAddition {
+            value,
+            global: scopes.is_empty(),
+            scopes: Vec::new(),
+            pending_scopes: HashMap::new(),
+        };
         for scope in scopes {
             if !scope.is_absolute() || scope.as_os_str().to_string_lossy().contains('\0') {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "scope must be an absolute Windows directory"));
             }
-            let key = directory_scope_key(scope);
-            if !addition.scopes.iter().any(|(_, pending)| *pending == key) {
-                addition.scopes.push((scope.as_path(), key));
-            }
+            addition.pending_scopes.entry(directory_scope_key(scope)).or_insert_with(|| {
+                let index = addition.scopes.len();
+                addition.scopes.push(Some(scope.as_path()));
+                index
+            });
         }
         self.edit_document(|original, document| {
             document.scan_passwords(None, Some(&mut addition))?;
-            if !addition.global && addition.scopes.is_empty() {
+            if !addition.global && addition.pending_scopes.is_empty() {
                 return Ok(false);
             }
             document.history(History::Clipboard)?;
@@ -786,7 +794,7 @@ impl BuiltinStore {
             let scopes = if addition.global {
                 None
             } else {
-                let paths: Vec<_> = addition.scopes.iter().map(|(path, _)| *path).collect();
+                let paths: Vec<_> = addition.scopes.iter().filter_map(|&path| path).collect();
                 Some(serde_json::value::to_raw_value(&paths).map_err(invalid_json)?)
             };
             let record = Record { enabled: true, value: Cow::Borrowed(value), scopes: scopes.as_deref() };

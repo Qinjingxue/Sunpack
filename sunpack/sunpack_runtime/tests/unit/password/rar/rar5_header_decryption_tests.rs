@@ -47,7 +47,7 @@ fn encrypted_header_walker_returns_exact_end_for_complete_fixture() {
         let mut data = original[..8].to_vec();
         data.extend(crc32(&block).to_le_bytes()); data.extend(&block);
         data.extend_from_slice(&original[end..]);
-        let reader = ManagedReader::from_bytes(data.clone(), Default::default());
+        let reader = ManagedReader::from_bytes(data.clone());
         let HeaderPassword::Matched(3, proof) = probe_header_passwords(&reader, 0, &passwords, true, None).unwrap()
         else { panic!("expected matching password and proof"); };
         assert_eq!(proof.terminal.map(|end| end.offset), Some(data.len() as u64));
@@ -59,14 +59,14 @@ fn encrypted_header_walker_returns_exact_end_for_complete_fixture() {
     let end = 13 + unsupported[12] as usize;
     let crc = crc32(&unsupported[12..end]);
     unsupported[8..12].copy_from_slice(&crc.to_le_bytes());
-    let reader = ManagedReader::from_bytes(unsupported, Default::default());
+    let reader = ManagedReader::from_bytes(unsupported);
     assert!(matches!(probe_header_passwords(&reader, 0, &passwords, true, None).unwrap(), HeaderPassword::Inconclusive));
 }
 
 #[test]
 fn encrypted_header_walker_fails_open_on_incomplete_fixture() {
     let data = hex_bytes(PART2_HP_HEX);
-    let reader = ManagedReader::from_bytes(data, Default::default());
+    let reader = ManagedReader::from_bytes(data);
     let HeaderPassword::Matched(0, proof) = probe_header_passwords(&reader, 0, &[Arc::from("secret")], true, None).unwrap()
     else { panic!("expected password match for incomplete volume"); };
     assert!(proof.terminal.is_none());

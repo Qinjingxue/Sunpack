@@ -382,11 +382,10 @@ fn connect_and_hello(generation: Option<u64>) -> io::Result<BrokerConnection> {
                 }
             }
             Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
-                // If it vanished after we observed RUNNING, drive the SCM
-                // again. It can also be between RUNNING and its first pipe.
+                // The broker creates its first listener before publishing
+                // RUNNING. Try opening it as soon as SCM startup returns.
                 start_service()?;
                 starting_service = true;
-                wait_for_pipe(&pipe_name)?;
             }
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                 wait_for_pipe(&pipe_name)?;
@@ -605,10 +604,9 @@ fn open_pipe(pipe_name: &[u16]) -> io::Result<BrokerConnection> {
 fn wait_for_pipe(pipe_name: &[u16]) -> io::Result<()> {
     if unsafe { WaitNamedPipeW(pipe_name.as_ptr(), 50) } == 0 {
         match unsafe { GetLastError() } {
-            ERROR_SEM_TIMEOUT => {}
-            // The SCM can report RUNNING before the first pipe is created.
-            // WaitNamedPipeW returns immediately when the pipe doesn't exist.
-            ERROR_FILE_NOT_FOUND => thread::sleep(Duration::from_millis(10)),
+            // A busy pipe can disappear during last-lease shutdown. Reopen
+            // it or drive the SCM through that transition on the next attempt.
+            ERROR_SEM_TIMEOUT | ERROR_FILE_NOT_FOUND => {}
             error => return Err(io::Error::from_raw_os_error(error as i32)),
         }
     }

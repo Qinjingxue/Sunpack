@@ -132,9 +132,18 @@ pub(crate) fn watch_broker_release() -> std::io::Result<()> {
 /// Namespace ownership needs stable object identity, not a change journal.
 /// Reuse the reader's by-handle identity fallback for FAT/exFAT and SMB.
 pub(crate) fn directory_identity(path: &str) -> std::io::Result<String> {
-    let identity = crate::io::reader::capture_directory_identity(Path::new(path), true)?;
+    crate::io::reader::capture_directory_identity(Path::new(path), true).map(format_directory_identity)
+}
+
+fn format_directory_identity(identity: crate::io::reader::DirectoryIdentity) -> String {
     let (volume, id) = identity.object_id();
-    Ok(format!("{volume:016x}|{}", sunpack_usn_core::protocol::format_file_id(&id)))
+    format!("{volume:016x}|{}", sunpack_usn_core::protocol::format_file_id(&id))
+}
+
+#[cfg(windows)]
+pub(crate) fn watch_root_checkpoint(path: &str) -> (Option<String>, std::io::Result<String>) {
+    let (identity, volume) = windows::watch_root_checkpoint(Path::new(path));
+    (identity.map(format_directory_identity), volume)
 }
 
 /// Identities are valid only across contiguous, successfully read intervals.

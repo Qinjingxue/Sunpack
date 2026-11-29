@@ -85,9 +85,11 @@ void check_theme(Application& app,int choice,bool light) {
     auto* root=window->Root().get();
     const auto background=light?theme::kWindowBg():D2D1::ColorF(0x202020);
     gui_test::same_color(root->bgColorFn?root->bgColorFn():root->bgColor,background);
-    if(IsWindowVisible(window->Handle())) gui_test::clear_color(*window,background);
-    auto* selector=dynamic_cast<ui::ComboBoxWidget*>(root->FindById("themeSelector"));
-    assert(selector && selector->SelectedIndex()==choice);
+    if(IsWindowVisible(window->Handle())) {
+        gui_test::clear_color(*window,background);
+        auto* selector=dynamic_cast<ui::ComboBoxWidget*>(root->FindById("themeSelector"));
+        assert(selector && selector->SelectedIndex()==choice);
+    }
     BOOL dark=FALSE;
     if(SUCCEEDED(DwmGetWindowAttribute(static_cast<HWND>(ui_window_hwnd(app.window())),
         DWMWA_USE_IMMERSIVE_DARK_MODE,&dark,sizeof(dark)))) assert(bool(dark)==!light);

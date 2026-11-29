@@ -828,9 +828,13 @@ impl Store {
         ));
         let _publication =
             NativeResourceGuard::register([self.path.clone(), temp.clone()])?;
-        let mut file = BufWriter::new(TrackedFile::open_with(&temp, |o| {
-            o.write(true).create(true).truncate(true);
-        })?);
+        let mut file = BufWriter::new(
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&temp)?,
+        );
         serde_json::to_writer(&mut file, &self.manifest).map_err(|e| invalid(&e.to_string()))?;
         file.flush()?;
         drop(file);

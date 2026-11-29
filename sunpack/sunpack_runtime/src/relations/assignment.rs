@@ -118,7 +118,7 @@ impl<'a> BucketView<'a> {
                     .slots
                     .iter()
                     .map(|(&n, &i)| (n, self.rows[i].anchor.as_deref())),
-            ) == ProposalStatus::Valid
+            ).0 == ProposalStatus::Valid
     }
 
     pub(super) fn spanned(&self) -> bool {
@@ -666,7 +666,7 @@ fn raw_embedded_zip(
         }
         let mut locals = HashMap::<_, Vec<_>>::new();
         for (i, key) in &keys {
-            locals.entry(key.name.as_slice()).or_default().push((*i, key.fields));
+            locals.entry((key.name.as_slice(), key.fields)).or_default().push(*i);
         }
         let mut candidates = Vec::new();
         let mut minimum = u64::MAX;
@@ -858,7 +858,9 @@ fn competing_zip_directories(
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 locals_cache.entry((a.path.as_str(), a.view.as_deref(), at))
             {
-                if let Ok(key) = structural::zip_local_key(a, at, None) { entry.insert(key); }
+                if let Ok(key) = structural::zip_local_key(a, at, None) {
+                    entry.insert(key.map(std::borrow::Cow::into_owned));
+                }
             }
         }
     }
@@ -1079,7 +1081,7 @@ fn resolve_buckets_inner(
                         })
                     })
                 {
-                    let heads: Vec<_> = members
+                    let mut heads = members
                         .iter()
                         .copied()
                         .filter(|i| {
@@ -1087,10 +1089,9 @@ fn resolve_buckets_inner(
                                 .anchor
                                 .as_ref()
                                 .is_some_and(|a| a.has_any(ZIP_LOCAL_HEADER))
-                        })
-                        .collect();
-                    if heads.len() == 1 {
-                        facts.get_mut(&heads[0]).unwrap().exact_slot = Some(1);
+                        });
+                    if let (Some(head), None) = (heads.next(), heads.next()) {
+                        facts.get_mut(&head).unwrap().exact_slot = Some(1);
                     }
                 }
                 // A spanned directory can omit every first-disk record from
@@ -1106,18 +1107,13 @@ fn resolve_buckets_inner(
                         for i in &locals { facts.get_mut(i).unwrap().exact_slot = Some(1); }
                     }
                 }
-                let heads = members
-                    .iter()
-                    .filter(|i| {
-                        facts[i].exact_slot == Some(1)
-                            || (format == "zip"
-                                && facts[i].exact_slot.is_none()
-                                && rows[**i]
-                                    .anchor
-                                    .as_ref()
-                                    .is_some_and(|a| a.has_any(ZIP_LOCAL_HEADER)))
-                    })
-                    .count();
+                let is_head = |&i: &usize| {
+                    let slot = facts[&i].exact_slot;
+                    slot == Some(1)
+                        || (format == "zip" && slot.is_none()
+                            && rows[i].anchor.as_ref().is_some_and(|a| a.has_any(ZIP_LOCAL_HEADER)))
+                };
+                let multiple_heads = members.iter().filter(|i| is_head(i)).nth(1).is_some();
                 // RAR volumes have their own headers. Opaque unrelated files are
                 // not required to complete an otherwise exact RAR assignment.
                 if format == "rar"
@@ -1146,7 +1142,7 @@ fn resolve_buckets_inner(
                         continue;
                     }
                 }
-                let mut initial_fixed = (heads <= 1)
+                let mut initial_fixed = (!multiple_heads)
                     .then(|| BucketView::new(rows, &members, &facts, &features, format, false).fixed());
                 let need_names = !matches!(&initial_fixed, Some(Ok(a)) if a.unresolved.is_empty());
                 if need_names {
@@ -1161,29 +1157,18 @@ fn resolve_buckets_inner(
                 }
                 // Multiple heads require a strong format-associated family name.
                 // Unknown rows cannot be shared by competing archive families.
-                let head_indexes: HashSet<_> = members
-                    .iter()
-                    .copied()
-                    .filter(|i| {
-                        facts[i].exact_slot == Some(1)
-                            || (format == "zip"
-                                && facts[i].exact_slot.is_none()
-                                && rows[*i]
-                                    .anchor
-                                    .as_ref()
-                                    .is_some_and(|a| a.has_any(ZIP_LOCAL_HEADER)))
-                    })
-                    .collect();
                 let mut competing_families = false;
                 let mut families = None;
-                if head_indexes.len() > 1 {
-                    let head_families: HashSet<_> = head_indexes
-                        .iter()
-                        .filter_map(|i| features.get(i).and_then(|f| f.family(format)))
-                        .collect();
-                    if head_families.len() == head_indexes.len() {
-                        let mut grouped: HashMap<String, Vec<usize>> =
-                            head_families.into_iter().map(|f| (f, Vec::new())).collect();
+                if multiple_heads {
+                    let mut head_rows = members.iter().filter(|i| is_head(i));
+                    let mut grouped = HashMap::<String, Vec<usize>>::new();
+                    if head_rows.clone().nth(1).is_some() {
+                        competing_families = !head_rows.all(|i| {
+                            features.get(i).and_then(|f| f.family(format))
+                                .is_some_and(|family| grouped.insert(family, Vec::new()).is_none())
+                        });
+                    }
+                    if !competing_families && !grouped.is_empty() {
                         let mut orphan_owned = false;
                         for &i in &members {
                             if let Some(group) = features
@@ -1201,8 +1186,6 @@ fn resolve_buckets_inner(
                         } else {
                             families = Some(grouped.into_iter().collect());
                         }
-                    } else {
-                        competing_families = true;
                     }
                 }
                 // A complete local set is independent even when another directory
@@ -1235,11 +1218,7 @@ fn resolve_buckets_inner(
                                 .copied()
                                 .filter(|i| !complete.contains(i))
                                 .collect();
-                            competing_families = remaining
-                                .iter()
-                                .filter(|i| head_indexes.contains(i))
-                                .count()
-                                > 1;
+                            competing_families = remaining.iter().filter(|i| is_head(i)).nth(1).is_some();
                             if !remaining.is_empty() {
                                 local_families.push((stem.clone(), remaining));
                             }
@@ -1281,7 +1260,7 @@ fn resolve_buckets_inner(
                         continue;
                     }
                     let loose_numeric_allowed = !competing_families
-                        && indexes.iter().filter(|i| head_indexes.contains(i)).count() == 1;
+                        && indexes.iter().filter(|i| is_head(i)).take(2).count() == 1;
                     let view = BucketView::new(rows, &indexes, &facts, &features, format, loose_numeric_allowed);
                     let (mut assignment, reason) =
                         if let Some(assignment) = local_assignments.remove(&view.indexes[0]) {
@@ -1323,17 +1302,16 @@ fn resolve_buckets_inner(
                     }
                     if reason.is_none() {
                         if let Some(matching) = launchers.get(&case_key(&logical)) {
-                            let matching: Vec<_> = matching
+                            let mut matching = matching
                                 .iter()
                                 .copied()
                                 .filter(|i| {
                                     !local_sets
                                         || Path::new(&rows[*i].path).parent()
                                             == Path::new(&rows[view.indexes[0]].path).parent()
-                                })
-                                .collect();
-                            if matching.len() == 1 {
-                                assignment.companions = matching;
+                                });
+                            if let (Some(launcher), None) = (matching.next(), matching.next()) {
+                                assignment.companions = vec![launcher];
                             }
                         }
                     }

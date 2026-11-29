@@ -24,9 +24,10 @@ impl BucketIndex {
         if out.rows_by_stem.is_empty() {
             return out;
         }
+        let mut stem = String::new();
         for (i, row) in rows.iter().enumerate() {
-            let stem = case_key(first_dot_stem(row.name()));
-            if let Some(bucket) = out.rows_by_stem.get_mut(&stem) {
+            crate::path_keys::case_key_into(first_dot_stem(row.name()), &mut stem);
+            if let Some(bucket) = out.rows_by_stem.get_mut(stem.as_str()) {
                 bucket.push(i);
             }
         }

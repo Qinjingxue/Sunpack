@@ -1,9 +1,8 @@
 use super::*;
-use crate::io::reader::ReaderConfig;
 use std::io::{Read, Write};
 
 fn reader(data: Vec<u8>) -> ManagedReader {
-    ManagedReader::from_bytes(data, ReaderConfig::default())
+    ManagedReader::from_bytes(data)
 }
 
 // Codec fixtures do not place fixed fields at both cursor refill edges.
@@ -195,12 +194,7 @@ fn tiny_gzip_boundary_preserves_unrelated_carrier_read_budget() {
     let mut data = member;
     data.extend_from_slice(b"carrier-tail");
     data.resize(2 * BUFFER_SIZE, 0);
-    let source = ManagedReader::from_bytes(
-        data,
-        ReaderConfig {
-            ..ReaderConfig::default()
-        },
-    );
+    let source = ManagedReader::from_bytes(data);
     assert_eq!(
         validate_gzip_structure(&source, 0, source.len(), |_| Ok(())).unwrap(),
         end

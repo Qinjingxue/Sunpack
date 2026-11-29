@@ -2,12 +2,12 @@ use crate::analysis_native::volume_anchor::{
     CheapAnchor, VolumeAnchor, EMBEDDED_VOLUME,
 };
 use crate::io::view::ViewProbes;
-use crate::path_keys::{case_key, path_key};
+use crate::path_keys::{case_key, case_key_into, path_key, path_key_into};
 use crate::relations::{
     build_native_candidate_groups_from_snapshot, collect_relation_cache, resolve_embedded_volumes,
     NativeRelationGroup, RelationCache, RelationProjection,
 };
-use crate::scan::catalog::catalog_stem;
+use crate::scan::catalog::{catalog_stem, catalog_stem_into};
 use crate::scan::directory::{
     filesystem_logical_name, DirectorySnapshotTable,
     NativeDirectorySnapshot, FILE_ROUTE_DETECTION, FILE_ROUTE_RELATIONS, FILE_ROUTE_RESIDUAL,
@@ -18,7 +18,7 @@ use crate::scan::embedded::{
 };
 use crate::scan::pe_overlay::{inspect_pe_image_native, PeProbe, PeState};
 use rayon::prelude::*;
-use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -113,28 +113,39 @@ pub(crate) struct SplitAliases {
 
 impl ReadScope {
     pub(crate) fn new(root: &str, raw: &NativeDirectorySnapshot, filtered: &NativeDirectorySnapshot,
-        targets: Option<&FileTargets>, probes: ViewProbes) -> Self {
+        targets: Option<(&FileTargets, NativeDirectorySnapshot)>, probes: ViewProbes) -> Self {
         let mut aliases = None;
         let selected = match targets {
             None => filtered.clone(),
-            Some(targets) => {
-                let rows = targets.selected_rows(filtered);
-                if rows.len() < targets.names_by_path.len() {
-                    let found: HashSet<_> = rows.iter().map(|&r| path_key(&filtered.table.paths[r])).collect();
+            Some((targets, selected)) => {
+                if selected.rows().len() < targets.names_by_path.len() {
+                    let mut key = String::new();
+                    let found: HashSet<_> = selected.rows().filter_map(|r| {
+                        path_key_into(&selected.table.paths[r], &mut key);
+                        targets.names_by_path.get_key_value(key.as_str()).map(|(path, _)| path)
+                    }).collect();
                     let names: HashSet<_> = targets.names_by_path.iter().filter(|(p, _)| !found.contains(*p))
                         .map(|(_, name)| name.clone()).collect();
                     let mut stems = HashSet::new();
+                    let mut stem = String::new();
+                    let mut logical_name = String::new();
                     for row in filtered.rows().filter(|&r| !filtered.table.is_dir(r)) {
                         let path = &filtered.table.paths[row];
-                        let stem = catalog_stem(path);
-                        if !stems.contains(&stem) && (names.contains(&stem)
-                            || names.contains(&case_key(&filesystem_logical_name(path)))) {
-                            stems.insert(stem);
+                        catalog_stem_into(path, &mut stem);
+                        if stems.contains(&stem) {
+                            continue;
                         }
+                        if !names.contains(&stem) {
+                            case_key_into(&filesystem_logical_name(path), &mut logical_name);
+                            if !names.contains(&logical_name) {
+                                continue;
+                            }
+                        }
+                        stems.insert(stem.clone());
                     }
                     if !stems.is_empty() { aliases = Some(Box::new(SplitAliases { names, stems })); }
                 }
-                filtered.view(rows)
+                selected
             }
         };
         Self { root: root.into(), raw: raw.clone(), selected, aliases, probes }
@@ -171,7 +182,15 @@ impl FileTargets {
     }
 
     fn selected_rows(&self, snapshot: &NativeDirectorySnapshot) -> Vec<usize> {
-        snapshot.rows().filter(|&row| self.contains_key(&path_key(&snapshot.table.paths[row]))).collect()
+        let mut key = String::new();
+        snapshot.rows().filter(|&row| {
+            path_key_into(&snapshot.table.paths[row], &mut key);
+            self.contains_key(&key)
+        }).collect()
+    }
+
+    pub(crate) fn selected_view(&self, snapshot: &NativeDirectorySnapshot) -> NativeDirectorySnapshot {
+        snapshot.view(self.selected_rows(snapshot))
     }
 
     pub(crate) fn select(&self, snapshot: &NativeDirectorySnapshot) -> Option<NativeDirectorySnapshot> {
@@ -183,10 +202,11 @@ impl FileTargets {
     fn retain(&self, rows: &mut Vec<Candidate>) {
         let mut matched = Vec::with_capacity(rows.len());
         let mut physical_matches = HashSet::new();
+        let mut key = String::new();
         for row in rows.iter() {
             let mut matches = |path: &str| {
-                let key = path_key(path);
-                if let Some((key, _)) = self.names_by_path.get_key_value(&key) {
+                path_key_into(path, &mut key);
+                if let Some((key, _)) = self.names_by_path.get_key_value(key.as_str()) {
                     physical_matches.insert(key.as_str());
                     true
                 } else {
@@ -245,9 +265,11 @@ impl NativeCandidateTable {
         if pending.is_empty() {
             return;
         }
+        let mut key = String::new();
         for row in &self.rows {
             if let Candidate::File(table, row) = row {
-                pending.remove(&path_key(&table.paths[*row]));
+                path_key_into(&table.paths[*row], &mut key);
+                pending.remove(key.as_str());
             }
         }
         if pending.is_empty() {
@@ -256,7 +278,8 @@ impl NativeCandidateTable {
         // Password resolution can introduce candidates after filesystem routing.
         // Borrow their original rows; no new enumeration, analysis or file I/O.
         for row in snapshot.rows() {
-            if pending.remove(&path_key(&snapshot.table.paths[row])) {
+            path_key_into(&snapshot.table.paths[row], &mut key);
+            if pending.remove(key.as_str()) {
                 self.rows
                     .push(Candidate::File(Arc::clone(&snapshot.table), row));
                 if pending.is_empty() {
@@ -354,10 +377,9 @@ enum EmbeddedOutcome {
 #[derive(Default)]
 pub(crate) struct NativeEmbeddedBatch {
     relation_cache: RelationCache,
-    ids: Vec<usize>,
-    cursor: usize,
+    ids: VecDeque<usize>,
     nominated: usize,
-    peer_rows: Option<HashMap<(usize, String), Vec<usize>>>,
+    peer_rows: Option<HashMap<usize, HashMap<String, Vec<usize>>>>,
     seen_paths: HashSet<String>,
     force_scan: bool,
     pending_volumes: Vec<PendingEmbeddedVolume>,
@@ -557,7 +579,7 @@ impl EmbeddedOutcome {
 
 impl NativeEmbeddedBatch {
     pub(crate) fn len(&self) -> usize {
-        self.ids.len() - self.cursor
+        self.ids.len()
     }
 
     /// Process selected jobs across roots.
@@ -570,9 +592,7 @@ impl NativeEmbeddedBatch {
         for (group, (table, batch)) in groups.iter_mut().enumerate() {
             batch.enqueue_volume_peers(table);
             let take = (limit - jobs.len()).min(batch.len());
-            jobs.extend(batch.ids[batch.cursor..batch.cursor + take].iter()
-                .map(|&index| (group, index)));
-            batch.cursor += take;
+            jobs.extend(batch.ids.drain(..take).map(|index| (group, index)));
             if jobs.len() == limit { break; }
         }
         let borrowed: Vec<_> = groups.iter().map(|(table, batch)| (&**table, &**batch)).collect();
@@ -595,11 +615,10 @@ impl NativeEmbeddedBatch {
                     projected.push((group, rows));
                 }
             }
-            if batch.len() == 0 {
+            crate::collections::trim_deque(&mut batch.ids);
+            if batch.ids.is_empty() {
                 // All eligible peers have been enqueued, including any added
                 // by this page. Other scopes may still have many pages to scan.
-                batch.ids = Vec::new();
-                batch.cursor = 0;
                 batch.peer_rows = None;
                 batch.seen_paths = HashSet::new();
                 table.prepared_zip_scan = None;
@@ -618,6 +637,7 @@ impl NativeEmbeddedBatch {
         }
         let mut selected = HashSet::new();
         let mut relations = HashMap::new();
+        let mut path = String::new();
         for item in &self.pending_volumes[self.nominated..] {
             if !item.anchor.multivolume && !item.anchor.needs_password {
                 continue;
@@ -646,8 +666,8 @@ impl NativeEmbeddedBatch {
             for (source, snapshot) in table.relation_sources.iter().enumerate() {
                 matched.clear();
                 for row in snapshot.rows() {
-                    let key = path_key(&snapshot.table.paths[row]);
-                    if let Some((key, stem)) = relations.get_key_value(&key) {
+                    path_key_into(&snapshot.table.paths[row], &mut path);
+                    if let Some((key, stem)) = relations.get_key_value(path.as_str()) {
                         if matched.insert(key) {
                             selected.insert((source, stem.clone()));
                         }
@@ -661,42 +681,60 @@ impl NativeEmbeddedBatch {
         self.nominated = self.pending_volumes.len();
         if selected.is_empty() { return; }
         let index = self.peer_rows.get_or_insert_with(|| {
-            self.seen_paths.extend(table.rows.iter().map(|row| path_key(row.path())));
-            let mut index: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+            let existing: HashSet<_> = table.rows.iter().map(|row| path_key(row.path())).collect();
+            let mut index = HashMap::<usize, HashMap<String, Vec<usize>>>::new();
             // Original candidates already bound every stem this frontier can
             // nominate; appended peers cannot introduce another filename stem.
             // Build this set only if a raw unknown peer actually exists.
             let mut candidate_stems = None;
+            let mut stem = String::new();
             for (source, snapshot) in table.relation_sources.iter().enumerate() {
+                let mut source_rows = HashMap::<String, Vec<usize>>::new();
                 for row in snapshot.rows() {
                     if snapshot.table.is_dir(row) || !snapshot.table.relation_member_eligible(row)
                         || (!self.force_scan && snapshot.table.relation_anchors[row].as_ref().and_then(CheapAnchor::anchor).is_some()) {
                         continue;
                     }
-                    let path = &snapshot.table.paths[row];
-                    let key = path_key(path);
-                    if self.seen_paths.contains(&key) || self.excluded.contains(&key)
-                        || self.relation_cache.anchors.contains_key(&key) { continue; }
+                    let candidate = &snapshot.table.paths[row];
+                    path_key_into(candidate, &mut path);
+                    if existing.contains(path.as_str()) || self.excluded.contains(path.as_str())
+                        || self.relation_cache.anchors.contains_key(path.as_str()) { continue; }
                     let stems = candidate_stems.get_or_insert_with(|| table.rows.iter()
                         .map(|row| catalog_stem(row.path()))
                         .collect::<HashSet<_>>());
-                    let stem = catalog_stem(path);
-                    if stems.contains(&stem) { index.entry((source, stem)).or_default().push(row); }
+                    catalog_stem_into(candidate, &mut stem);
+                    if let Some(rows) = source_rows.get_mut(stem.as_str()) {
+                        rows.push(row);
+                    } else if stems.contains(stem.as_str()) {
+                        source_rows.insert(stem.clone(), vec![row]);
+                    }
+                }
+                if !source_rows.is_empty() {
+                    index.insert(source, source_rows);
                 }
             }
             index
         });
         for (source, stem) in selected {
-            let Some(rows) = index.remove(&(source, stem)) else { continue; };
+            let Some(source_rows) = index.get_mut(&source) else { continue; };
+            let Some(rows) = source_rows.remove(stem.as_str()) else { continue; };
+            if source_rows.is_empty() {
+                index.remove(&source);
+            }
             let snapshot = &table.relation_sources[source];
             for row in rows {
-                let key = path_key(&snapshot.table.paths[row]);
-                if self.excluded.contains(&key) || !self.seen_paths.insert(key) { continue; }
+                path_key_into(&snapshot.table.paths[row], &mut path);
+                if self.excluded.contains(path.as_str()) || self.seen_paths.contains(path.as_str()) { continue; }
+                self.seen_paths.insert(path.clone());
                 let row_index = table.rows.len();
                 table.rows.push(Candidate::File(Arc::clone(&snapshot.table), row));
                 self.supplemental.insert(row_index);
-                self.ids.push(row_index);
+                self.ids.push_back(row_index);
             }
+        }
+        if index.is_empty() {
+            self.seen_paths = HashSet::new();
+            *index = HashMap::new();
         }
     }
 
@@ -712,12 +750,15 @@ impl NativeEmbeddedBatch {
         }
         let selected: HashSet<_> = requests.iter().map(|path| path_key(path)).collect();
         let cache = &self.relation_cache;
+        let mut key = String::new();
+        let mut stem = String::new();
         for snapshot in &table.relation_sources {
             let stems: HashSet<_> = snapshot
                 .rows()
                 .filter_map(|row| {
                     let path = &snapshot.table.paths[row];
-                    selected.contains(&path_key(path)).then(|| catalog_stem(path))
+                    path_key_into(path, &mut key);
+                    selected.contains(key.as_str()).then(|| catalog_stem(path))
                 })
                 .collect();
             if stems.is_empty() {
@@ -734,14 +775,15 @@ impl NativeEmbeddedBatch {
                     continue;
                 }
                 let path = &snapshot.table.paths[row];
-                let key = path_key(path);
-                if self.excluded.contains(&key) {
+                catalog_stem_into(path, &mut stem);
+                if !stems.contains(stem.as_str()) {
                     continue;
                 }
-                if !stems.contains(&catalog_stem(path)) {
+                path_key_into(path, &mut key);
+                if self.excluded.contains(key.as_str()) {
                     continue;
                 }
-                let anchor = cache.anchors.get(&key).map(Arc::as_ref).or(direct);
+                let anchor = cache.anchors.get(key.as_str()).map(Arc::as_ref).or(direct);
                 if anchor.is_some_and(|a| a.needs_password) {
                     requests.insert(path.as_str());
                 }
@@ -983,26 +1025,33 @@ impl NativeCandidateTable {
         targets: Option<&FileTargets>,
         deep: bool,
     ) -> Self {
-        Self::from_directory_with_shared_zip_scan(raw, filtered, targets, deep, false, false)
+        let targets = targets.map(|targets| (targets, targets.selected_view(filtered)));
+        Self::from_directory_with_shared_zip_scan(
+            raw, filtered, targets.as_ref().map(|(targets, rows)| (*targets, rows)), deep, false, false,
+        )
     }
 
     pub(crate) fn from_directory_with_shared_zip_scan(
         raw: &NativeDirectorySnapshot,
         filtered: &NativeDirectorySnapshot,
-        targets: Option<&FileTargets>,
+        targets: Option<(&FileTargets, &NativeDirectorySnapshot)>,
         deep: bool,
         reuse_embedded: bool,
         opaque_peers: bool,
     ) -> Self {
         debug_assert!(raw.rows().zip(raw.rows().skip(1)).all(|(a, b)| a < b));
         let mut table = Self::default();
-        let selected = targets.and_then(|targets| targets.select(filtered));
+        // Only a complete physical selection can narrow Relations. Otherwise
+        // it must still try split aliases from the original filtered view.
+        let selected = targets.and_then(|(targets, selected)| {
+            (selected.rows().len() == targets.names_by_path.len()).then_some(selected)
+        });
         let groups = if deep { Vec::new() } else {
-            table.relation_groups(raw, filtered, selected.as_ref(), None, reuse_embedded)
+            table.relation_groups(raw, filtered, selected, None, reuse_embedded)
         };
         // Embedded is the only producer in deep mode. Keep raw peers for
         // directed volume recovery on both discovery paths.
-        let selected = selected.as_ref().unwrap_or(filtered);
+        let selected = selected.unwrap_or(filtered);
         let file_rows = || {
             selected.rows().filter(|&row| !selected.table.is_dir(row)
                 && (deep || selected.table.file_route(row) != FILE_ROUTE_RELATIONS))
@@ -1016,7 +1065,7 @@ impl NativeCandidateTable {
         table.rows.extend(groups.into_iter().map(Candidate::Relation));
         table.rows.extend(file_rows()
             .map(|row| Candidate::File(Arc::clone(&selected.table), row)));
-        if let Some(targets) = targets {
+        if let Some((targets, _)) = targets {
             targets.retain(&mut table.rows);
             if deep || opaque_peers {
                 table.find_volume_entry_peers(filtered, targets, opaque_peers);
@@ -1045,6 +1094,8 @@ impl NativeCandidateTable {
             return;
         }
         let facts = &filtered.table;
+        let mut stem = String::new();
+        let mut key = String::new();
         for row in filtered.rows() {
             let anchor = facts.relation_anchors[row].as_ref().and_then(CheapAnchor::anchor);
             if !facts.relation_member_eligible(row) || !anchor.map_or(opaque_peers, |a| a.multivolume && a.is_volume_entry())
@@ -1052,7 +1103,10 @@ impl NativeCandidateTable {
                 continue;
             }
             let path = &facts.paths[row];
-            if stems.contains(&catalog_stem(path)) && !targets.names_by_path.contains_key(&path_key(path)) {
+            catalog_stem_into(path, &mut stem);
+            if !stems.contains(stem.as_str()) { continue; }
+            path_key_into(path, &mut key);
+            if !targets.contains_key(&key) {
                 self.volume_entry_peers.push((Arc::clone(facts), row));
             }
         }
@@ -1380,7 +1434,7 @@ impl NativeCandidateTable {
                     let index = self.rows.len();
                     self.rows.push(Candidate::File(facts, row));
                     batch.supplemental.insert(index);
-                    batch.ids.push(index);
+                    batch.ids.push_back(index);
                 }
             }
         }
@@ -1398,7 +1452,7 @@ impl NativeCandidateTable {
             EmbeddedAdmission::Disabled => ids.clear(),
             EmbeddedAdmission::MinimumBytes(_) => ids.retain(|&i| admission.accepts(self.embedded_size(i))),
             EmbeddedAdmission::All if deep => {
-                let mut batch = NativeEmbeddedBatch { ids, force_scan: true, ..Default::default() };
+                let mut batch = NativeEmbeddedBatch { ids: ids.into(), force_scan: true, ..Default::default() };
                 self.append_entry_peers(&mut batch);
                 return batch;
             }
@@ -1494,8 +1548,7 @@ impl NativeCandidateTable {
             excluded,
             claimed_ranges,
             supplemental: HashSet::new(),
-            ids,
-            cursor: 0,
+            ids: ids.into(),
             nominated: 0,
             peer_rows: None,
             seen_paths: HashSet::new(),

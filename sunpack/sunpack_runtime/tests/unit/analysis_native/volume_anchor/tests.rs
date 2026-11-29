@@ -369,7 +369,7 @@ fn rar4_main_header_requires_its_stored_crc() {
 
 
 fn probe_encrypted_rar(prefix: &[u8], password: Option<&str>) -> VolumeAnchor {
-    let reader = ManagedReader::from_bytes(prefix.to_vec(), Default::default());
+    let reader = ManagedReader::from_bytes(prefix.to_vec());
     let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
     if let Some(password) = password {
         resolve_encrypted_relation_anchor(&anchor, &reader, &[Arc::from(password)], false, None)
@@ -381,38 +381,29 @@ fn probe_encrypted_rar(prefix: &[u8], password: Option<&str>) -> VolumeAnchor {
 }
 
 #[test]
-fn encrypted_single_rar_without_password_is_not_multivolume() {
-    let prefix = hex_bytes(SINGLE_HP_HEX);
-    let anchor = probe_encrypted_rar(&prefix, None);
-    assert!(anchor.encrypted);
-    assert!(anchor.needs_password);
-    assert!(!anchor.wrong_password);
-    assert!(
-        !anchor.multivolume,
-        "encrypted headers must not force multivolume"
-    );
-    assert!(!anchor.standalone);
-    assert!(anchor.has_any(RAR_VERSION_5));
-}
+fn encrypted_single_rar_stays_single_across_password_outcomes() {
+    let reader = ManagedReader::from_bytes(hex_bytes(SINGLE_HP_HEX));
+    let initial = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
+    assert!(initial.has_any(RAR_VERSION_5));
 
-#[test]
-fn encrypted_single_rar_with_correct_password_is_standalone() {
-    let prefix = hex_bytes(SINGLE_HP_HEX);
-    let anchor = probe_encrypted_rar(&prefix, Some("secret"));
-    assert!(anchor.standalone);
-    assert!(!anchor.multivolume);
-    assert!(!anchor.needs_password);
-}
-
-#[test]
-fn encrypted_single_rar_with_wrong_password_reports_wrong_password() {
-    let prefix = hex_bytes(SINGLE_HP_HEX);
-    let anchor = probe_encrypted_rar(&prefix, Some("wrong"));
-    assert!(anchor.encrypted);
-    assert!(anchor.needs_password);
-    assert!(anchor.wrong_password);
-    assert!(!anchor.multivolume);
-    assert!(!anchor.standalone);
+    for (password, (needs_password, wrong_password, standalone)) in [
+        (None, (true, false, false)),
+        (Some("wrong"), (true, true, false)),
+        (Some("secret"), (false, false, true)),
+    ] {
+        let resolved;
+        let anchor = if let Some(password) = password {
+            resolved = resolve_encrypted_relation_anchor(&initial, &reader, &[Arc::from(password)], false, None)
+                .unwrap().0;
+            &resolved
+        } else {
+            &initial
+        };
+        assert!(anchor.encrypted);
+        assert!(!anchor.multivolume, "encrypted headers must not force multivolume");
+        assert_eq!((anchor.needs_password, anchor.wrong_password, anchor.standalone),
+            (needs_password, wrong_password, standalone), "password {password:?}");
+    }
 }
 
 #[test]

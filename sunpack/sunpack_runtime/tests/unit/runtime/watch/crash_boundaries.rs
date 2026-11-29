@@ -341,7 +341,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         scheduler.apply_completion("owner", CompletionContext {
             max_depth: usize::MAX,
             deep: false,
-            root: key(&watched), recovery: None, password_scope: watched.clone(), passwords: Arc::default(),
+            root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
             inputs: vec![old, same], quiet: HashMap::new(), dirty, claimed: captured, groups, toast: None, task: None,
         }, Completed { cancelled: true, result: Err(io::Error::other("cancelled owner")),
              outputs: BTreeMap::new() }).unwrap();
@@ -385,7 +385,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             outcome.archives.push(old);
             scheduler.apply_completion("late-old-failure", CompletionContext {
             max_depth: usize::MAX,
-                deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), passwords: Arc::default(),
+                deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
                 inputs: vec![candidate.clone()], quiet: HashMap::new(), dirty: HashSet::new(),
                 claimed: Arc::default(), groups: HashMap::new(), toast: None, task: None,
             }, Completed { cancelled: false, result: Ok(outcome),

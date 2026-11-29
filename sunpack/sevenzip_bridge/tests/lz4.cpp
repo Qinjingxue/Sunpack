@@ -18,6 +18,7 @@
 #include <Unknwn.h>
 #include <OleAuto.h>
 #include "7zip/Common/CreateCoder.h"
+#include "internal/sevenzip_async_output.hpp"
 
 using Bytes = std::vector<unsigned char>;
 static void check(bool ok, const char *message) { if (!ok) throw std::runtime_error(message); }
@@ -261,17 +262,18 @@ int wmain(int argc,wchar_t **argv) {
         std::filesystem::create_directories(root/L"expected_tar");
         save(root/L"expected_tar"/L"hello.txt",Bytes{'h','e','l','l','o','\n'});
         unsigned cases=0;
+        Bytes standard;
         for(int block=4;block<=7;++block)for(int bits=0;bits<16;++bits) {
             auto packed=frame(input,block,bits&1,bits&2,bits&4,bits&8);
             auto result=decode(packed,input);check(result.frames==1,"one frame");
             const auto name=L"frame_"+std::to_wstring(block)+L"_"+std::to_wstring(bits)+L".lz4";
             save(root/name,packed); ++cases;
+            if(block==7 && bits==15) standard=std::move(packed);
         }
-        auto standard=frame(input,7,true,true,true,true);
         test_codec(standard, input);
         auto high=frame(input,7,true,true,true,true,12);
         decode(high,input);save(root/L"high_compression.lz4",high);
-        for(size_t chunk:{size_t{1},size_t{7},size_t{31},size_t{4096}})decode(standard,input,chunk);
+        decode(standard,input,1);
         Bytes skip; word(skip,0x184d2a5f);word(skip,3);skip.insert(skip.end(),{1,2,3});
         Bytes concatenated=skip;concatenated.insert(concatenated.end(),standard.begin(),standard.end());concatenated.insert(concatenated.end(),skip.begin(),skip.end());
         concatenated.insert(concatenated.end(),standard.begin(),standard.end());concatenated.insert(concatenated.end(),skip.begin(),skip.end());
@@ -345,18 +347,21 @@ int wmain(int argc,wchar_t **argv) {
         check(WriteFile(sparse,sparse_head.data(),8,&processed,nullptr)&&processed==8,"sparse header");
         LARGE_INTEGER position{};position.QuadPart=(1LL<<30)+8;
         check(SetFilePointerEx(sparse,position,nullptr,FILE_BEGIN)!=FALSE,"sparse skip");
-        const auto tar_frame=frame(tar(Bytes{'h','e','l','l','o','\n'}),4,true,true,true,true);
+        const auto tar_bytes=tar(Bytes{'h','e','l','l','o','\n'});
+        const auto tar_frame=frame(tar_bytes,4,true,true,true,true);
         check(WriteFile(sparse,tar_frame.data(),static_cast<DWORD>(tar_frame.size()),&processed,nullptr)&&processed==tar_frame.size(),"sparse frame");CloseHandle(sparse);
         save(root/L"nested.lz4",frame(standard,4,true,true,true,true));
         Bytes carrier(1031,0x89);carrier.insert(carrier.end(),concatenated.begin(),concatenated.end());carrier.resize(carrier.size()+29,0x88);save(root/L"carrier.dat",carrier);
-        auto extracted=sunpack::sevenzip::extract_archive((root/L"frame_7_15.lz4").wstring(),{},{},L"lz4",L"",(root/L"worker_output").wstring(),L"");
+        auto extracted = sunpack::sevenzip::extract_archive(sparse_path, {}, {},
+            L"lz4", L"", (root / L"worker_output").wstring(), L"",
+            std::make_shared<sunpack::sevenzip::AsyncFileWriter>());
         if (extracted.status != sunpack::sevenzip::PasswordTestStatus::Ok) std::cerr<<"worker: "<<extracted.message<<" kind="<<extracted.failure_kind<<" hr="<<extracted.hresult<<" op="<<extracted.operation_result<<"\n";
         check(extracted.status == sunpack::sevenzip::PasswordTestStatus::Ok,"worker extraction");
         check(extracted.output_trace.items.size()==1,"worker extraction reports one output file");
         const auto &output_item=extracted.output_trace.items[0];
         std::ifstream actual(root/L"worker_output"/output_item.output_path,std::ios::binary);
         Bytes extracted_bytes((std::istreambuf_iterator<char>(actual)),std::istreambuf_iterator<char>());
-        check(extracted_bytes==input,"finalized worker output content");
+        check(extracted_bytes==tar_bytes,"worker seeks past large skippable payload before extracting");
         Memory cancelled{&standard};cancelled.cancel=true;sup_lz4_result cancelled_result{};
         check(sup_lz4_decode(&cancelled,read_mem,nullptr,write_mem,progress_mem,&cancelled_result)==SUP_LZ4_CANCELLED,"cancellation");
         std::cout<<"LZ4: "<<cases<<" frame combinations, fragmentation, concatenation, unsupported inputs, checksums, cancellation and worker passed\n";

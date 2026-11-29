@@ -194,10 +194,10 @@ ExtractArchiveResult extract_archive(
     const std::wstring& password,
     const std::wstring& output_dir,
     const std::wstring& codepage,
+    const std::shared_ptr<AsyncFileWriter>& shared_writer,
     ExtractProgressCallback progress = {},
     const std::vector<std::wstring>& canonical_names = {},
     ArchiveOpenMode mode = ArchiveOpenMode::File,
-    std::shared_ptr<AsyncFileWriter> shared_writer = nullptr,
     std::shared_ptr<std::atomic<bool>> cancel_token = nullptr,
     bool output_inventory = true
 );

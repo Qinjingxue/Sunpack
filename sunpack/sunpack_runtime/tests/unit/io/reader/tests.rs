@@ -48,8 +48,8 @@ fn short_and_exact_reads_preserve_eof_semantics() {
 }
 
 #[test]
-fn independent_reads_enter_the_source_concurrently_with_and_without_request_cache() {
-    // Block each source read until every reader can enter. Existing block
+fn independent_probe_reads_enter_the_source_concurrently() {
+    // Block each source read until every reader can enter. Existing
     // block-cache tests do not cover serializing the ManagedReader itself.
     struct ConcurrentSource {
         entered: std::sync::mpsc::Sender<u64>,
@@ -69,46 +69,42 @@ fn independent_reads_enter_the_source_concurrently_with_and_without_request_cach
             Ok(vec![offset as u8; len])
         }
     }
-    for cache_bytes in [0, 8] {
-        let (entered, arrivals) = std::sync::mpsc::channel();
-        let release = Arc::new((Mutex::new(false), Condvar::new()));
-        let reader = ManagedReader::new(
-            Arc::new(ConcurrentSource {
-                entered,
-                release: release.clone(),
-            }),
-            ReaderConfig { cache_bytes },
-        );
-        std::thread::scope(|scope| {
-            let workers = (0..4)
-                .map(|offset| {
-                    let reader = reader.clone();
-                    scope.spawn(move || (offset, reader.read_at(offset, 1).unwrap()))
-                })
-                .collect::<Vec<_>>();
-            // Bound a failed overlap assertion so a reintroduced reader
-            // lock reports a failure instead of deadlocking the suite.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut observed = Vec::new();
-            for _ in 0..4 {
-                match arrivals
-                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
-                {
-                    Ok(offset) => observed.push(offset),
-                    Err(_) => break,
-                }
+    let (entered, arrivals) = std::sync::mpsc::channel();
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let reader = ManagedReader::new(Arc::new(ConcurrentSource {
+        entered,
+        release: release.clone(),
+    }))
+    .windowed_probe_reader();
+    std::thread::scope(|scope| {
+        let workers = (0..4)
+            .map(|offset| {
+                let reader = reader.clone();
+                scope.spawn(move || (offset, reader.read_at(offset, 1).unwrap()))
+            })
+            .collect::<Vec<_>>();
+        // Bound a failed overlap assertion so a reintroduced reader
+        // lock reports a failure instead of deadlocking the suite.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut observed = Vec::new();
+        for _ in 0..4 {
+            match arrivals
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(offset) => observed.push(offset),
+                Err(_) => break,
             }
-            *release.0.lock().unwrap() = true;
-            release.1.notify_all();
-            for worker in workers {
-                let (offset, bytes) = worker.join().unwrap();
-                assert_eq!(bytes, [offset as u8]);
-            }
-            observed.sort_unstable();
-            assert_eq!(observed, [0, 1, 2, 3]);
-        });
-        assert_eq!(reader.stats().read_bytes, 4);
-    }
+        }
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+        for worker in workers {
+            let (offset, bytes) = worker.join().unwrap();
+            assert_eq!(bytes, [offset as u8]);
+        }
+        observed.sort_unstable();
+        assert_eq!(observed, [0, 1, 2, 3]);
+    });
+    assert_eq!(reader.stats().read_bytes, 4);
 }
 
 fn cached_source_has_blocks(source_id: u64) -> bool {
@@ -228,7 +224,6 @@ fn probe_reads_keep_ranges_and_generation_without_retaining_shared_blocks() {
     let reader = ManagedReader::open(&path).unwrap();
     let probe = reader.probe_reader();
     assert!(Arc::ptr_eq(&reader.source, &probe.source));
-    assert!(reader.cache.is_none() && probe.cache.is_none());
     assert_eq!(
         reader.file_identity().unwrap(),
         probe.file_identity().unwrap()
@@ -261,9 +256,8 @@ fn probe_reads_keep_ranges_and_generation_without_retaining_shared_blocks() {
 
 #[test]
 fn scan_probe_windows_preserve_borrowed_ranges_and_generation() {
-    // Existing request-cache tests never enable scan windows. This coarse
-    // case guards their slicing, eviction lifetime and closed-generation
-    // behaviour together, using only three small blocks.
+    // Exercise slicing, eviction lifetime and closed-generation behavior
+    // together, using three small blocks.
     let bytes = (0..BLOCK_SIZE * 3 + 17)
         .map(|n| (n % 251) as u8)
         .collect::<Vec<_>>();
@@ -323,21 +317,21 @@ fn scan_probe_windows_preserve_borrowed_ranges_and_generation() {
 fn scan_probe_read_ahead_cannot_turn_neighbour_faults_into_requested_eof() {
     // Only speculative windows read before the requested range. A truncated
     // first volume must not hide readable bytes in the next volume.
-    let first = temp_file("scan_probe_short_part1", b"abcd");
-    let second = temp_file("scan_probe_short_part2", b"efgh");
-    let paths = [
-        first.to_string_lossy().into_owned(),
-        second.to_string_lossy().into_owned(),
-    ];
-    let reader = ManagedReader::open_volumes(&paths, ReaderConfig::default())
-        .unwrap()
-        .windowed_probe_reader();
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&first)
-        .unwrap()
-        .set_len(2)
-        .unwrap();
+    struct TruncatedPart;
+    impl ByteSource for TruncatedPart {
+        fn len(&self) -> u64 {
+            8
+        }
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let bytes = match offset {
+                0..2 => &b"ab"[offset as usize..],
+                4..8 => &b"efgh"[(offset - 4) as usize..],
+                _ => &[],
+            };
+            Ok(bytes[..len.min(bytes.len())].to_vec())
+        }
+    }
+    let reader = ManagedReader::new(Arc::new(TruncatedPart)).windowed_probe_reader();
     reader.hint_probe_window(4);
     assert_eq!(reader.read_at(4, 2).unwrap(), b"ef");
     reader.hint_probe_window(6);
@@ -351,7 +345,7 @@ fn scan_probe_read_ahead_cannot_turn_neighbour_faults_into_requested_eof() {
     // Distinct fields of sparse hits must remain exact reads, rather than
     // manufacturing a whole-block read for each tiny rejected header.
     let sparse_source =
-        ManagedReader::from_bytes(vec![0x5a; BLOCK_SIZE * 3], ReaderConfig::default());
+        ManagedReader::from_bytes(vec![0x5a; BLOCK_SIZE * 3]);
     let sparse = sparse_source.windowed_probe_reader();
     for offset in [0, BLOCK_SIZE as u64 * 2] {
         sparse.hint_probe_window(offset);
@@ -359,153 +353,6 @@ fn scan_probe_read_ahead_cannot_turn_neighbour_faults_into_requested_eof() {
         assert_eq!(sparse.read_at(offset + 16, 8).unwrap(), [0x5a; 8]);
     }
     assert_eq!(sparse_source.stats().read_bytes, 48);
-    let _ = std::fs::remove_file(first);
-    let _ = std::fs::remove_file(second);
-}
-
-#[test]
-fn probe_request_cache_reuses_direct_windows_and_survives_release() {
-    let path = temp_file("managed_reader_probe_direct_request", b"abcdefgh");
-    let reader =
-        ManagedReader::open_with_config(&path, ReaderConfig { cache_bytes: 8 }).unwrap();
-    let probe = reader.probe_reader();
-    let first = probe.read_cached_at(0, 4).unwrap();
-    assert_eq!(&*probe.read_cached_at(0, 4).unwrap(), b"abcd");
-    assert_eq!(reader.stats().read_bytes, 4);
-    assert_eq!(reader.stats().cache_hits, 1);
-    let identity = reader.file_identity().unwrap();
-    assert!(!cached_source_has_blocks(identity.source_id));
-    manager()
-        .release_resources_under_roots(&[identity.path.to_path_buf()])
-        .unwrap();
-    assert_eq!(&*first, b"abcd");
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn owned_and_buffered_reads_share_the_request_cache() {
-    let path = temp_file("managed_reader_into_stats", b"abcdefgh");
-    let reader =
-        ManagedReader::open_with_config(&path, ReaderConfig { cache_bytes: 8 }).unwrap();
-    let mut buffer = [0u8; 4];
-    assert_eq!(reader.read_into_at(0, &mut buffer).unwrap(), 4);
-    assert_eq!(&buffer, b"abcd");
-    assert_eq!(reader.read_at(0, 4).unwrap(), b"abcd");
-    buffer.fill(0);
-    assert_eq!(reader.read_into_at(0, &mut buffer).unwrap(), 4);
-    assert_eq!(&buffer, b"abcd");
-    let stats = reader.stats();
-    assert_eq!(stats.read_bytes, 4);
-    assert_eq!(stats.cache_hits, 2);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn request_cache_reuses_shared_backing_without_payload_copy() {
-    let mut source = vec![0u8; BLOCK_SIZE + 1];
-    source[..8].copy_from_slice(b"abcdefgh");
-    let path = temp_file("managed_reader_shared_request", &source);
-    let reader = ManagedReader::open_with_config(
-        &path,
-        ReaderConfig {
-            cache_bytes: BLOCK_SIZE,
-        },
-    )
-    .unwrap();
-
-    let before = THREAD_REQUEST_COALESCES.with(std::cell::Cell::get);
-    let first = reader.read_cached_at(0, 4).unwrap();
-    let second = reader.read_cached_at(0, 4).unwrap();
-    let probe = reader.probe_reader().read_cached_at(0, 4).unwrap();
-    let after = THREAD_REQUEST_COALESCES.with(std::cell::Cell::get);
-
-    let (CachedBytes::Slice(first), CachedBytes::Slice(second), CachedBytes::Slice(probe)) =
-        (first, second, probe)
-    else {
-        panic!("request cache should return shared slices");
-    };
-    assert_eq!(&*first, b"abcd");
-    assert_eq!(&*second, b"abcd");
-    assert!(first.shares_backing(&second));
-    assert!(first.shares_backing(&probe));
-    assert_eq!(after - before, 0);
-
-    let stats = reader.stats();
-    assert_eq!(stats.read_bytes, 4);
-    assert_eq!(stats.cache_hits, 2);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn request_cache_capacity_accounts_for_retained_shared_block() {
-    let mut source = vec![0u8; BLOCK_SIZE + 1];
-    source[..8].copy_from_slice(b"abcdefgh");
-    let path = temp_file("managed_reader_shared_capacity", &source);
-    let reader = ManagedReader::open_with_config(
-        &path,
-        ReaderConfig {
-            cache_bytes: BLOCK_SIZE - 1,
-        },
-    )
-    .unwrap();
-
-    assert_eq!(&*reader.read_cached_at(0, 4).unwrap(), b"abcd");
-    assert_eq!(&*reader.read_cached_at(0, 4).unwrap(), b"abcd");
-    let stats = reader.stats();
-    assert_eq!(stats.read_bytes, 8);
-    assert_eq!(stats.cache_hits, 0);
-    assert_eq!(reader.cache.as_ref().unwrap().lock().unwrap().cache_size, 0);
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn shared_slice_remains_valid_after_request_cache_eviction() {
-    let mut source = vec![0u8; BLOCK_SIZE * 2];
-    source[..4].copy_from_slice(b"keep");
-    source[BLOCK_SIZE..BLOCK_SIZE + 4].copy_from_slice(b"next");
-    let path = temp_file("managed_reader_shared_eviction", &source);
-    let reader = ManagedReader::open_with_config(
-        &path,
-        ReaderConfig {
-            cache_bytes: BLOCK_SIZE,
-        },
-    )
-    .unwrap();
-
-    let first = reader.read_cached_at(0, 4).unwrap();
-    assert_eq!(&*first, b"keep");
-    let second = reader.read_cached_at(BLOCK_SIZE as u64, 4).unwrap();
-    assert_eq!(&*second, b"next");
-    assert_eq!(&*first, b"keep");
-    assert!(reader.cache.as_ref().unwrap().lock().unwrap().cache_size <= BLOCK_SIZE);
-
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn shared_request_data_survives_file_resource_release() {
-    let mut source = vec![0u8; BLOCK_SIZE + 1];
-    source[..7].copy_from_slice(b"payload");
-    let path = temp_file("managed_reader_shared_release", &source);
-    let reader = ManagedReader::open_with_config(
-        &path,
-        ReaderConfig {
-            cache_bytes: BLOCK_SIZE,
-        },
-    )
-    .unwrap();
-
-    let data = reader.read_cached_at(0, 7).unwrap();
-    let identity = reader.file_identity().unwrap();
-    assert!(cached_source_has_blocks(identity.source_id));
-    manager()
-        .release_resources_under_roots(&[identity.path.to_path_buf()])
-        .unwrap();
-    assert!(!cached_source_has_blocks(identity.source_id));
-    assert_eq!(&*data, b"payload");
-
-    drop(reader);
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -629,7 +476,7 @@ fn batched_release_removes_only_indexed_file_identities() {
     let first = manager().open_file(&first_path).unwrap();
     let second = manager().open_file(&second_path).unwrap();
     let other = manager().open_file(&other_path).unwrap();
-    assert_eq!(first.read_at(0, 8).unwrap(), b"abcdefgh");
+    let borrowed = first.read_cached_at(0, 8).unwrap();
     assert_eq!(second.read_at(0, 8).unwrap(), b"ijklmnop");
     assert_eq!(other.read_at(0, 8).unwrap(), b"qrstuvwx");
 
@@ -652,6 +499,7 @@ fn batched_release_removes_only_indexed_file_identities() {
     assert!(!manager().cached_block(&second_key).unwrap().is_some());
     assert!(manager().cached_block(&other_key).unwrap().is_some());
     assert_eq!(other.read_at(0, 8).unwrap(), b"qrstuvwx");
+    assert_eq!(&*borrowed, b"abcdefgh");
 
     let other_root = std::fs::canonicalize(&other_path).unwrap_or_else(|_| other_path.clone());
     manager()
@@ -663,131 +511,19 @@ fn batched_release_removes_only_indexed_file_identities() {
 }
 
 #[test]
-fn request_cache_coalesces_cross_volume_data_once() {
-    let first_path = temp_file("managed_reader_shared_part1", b"abc");
-    let second_path = temp_file("managed_reader_shared_part2", b"def");
-    let paths = vec![
-        first_path.to_string_lossy().into_owned(),
-        second_path.to_string_lossy().into_owned(),
-    ];
-    let reader = ManagedReader::open_volumes(&paths, ReaderConfig { cache_bytes: 16 }).unwrap();
-
-    let before = THREAD_REQUEST_COALESCES.with(std::cell::Cell::get);
-    let first = reader.read_cached_at(2, 3).unwrap();
-    let middle = THREAD_REQUEST_COALESCES.with(std::cell::Cell::get);
-    let second = reader.read_cached_at(2, 3).unwrap();
-    let after = THREAD_REQUEST_COALESCES.with(std::cell::Cell::get);
-
-    let (CachedBytes::Slice(first), CachedBytes::Slice(second)) = (first, second) else {
-        panic!("cross-volume request should be cached as one shared slice");
-    };
-    assert_eq!(&*first, b"cde");
-    assert_eq!(&*second, b"cde");
-    assert!(first.shares_backing(&second));
-    assert_eq!(middle - before, 1);
-    assert_eq!(after - middle, 0);
-
-    let stats = reader.stats();
-    assert_eq!(stats.read_bytes, 3);
-    assert_eq!(stats.cache_hits, 1);
-    let _ = std::fs::remove_file(first_path);
-    let _ = std::fs::remove_file(second_path);
-}
-
-#[test]
-fn multi_volume_reads_across_boundary() {
-    let first = temp_file("managed_reader_part1", b"..abc!");
-    let second = temp_file("managed_reader_part2", b".def!!");
-    let empty = temp_file("managed_reader_empty_part", b"");
-    let first_path = first.to_string_lossy();
-    let second_path = second.to_string_lossy();
-    let empty_path = empty.to_string_lossy();
-    let extents = [
-        (empty_path.as_ref(), 0, None),
-        (first_path.as_ref(), 2, Some(5)),
-        (empty_path.as_ref(), 0, None),
-        (second_path.as_ref(), 1, Some(4)),
-        (empty_path.as_ref(), 0, None),
-    ];
-    // One matrix covers all read modes, bounded carrier ranges,
-    // zero-length volumes, and clipped EOF.
-    let source = MultiVolumeSource::open_extents(extents).unwrap();
-    for offset in 0..=7u64 {
-        for length in 0..=8usize {
-            let start = (offset as usize).min(6);
-            let end = start.saturating_add(length).min(6);
-            let expected = &b"abcdef"[start..end];
-            assert_eq!(source.read_at(offset, length).unwrap(), expected);
-            assert_eq!(source.read_direct_at(offset, length).unwrap(), expected);
-            let mut buffer = vec![0; length];
-            let written = source.read_into_at(offset, &mut buffer).unwrap();
-            assert_eq!(&buffer[..written], expected);
-            let slices = source.read_slices_at(offset, length).unwrap();
-            assert_eq!(
-                slices
-                    .iter()
-                    .flat_map(|slice| slice.iter().copied())
-                    .collect::<Vec<_>>(),
-                expected
-            );
-        }
-    }
-    let (reader, starts) =
-        ManagedReader::open_extents(extents, ReaderConfig::default()).unwrap();
-    assert_eq!(starts, [0, 0, 3, 3, 6]);
-    assert_eq!(reader.read_at(2, 3).unwrap(), b"cde");
-    let mut cursor = reader.cursor();
-    cursor.seek(SeekFrom::Start(2)).unwrap();
-    let mut data = [0u8; 3];
-    cursor.read_exact(&mut data).unwrap();
-    assert_eq!(&data, b"cde");
-    let _ = std::fs::remove_file(first);
-    let _ = std::fs::remove_file(second);
-    let _ = std::fs::remove_file(empty);
-}
-
-#[test]
-fn multi_volume_stops_at_volume_truncated_after_open() {
-    let first = temp_file("managed_reader_shrunk_part1", b"abcdef");
-    let second = temp_file("managed_reader_shrunk_part2", b"ghi");
-    let paths = vec![
-        first.to_string_lossy().into_owned(),
-        second.to_string_lossy().into_owned(),
-    ];
-    let reader = ManagedReader::open_volumes(&paths, ReaderConfig::default()).unwrap();
-    TrackedFile::open_with(&first, |options| {
-        options.write(true);
-    })
-    .unwrap()
-    .set_len(3)
-    .unwrap();
-
-    // Bytes of the next volume must never slide into the missing range.
-    assert_eq!(reader.read_at(1, 7).unwrap(), b"bc");
-    let mut buffer = [0u8; 7];
-    assert_eq!(reader.read_direct_into_at(1, &mut buffer).unwrap(), 2);
-    assert_eq!(&buffer[..2], b"bc");
-    let mut cursor = reader.cursor();
-    cursor.seek(SeekFrom::Start(1)).unwrap();
-    let mut exact = [0u8; 7];
-    assert_eq!(
-        cursor.read_exact(&mut exact).unwrap_err().kind(),
-        io::ErrorKind::UnexpectedEof
-    );
-    let _ = std::fs::remove_file(first);
-    let _ = std::fs::remove_file(second);
-}
-
-#[test]
-fn cached_slices_preserve_requested_bytes() {
-    let data = vec![0x5au8; BLOCK_SIZE + 32];
+fn cached_reads_borrow_one_block_and_join_cross_block_ranges() {
+    let mut data = vec![0x5au8; BLOCK_SIZE + 4];
+    data[BLOCK_SIZE..].copy_from_slice(b"tail");
     let path = temp_file("managed_reader_slices", &data);
     let reader = ManagedReader::open(&path).unwrap();
-    let slices = reader.read_slices_at(BLOCK_SIZE as u64 - 8, 16).unwrap();
-    assert_eq!(slices.len(), 2);
-    assert_eq!(slices.iter().map(|slice| slice.len()).sum::<usize>(), 16);
-    let cached = reader.read_cached_at(4, 8).unwrap();
-    assert!(matches!(cached, CachedBytes::Slice(_)));
+    let crossing = reader.read_cached_at(BLOCK_SIZE as u64 - 4, 16).unwrap();
+    assert_eq!(&*crossing, b"ZZZZtail");
+    let CachedBytes::Slice(cached) = reader.read_cached_at(4, 8).unwrap() else {
+        panic!("a single-block read should borrow the cached block");
+    };
+    let key = BlockKey { source_id: reader.file_identity().unwrap().source_id, index: 0 };
+    let shared = manager().cached_block(&key).unwrap().unwrap();
+    assert!(Arc::ptr_eq(&cached.data, &shared));
     assert_eq!(&*cached, &[0x5a; 8]);
     let _ = std::fs::remove_file(path);
 }
@@ -797,11 +533,10 @@ fn read_block_shares_an_existing_load() {
     let data = vec![0x4du8; BLOCK_SIZE];
     let path = temp_file("managed_reader_read_overlap", &data);
     let source = manager().open_file(&path).unwrap();
+    let key = BlockKey::new(&source, 0);
+    let shard = &manager().cache_shards[cache_shard_index(&key)];
 
-    let load = match manager()
-        .claim_block_load(&source, &BlockKey::new(&source, 0))
-        .unwrap()
-    {
+    let load = match shard.lock().unwrap().claim_block_load(key) {
         BlockLoadClaim::Owned(load) => load,
         _ => panic!("test block should be newly claimed"),
     };
@@ -826,17 +561,17 @@ fn read_block_shares_an_existing_load() {
     let block = source
         .with_file(|file| read_file_at(file, 0, BLOCK_SIZE))
         .unwrap();
-    let key = BlockKey::new(&source, 0);
     manager()
         .insert_block(&source, key, Arc::new(block), cache_tier(&source, 0))
         .unwrap();
-    manager().finish_block_load(&source, 0, &load).unwrap();
+    shard.lock().unwrap().retire_block_load(&key);
+    load.finish();
 
     let (block, worker_reads) = handle.join().unwrap();
     assert_eq!(worker_reads, 0);
     assert_eq!(block.len(), BLOCK_SIZE);
     assert!(block.iter().all(|byte| *byte == 0x4d));
-    assert!(source.block_loads.lock().unwrap().is_empty());
+    assert!(!shard.lock().unwrap().loads.contains_key(&key));
     let _ = std::fs::remove_file(path);
 }
 
@@ -848,7 +583,9 @@ fn failed_read_releases_claimed_block() {
     source.close().unwrap();
 
     assert!(manager().read_block(&source, 0).is_err());
-    assert!(source.block_loads.lock().unwrap().is_empty());
+    let key = BlockKey::new(&source, 0);
+    let shard = manager().cache_shards[cache_shard_index(&key)].lock().unwrap();
+    assert!(!shard.loads.contains_key(&key));
 
     let _ = std::fs::remove_file(path);
 }
@@ -1053,181 +790,4 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     assert!(!manager().cached_block(&old_key).unwrap().is_some());
     assert_eq!(current.read_at(0, 4).unwrap(), b"last");
     std::fs::remove_file(path).unwrap();
-}
-
-// Test source for cross-boundary cache and fault injection.
-impl ManagedReader {
-    pub(crate) fn open_volumes(paths: &[String], config: ReaderConfig) -> io::Result<Self> {
-        let source = MultiVolumeSource::open(paths)?;
-        Ok(Self::new(Arc::new(source), config))
-    }
-
-    pub(crate) fn open_extents<'a>(
-        extents: impl IntoIterator<Item = (&'a str, u64, Option<u64>)>,
-        config: ReaderConfig,
-    ) -> io::Result<(Self, Vec<u64>)> {
-        let source = MultiVolumeSource::open_extents(extents)?;
-        let disk_starts = source.volumes.iter().map(|volume| volume.start).collect();
-        Ok((Self::new(Arc::new(source), config), disk_starts))
-    }
-
-}
-
-struct Volume {
-    start: u64,
-    end: u64,
-    physical_start: u64,
-    source: Arc<FileSource>,
-}
-
-struct MultiVolumeSource {
-    len: u64,
-    volumes: Vec<Volume>,
-}
-
-impl MultiVolumeSource {
-    fn read_into_mode(&self, offset: u64, buffer: &mut [u8], direct: bool) -> io::Result<usize> {
-        if offset >= self.len || buffer.is_empty() {
-            return Ok(0);
-        }
-        let len = buffer.len().min((self.len - offset) as usize);
-        let end = offset + len as u64;
-        let mut written = 0usize;
-        for volume in &self.volumes[self.overlapping(offset, end)] {
-            let logical_start = offset.max(volume.start);
-            let logical_end = end.min(volume.end);
-            let chunk_len = (logical_end - logical_start) as usize;
-            let target = &mut buffer[written..written + chunk_len];
-            let count = if direct {
-                volume.source.read_direct_into_at(
-                    volume.physical_start + (logical_start - volume.start),
-                    target,
-                )?
-            } else {
-                volume.source.read_into_at(
-                    volume.physical_start + (logical_start - volume.start),
-                    target,
-                )?
-            };
-            written += count;
-            if count != chunk_len {
-                break;
-            }
-        }
-        Ok(written)
-    }
-
-    /// Ordered physical extents share this lookup across every read mode.
-    fn overlapping(&self, offset: u64, end: u64) -> std::ops::Range<usize> {
-        if offset >= end {
-            return 0..0;
-        }
-        let first = self.volumes.partition_point(|volume| volume.end <= offset);
-        let tail = &self.volumes[first..];
-        let count = tail.partition_point(|volume| volume.start < end);
-        first..first + count
-    }
-
-    #[cfg(test)]
-    fn open(paths: &[String]) -> io::Result<Self> {
-        Self::open_extents(paths.iter().map(|path| (path.as_str(), 0, None)))
-    }
-
-    fn open_extents<'a>(
-        extents: impl IntoIterator<Item = (&'a str, u64, Option<u64>)>,
-    ) -> io::Result<Self> {
-        let extents = extents.into_iter();
-        let mut cursor = 0u64;
-        let mut volumes = Vec::with_capacity(extents.size_hint().0);
-        for (path, physical_start, physical_end) in extents {
-            let source = manager().open_file(path.as_ref())?;
-            let length = physical_end
-                .unwrap_or(source.len())
-                .min(source.len())
-                .checked_sub(physical_start)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid archive extent")
-                })?;
-            let end = cursor.checked_add(length).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "multi-volume size overflow")
-            })?;
-            volumes.push(Volume {
-                start: cursor,
-                end,
-                physical_start,
-                source,
-            });
-            cursor = end;
-        }
-        if volumes.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "multi-volume reader requires at least one volume",
-            ));
-        }
-        Ok(Self {
-            len: cursor,
-            volumes,
-        })
-    }
-}
-
-impl ByteSource for MultiVolumeSource {
-    fn validate_cached_range(&self, offset: u64, len: usize) -> io::Result<()> {
-        for volume in &self.volumes[self.overlapping(offset, offset.saturating_add(len as u64))] {
-            volume.source.ensure_open()?;
-        }
-        Ok(())
-    }
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let len = len.min(self.len.saturating_sub(offset) as usize);
-        let mut output = crate::io::resource_error::zeroed_bytes(len)?;
-        let count = self.read_into_mode(offset, &mut output, false)?;
-        output.truncate(count);
-        Ok(output)
-    }
-
-    fn read_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_into_mode(offset, buffer, false)
-    }
-
-    fn read_direct_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
-        self.read_into_mode(offset, buffer, true)
-    }
-
-    fn read_slices_at(&self, offset: u64, len: usize) -> io::Result<Vec<CachedSlice>> {
-        if offset >= self.len || len == 0 {
-            return Ok(Vec::new());
-        }
-        let len = len.min((self.len - offset) as usize);
-        let end = offset + len as u64;
-        let mut slices = Vec::new();
-        for volume in &self.volumes[self.overlapping(offset, end)] {
-            let logical_start = offset.max(volume.start);
-            let logical_end = end.min(volume.end);
-            let chunk_len = (logical_end - logical_start) as usize;
-            let volume_slices = volume.source.read_slices_at(
-                volume.physical_start + (logical_start - volume.start),
-                chunk_len,
-            )?;
-            let produced = volume_slices.iter().map(|slice| slice.len()).sum::<usize>();
-            slices.extend(volume_slices);
-            if produced != chunk_len {
-                break;
-            }
-        }
-        Ok(slices)
-    }
-
-    fn read_direct_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let len = len.min(self.len.saturating_sub(offset) as usize);
-        let mut output = crate::io::resource_error::zeroed_bytes(len)?;
-        let count = self.read_into_mode(offset, &mut output, true)?;
-        output.truncate(count);
-        Ok(output)
-    }
 }

@@ -104,7 +104,7 @@ fn short_scan_does_not_prove_an_opaque_root_lacks_a_zip_terminal() {
             Ok(vec![b'x'; 64])
         }
     }
-    let reader = ManagedReader::new(Arc::new(ShortRead), ReaderConfig::default());
+    let reader = ManagedReader::new(Arc::new(ShortRead));
     let mut root = VolumeAnchor { size: reader.len(), ..Default::default() };
     scan_embedded_view(reader, 1, None, None).unwrap().apply_zip_eocd_evidence(&mut root);
     assert!(!root.has_any(ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED));
@@ -123,7 +123,7 @@ fn streaming_view_stops_at_the_cancelled_chunk() {
         }
     }
     let cancel = Cancellation::new();
-    let reader = ManagedReader::new(Arc::new(CancelAfterFirstRead(cancel.clone())), ReaderConfig::default());
+    let reader = ManagedReader::new(Arc::new(CancelAfterFirstRead(cancel.clone())));
     let result = cancel.run(|| scan_embedded_archives_native_with_iocp(reader, 64 * 1024, 2, 1, None, None));
     assert!(result.is_err_and(|err| is_cancellation(&err)));
 }
@@ -141,7 +141,7 @@ fn mapped_scans_reload_overlap_before_a_changed_span() {
     bytes[seam - 1..seam - 1 + gzip.len()].copy_from_slice(&gzip);
     bytes[seam..seam + chunk].reverse();
     let size = bytes.len() as u64;
-    let file = ManagedReader::from_bytes(bytes, ReaderConfig::default());
+    let file = ManagedReader::from_bytes(bytes);
     let mut shared = 0..0;
     let mut scan = |depth, spans| {
         let view = Arc::new(ReadView { method: ViewMethod::Apate, depth, physical_size: size, spans, generation: None });
@@ -175,7 +175,6 @@ fn packed_sample_keeps_tar_lookbehind_at_high_offsets() {
 // earlier false headers, or unrelated footer reads after a conclusive match.
 #[test]
 fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
-    use crate::io::reader::ReaderConfig;
     let mut encoder = XzEncoder::new(Vec::new(), 1);
     encoder.write_all(b"xz payload").unwrap();
     let stream = encoder.finish().unwrap();
@@ -212,7 +211,7 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
     ends.sort_unstable_by_key(|hit| hit.offset());
     hits.retain(|hit| hit.kind() != "xz_footer");
     hits.sort_unstable_by_key(|hit| hit.offset());
-    let source = ManagedReader::from_bytes(data, ReaderConfig::default());
+    let source = ManagedReader::from_bytes(data);
     let candidates = validate_raw_hits(
         &source,
         source.len(),
@@ -242,12 +241,7 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
         .cloned()
         .collect::<Vec<_>>();
     ends.sort_unstable_by_key(|hit| hit.offset());
-    let source = ManagedReader::from_bytes(
-        data,
-        ReaderConfig {
-            ..ReaderConfig::default()
-        },
-    );
+    let source = ManagedReader::from_bytes(data);
     let ends = stored_hits(&ends);
     let mut facts = XzFooterEvidence {
         ends: ends.view(0),
@@ -264,7 +258,6 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
 // archive in skipped payload, or carving a valid long concatenation twice.
 #[test]
 fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
-    use crate::io::reader::ReaderConfig;
     let empty = b"\x04\x22\x4d\x18\x60\x40\x82\0\0\0\0";
     let mut data = b"carrier".to_vec();
     let root = data.len() as u64;
@@ -284,12 +277,7 @@ fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
     ] {
         let mut hits = scan_sample(&data, 0, 0);
         hits.sort_unstable_by_key(|hit| hit.offset());
-        let source = ManagedReader::from_bytes(
-            data.clone(),
-            ReaderConfig {
-                ..Default::default()
-            },
-        );
+        let source = ManagedReader::from_bytes(data.clone());
         let candidates = validate_raw_hits(
             &source,
             source.len(),
@@ -314,7 +302,6 @@ fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
 // false header, or the finite reader budget consumed by corrupt indexes.
 #[test]
 fn xz_index_evidence_keeps_future_roots_under_read_budget_and_propagates_io() {
-    use crate::io::reader::ReaderConfig;
     let mut encoder = XzEncoder::new(Vec::new(), 1);
     encoder.write_all(b"future xz root").unwrap();
     let stream = encoder.finish().unwrap();
@@ -346,12 +333,7 @@ fn xz_index_evidence_keeps_future_roots_under_read_budget_and_propagates_io() {
     ends.sort_unstable_by_key(|hit| hit.offset());
     hits.retain(|hit| hit.kind() != "xz_footer");
     hits.sort_unstable_by_key(|hit| hit.offset());
-    let source = ManagedReader::from_bytes(
-        data,
-        ReaderConfig {
-            ..ReaderConfig::default()
-        },
-    );
+    let source = ManagedReader::from_bytes(data);
     let candidates = validate_raw_hits(
         &source,
         source.len(),
@@ -537,7 +519,6 @@ fn append_tar_member(data: &mut Vec<u8>, name: &str, payload: &[u8]) {
 // archives inside skipped payload remain independent carrier candidates.
 #[test]
 fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
-    use crate::io::reader::ReaderConfig;
     let mut gz = GzEncoder::new(Vec::new(), Compression::none());
     gz.write_all(b"inner gzip").unwrap();
     let inner_gz = gz.finish().unwrap();
@@ -595,7 +576,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
         let mut hits = scan_sample(&data, 0, 0);
         hits.retain(|hit| hit.kind() == kind);
         hits.sort_unstable_by_key(|hit| hit.offset());
-        let reference = ManagedReader::from_bytes(data.clone(), ReaderConfig::default());
+        let reference = ManagedReader::from_bytes(data.clone());
         let mut expected = Vec::new();
         for hit in &hits {
             let resolved = if kind == "bzip2" {
@@ -623,12 +604,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
             }
         }
         assert_eq!(expected.len(), expected_count, "{kind}");
-        let source = ManagedReader::from_bytes(
-            data.clone(),
-            ReaderConfig {
-                ..Default::default()
-            },
-        );
+        let source = ManagedReader::from_bytes(data.clone());
         assert_eq!(
             validate_raw_hits(
                 &source,
@@ -646,14 +622,13 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
 
 #[test]
 fn long_zstd_concatenations_keep_their_original_root() {
-    use crate::io::reader::ReaderConfig;
     // Crossing the old aggregate quota must preserve the complete range
     // rooted at the first frame, rather than carving only its suffix.
     let mut frame = vec![0x28, 0xb5, 0x2f, 0xfd, 0x20, 0];
     frame.extend(std::iter::repeat([0, 0, 0]).take(500_000).flatten());
     frame.extend_from_slice(&[1, 0, 0]);
     let second = frame.len() as u64;
-    let source = ManagedReader::from_bytes(frame.repeat(2), ReaderConfig::default());
+    let source = ManagedReader::from_bytes(frame.repeat(2));
     let hits = [0, second].map(|offset| RawHit::new(offset, 8));
     let candidates = validate_raw_hits(
         &source,

@@ -387,35 +387,23 @@ fn ctr_chunking_and_offsets_match_official_vectors_and_full_counter_carries() {
         let keys = Workspace::default()
             .derive(&header, &pw("sunpack-test"), KeyPurpose::Extraction)
             .unwrap();
-        for chunk in [1, 7, 15, 31, 32, 127, 129] {
-            let mut bytes = fixture[40..fixture.len() - 32].to_vec();
-            let mut stream = cipher::Stream::new(header.bytes[6], &keys.key, &keys.nonce);
-            for part in bytes.chunks_mut(chunk) {
-                stream.apply(part);
-            }
-            assert_eq!(&bytes[32..], include_bytes!("../../data/expected.zip"));
-        }
-        let mut stream = cipher::Stream::new(header.bytes[6], &keys.key, &keys.nonce);
-        // Absolute offsets remain valid even after the serial cursor has advanced.
-        stream.apply(&mut [0; 39]);
+        let stream = cipher::Stream::new(header.bytes[6], &keys.key, &keys.nonce);
+        let expected_zip = include_bytes!("../../data/expected.zip");
         for offset in [0, 1, 7, 8, 15, 16, 31, 32, 127, 128, 129, 223] {
             let mut bytes = fixture[40 + offset..fixture.len() - 32].to_vec();
             stream.apply_at(offset as u64, &mut bytes);
-            let mut expected = vec![b'a'; 32];
             // Official quick blocks use random alphanumeric text; compare payload only.
-            expected.extend_from_slice(include_bytes!("../../data/expected.zip"));
             let skip = 32usize.saturating_sub(offset);
-            assert_eq!(&bytes[skip..], &expected[offset + skip..]);
+            assert_eq!(&bytes[skip..], &expected_zip[offset.saturating_sub(32)..]);
         }
         // All sizes, especially C4's mixed block sizes, must carry across the
-        // whole nonce and wrap identically to the serial full-width counter.
+        // whole nonce and wrap identically to a single full-width CTR pass.
         let (_, nonce_len) = header.dimensions();
         let mut nonce = vec![0xff; nonce_len];
         nonce[nonce_len - 1] = 0xf8;
         let stream = cipher::Stream::new(header.bytes[6], &keys.key, &nonce);
-        let mut serial = cipher::Stream::new(header.bytes[6], &keys.key, &nonce);
         let mut expected = vec![0x53; 4099];
-        serial.apply(&mut expected);
+        stream.apply_at(0, &mut expected);
         for chunk in [1, 7, 31, 129, 513, 2047, 2048, 2049, 4097] {
             let mut bytes = vec![0x53; expected.len()];
             for (index, part) in bytes.chunks_mut(chunk).enumerate() {
@@ -431,11 +419,9 @@ fn ctr_chunking_and_offsets_match_official_vectors_and_full_counter_carries() {
             let counter = offset / size as u64 - 8;
             let mut at_nonce = vec![0; nonce_len];
             at_nonce[nonce_len - 8..].copy_from_slice(&counter.to_be_bytes());
-            let mut serial = cipher::Stream::new(header.bytes[6], &keys.key, &at_nonce);
-            let mut skip = vec![0; offset as usize % size];
-            serial.apply(&mut skip);
+            let serial = cipher::Stream::new(header.bytes[6], &keys.key, &at_nonce);
             let mut expected = vec![0x53; 513];
-            serial.apply(&mut expected);
+            serial.apply_at(offset % size as u64, &mut expected);
             let mut actual = vec![0x53; expected.len()];
             stream.apply_at(offset, &mut actual);
             assert_eq!(actual, expected);
@@ -457,7 +443,8 @@ fn parallel_decryption_authenticates_multibuffer_payload_and_recovery() {
         let mut bytes = header.bytes.to_vec();
         let mut encrypted = vec![b'a'; 32];
         encrypted.extend_from_slice(&plaintext);
-        cipher::Stream::new(code as u8, &keys.key, &keys.nonce).apply(&mut encrypted);
+        let cipher = cipher::Stream::new(code as u8, &keys.key, &keys.nonce);
+        cipher.apply_at(0, &mut encrypted);
         bytes.extend_from_slice(&encrypted);
         let encrypted_end = bytes.len() as u64;
         // A partial final decrypt chunk followed by authenticated recovery bytes.
@@ -468,7 +455,9 @@ fn parallel_decryption_authenticates_multibuffer_payload_and_recovery() {
         bytes.extend_from_slice(mac.finalize().as_bytes());
         let decoder = Decoder {
             header,
-            keys,
+            cipher,
+            nonce: Zeroizing::new(keys.nonce.clone()),
+            auth: Zeroizing::new(keys.auth),
             packed: bytes.len() as u64,
             encrypted_end,
             framing_error: None,

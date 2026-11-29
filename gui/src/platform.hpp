@@ -31,6 +31,7 @@ std::wstring wide(std::string_view value);
 [[noreturn]] void win_error(const char* operation);
 std::string read_file(const fs::path& path, size_t limit = 16 * 1024 * 1024);
 void atomic_write(const fs::path& path, const std::string& content);
+std::wstring nt_case_key(std::string_view value);
 std::wstring path_key(const fs::path& path);
 bool is_under(const std::wstring& candidate, const std::wstring& root);
 fs::path resolve_path(const fs::path& path, const fs::path& base = {});

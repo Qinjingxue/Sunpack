@@ -29,6 +29,17 @@ use std::io::{self, BufRead, IsTerminal, Write};
 static RUNTIME_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 #[cfg(windows)]
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        output.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        output.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    output
+}
+
+#[cfg(windows)]
 pub fn main() -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
@@ -99,13 +110,10 @@ fn valid_identity(id: &str) -> bool {
 trait Session: Send + Sync {
     fn set_language(&self, _language: crate::core::i18n::Language) {}
     fn write(&self, stream: Stream, data: &[u8]) -> io::Result<()>;
-    fn read_line(&self, prompt: &str) -> io::Result<Option<String>>;
     fn awrite<'a>(&'a self, stream: Stream, data: &'a [u8]) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move { self.write(stream, data) })
     }
-    fn aread_line<'a>(&'a self, prompt: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<String>>> + Send + 'a>> {
-        Box::pin(async move { self.read_line(prompt) })
-    }
+    fn aread_line<'a>(&'a self, prompt: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<String>>> + Send + 'a>>;
     fn interactive(&self) -> bool;
     fn input_is_terminal(&self) -> bool { self.interactive() }
     fn pause_on_exit<'a>(&'a self, prompt: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + 'a>> {
@@ -151,11 +159,13 @@ impl Session for Console {
         }
     }
 
-    fn read_line(&self, prompt: &str) -> io::Result<Option<String>> {
-        self.write(Stream::Out, prompt.as_bytes())?;
-        let mut line = String::new();
-        let count = io::stdin().lock().read_line(&mut line)?;
-        Ok((count != 0).then_some(line))
+    fn aread_line<'a>(&'a self, prompt: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            if !prompt.is_empty() { self.write(Stream::Out, prompt.as_bytes())?; }
+            let mut line = String::new();
+            let count = io::stdin().lock().read_line(&mut line)?;
+            Ok((count != 0).then_some(line))
+        })
     }
 
     fn interactive(&self) -> bool {

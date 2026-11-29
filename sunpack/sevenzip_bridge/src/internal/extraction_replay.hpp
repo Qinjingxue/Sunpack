@@ -59,6 +59,8 @@ struct ReplayFile {
     bool created = false, complete = false, has_mtime = false;
     std::uint64_t mtime = 0;
 };
+using DirectoryReservations = std::unordered_map<std::wstring, std::filesystem::path>;
+
 struct VolumeReadUncertainty {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> uncertain_ranges;
     std::atomic<bool> uncertain_read{false};
@@ -119,7 +121,7 @@ struct ExtractionReplay : VolumeReadUncertainty {
     // Only output identity and confirmed byte intervals survive an attempt.
     // No archive handler, dictionary, output buffer or CPU credit is retained.
     std::map<std::uint32_t, ReplayFile> files;
-    std::unordered_map<std::wstring, std::filesystem::path> directories;
+    std::unique_ptr<DirectoryReservations> directories;
     std::array<std::uint8_t, 16> handler{};
     bool root_was_empty = false, initialized = false;
     // Candidate confirmation is an extraction transaction, including across
@@ -131,8 +133,8 @@ struct ExtractionReplay : VolumeReadUncertainty {
     bool volume_output_started = false;
     bool candidates_started = false, candidate_output_owned = false, candidate_discard_pending = false;
     bool candidate_decoder_uncertain = false;
-    void clear_output() {
-        files.clear(); directories.clear(); handler.fill(0);
+    void clear_output() noexcept {
+        files.clear(); directories.reset(); handler.fill(0);
         root_was_empty = initialized = false;
     }
 };

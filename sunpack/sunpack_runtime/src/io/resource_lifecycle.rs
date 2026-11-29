@@ -62,8 +62,23 @@ impl IdleRayonPool {
 
 #[derive(Default)]
 struct NativeRegistry {
-    resources: HashMap<u64, Vec<PathBuf>>,
+    resources: HashMap<u64, ResourcePaths>,
     promotions: HashMap<u64, ActivePromotion>,
+}
+
+#[derive(Debug)]
+enum ResourcePaths {
+    Single(PathBuf),
+    Multiple(Box<[PathBuf]>),
+}
+
+impl ResourcePaths {
+    fn as_slice(&self) -> &[PathBuf] {
+        match self {
+            Self::Single(path) => std::slice::from_ref(path),
+            Self::Multiple(paths) => paths,
+        }
+    }
 }
 
 struct ActivePromotion {
@@ -106,9 +121,8 @@ pub(crate) struct NativeReadScope {
 impl NativeReadScope {
     pub(crate) fn new(root: &Path) -> io::Result<Self> {
         let root = normalized_path(root.to_path_buf());
-        let guard = NativeResourceGuard::register_normalized(vec![root.clone()])?;
         #[cfg(windows)]
-        let root = {
+        let scope_root = {
             use std::os::windows::ffi::OsStrExt;
             let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
             while wide.last() == Some(&(b'\\' as u16)) {
@@ -116,8 +130,11 @@ impl NativeReadScope {
             }
             wide
         };
+        #[cfg(not(windows))]
+        let scope_root = root.clone();
+        let guard = NativeResourceGuard::register_normalized(ResourcePaths::Single(root))?;
         Ok(Self {
-            root,
+            root: scope_root,
             guard: Arc::new(guard),
         })
     }
@@ -312,14 +329,18 @@ pub(crate) fn read_shared_utf8_text(path: &Path) -> io::Result<String> {
 }
 
 impl NativeResourceGuard {
-    pub(crate) fn register(
-        paths: impl IntoIterator<Item = PathBuf>,
-    ) -> io::Result<Self> {
-        let paths = paths.into_iter().map(normalized_path).collect::<Vec<_>>();
+    pub(crate) fn register<const N: usize>(paths: [PathBuf; N]) -> io::Result<Self> {
+        let paths = paths.map(normalized_path);
+        // File and directory handles usually register only one path.
+        let paths = if N == 1 {
+            ResourcePaths::Single(paths.into_iter().next().unwrap())
+        } else {
+            ResourcePaths::Multiple(Box::new(paths))
+        };
         Self::register_normalized(paths)
     }
 
-    fn register_normalized(paths: Vec<PathBuf>) -> io::Result<Self> {
+    fn register_normalized(paths: ResourcePaths) -> io::Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut registry = registry()
@@ -327,7 +348,7 @@ impl NativeResourceGuard {
             .lock()
             .map_err(|_| io::Error::other("native resource registry poisoned"))?;
         if let Some((&id, _)) = registry.promotions.iter()
-            .find(|(_, promotion)| paths_overlap(&paths, &promotion.roots)) {
+            .find(|(_, promotion)| paths_overlap(paths.as_slice(), &promotion.roots)) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 PromotionConflict { completion: PromotionCompletion(id), paths },
@@ -347,7 +368,7 @@ impl Drop for NativeResourceGuard {
             };
             let mut ready = false;
             for promotion in registry.promotions.values_mut() {
-                if promotion.remaining > 0 && paths_overlap(&paths, &promotion.roots) {
+                if promotion.remaining > 0 && paths_overlap(paths.as_slice(), &promotion.roots) {
                     promotion.remaining -= 1;
                     ready |= promotion.remaining == 0;
                 }
@@ -420,12 +441,12 @@ pub(crate) struct PromotionCompletion(u64);
 #[derive(Debug)]
 struct PromotionConflict {
     completion: PromotionCompletion,
-    paths: Vec<PathBuf>,
+    paths: ResourcePaths,
 }
 
 impl std::fmt::Display for PromotionConflict {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "native resource registration blocked by promotion: {:?}", self.paths)
+        write!(formatter, "native resource registration blocked by promotion: {:?}", self.paths.as_slice())
     }
 }
 
@@ -470,7 +491,7 @@ impl Promotion {
             let remaining = registry
                 .resources
                 .values()
-                .filter(|paths| paths_overlap(paths, &keys))
+                .filter(|paths| paths_overlap(paths.as_slice(), &keys))
                 .count();
             registry.promotions.insert(id, ActivePromotion { roots: keys, remaining, after_release: Vec::new() });
         }

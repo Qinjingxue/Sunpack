@@ -4,7 +4,6 @@ use std::sync::{Arc, Mutex};
 use crc32fast::hash as crc32;
 use memchr::memmem;
 
-use crate::analysis_native::structure::unified_prefilter_mask_from_head;
 use crate::formats::rar::{rar4_end_volume, rar5_header_len, rar5_main_header, read_vint};
 use crate::io::reader::{capture_file_generation, ManagedReader, PhysicalFileGeneration};
 use crate::io::resource_lifecycle::{IdleRayonPool, NativeReadScope, TrackedFile};
@@ -48,6 +47,8 @@ pub(crate) const ZIP_AWAITING_TAIL: u32 = 1 << 24;
 // The structure of this standalone input requires bytes beyond the observed end.
 pub(crate) const STANDALONE_TRUNCATED: u32 = 1 << 25;
 pub(crate) const BOUNDED_SOURCE: u32 = 1 << 26;
+// View probe evidence uses bits 15 and above.
+const TAR_HEADER: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct VolumeAnchor {
@@ -86,8 +87,9 @@ pub(crate) struct VolumeAnchor {
     pub(crate) pe_state: PeState,
     pub(crate) pe_image_end: Option<u64>,
     pub(crate) error: String,
+    #[cfg(test)]
     pub(crate) bytes_read: u64,
-    pub(crate) format_reject_mask: u32,
+    pub(crate) probe_evidence: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -104,6 +106,19 @@ impl ZipEocdSearch {
 }
 
 impl VolumeAnchor {
+    fn count_read(&mut self, _len: usize) {
+        #[cfg(test)]
+        {
+            self.bytes_read += _len as u64;
+        }
+    }
+
+    fn read_counted_at(&mut self, reader: &ManagedReader, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let bytes = reader.read_at(offset, len)?;
+        self.count_read(bytes.len());
+        Ok(bytes)
+    }
+
     pub(crate) fn volume_header_within(&self, end: u64) -> bool {
         let header = match self.format {
             "7z" if self.seven_zip_next_header.is_some() => 32,
@@ -297,7 +312,11 @@ pub(crate) type CheapAnchorCell = Arc<Mutex<Option<CheapAnchor>>>;
 /// snapshot/catalog generation supplies path and size when Relations selects a row.
 #[derive(Debug, Clone)]
 pub(crate) enum CheapAnchor {
-    Negative { bytes_read: u16, reject_mask: u32 },
+    Negative {
+        #[cfg(test)]
+        bytes_read: u64,
+        evidence: u32,
+    },
     Full(Arc<VolumeAnchor>),
 }
 
@@ -307,11 +326,11 @@ impl CheapAnchor {
             && anchor.pe_state == PeState::None
             && anchor.error.is_empty()
             && anchor.flags == 0
-            && anchor.bytes_read <= 512
         {
             Self::Negative {
-                bytes_read: anchor.bytes_read as u16,
-                reject_mask: anchor.format_reject_mask,
+                #[cfg(test)]
+                bytes_read: anchor.bytes_read,
+                evidence: anchor.probe_evidence,
             }
         } else {
             anchor.path = path.to_owned();
@@ -334,30 +353,29 @@ impl CheapAnchor {
         match self {
             Self::Full(anchor) => (**anchor).clone(),
             Self::Negative {
+                #[cfg(test)]
                 bytes_read,
-                reject_mask,
+                evidence,
             } => VolumeAnchor {
                 path: path.to_owned(),
                 size,
-                bytes_read: u64::from(*bytes_read),
-                format_reject_mask: *reject_mask,
+                #[cfg(test)]
+                bytes_read: *bytes_read,
+                probe_evidence: *evidence,
                 ..VolumeAnchor::default()
             },
         }
     }
 
-    pub(crate) fn reject_mask(&self) -> u32 {
+    pub(crate) fn probe_evidence(&self) -> u32 {
         match self {
-            Self::Full(anchor) => anchor.format_reject_mask,
-            Self::Negative { reject_mask, .. } => *reject_mask,
+            Self::Full(anchor) => anchor.probe_evidence,
+            Self::Negative { evidence, .. } => *evidence,
         }
     }
 
-    pub(crate) fn bytes_read(&self) -> u64 {
-        match self {
-            Self::Full(anchor) => anchor.bytes_read,
-            Self::Negative { bytes_read, .. } => u64::from(*bytes_read),
-        }
+    pub(crate) fn has_tar_header(&self) -> bool {
+        self.probe_evidence() & TAR_HEADER != 0
     }
 
     pub(crate) fn reusable(&self) -> bool {
@@ -389,8 +407,8 @@ pub(crate) fn probe_volume_anchor_record_cheap(
             let mut anchor = probe_volume_anchor_from_head(path, size, &prefix[..read_len]);
             if mask != 0 {
                 match &mut anchor {
-                    CheapAnchor::Negative { reject_mask, .. } => *reject_mask |= mask,
-                    CheapAnchor::Full(full) => Arc::make_mut(full).format_reject_mask |= mask,
+                    CheapAnchor::Negative { evidence, .. } => *evidence |= mask,
+                    CheapAnchor::Full(full) => Arc::make_mut(full).probe_evidence |= mask,
                 }
             }
             anchor
@@ -415,6 +433,7 @@ pub(crate) fn probe_volume_anchor_from_head(path: &str, size: u64, head: &[u8]) 
     let prefix = &head[..prefix_len];
     let result = VolumeAnchor {
         size,
+        #[cfg(test)]
         bytes_read: prefix_len as u64,
         ..VolumeAnchor::default()
     };
@@ -479,7 +498,7 @@ pub(crate) fn probe_volume_anchor_reader(mut result: VolumeAnchor, reader: &Mana
 pub(crate) fn probe_volume_anchor_prefix(mut result:VolumeAnchor, reader:&ManagedReader, prefix:&[u8]) -> VolumeAnchor {
     result.size = reader.len();
     result.view = reader.read_view().cloned();
-    result.bytes_read += prefix.len() as u64;
+    result.count_read(prefix.len());
     probe_cheap_prefix(result, prefix, |offset, len| reader.read_direct_at(offset, len))
 }
 
@@ -488,38 +507,41 @@ fn probe_cheap_prefix(
     prefix: &[u8],
     mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> VolumeAnchor {
-    let full = complete_anchor_prefix(prefix, &mut result, 0, &mut read);
-    let stream = crate::formats::StreamFormat::from_header(&full);
-    result.format_reject_mask = unified_prefilter_mask_from_head(result.size, prefix, stream);
-    let prefix = full.as_ref();
+    let head = complete_anchor_prefix(prefix, &mut result, 0, &mut read);
+    let stream = crate::formats::StreamFormat::from_header(&head);
     // Relation is a split-volume recovery layer, not a general archive
     // detector.  The cheap pass only keeps structure that can itself seed
     // a split suspicion, plus the leading stream facts that prevent a
     // numbered ordinary archive from being mistaken for a volume.
-    if anchored_signature(prefix, RAR5)
-        .or_else(|| anchored_signature(prefix, RAR4))
-        .is_some_and(|offset| probe_rar(prefix, offset, &mut result))
+    if anchored_signature(&head, RAR5)
+        .or_else(|| anchored_signature(&head, RAR4))
+        .is_some_and(|offset| probe_rar(&head, offset, &mut result))
     {
         return result;
     }
-    if anchored_signature(prefix, SEVEN_ZIP)
-        .is_some_and(|offset| probe_seven_zip(prefix, offset, result.size, &mut result))
+    if anchored_signature(&head, SEVEN_ZIP)
+        .is_some_and(|offset| probe_seven_zip(&head, offset, result.size, &mut result))
     {
         return result;
     }
-    if probe_zip_split_marker(prefix, &mut result) {
+    if probe_zip_split_marker(&head, &mut result) {
         return result;
     }
-    if probe_zip_local_head(prefix, &mut result) {
+    if probe_zip_local_head(&head, &mut result) {
         return result;
     }
-    if probe_zip_eocd_head(prefix, &mut result) {
+    if probe_zip_eocd_head(&head, &mut result) {
         return result;
     }
-    let pe = probe_pe_prefix(prefix, result.size);
+    let pe = probe_pe_prefix(&head, result.size);
     result.pe_state = pe.state();
     result.pe_image_end = pe.image_end();
-    if let Some(stream) = stream { probe_standalone_stream(stream, prefix, &mut result, read); }
+    if let Some(stream) = stream { probe_standalone_stream(stream, &head, &mut result, read); }
+    if result.format.is_empty() && result.pe_state == PeState::None && result.size >= 512
+        && prefix.get(..512).is_some_and(crate::formats::tar::valid_header)
+    {
+        result.probe_evidence |= TAR_HEADER;
+    }
     result
 }
 
@@ -527,35 +549,6 @@ fn open_cheap_file(path: &str) -> std::io::Result<TrackedFile> {
     // Cheap probes still use the lifecycle guard, but skip the managed reader's
     // metadata/canonicalization/handle-cache path for this one-shot read.
     TrackedFile::open_reader(path)
-}
-
-fn read_anchor_header_from(
-    out: &mut VolumeAnchor,
-    offset: u64,
-    len: usize,
-    read: impl FnOnce(u64, usize) -> std::io::Result<Vec<u8>>,
-) -> Option<Vec<u8>> {
-    if offset
-        .checked_add(len as u64)
-        .is_none_or(|end| end > out.size)
-    {
-        out.error = "archive_header_incomplete".into();
-        return None;
-    }
-    match read(offset, len) {
-        Ok(bytes) if bytes.len() == len => {
-            out.bytes_read += len as u64;
-            Some(bytes)
-        }
-        Ok(_) => {
-            out.error = "archive_header_incomplete".into();
-            None
-        }
-        Err(error) => {
-            out.error = error.to_string();
-            None
-        }
-    }
 }
 
 /// Complete just the declared leading header. Ordinary rows borrow the 512
@@ -592,12 +585,17 @@ fn complete_anchor_prefix<'a>(
     };
     // A continuation may merely resemble another format's leading header.
     // Failed speculative completion must not exclude that opaque volume.
-    let previous_error = std::mem::take(&mut out.error);
-    let rest = read_anchor_header_from(out, offset, required - prefix.len(), read);
-    out.error = previous_error;
-    let Some(rest) = rest else {
+    if base.checked_add(required as u64).is_none_or(|end| end > out.size) {
+        return Cow::Borrowed(prefix);
+    }
+    let len = required - prefix.len();
+    let Ok(rest) = read(offset, len) else {
         return Cow::Borrowed(prefix);
     };
+    if rest.len() != len {
+        return Cow::Borrowed(prefix);
+    }
+    out.count_read(rest.len());
     let mut full = Vec::with_capacity(required);
     full.extend_from_slice(prefix);
     full.extend(rest);
@@ -793,9 +791,7 @@ fn probe_zip_reader(
             let absolute = base + tail_start + eocd.offset as u64;
             let found =
                 crate::formats::zip::zip64::locate_end_record(absolute, None, |offset, len| {
-                    let bytes = reader.read_at(offset, len)?;
-                    out.bytes_read += bytes.len() as u64;
-                    Ok(bytes)
+                    out.read_counted_at(reader, offset, len)
                 });
             if let Ok(Some(found)) = found {
                 let r = found.record;
@@ -825,9 +821,13 @@ fn probe_zip_reader(
             !valid_zip_tail_directory(reader, **directory, base, out.has_any(ZIP_TAIL_WITHOUT_HEAD))
         })
     {
+        #[cfg(test)]
         let bytes_read = out.bytes_read;
         *out = original.unwrap();
-        out.bytes_read = bytes_read;
+        #[cfg(test)]
+        {
+            out.bytes_read = bytes_read;
+        }
         return false;
     }
     if trailing && out.has_any(ZIP_SINGLE_DISK) {
@@ -1001,7 +1001,9 @@ pub(crate) fn upgrade_relation_zip_tail(anchor: &VolumeAnchor) -> VolumeAnchor {
         return out;
     }
     let Ok((tail, start)) =
-        crate::formats::zip::read_eocd_tail(&reader, 0, size, &[], &mut out.bytes_read)
+        crate::formats::zip::read_eocd_tail(0, size, &[], |offset, len| {
+            out.read_counted_at(&reader, offset, len)
+        })
     else {
         return out;
     };
@@ -1108,7 +1110,7 @@ pub(crate) fn upgrade_relation_zip_carrier_tail(
         if window.len() != length {
             return out;
         }
-        out.bytes_read += window.len() as u64;
+        out.count_read(window.len());
         for at in memmem::rfind_iter(&window, ZIP_EOCD) {
             let offset = start + at as u64;
             if size - offset < 22 {
@@ -1165,7 +1167,7 @@ pub(crate) fn upgrade_relation_zip_carrier_tail(
             let after = offset + len as u64;
             if candidate.has_any(ZIP_SINGLE_DISK) && size.saturating_sub(after) >= 10 {
                 let Ok(next) = reader.read_cached_at(after, 30.min((size - after) as usize)) else { return out };
-                candidate.bytes_read += next.len() as u64;
+                candidate.count_read(next.len());
                 if crate::formats::zip::zip_continuation_prefix(&next) {
                     candidate.flags |= ZIP_AWAITING_TAIL;
                 }
@@ -1180,7 +1182,10 @@ pub(crate) fn upgrade_relation_zip_carrier_tail(
             out.expected_logical_size = candidate.expected_logical_size;
             out.multivolume |= candidate.multivolume;
             out.continuation_from_previous = candidate.continuation_from_previous;
-            out.bytes_read += candidate.bytes_read;
+            #[cfg(test)]
+            {
+                out.bytes_read += candidate.bytes_read;
+            }
             if out.internal_volume_number != Some(1) {
                 out.flags &= !FIRST;
             }
@@ -1297,7 +1302,7 @@ pub(crate) fn upgrade_relation_rar_end_reader(
             if header.len() != 7 {
                 break;
             }
-            out.bytes_read += 7;
+            out.count_read(7);
             let (header_len, body_start) = if rar5 {
                 let Some((size, start)) = read_vint(&header, 4) else {
                     break;
@@ -1324,7 +1329,7 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                 if rest.len() != header_len - 7 {
                     break;
                 }
-                out.bytes_read += rest.len() as u64;
+                out.count_read(rest.len());
                 header.extend(rest);
             }
             let data_size;
@@ -1461,7 +1466,7 @@ pub(crate) fn probe_volume_anchor_reader_at_offset(
     let remaining = size - offset;
     let prefix_len = remaining.min(512) as usize;
     let prefix = reader.read_at(offset, prefix_len)?;
-    result.bytes_read += prefix.len() as u64;
+    result.count_read(prefix.len());
 
     let recognized =
         probe_anchor_reader_prefix(reader, offset, format, &prefix, &mut result)?;
@@ -1525,11 +1530,10 @@ fn probe_anchor_reader_prefix(
     }
     if format.is_empty() || format == "zip" {
         let (tail, tail_start) = crate::formats::zip::read_eocd_tail(
-            reader,
             offset,
             reader.len(),
             prefix,
-            &mut result.bytes_read,
+            |offset, len| result.read_counted_at(reader, offset, len),
         )?;
         if probe_zip_reader(prefix, &tail, tail_start, result, reader, offset) {
             return Ok(true);
@@ -1548,7 +1552,7 @@ fn probe_standalone_stream(
     // Continuation bytes can coincide with a leading stream signature.
     let Some(readiness) = kind.root_readiness(prefix, out.size, |offset, count| {
         let bytes = read(offset, count)?;
-        out.bytes_read += bytes.len() as u64;
+        out.count_read(bytes.len());
         Ok(bytes)
     }) else { return; };
     if matches!(readiness, StreamReadiness::Truncated) {

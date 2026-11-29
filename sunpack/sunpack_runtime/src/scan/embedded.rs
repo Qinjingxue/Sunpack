@@ -10,7 +10,7 @@ use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible};
 #[cfg(windows)]
 use crate::io::iocp;
 use crate::io::reader::{
-    capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration, ReaderConfig,
+    capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
 };
 use crate::io::ScanBatch;
 use crate::scan::compression_stream::{
@@ -702,7 +702,7 @@ fn scan_embedded_archives_native_with_iocp(
     });
     let mut candidates = {
         let probe_reader = match full_buffer {
-            Some(data) => ManagedReader::from_bytes(data, ReaderConfig::default()),
+            Some(data) => ManagedReader::from_bytes(data),
             None => reader.probe_reader(),
         };
         validate_raw_hits(
@@ -1585,8 +1585,7 @@ fn directory_matches(
 
 fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>) -> io::Result<Option<EmbeddedCandidate>> {
     let len = reader.len();
-    let mut bytes_read = 0;
-    let (tail, start) = crate::formats::zip::read_eocd_tail(reader, 0, len, &[], &mut bytes_read)?;
+    let (tail, start) = crate::formats::zip::read_eocd_tail(0, len, &[], |offset, len| reader.read_at(offset, len))?;
     let mut root = None;
     for record in crate::formats::zip::eocd_records(&tail) {
         let offset = start + record.offset as u64;

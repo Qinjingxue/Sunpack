@@ -1,6 +1,7 @@
 use super::*;
 use crate::analysis_native::volume_anchor::{upgrade_relation_rar_end, upgrade_relation_zip_tail};
 use rayon::prelude::*;
+use std::borrow::Cow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SfxRole {
@@ -362,7 +363,7 @@ fn zip_heads_have_directory_proof(rows: &[RelationInput], indexes: &[usize]) -> 
     }
     !first_records.is_empty() && heads.all(|(head, local)| {
         head.structure_offset.unwrap_or(0).checked_add(local).is_some_and(|at| {
-            zip_local_key(head, at, None).is_ok_and(|key| key.is_some_and(|key| first_records.contains(&(local, key))))
+            zip_local_key(head, at, None).is_ok_and(|key| key.is_some_and(|key| first_records.contains(&(local, key.into_owned()))))
         })
     })
 }
@@ -456,13 +457,14 @@ pub(super) type ZipLocalKeys<'a> = HashMap<
     Option<crate::formats::zip::RelationLocalKey>,
 >;
 
-pub(super) fn zip_local_key(
-    a: &VolumeAnchor, at: u64, cached: Option<&ZipLocalKeys<'_>>,
-) -> std::io::Result<Option<crate::formats::zip::RelationLocalKey>> {
+pub(super) fn zip_local_key<'a>(
+    a: &'a VolumeAnchor, at: u64, cached: Option<&'a ZipLocalKeys<'_>>,
+) -> std::io::Result<Option<Cow<'a, crate::formats::zip::RelationLocalKey>>> {
     if let Some(key) = cached.and_then(|c| c.get(&(a.path.as_str(), a.view.as_deref(), at))) {
-        return Ok(key.clone());
+        return Ok(key.as_ref().map(Cow::Borrowed));
     }
     crate::formats::zip::relation_local_key(&a.path, a.view.as_ref(), at)
+        .map(|key| key.map(Cow::Owned))
 }
 
 pub(super) fn zip_terminal_directory(row: &RelationInput) -> Option<&crate::formats::zip::RelationDirectory> {
@@ -516,12 +518,24 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
             continue;
         };
         match zip_local_key(a, a.structure_offset.unwrap_or(0), cached) {
-            Ok(Some(mut key)) => {
-                local
-                    .entry(std::mem::take(&mut key.name))
-                    .or_default()
-                    .entry(key.fields)
-                    .or_default().push(i);
+            Ok(Some(key)) => {
+                let key = key.into_owned();
+                use std::collections::hash_map::Entry;
+                match local.entry(key.name).or_default().entry(key.fields) {
+                    Entry::Vacant(entry) => { entry.insert(vec![i]); }
+                    Entry::Occupied(mut entry) => {
+                        let candidates = entry.get_mut();
+                        if let Some(&first) = candidates.first() {
+                            if rows[first].path_key == rows[i].path_key {
+                                candidates.push(i);
+                            } else {
+                                // Distinct physical files make this key ambiguous.
+                                // An empty list rejects it for every directory record.
+                                *candidates = Vec::new();
+                            }
+                        }
+                    }
+                }
             }
             // An unreadable competitor cannot be ruled out of a unique match.
             Err(_) => return,
@@ -609,11 +623,6 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
                 else {
                     return;
                 };
-                // Several views can prove the same member of one physical disk.
-                // Identical member names on distinct files remain ambiguous.
-                if candidates.iter().skip(1).any(|&i| rows[i].path_key != rows[candidates[0]].path_key) {
-                    return;
-                }
                 for &i in candidates {
                     let anchor = rows[i].anchor.as_ref().unwrap();
                     let Some(base) = anchor
@@ -692,7 +701,7 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
                     interior(a, base);
                 }
                 if slot == 1 && first_local.as_ref().is_some_and(|(offset, key)| base.checked_add(*offset).is_some_and(|at| Some(at) != a.structure_offset
-                    && !matches!(zip_local_key(a, at, cached), Ok(actual) if actual.as_ref() == Some(key))))
+                    && !matches!(zip_local_key(a, at, cached), Ok(actual) if actual.as_deref() == Some(key))))
                 {
                     continue;
                 }

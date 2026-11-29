@@ -79,6 +79,7 @@ namespace sunpack::sevenzip
         VolumeWriterRegistry(const VolumeWriterRegistry &) = delete;
         VolumeWriterRegistry &operator=(const VolumeWriterRegistry &) = delete;
 
+        // Hold the lease until every writer job using it has been finished.
         Lease acquire(const std::string &key);
 
 #ifdef SUP7Z_DEBUG

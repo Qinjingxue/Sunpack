@@ -1,6 +1,6 @@
 use super::cli::{self, Host};
 use super::windows::{self, Event};
-use super::{Session, Stream};
+use super::{hex, Session, Stream};
 use crate::core::{config, resources};
 use crate::pipeline::{block_on, in_control_poll, Cancellation, Origin};
 use super::cli::reporting::Reply;
@@ -57,15 +57,6 @@ fn runtime_stamp(path: &Path) -> io::Result<String> {
         .saturating_sub(116444736000000000)
         * 100;
     Ok(format!("{:x}-{nanos:x}", metadata.file_size()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(output, "{byte:02x}").unwrap();
-    }
-    output
 }
 
 fn token_bytes(hex: &str) -> Option<[u8; 32]> {
@@ -591,20 +582,6 @@ impl Connection {
         // after receiving the prompt frame in FIFO order.
         reply.reply.wait().await.map(Some)
     }
-
-    async fn read_line_async(&self, prompt: &str) -> io::Result<Option<String>> {
-        if !prompt.is_empty() { self.frame(Stream::Out as u8, prompt.as_bytes()).await?; }
-        loop {
-            if self.cancel.cancelled() { return Ok(None); }
-            {
-                let mut input = self.input.lock().unwrap();
-                if let Some(line) = input.line() { return Ok(Some(line)); }
-                if input.eof { return Ok(None); }
-            }
-            let Some(chunk) = self.read_prompt_chunk().await? else { return Ok(None); };
-            self.input.lock().unwrap().push(chunk)?;
-        }
-    }
 }
 impl Session for Connection {
     fn set_language(&self, language: crate::core::i18n::Language) {
@@ -630,9 +607,20 @@ impl Session for Connection {
             if self.output.closed() { Ok(()) } else { result }
         })
     }
-    fn read_line(&self, prompt: &str) -> io::Result<Option<String>> { block_on(self.read_line_async(prompt)) }
     fn aread_line<'a>(&'a self, prompt: &'a str) -> Pin<Box<dyn Future<Output = io::Result<Option<String>>> + Send + 'a>> {
-        Box::pin(self.read_line_async(prompt))
+        Box::pin(async move {
+            if !prompt.is_empty() { self.frame(Stream::Out as u8, prompt.as_bytes()).await?; }
+            loop {
+                if self.cancel.cancelled() { return Ok(None); }
+                {
+                    let mut input = self.input.lock().unwrap();
+                    if let Some(line) = input.line() { return Ok(Some(line)); }
+                    if input.eof { return Ok(None); }
+                }
+                let Some(chunk) = self.read_prompt_chunk().await? else { return Ok(None); };
+                self.input.lock().unwrap().push(chunk)?;
+            }
+        })
     }
     fn interactive(&self) -> bool { self.flags & 2 != 0 }
     fn input_is_terminal(&self) -> bool { self.flags & 4 != 0 }
@@ -791,7 +779,6 @@ impl Server {
                     let revision = self.host.watch.status_revision();
                     let activity = self.host.watch.activity();
                     if previous != Some(activity) {
-                        crate::pipeline::stage("cli", &cancel).await?;
                         let mut line = serde_json::to_vec(&activity).map_err(io::Error::other)?;
                         line.push(b'\n');
                         connection.awrite(Stream::Out, &line).await?;
@@ -800,9 +787,15 @@ impl Server {
                     self.host.watch.wait_status_change(revision, &cancel).await?;
                 }
             }
-            let started = Instant::now();
             let foreground = header.argv.first().is_none_or(|command| command != "--cancel-watch-batch");
-            if foreground { super::diagnostics::event("foreground_request_started", || serde_json::json!({"origin":"foreground","command":header.argv.first(),"queue_ms":connected.elapsed().as_secs_f64()*1000.0})); }
+            let mut started = None;
+            if foreground {
+                super::diagnostics::event("foreground_request_started", || {
+                    let now = Instant::now();
+                    started = Some(now);
+                    serde_json::json!({"origin":"foreground","command":header.argv.first(),"queue_ms":now.duration_since(connected).as_secs_f64()*1000.0})
+                });
+            }
             let session: Arc<dyn Session> = connection.clone();
             served_cli = true;
             let code = match cli::run(&self.host, &header.cwd, header.argv, session, cancel).await {
@@ -815,7 +808,7 @@ impl Server {
                     1
                 }
             };
-            if foreground { super::diagnostics::event("foreground_request_finished", || serde_json::json!({"origin":"foreground","exit_code":code,"duration_ms":started.elapsed().as_secs_f64()*1000.0})); }
+            if let Some(started) = started { super::diagnostics::event("foreground_request_finished", || serde_json::json!({"origin":"foreground","exit_code":code,"duration_ms":started.elapsed().as_secs_f64()*1000.0})); }
             // The launcher closes as soon as it reads the status frame. Its
             // control EOF can arrive before the completed write is observed.
             connection.finishing.store(true, Ordering::Release);

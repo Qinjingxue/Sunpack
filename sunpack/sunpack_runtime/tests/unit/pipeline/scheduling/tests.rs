@@ -363,7 +363,7 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
 
 #[test]
 fn cancelled_batches_stop_the_tail_and_join_started_consumers() {
-    for capacity in [0, 2] {
+    for capacity in [0, 1, 2] {
         let scheduler = single_slot();
         let cancel = Cancellation::new();
         let token = cancel.clone();
@@ -395,7 +395,7 @@ fn cancelled_batches_stop_the_tail_and_join_started_consumers() {
                 results
             })
         });
-        assert_eq!(results, if capacity == 0 { vec![0] } else { vec![0, 1] });
+        assert_eq!(results, if capacity < 2 { vec![0] } else { vec![0, 1] });
     }
 }
 

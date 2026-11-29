@@ -45,7 +45,7 @@ namespace sunpack::sevenzip
             return true;
         }
 
-        void set_failure(ExtractArchiveResult &result, const std::string &stage, const std::string &kind, HRESULT hr = S_OK)
+        void set_failure(ExtractArchiveResult &result, std::string_view stage, std::string_view kind, HRESULT hr = S_OK)
         {
 
             if (result.failure_stage.empty())
@@ -69,8 +69,8 @@ namespace sunpack::sevenzip
 
         void set_missing_volume_failure(
             ExtractArchiveResult &result,
-            const std::string &stage,
-            const std::string &evidence,
+            std::string_view stage,
+            std::string_view evidence,
             const std::wstring &requested_name = L"",
             HRESULT hr = S_OK)
         {
@@ -85,7 +85,7 @@ namespace sunpack::sevenzip
                                  : "archive handler requested a missing split volume";
         }
 
-        std::string kind_for_operation_result(Int32 op_res)
+        std::string_view kind_for_operation_result(Int32 op_res)
         {
 
             if (op_res == kOpWrongPassword)
@@ -126,7 +126,23 @@ namespace sunpack::sevenzip
             return "unknown";
         }
 
-        std::string summarize_failed_output(ExtractArchiveResult &result, bool collect_damage)
+        bool damaged_without_password(Int32 op_res) noexcept
+        {
+            return op_res == kOpDataError || op_res == kOpCrcError ||
+                   op_res == kOpHeadersError || op_res == kOpUnexpectedEnd;
+        }
+
+        void set_damage_failure(ExtractArchiveResult &result, std::string_view stage,
+                                std::string_view kind, HRESULT hr)
+        {
+            result.status = PasswordTestStatus::Damaged;
+            result.damaged = true;
+            result.checksum_error = kind == "checksum_error";
+            set_failure(result, stage, kind, hr);
+            result.message = result.checksum_error ? "archive checksum error" : "archive appears damaged";
+        }
+
+        std::string_view summarize_failed_output(ExtractArchiveResult &result, bool collect_damage)
         {
             bool collect_proof = result.encrypted;
             if (!collect_damage && !collect_proof) return {};
@@ -139,7 +155,7 @@ namespace sunpack::sevenzip
                     if (!collect_damage) break;
                     if (!unsupported_method(item.operation_result))
                     {
-                        const std::string kind = kind_for_operation_result(item.operation_result);
+                        const auto kind = kind_for_operation_result(item.operation_result);
                         return kind == "unknown" ? "corrupted_data" : kind;
                     }
                     collect_proof = false;
@@ -211,10 +227,10 @@ namespace sunpack::sevenzip
         const std::wstring &password,
         const std::wstring &output_dir,
         const std::wstring &codepage,
+        const std::shared_ptr<AsyncFileWriter> &shared_writer,
         ExtractProgressCallback progress,
         const std::vector<std::wstring> &canonical_names,
         ArchiveOpenMode mode,
-        std::shared_ptr<AsyncFileWriter> shared_writer,
         std::shared_ptr<std::atomic<bool>> cancel_token,
         bool output_inventory)
     {
@@ -246,14 +262,11 @@ namespace sunpack::sevenzip
         Int32 last_op_res = kOpOk;
         bool last_encryption_evidence = false;
 
+        auto output_root = std::filesystem::path(win32_extended_path(output_dir));
         {
             // The space gate must come from the already existing shared_writer: this runs
             // before ExtractToDiskCallback exists, and the writer is the only gate source.
-            VolumeSpaceGate *space_gate = nullptr;
-            if (shared_writer)
-            {
-                space_gate = shared_writer->volume_state()->space_gate.get();
-            }
+            auto *space_gate = shared_writer->volume_state()->space_gate.get();
             // 终态谓词：显式取消（executor stop() 会置真 cancel_tokens_）或
             // writer 整体停止（registry shutdown → AsyncFileWriter::finish()）。
             const TerminalPredicate space_terminal = [&cancel_token, &shared_writer]
@@ -262,38 +275,28 @@ namespace sunpack::sevenzip
                 {
                     return true;
                 }
-                return shared_writer && shared_writer->stopping();
+                return shared_writer->stopping();
             };
 
             std::error_code prepare_error;
-#ifdef SUP7Z_DEBUG
-            bool directory_ready = false;
+            bool directory_ready;
             {
+#ifdef SUP7Z_DEBUG
                 PipelinePrepareScope scope(pipeline_timing.get(), PipelinePreparePhase::OutputDirectory);
+#endif
                 directory_ready = create_directories_with_space_gate(
-                    std::filesystem::path(win32_extended_path(output_dir)),
+                    output_root,
                     space_gate,
                     space_terminal,
                     &prepare_error);
             }
-#else
-            const bool directory_ready = create_directories_with_space_gate(
-                std::filesystem::path(win32_extended_path(output_dir)),
-                space_gate,
-                space_terminal,
-                &prepare_error);
-#endif
 
             if (!directory_ready)
             {
                 result.status = PasswordTestStatus::Error;
 
-                set_failure(result, "output_prepare", "output_filesystem");
-
-                // Forward the raw std::error_code through the existing trace channel so the
-                // caller can tell "no space" apart from "path unusable".
-                result.output_trace.last_hresult =
-                    static_cast<int>(HRESULT_FROM_WIN32(static_cast<DWORD>(prepare_error.value())));
+                set_failure(result, "output_prepare", "output_filesystem",
+                    HRESULT_FROM_WIN32(static_cast<DWORD>(prepare_error.value())));
 
                 result.message = "output directory could not be created";
 
@@ -519,7 +522,7 @@ namespace sunpack::sevenzip
                 raw_extract_callback = new ExtractToDiskCallback(
                     archive.Interface(),
                     password,
-                    output_dir,
+                    std::move(output_root),
                     progress,
                     result.output_trace,
                     num_items,
@@ -619,47 +622,19 @@ namespace sunpack::sevenzip
 
             if (!trace_damage_kind.empty() && (!last_encryption_evidence || result.password_crc_proven_items != 0))
             {
-                result.status = PasswordTestStatus::Damaged;
-                result.damaged = true;
-                result.checksum_error = trace_damage_kind == "checksum_error";
-                set_failure(result, "item_extract", trace_damage_kind, hr);
-                result.message = result.checksum_error ? "archive checksum error" : "archive appears damaged";
+                set_damage_failure(result, "item_extract", trace_damage_kind, hr);
                 return result;
             }
 
             if (looks_wrong_password(hr, last_op_res, last_encryption_evidence))
             {
 
-                if (password.empty() && (last_op_res == kOpDataError || last_op_res == kOpCrcError || last_op_res == kOpHeadersError || last_op_res == kOpUnexpectedEnd))
+                const bool damage = password.empty() ? damaged_without_password(last_op_res)
+                    : (last_op_res == kOpDataError || last_op_res == kOpCrcError) &&
+                        (result.files_written > 0 || raw_extract_callback->failed_item_had_data());
+                if (damage)
                 {
-
-                    result.status = PasswordTestStatus::Damaged;
-
-                    result.damaged = true;
-
-                    result.checksum_error = last_op_res == kOpCrcError;
-
-                    set_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);
-
-                    result.message = result.checksum_error ? "archive checksum error" : "archive appears damaged";
-
-                    return result;
-                }
-
-                if (!password.empty() && (last_op_res == kOpDataError || last_op_res == kOpCrcError) &&
-                    (result.files_written > 0 || raw_extract_callback->failed_item_had_data()))
-                {
-
-                    result.status = PasswordTestStatus::Damaged;
-
-                    result.damaged = true;
-
-                    result.checksum_error = last_op_res == kOpCrcError;
-
-                    set_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);
-
-                    result.message = result.checksum_error ? "archive checksum error" : "archive appears damaged";
-
+                    set_damage_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);
                     return result;
                 }
 
@@ -683,14 +658,7 @@ namespace sunpack::sevenzip
             if (looks_damaged(last_op_res))
             {
 
-                result.status = PasswordTestStatus::Damaged;
-
-                result.damaged = true;
-
-                set_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);
-
-                result.message = "archive appears damaged";
-
+                set_damage_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);
                 return result;
             }
 
@@ -715,19 +683,9 @@ namespace sunpack::sevenzip
         else if (!any_opened)
         {
 
-            if (password.empty() && (last_op_res == kOpDataError || last_op_res == kOpCrcError || last_op_res == kOpHeadersError || last_op_res == kOpUnexpectedEnd))
+            if (password.empty() && damaged_without_password(last_op_res))
             {
-
-                result.status = PasswordTestStatus::Damaged;
-
-                result.damaged = true;
-
-                result.checksum_error = last_op_res == kOpCrcError;
-
-                set_failure(result, "archive_open", kind_for_operation_result(last_op_res), last_hr);
-
-                result.message = result.checksum_error ? "archive checksum error" : "archive appears damaged";
-
+                set_damage_failure(result, "archive_open", kind_for_operation_result(last_op_res), last_hr);
                 return result;
             }
 

@@ -42,12 +42,6 @@ namespace sunpack::sevenzip
         return error == std::errc::no_space_on_device;
     }
 
-    inline bool is_space_exhaustion_hresult(long hresult) noexcept
-    {
-        return HRESULT_FACILITY(hresult) == FACILITY_WIN32 &&
-               is_space_exhaustion_error(static_cast<unsigned long>(HRESULT_CODE(hresult)));
-    }
-
 }
 
 #endif

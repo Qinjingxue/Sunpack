@@ -67,26 +67,6 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
 }
 
 #[test]
-fn unchanged_retries_do_not_change_saved_or_future_cadence() {
-    let now = Instant::now();
-    let mut expected = Quiet::default();
-    let mut actual = Quiet::default();
-    for at in [0.0, 1.0, 2.0, 20.0] {
-        expected.content_deadline(now, at, false, false, false);
-        actual.content_deadline(now, at, false, false, false);
-    }
-    for boundary in [false, true] {
-        assert_eq!(actual.content_deadline(now, 21.0, boundary, true, true), now);
-        assert_eq!((actual.seconds, actual.cadence, actual.tentative, actual.last),
-            (expected.seconds, expected.cadence, expected.tentative, expected.last));
-    }
-    for at in [22.0, 24.0, 26.0] {
-        assert_eq!(actual.content_deadline(now, at, false, false, false),
-            expected.content_deadline(now, at, false, false, false));
-    }
-}
-
-#[test]
 fn admission_boundary_preserves_zero_quiet_and_caps_learned_windows() {
     let mut quiet = Quiet::default();
     let now = Instant::now();
@@ -101,24 +81,6 @@ fn admission_boundary_preserves_zero_quiet_and_caps_learned_windows() {
     assert_eq!(quiet.boundary_deadline(now, 0.5), after(now, 0.2));
     quiet.observe(3.0, true, true, false);
     assert_eq!(quiet.boundary_deadline(now, 0.5), now);
-}
-
-#[test]
-fn content_close_caps_deadline_not_learned_cadence_and_unchanged_retry_is_immediate() {
-    let mut quiet = Quiet::default();
-    let now = Instant::now();
-    for at in [0.0, 1.0, 2.0] {
-        quiet.content_deadline(now, at, false, false, false);
-    }
-    let learned = quiet.seconds;
-    assert!(learned > 1.0);
-    let due = quiet.content_deadline(now, 3.0, true, false, false);
-    assert_eq!(due, after(now, CONTENT_CLOSE_QUIET_CAP_SECONDS));
-    assert_eq!(quiet.seconds, learned);
-    assert!(quiet.last.is_none()); // CLOSE still ends cadence learning
-    assert_eq!(quiet.content_deadline(now, 4.0, true, false, true), now);
-    assert_eq!(quiet.content_deadline(now, 5.0, true, true, false), now);
-    assert_eq!(quiet.seconds, 0.0); // a replaced/truncated file starts anew
 }
 
 #[test]
@@ -152,6 +114,7 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     let close_due = Some(after(before, CONTENT_CLOSE_QUIET_CAP_SECONDS));
     assert_eq!(state.due, close_due);
     assert_eq!(state.quiet.seconds, window);
+    assert!(state.quiet.last.is_none()); // CLOSE still ends cadence learning
     let close_row = row.clone();
     // The scheduler receives the callback's snapshot after capture; it must
     // neither apply the cap a second time nor move the existing deadline.
@@ -173,4 +136,12 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     let short = after(now, 6.3);
     state.record(&row, short, 6.3, false, None);
     assert_eq!(state.due, Some(after(short, 0.1)));
+
+    // A replacement observed with CLOSE must lose the old file's cadence.
+    advance(&mut row, 6.4, 1 | CLOSE);
+    row.observation.file_id = "replacement".into();
+    let replaced = after(now, 6.4);
+    state.record(&row, replaced, 6.4, false, None);
+    assert_eq!(state.due, Some(replaced));
+    assert_eq!(state.quiet.seconds, 0.0);
 }

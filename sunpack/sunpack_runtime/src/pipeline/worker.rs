@@ -148,9 +148,8 @@ pub(super) struct WorkerRequest {
     pub password_candidates: Option<Arc<Vec<Arc<str>>>>,
     #[serde(flatten)]
     pub layout_passwords: crate::password::evidence::LayoutPasswords,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub password: Option<Arc<str>>,
-    pub password_verified: bool,
+    #[serde(rename = "password", skip_serializing_if = "Option::is_none")]
+    pub verified_password: Option<Arc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypted: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -282,9 +281,8 @@ impl Job {
             return true;
         }
         if disk {
-            self.volume_error = (blocked
-                && summary.get("volume_query_ok").and_then(Value::as_bool) == Some(false))
-            .then(|| number(summary, "volume_query_error"));
+            let error = number(summary, "volume_query_error");
+            self.volume_error = (blocked && error != 0).then_some(error);
         }
         let resources = self.resource_wait();
         if previous != resources {

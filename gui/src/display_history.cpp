@@ -12,7 +12,6 @@
 #include <tuple>
 #include <streambuf>
 #include <istream>
-extern "C" NTSYSAPI WCHAR NTAPI RtlDowncaseUnicodeChar(WCHAR);
 
 namespace spg {
 namespace {
@@ -48,9 +47,6 @@ struct Entry { int64_t time; uint64_t offset; uint32_t compressed,raw,kind,reser
 static_assert(sizeof(Entry)==EntryBytes);
 // Run names are immutable and owned by the readers for the whole query.
 using Cursor=std::tuple<int64_t,std::string_view,uint64_t>;
-std::wstring folded(const std::string& value) {
-    auto text=wide(value); for(auto& ch:text) ch=RtlDowncaseUnicodeChar(ch); return text;
-}
 uint32_t mix(uint32_t value) {
     value^=value>>16; value*=0x7feb352d; value^=value>>15; value*=0x846ca68b; return value^(value>>16);
 }
@@ -217,7 +213,7 @@ const Json& task_layout(const Json& value) {
 }
 bool matches(const Json& value,const std::wstring& query,const std::string& time_query) {
     if(query.empty()) return true;
-    auto contains=[&](const Json& v) { return v.is_string() && folded(v.get_ref<const std::string&>()).find(query)!=std::wstring::npos; };
+    auto contains=[&](const Json& v) { return v.is_string() && nt_case_key(v.get_ref<const std::string&>()).find(query)!=std::wstring::npos; };
     auto path=value.find("path");
     if(path!=value.end() && contains(*path)) return true;
     auto ts=value.find("ts");
@@ -334,7 +330,7 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         history.push_back({before?std::min(key,*before):key,&run,{}});
     }
     std::make_heap(history.begin(),history.end(),earlier);
-    auto query=folded(view.task_query); auto bits=filter(query);
+    auto query=nt_case_key(view.task_query); auto bits=filter(query);
     // UTC microseconds are already indexed, including in old stores. Check
     // local display time before rejecting the path bloom, decode candidates
     // only, and reuse formatting across records within the same second.
@@ -348,7 +344,7 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         }
         return time_match;
     };
-    auto root_text=folded(view.task_root); std::replace(root_text.begin(),root_text.end(),L'/',L'\\'); auto root_bits=filter(root_text);
+    auto root_text=nt_case_key(view.task_root); std::replace(root_text.begin(),root_text.end(),L'/',L'\\'); auto root_bits=filter(root_text);
     std::vector<TaskRow> projected;
     projected.reserve(PageRows);
     std::unordered_set<std::string> ids;

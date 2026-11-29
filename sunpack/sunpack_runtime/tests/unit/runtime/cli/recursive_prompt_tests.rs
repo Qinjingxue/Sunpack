@@ -60,11 +60,13 @@ impl Session for Input {
         }
         Ok(())
     }
-    fn read_line(&self, prompt: &str) -> io::Result<Option<String>> {
-        self.write(Stream::Out, prompt.as_bytes())?;
-        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if self.cancel_input { return Err(crate::io::cancellation::cancelled_io()); }
-        Ok(self.answers.lock().unwrap().pop_front())
+    fn aread_line<'a>(&'a self, prompt: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<String>>> + Send + 'a>> {
+        Box::pin(async move {
+            self.write(Stream::Out, prompt.as_bytes())?;
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.cancel_input { return Err(crate::io::cancellation::cancelled_io()); }
+            Ok(self.answers.lock().unwrap().pop_front())
+        })
     }
     fn interactive(&self) -> bool { self.interactive }
     fn unicode(&self) -> bool { !self.ascii }

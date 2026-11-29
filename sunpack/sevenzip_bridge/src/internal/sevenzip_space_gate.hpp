@@ -32,13 +32,14 @@ namespace sunpack::sevenzip
     // 那把锁，直接读它们是 data race / UB。
     using TerminalPredicate = std::function<bool()>;
 
-    // gate 在锁内生成、锁外回调的转换描述；job_ids 是 affected_jobs_ 的快照。
+    // Events snapshot the episode and its recipients under the gate lock.
     struct VolumeSpaceTransition
     {
         enum class Kind
         {
             Blocked, // space_blocked
             Resumed, // space_resumed
+            Status,  // space_status
         };
 
         Kind kind = Kind::Blocked;
@@ -48,7 +49,6 @@ namespace sunpack::sevenzip
         unsigned long win32_error = 0;
         std::uint64_t free_bytes = 0;
 #endif
-        bool query_ok = true;
         unsigned long query_error = 0;
         std::vector<std::string> job_ids;
     };
@@ -144,40 +144,22 @@ namespace sunpack::sevenzip
         return true;
     }
 
-    inline bool query_volume_free_bytes(
-        const std::wstring &path,
-        std::uint64_t *free_bytes,
-        std::uint64_t *total_bytes) noexcept
+    struct VolumeSpaceSample
     {
-        if (free_bytes)
-        {
-            *free_bytes = 0;
-        }
-        if (total_bytes)
-        {
-            *total_bytes = 0;
-        }
-        if (path.empty())
-        {
-            return false;
-        }
+        std::wstring root;
+        std::uint64_t episode;
+        std::uint64_t available = 0;
+        unsigned long error = ERROR_PATH_NOT_FOUND;
 
-        ULARGE_INTEGER available{};
-        ULARGE_INTEGER total{};
-        if (!GetDiskFreeSpaceExW(path.c_str(), &available, total_bytes ? &total : nullptr, nullptr))
+        void read() noexcept
         {
-            return false;
+            ULARGE_INTEGER free{};
+            if (root.empty()) error = ERROR_PATH_NOT_FOUND;
+            else if (GetDiskFreeSpaceExW(root.c_str(), &free, nullptr, nullptr)) error = ERROR_SUCCESS;
+            else error = GetLastError();
+            available = error == ERROR_SUCCESS ? free.QuadPart : 0;
         }
-        if (free_bytes)
-        {
-            *free_bytes = static_cast<std::uint64_t>(available.QuadPart);
-        }
-        if (total_bytes)
-        {
-            *total_bytes = static_cast<std::uint64_t>(total.QuadPart);
-        }
-        return true;
-    }
+    };
 
     class VolumeSpaceGate;
 
@@ -203,23 +185,15 @@ namespace sunpack::sevenzip
     public:
         ProbeLease() = default;
 
-        ProbeLease(ProbeLease &&other) noexcept
-            : gate_(std::move(other.gate_)), token_(other.token_), settled_(other.settled_)
-        {
-            other.token_ = 0;
-            other.settled_ = true;
-        }
+        ProbeLease(ProbeLease &&) noexcept = default;
 
         ProbeLease &operator=(ProbeLease &&other) noexcept
         {
             if (this != &other)
             {
-                settle_unfinished();
+                report_inconclusive();
                 gate_ = std::move(other.gate_);
                 token_ = other.token_;
-                settled_ = other.settled_;
-                other.token_ = 0;
-                other.settled_ = true;
             }
             return *this;
         }
@@ -228,26 +202,23 @@ namespace sunpack::sevenzip
         ProbeLease &operator=(const ProbeLease &) = delete;
 
         // 未结算 → 等同 report_inconclusive()（交还许可，绝不 Ready）
-        ~ProbeLease() { settle_unfinished(); }
+        ~ProbeLease() { report_inconclusive(); }
 
         void report_success() noexcept;
         void report_space_failure(unsigned long win32_error, std::wstring_view failed_path) noexcept;
         void report_inconclusive() noexcept;
 
         // 尚未结算的有效许可。
-        bool valid() const noexcept { return gate_ != nullptr && !settled_; }
+        bool valid() const noexcept { return gate_ != nullptr; }
 
     private:
         friend class VolumeSpaceGate;
 
         ProbeLease(std::shared_ptr<VolumeSpaceGate> gate, std::uint64_t token) noexcept
-            : gate_(std::move(gate)), token_(token), settled_(false) {}
-
-        void settle_unfinished() noexcept;
+            : gate_(std::move(gate)), token_(token) {}
 
         std::shared_ptr<VolumeSpaceGate> gate_;
         std::uint64_t token_ = 0;
-        bool settled_ = true;
     };
 
     // 卷级空间 gate：Ready/Blocked/Probing + episode + probe 许可 + query root。
@@ -279,6 +250,7 @@ namespace sunpack::sevenzip
         //
         // set 语义：空 job_id 或已存在的 id → 不注册、返回 false、绝不产生第二条事件；
         //           注册时若卷非 Ready → 立即给该 job 补发一条 space_blocked。
+        // The registration owns the ID's lifetime until unregistration.
         bool register_job(std::string_view job_id) noexcept;
         void unregister_job(std::string_view job_id) noexcept;
 
@@ -334,38 +306,40 @@ namespace sunpack::sevenzip
                 }), wake_targets_.end());
         }
 
-        // 全项目唯一的卷空间查询入口，只允许 monitor 调用：writer / probe owner 线程从不
-        // 查询磁盘空间，GetDiskFreeSpaceExW 因此不会阻塞写路径。
-        // query_root_ 未解析（synthetic 卷首次失败前）时返回 false。
-        bool query_free_bytes(std::uint64_t *free_bytes, std::uint64_t *total_bytes) noexcept;
-        unsigned long last_query_error() const noexcept;
-        // 成功采样且可用空间大于 0 时，Blocked → Probing 并发放唯一试探许可。
-        // 只允许 monitor 调用；空间为 0 或现有许可未结算时保持原状态。
-        // 失败后下次正数空间采样可再次试探，不受历史空间读数限制。
-        bool poll(std::uint64_t free_bytes_now) noexcept;
-
-        // 诊断节流随 gate 回收，并在新 episode / 最后一个 job 退出时重置。
-        bool take_status_report(std::chrono::steady_clock::time_point now,
-                                std::chrono::milliseconds interval) noexcept
+        VolumeSpaceSample space_sample() const
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (phase_ == VolumeSpacePhase::Ready ||
+            return {query_root_, episode_id_};
+        }
+        bool apply_space_sample(const VolumeSpaceSample &sample) noexcept;
+#ifdef SUP7Z_DEBUG
+        bool poll(std::uint64_t free_bytes_now) noexcept;
+#endif
+
+        // 诊断节流随 gate 回收，并在新 episode / 最后一个 job 退出时重置。
+        std::optional<VolumeSpaceTransition> take_status_report(
+            std::uint64_t episode, std::chrono::steady_clock::time_point now, std::chrono::milliseconds interval)
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (episode != episode_id_ || phase_ == VolumeSpacePhase::Ready || affected_jobs_.empty() ||
                 (last_status_at_ != std::chrono::steady_clock::time_point{} &&
                  now - last_status_at_ < interval))
             {
-                return false;
+                return std::nullopt;
             }
+            auto status = make_transition_locked(VolumeSpaceTransition::Kind::Status);
             last_status_at_ = now;
-            return true;
+            return status;
         }
 
         // 唤醒目录等待者并通知 IOCP 重新裁决排队请求；不改变状态。
         void wake_waiters() noexcept;
 
         bool blocked(bool require_affected_jobs = false) const noexcept;
+#ifdef SUP7Z_DEBUG
+        unsigned long last_query_error() const noexcept;
         std::uint64_t episode_id() const noexcept;
         std::vector<std::string> affected_job_ids() const;
-#ifdef SUP7Z_DEBUG
         VolumeSpacePhase phase() const noexcept;
         std::size_t waiter_count() const noexcept;
         std::uint64_t wait_call_count() const noexcept;
@@ -407,7 +381,6 @@ namespace sunpack::sevenzip
 
         bool record_query_failure_locked(unsigned long win32_error) noexcept
         {
-            last_query_ok_ = false;
             last_query_error_ = win32_error;
 
             if (phase_ != VolumeSpacePhase::Probing)
@@ -419,6 +392,17 @@ namespace sunpack::sevenzip
             // that authorised the current probe. Revoke that permit so its
             // later I/O completion cannot resurrect an unavailable volume.
             phase_ = VolumeSpacePhase::Blocked;
+            probe_owner_token_ = 0;
+            return true;
+        }
+
+        bool offer_probe_locked(std::uint64_t available) noexcept
+        {
+#ifdef SUP7Z_DEBUG
+            last_free_bytes_ = available;
+#endif
+            if (phase_ != VolumeSpacePhase::Blocked || available == 0) return false;
+            phase_ = VolumeSpacePhase::Probing;
             probe_owner_token_ = 0;
             return true;
         }
@@ -470,7 +454,6 @@ namespace sunpack::sevenzip
         std::uint64_t last_free_bytes_ = 0;
 #endif
         std::chrono::steady_clock::time_point last_status_at_{};
-        bool last_query_ok_ = true;
         unsigned long last_query_error_ = 0;
 
         std::wstring query_root_; // 身份键的可查询形态（补回尾反斜杠）或就地解析结果
@@ -478,7 +461,7 @@ namespace sunpack::sevenzip
         std::string volume_key_;
 #endif
 
-        std::vector<std::string> affected_jobs_; // job：只做事件 fan-out
+        std::vector<std::string_view> affected_jobs_;
 
         ChangeSink sink_;
 #ifdef SUP7Z_DEBUG
@@ -487,48 +470,20 @@ namespace sunpack::sevenzip
 #endif
     };
 
-    inline void ProbeLease::settle_unfinished() noexcept
-    {
-        if (gate_ && !settled_)
-        {
-            settled_ = true;
-            gate_->settle_inconclusive(token_);
-        }
-        gate_.reset();
-    }
-
     inline void ProbeLease::report_success() noexcept
     {
-        if (!gate_ || settled_)
-        {
-            return;
-        }
-        settled_ = true;
-        gate_->settle_success(token_);
-        gate_.reset();
+        if (auto gate = std::move(gate_)) gate->settle_success(token_);
     }
 
     inline void ProbeLease::report_space_failure(
         unsigned long win32_error, std::wstring_view failed_path) noexcept
     {
-        if (!gate_ || settled_)
-        {
-            return;
-        }
-        settled_ = true;
-        gate_->settle_space_failure(token_, win32_error, failed_path);
-        gate_.reset();
+        if (auto gate = std::move(gate_)) gate->settle_space_failure(token_, win32_error, failed_path);
     }
 
     inline void ProbeLease::report_inconclusive() noexcept
     {
-        if (!gate_ || settled_)
-        {
-            return;
-        }
-        settled_ = true;
-        gate_->settle_inconclusive(token_);
-        gate_.reset();
+        if (auto gate = std::move(gate_)) gate->settle_inconclusive(token_);
     }
 
     inline bool VolumeSpaceGate::register_job(std::string_view job_id) noexcept
@@ -669,79 +624,40 @@ namespace sunpack::sevenzip
         return decision;
     }
 
-    inline bool VolumeSpaceGate::query_free_bytes(
-        std::uint64_t *free_bytes, std::uint64_t *total_bytes) noexcept
+    inline bool VolumeSpaceGate::apply_space_sample(const VolumeSpaceSample &sample) noexcept
     {
-        std::wstring path;
+        bool wake;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            path = query_root_;
-        }
-        std::uint64_t local_free = 0;
-        std::uint64_t local_total = 0;
-        const bool queried = !path.empty() &&
-            query_volume_free_bytes(path, &local_free, total_bytes ? &local_total : nullptr);
-        const unsigned long query_error = queried ? 0UL : path.empty() ? ERROR_PATH_NOT_FOUND : GetLastError();
-
-        bool invalidated_probe = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (queried)
+            // A slow query may finish after the gate recovered and blocked again.
+            if (phase_ == VolumeSpacePhase::Ready || affected_jobs_.empty() ||
+                sample.episode != episode_id_ || sample.root != query_root_)
+                return false;
+            if (sample.error == 0)
             {
-                last_query_ok_ = true;
                 last_query_error_ = 0;
-#ifdef SUP7Z_DEBUG
-                last_free_bytes_ = local_free;
-#endif
+                wake = offer_probe_locked(sample.available);
             }
             else
             {
-                invalidated_probe = record_query_failure_locked(query_error);
+                wake = record_query_failure_locked(sample.error);
             }
         }
-        if (invalidated_probe)
-        {
-            wake_waiters();
-        }
-        if (queried)
-        {
-            if (free_bytes)
-            {
-                *free_bytes = local_free;
-            }
-            if (total_bytes)
-            {
-                *total_bytes = local_total;
-            }
-        }
-        return queried;
+        if (wake) wake_waiters();
+        return true;
     }
 
-    inline unsigned long VolumeSpaceGate::last_query_error() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return last_query_error_;
-    }
-
+#ifdef SUP7Z_DEBUG
     inline bool VolumeSpaceGate::poll(std::uint64_t free_bytes_now) noexcept
     {
         {
             std::lock_guard<std::mutex> lock(mutex_);
-#ifdef SUP7Z_DEBUG
-            last_free_bytes_ = free_bytes_now;
-#endif
-            // 0 字节不可用于验证普通写入；只有 Blocked 且可用空间为正时发放许可。
-            // Probing 期间无论空间读数如何，都不能并发发放第二个许可。
-            if (phase_ != VolumeSpacePhase::Blocked || free_bytes_now == 0)
-            {
-                return false;
-            }
-            phase_ = VolumeSpacePhase::Probing;
-            probe_owner_token_ = 0; // 许可待领取，只有一个 waiter / IOCP request 可以取得
+            if (!offer_probe_locked(free_bytes_now)) return false;
         }
         wake_waiters();
         return true;
     }
+#endif
 
     inline void VolumeSpaceGate::wake_waiters() noexcept
     {
@@ -822,7 +738,12 @@ namespace sunpack::sevenzip
         return phase_ != VolumeSpacePhase::Ready && (!require_affected_jobs || !affected_jobs_.empty());
     }
 
-    
+#ifdef SUP7Z_DEBUG
+    inline unsigned long VolumeSpaceGate::last_query_error() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return last_query_error_;
+    }
 
     inline std::uint64_t VolumeSpaceGate::episode_id() const noexcept
     {
@@ -830,15 +751,12 @@ namespace sunpack::sevenzip
         return episode_id_;
     }
 
-    
-
     inline std::vector<std::string> VolumeSpaceGate::affected_job_ids() const
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        return affected_jobs_;
+        return {affected_jobs_.begin(), affected_jobs_.end()};
     }
 
-#ifdef SUP7Z_DEBUG
     inline VolumeSpacePhase VolumeSpaceGate::phase() const noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -874,11 +792,15 @@ namespace sunpack::sevenzip
         transition.volume_key = volume_key_;
         transition.win32_error = last_win32_error_;
         transition.free_bytes = last_free_bytes_;
+        if (kind == VolumeSpaceTransition::Kind::Status)
+        {
+            transition.win32_error = last_query_error_;
+            if (last_query_error_ != ERROR_SUCCESS) transition.free_bytes = 0;
+        }
 #endif
-        transition.query_ok = last_query_ok_;
         transition.query_error = last_query_error_;
         if (!new_job.empty()) transition.job_ids.emplace_back(new_job);
-        else transition.job_ids = affected_jobs_;
+        else transition.job_ids.assign(affected_jobs_.begin(), affected_jobs_.end());
         return transition;
     }
 

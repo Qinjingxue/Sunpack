@@ -1398,7 +1398,12 @@ fn primary_numbered_volume(filename: &str, regexes: &RelationRegexes) -> Option<
 /// normally accepted anchor; relations still decides whether the resulting
 /// group is a valid archive.
 pub(crate) fn relations_size_filter_split_family_keys(path: &str) -> Vec<String> {
-    if !may_have_size_deferred_split_identity(path) {
+    let path = basename(path);
+    let (base, ext) = split_ext(path);
+    let canonical = [".7z", ".zip", ".zipx", ".rar"]
+        .into_iter()
+        .find(|candidate| ext.eq_ignore_ascii_case(candidate));
+    if canonical.is_none() && !may_have_size_deferred_split_identity(path) {
         return Vec::new();
     }
     let mut keys = Vec::new();
@@ -1417,36 +1422,27 @@ pub(crate) fn relations_size_filter_split_family_keys(path: &str) -> Vec<String>
 
     // Canonical heads/tails do not themselves carry a numeric suffix, but
     // they can anchor these exact filename families.
-    let path = basename(path);
-    let (base, ext) = split_ext(path);
-    match ext.to_ascii_lowercase().as_str() {
-        ".7z" => keys.push(split_size_family_key("archive:numeric", path)),
-        ".zip" => {
+    match canonical {
+        Some(".7z") => keys.push(split_size_family_key("archive:numeric", path)),
+        Some(".zip") => {
             keys.push(split_size_family_key("archive:numeric", path));
             keys.push(split_size_family_key("zip:zero-numbered", path));
             keys.push(split_size_family_key("zip:spanned", base));
         }
-        ".zipx" => keys.push(split_size_family_key("zip:spanned", base)),
-        ".rar" => {
+        Some(".zipx") => keys.push(split_size_family_key("zip:spanned", base)),
+        Some(".rar") => {
             keys.push(split_size_family_key("archive:numeric", path));
             keys.push(split_size_family_key("rar:oldstyle", base));
         }
         _ => {}
     }
-    keys.sort_unstable();
-    keys.dedup();
     keys
 }
 
-fn may_have_size_deferred_split_identity(path: &str) -> bool {
-    let name = basename(path).to_ascii_lowercase();
-    if name.ends_with(".7z")
-        || name.ends_with(".zip")
-        || name.ends_with(".zipx")
-        || name.ends_with(".rar")
-    {
-        return true;
-    }
+fn may_have_size_deferred_split_identity(name: &str) -> bool {
+    // Without a numeral, the numbered parser cannot yield a family.
+    if !has_numbered_suffix(name) { return false; }
+    let name = name.to_ascii_lowercase();
     let suffix = name.rsplit('.').next().unwrap_or_default();
     if (suffix.len() == 3 || suffix.len() == 4) && suffix.as_bytes().iter().all(u8::is_ascii_digit)
     {
@@ -1471,7 +1467,7 @@ fn may_have_size_deferred_split_identity(path: &str) -> bool {
         return true;
     }
     // A positive numeric token immediately after "part" also qualifies.
-    // The actual family parser runs only after this allocation-free check.
+    // The actual family parser runs only once the marker has a numeral.
     let fields = name.split_once('.').map_or(name.as_str(), |(_, fields)| fields);
     fields.match_indices("part").any(|(start, marker)| {
         let tail = &fields[start + marker.len()..];
@@ -1481,7 +1477,8 @@ fn may_have_size_deferred_split_identity(path: &str) -> bool {
 }
 
 fn split_size_family_key(scheme: &str, prefix: &str) -> String {
-    format!("{}\u{001f}{}", scheme, case_key(&prefix.replace('\\', "/")))
+    // Both standard heads and numbered prefixes come from a basename.
+    format!("{}\u{001f}{}", scheme, case_key(prefix))
 }
 
 #[cfg(test)]

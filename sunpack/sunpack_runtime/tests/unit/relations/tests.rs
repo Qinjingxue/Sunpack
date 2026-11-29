@@ -278,14 +278,7 @@ fn encrypted_relations_require_readable_anchors_even_with_existing_failure() {
         );
         validate::validate(&mut validation);
         assert_eq!(validation.status, ProposalStatus::NeedsPassword);
-        assert_eq!(
-            validate::assignment_status(
-                "rar",
-                false,
-                [(1, validation.facts.anchors.get(path).map(Arc::as_ref))].into_iter()
-            ),
-            ProposalStatus::NeedsPassword,
-        );
+        assert_eq!(validation.reason, Some(RelationFailureReason::NeedsPassword));
 
         validation.reason = reason;
         let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(path).unwrap();
@@ -295,14 +288,6 @@ fn encrypted_relations_require_readable_anchors_even_with_existing_failure() {
         assert_eq!(
             validation.reason,
             Some(RelationFailureReason::CorruptArchive)
-        );
-        assert_eq!(
-            validate::assignment_status(
-                "rar",
-                false,
-                [(1, validation.facts.anchors.get(path).map(Arc::as_ref))].into_iter()
-            ),
-            ProposalStatus::Reject,
         );
     }
 }

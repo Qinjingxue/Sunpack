@@ -12,6 +12,12 @@
 
 extern "C" NTSYSAPI WCHAR NTAPI RtlDowncaseUnicodeChar(WCHAR);
 namespace spg {
+namespace {
+wchar_t nt_case_key_unit(wchar_t unit) {
+    if (unit <= 0x7f) return unit >= L'A' && unit <= L'Z' ? unit + (L'a' - L'A') : unit;
+    return RtlDowncaseUnicodeChar(unit);
+}
+}
 std::string utf8(const std::wstring& s) {
     if (s.empty()) return {};
     int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, s.data(), int(s.size()), nullptr, 0, nullptr, nullptr);
@@ -69,6 +75,11 @@ fs::path resolve_path(const fs::path& path, const fs::path& base) {
     }
     return normalized;
 }
+std::wstring nt_case_key(std::string_view value) {
+    auto text = wide(value);
+    for (auto& unit : text) unit = nt_case_key_unit(unit);
+    return text;
+}
 std::wstring path_key(const fs::path& p) {
     auto s = resolve_path(p).wstring();
     for (size_t i = 0; i < s.size(); ++i) {
@@ -76,7 +87,7 @@ std::wstring path_key(const fs::path& p) {
         if (c == L'/') c = L'\\';
         // Match Rust: preserve supplementary code points, NT-map each BMP unit.
         else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.size() && s[i+1] >= 0xDC00 && s[i+1] <= 0xDFFF) ++i;
-        else c = RtlDowncaseUnicodeChar(c);
+        else c = nt_case_key_unit(c);
     }
     return s;
 }

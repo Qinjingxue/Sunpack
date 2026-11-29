@@ -301,9 +301,9 @@ fn real_prompt_resize_cancel_and_panic_flush_settle_all_connection_work() {
                 if reader.read_control(PipeReader::default()).await.is_err() { reader.close(); }
             }));
             connection.finish_request(async {
-                assert_eq!(connection.read_line_async("first").await?.as_deref(), Some("answer\r\n"));
+                assert_eq!(connection.aread_line("first").await?.as_deref(), Some("answer\r\n"));
                 assert_eq!(connection.terminal_size(), (120, 40));
-                assert_eq!(connection.read_line_async("second").await?, None);
+                assert_eq!(connection.aread_line("second").await?, None);
                 connection.awrite(Stream::Out, b"queued-before-panic").await?;
                 let _prompt = connection.prompt.lock().unwrap();
                 panic!("request failure after enqueue");
@@ -391,6 +391,7 @@ fn status_stream_is_passive_and_disconnect_releases_subscription() {
     let bytes = read_field(&mut client, length).unwrap();
     let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(status, serde_json::json!({"running":false,"enabled":false,"phase":"stopped"}));
+    assert!(!server.host.scheduler.pool_retained());
     {
         let activity = server.activity.lock().unwrap();
         assert_eq!(activity.active, 1);

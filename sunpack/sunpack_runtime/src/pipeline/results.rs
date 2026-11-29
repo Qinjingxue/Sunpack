@@ -2,7 +2,7 @@
 //! copying every descendant through every ancestor. Public results remain Vecs.
 use super::{ArchiveResult, CleanupResult, FailureKind, InputError,
     InputErrorKind, InputCheckpoint, Outcome, GeneratedSource, ScanTaskFailure};
-use std::collections::LinkedList;
+use std::collections::{hash_map::Entry, HashMap, LinkedList};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::ops::Index;
@@ -43,20 +43,12 @@ impl<T> Default for Results<T> {
 }
 impl<T: ResultFacts> Results<T> {
     pub fn len(&self) -> usize { self.len }
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool { self.len == 0 }
     #[cfg(test)]
     pub fn capacity(&self) -> usize { self.blocks.iter().map(Vec::capacity).sum::<usize>() + self.tail.capacity() }
     #[cfg(test)]
     pub fn last(&self) -> Option<&T> { self.iter().last() }
     pub fn iter(&self) -> impl Iterator<Item = &T> { self.blocks.iter().flatten().chain(&self.tail) }
-    pub fn refresh(&mut self) {
-        let (incomplete, cancelled) = self.iter().fold((0, 0), |(incomplete, cancelled), item| {
-            (incomplete + usize::from(item.incomplete()), cancelled + usize::from(item.cancelled()))
-        });
-        self.incomplete = incomplete;
-        self.cancelled = cancelled;
-    }
     pub fn push(&mut self, item: T) {
         self.len += 1;
         self.incomplete += usize::from(item.incomplete());
@@ -72,21 +64,21 @@ impl<T: ResultFacts> Results<T> {
         self.blocks.append(&mut other.blocks);
         self.tail = std::mem::take(&mut other.tail);
     }
-    pub fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        self.len = 0;
-        self.incomplete = 0;
-        self.cancelled = 0;
-        for block in self.blocks.iter_mut().chain(std::iter::once(&mut self.tail)) {
-            block.retain(|item| {
+    pub fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        let (mut len, mut incomplete, mut cancelled) = (0, 0, 0);
+        let mut filter = |block: &mut Vec<T>| {
+            block.retain_mut(|item| {
                 if !keep(item) { return false; }
-                self.incomplete += usize::from(item.incomplete());
-                self.cancelled += usize::from(item.cancelled());
+                incomplete += usize::from(item.incomplete());
+                cancelled += usize::from(item.cancelled());
                 true
             });
-            self.len += block.len();
-            if block.is_empty() { *block = Vec::new(); }
-        }
-        if self.len == 0 { self.blocks.clear(); }
+            len += block.len();
+            block.is_empty()
+        };
+        self.blocks.extract_if(&mut filter).for_each(drop);
+        if filter(&mut self.tail) { self.tail = Vec::new(); }
+        (self.len, self.incomplete, self.cancelled) = (len, incomplete, cancelled);
     }
     pub fn into_vec(mut self) -> Vec<T> {
         if self.blocks.is_empty() { return self.tail; }
@@ -111,11 +103,10 @@ impl<T: ResultFacts> Results<T> {
 }
 impl<T: ResultFacts> From<Vec<T>> for Results<T> {
     fn from(items: Vec<T>) -> Self {
-        let mut result = Self::default();
-        result.len = items.len();
-        result.tail = items;
-        result.refresh();
-        result
+        let (incomplete, cancelled) = items.iter().fold((0, 0), |(incomplete, cancelled), item| {
+            (incomplete + usize::from(item.incomplete()), cancelled + usize::from(item.cancelled()))
+        });
+        Self { blocks: LinkedList::new(), len: items.len(), tail: items, incomplete, cancelled }
     }
 }
 impl<T: ResultFacts> Extend<T> for Results<T> {
@@ -158,6 +149,60 @@ impl RunOutcome {
     pub fn subtree_complete(&self) -> bool {
         !self.uncommitted && self.archives.incomplete == 0
             && self.errors.incomplete == 0 && self.cleanup_results.incomplete == 0
+    }
+
+    /// Keep the physical task summary after the root's observer has consumed
+    /// the detailed results and completed any relocation.
+    pub fn compact_completed_extract(&mut self) {
+        if !self.settled() { return; }
+        // A blocked descendant needs receipts for its ancestors and siblings.
+        if !self.scan_incomplete && self.errors.is_empty() && self.cleanup_results.is_empty()
+            && (self.archives.incomplete == 0 || self.archives.iter().all(|archive| archive.failure.is_none()))
+        {
+            self.checkpoints = Results::default();
+            self.generated_sources = Results::default();
+        }
+        if self.archives.len() <= 1 {
+            for archive in &mut self.archives {
+                if archive.failure.is_none() && !archive.partial {
+                    archive.output = archive.output.as_deref().and_then(|path| std::path::absolute(path).ok());
+                }
+                archive.release_extract_provenance();
+            }
+            return;
+        }
+        let mut positions = HashMap::new();
+        let mut groups: Vec<(ArchiveResult, Vec<ArchiveResult>)> = Vec::new();
+        let Results { blocks, tail, incomplete, cancelled, .. } = std::mem::take(&mut self.archives);
+        for mut archive in blocks.into_iter().flatten().chain(tail) {
+            let key = (crate::path_keys::path_key(&archive.path.to_string_lossy()), archive.depth);
+            archive.release_extract_provenance();
+            match positions.entry(key) {
+                Entry::Vacant(entry) => {
+                    entry.insert(groups.len());
+                    groups.push((archive, Vec::new()));
+                }
+                Entry::Occupied(entry) => groups[*entry.get()].1.push(archive),
+            }
+        }
+        drop(positions);
+        let mut archives = Vec::with_capacity(groups.len());
+        for (mut first, siblings) in groups {
+            let entries = std::iter::once(&first).chain(&siblings);
+            if entries.clone().all(|entry| entry.failure.is_none() && !entry.partial) {
+                first.output = super::common_ancestor(entries.filter_map(|entry| entry.output.as_deref()));
+                for entry in siblings {
+                    first.files += entry.files;
+                    first.bytes += entry.bytes;
+                }
+                archives.push(first);
+            } else {
+                archives.push(first);
+                archives.extend(siblings);
+            }
+        }
+        // Only complete successes are merged, so the failure counts are unchanged.
+        self.archives = Results { blocks: LinkedList::new(), len: archives.len(), tail: archives, incomplete, cancelled };
     }
 }
 impl From<Outcome> for RunOutcome {

@@ -23,6 +23,8 @@ namespace sunpack::sevenzip
 
         // The gate belongs to the volume and can outlive a writer facility.
         const std::shared_ptr<VolumeSpaceGate> space_gate;
+        // Owned by the maintenance thread. Pool callbacks only carry weak references.
+        bool space_sample_pending = false;
     };
 
     using VolumeStatePtr = std::shared_ptr<VolumeState>;

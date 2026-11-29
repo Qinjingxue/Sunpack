@@ -888,10 +888,11 @@ impl<'a> Spawner<'a> {
     {
         let spawner = self.clone();
         Box::pin(async move {
-            if spawner.cancel.cancelled() { return Vec::new(); }
+            let len = items.len();
+            if len == 0 || spawner.cancel.cancelled() { return Vec::new(); }
             let mut available = spawner.consumers.load(Ordering::Acquire);
             loop {
-                let remaining = available.saturating_sub(items.len());
+                let remaining = available.saturating_sub(len);
                 match spawner.consumers.compare_exchange_weak(
                     available,
                     remaining,
@@ -902,13 +903,15 @@ impl<'a> Spawner<'a> {
                     Err(current) => available = current,
                 }
             }
-            let count = available.min(items.len());
+            let count = available.min(len);
             let _reservation = ConsumerReservation {
                 available: Arc::clone(&spawner.consumers),
                 count,
             };
-            if count == 0 {
-                let mut results = Vec::with_capacity(items.len());
+            // The caller can drive a single consumer without a join or shared
+            // result and iterator state. Work still enters the same stages.
+            if count <= 1 {
+                let mut results = Vec::with_capacity(len);
                 for item in items {
                     if spawner.cancel.cancelled() { break; }
                     results.push(operation(item).await);
@@ -916,7 +919,7 @@ impl<'a> Spawner<'a> {
                 return results;
             }
             let results = Arc::new(Mutex::new(
-                std::iter::repeat_with(|| None).take(items.len()).collect::<Vec<Option<T>>>(),
+                std::iter::repeat_with(|| None).take(len).collect::<Vec<Option<T>>>(),
             ));
             let remaining = Arc::new(Mutex::new(items.enumerate()));
             let operation = Arc::new(operation);

@@ -1014,6 +1014,38 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
     run_isolated("password_retry_keeps_existing_quiet_and_checks_failure_snapshot", CHILD);
 }
 
+#[test]
+fn password_reload_during_extraction_retries_the_completed_blocker() {
+    let marker = crate::test_support::temp_file("watch_password_during_request", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let directory = base.join("input");
+    let source = directory.join("locked.7z");
+    fs::write(&source, b"input").unwrap();
+    let source = source.to_str().unwrap();
+    let signature = password_source_signature(&scheduler.user_password_signature,
+        &scheduler.passwords.snapshot().scope_signature(&directory));
+    let context = CompletionContext {
+        max_depth: 1, deep: false, root: key(&directory), recovery: None,
+        password_scope: directory, password_signature: Arc::from(signature.as_str()),
+        inputs: vec![watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()],
+        quiet: HashMap::new(), dirty: HashSet::new(), groups: HashMap::new(),
+        claimed: Arc::default(), toast: None, task: None,
+    };
+    scheduler.user_password_signature = user_password_signature(&["added after admission".into()]);
+    let mut outcome = Outcome::default();
+    outcome.archives.push(super::tests::completion_archive(source, 1, Some(FailureKind::WrongPassword)));
+    scheduler.apply_completion("request", context, Completed {
+        cancelled: false, result: Ok(outcome), outputs: BTreeMap::new(),
+    }).unwrap();
+    let entry = scheduler.journal.state().entry(source).unwrap();
+    assert_eq!(entry.failure_payload["password_signature"], signature);
+    assert!(scheduler.pending.contains_key(&watch_path_key(source)));
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
 #[path = "../../../fixtures/support/display_events.rs"]
 mod display_events;
 
@@ -1287,7 +1319,8 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         scheduler.active.insert("follower".into(), Active {
             max_depth: usize::MAX,
             deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(),
-            passwords: scheduler.passwords.snapshot(),
+            password_signature: password_source_signature(&scheduler.user_password_signature,
+                &scheduler.passwords.snapshot().scope_signature(&watched)).into(),
             inputs: HashMap::from([(id.clone(), AdmittedInput {
                 candidate: candidate.clone(), quiet: quiet::Activity::default(),
             })]),

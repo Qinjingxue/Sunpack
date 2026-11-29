@@ -167,11 +167,11 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
     // with the same head must each recover their own output after restart.
     let mut sibling = input.clone();
     sibling.parts[0].extent.end = Some(5);
-    assert_eq!(CheckpointKey::for_input(&sibling).0, CheckpointKey::for_input(&input).0);
+    assert_eq!(checkpoint_input_id(&sibling), checkpoint_input_id(&input));
     sibling.analysis.distinguish_end = true;
     let saved = serde_json::to_vec(&sibling).unwrap();
     sibling.parts[0].extent.end = Some(6);
-    assert_ne!(CheckpointKey::for_input(&sibling).0, CheckpointKey::for_input(&serde_json::from_slice(&saved).unwrap()).0);
+    assert_ne!(checkpoint_input_id(&sibling), checkpoint_input_id(&serde_json::from_slice(&saved).unwrap()));
     let mut plain = input.clone();
     plain.parts[0].extent.view = None;
     assert!(!partial.valid_for(&plain, &generations));

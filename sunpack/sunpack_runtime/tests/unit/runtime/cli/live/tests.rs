@@ -14,7 +14,7 @@ impl Session for Terminal {
         Ok(())
     }
 
-    fn read_line(&self, _: &str) -> io::Result<Option<String>> {
+    fn aread_line<'a>(&'a self, _: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<String>>> + Send + 'a>> {
         unreachable!()
     }
     fn interactive(&self) -> bool {

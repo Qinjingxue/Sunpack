@@ -4,6 +4,7 @@
 #include <limits>
 #include <unordered_map>
 #include <cstdlib>
+#include <utility>
 
 namespace {
 thread_local void *context = nullptr;
@@ -131,11 +132,10 @@ void NativeMemoryManager::set_admission_locked(NativeMemoryJob &job, std::uint64
     reserved_bytes_ = reserved_bytes_ - job.admission + bytes;
     job.admission = bytes;
 }
-void NativeMemoryManager::begin(NativeMemoryJob &job, std::function<void()> wake) {
+void NativeMemoryManager::begin(NativeMemoryJob &job) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool was_idle = jobs_.empty() && waiters_.empty();
     job.running = true;
-    job.wake_pending = false;
     job.failed_headroom = -1;
     job.retry_headroom = INT64_MAX;
     if (!job.revoked.load(std::memory_order_acquire)) {
@@ -146,14 +146,12 @@ void NativeMemoryManager::begin(NativeMemoryJob &job, std::function<void()> wake
     job.revoked.store(false, std::memory_order_release);
     job.denied.store(false, std::memory_order_release);
     job.cancel->store(false, std::memory_order_release);
-    job.wake = std::move(wake);
     add_job_locked(job);
     if (was_idle) SetEvent(change_);
 }
 void NativeMemoryManager::end(NativeMemoryJob &job) {
     std::lock_guard<std::mutex> lock(mutex_);
     job.running = false;
-    job.wake_pending = false;
     set_admission_locked(job, 0);
     job.wake = {};
     if (job.manager_index != SIZE_MAX) {
@@ -171,16 +169,12 @@ void NativeMemoryManager::set_wake(NativeMemoryJob &job, std::function<void()> w
     std::lock_guard<std::mutex> lock(mutex_);
     job.wake = std::move(wake);
     if (job.revoked.load(std::memory_order_acquire)) {
-        job.wake_pending = true;
         SetEvent(change_);
     }
 }
 void NativeMemoryManager::revoke_locked(NativeMemoryJob &job) {
     if (job.revoked.exchange(true, std::memory_order_acq_rel)) return;
     job.cancel->store(true, std::memory_order_release);
-    // Producers can enter this allocator while holding a writer mutex. Never
-    // take a writer/registry lock under the arbitrator or on that same stack.
-    job.wake_pending = true;
 }
 void NativeMemoryManager::failed_locked(NativeMemoryJob &job, std::uint64_t required, std::int64_t headroom,
                                         std::uint64_t denied_bytes) {
@@ -372,9 +366,10 @@ void NativeMemoryManager::monitor() {
             bool progressing = false;
             for (auto *job : jobs_) {
                 progressing |= job->running || job->admission != 0;
-                if (job->wake_pending && job->wake) {
-                    callbacks.push_back(job->wake);
-                    job->wake_pending = false;
+                if (job->wake && job->revoked.load(std::memory_order_relaxed)) {
+                    // The monitor owns this wake now. Run it outside the
+                    // memory mutex, since it can take a writer/registry lock.
+                    callbacks.push_back(std::exchange(job->wake, {}));
                 }
             }
             // Compact once and account for newly admitted jobs in this pass.

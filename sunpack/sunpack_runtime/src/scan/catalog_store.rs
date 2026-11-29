@@ -4,7 +4,7 @@ use super::directory::DirectoryEntryRecord;
 use crate::io::scratch::Spool;
 use crate::path_keys::path_key;
 use crate::wal::{self, Kind};
-use crate::watch_journal::NativeJournalStream;
+use crate::watch_journal::{JournalSegment, NativeJournalStream};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -100,6 +100,7 @@ impl<'de> Deserialize<'de> for ScopeInput {
 
 pub(super) struct CatalogStore {
     folder: PathBuf,
+    segment: Arc<JournalSegment>,
     handle: Option<NativeJournalStream>,
     seq: u64,
     edits: usize,
@@ -128,6 +129,7 @@ impl CatalogStore {
         let _ = fs::remove_file(folder.join("catalog.snapshot.bin.tmp"));
         let mut store = Self {
             folder: folder.to_owned(),
+            segment: Arc::new(JournalSegment { start: 1, path: folder.join("catalog.wal.bin") }),
             handle: None,
             seq: 0,
             edits: 0,
@@ -153,9 +155,9 @@ impl CatalogStore {
                         .map(|(scope, rows)| (scope, rows.0)),
                 );
             }
-            let wal = folder.join("catalog.wal.bin");
+            let wal = &store.segment.path;
             if wal.exists() {
-                store.wal_bytes = fs::metadata(&wal)?.len();
+                store.wal_bytes = fs::metadata(wal)?.len();
                 let mut reader = wal::Reader::new(File::open(wal)?, Kind::CatalogWal)?;
                 while let Some(seq) = reader.next(Some(store.seq))? {
                     let deltas: Vec<Delta> = wal::decode(&reader.payload)?;
@@ -192,8 +194,7 @@ impl CatalogStore {
             store.edits = 0;
             store.wal_bytes = 0;
             store.snapshot_bytes = 0;
-            for name in ["catalog.snapshot.bin", "catalog.wal.bin"] {
-                let path = folder.join(name);
+            for path in [&folder.join("catalog.snapshot.bin"), &store.segment.path] {
                 if path.exists() {
                     fs::remove_file(path)?;
                 }
@@ -201,16 +202,13 @@ impl CatalogStore {
         } else if store.snapshot_bytes != 0 && store.edits == 0 {
             // Successful replay proved that every complete transaction was
             // already covered. Do not rewrite an unchanged snapshot to retire it.
-            if fs::remove_file(folder.join("catalog.wal.bin")).is_ok() {
+            if fs::remove_file(&store.segment.path).is_ok() {
                 store.wal_bytes = 0;
             }
         }
         store.handle = Some(
             NativeJournalStream::open_seeded(
-                folder
-                    .join("catalog.wal.bin")
-                    .to_string_lossy()
-                    .into_owned(),
+                store.segment.path.to_string_lossy().into_owned(),
                 store.seq,
             )
             .map_err(io::Error::other)?,
@@ -257,7 +255,7 @@ impl CatalogStore {
             .handle
             .as_ref()
             .ok_or_else(|| io::Error::other("catalog stream is closed"))?
-            .append_catalog(self.folder.join("catalog.wal.bin"), next, bytes)?;
+            .append_catalog(Arc::clone(&self.segment), next, bytes)?;
         self.wal_bytes = self.wal_bytes.saturating_add(written);
         self.seq = next;
         self.pending_deltas = 0;
@@ -297,9 +295,9 @@ impl CatalogStore {
         if let Some(handle) = self.handle.take() {
             handle.close().map_err(io::Error::other)?;
         }
-        let wal = self.folder.join("catalog.wal.bin");
+        let wal = &self.segment.path;
         if wal.exists() {
-            fs::remove_file(&wal)?;
+            fs::remove_file(wal)?;
         }
         self.handle = Some(
             NativeJournalStream::open_seeded(wal.to_string_lossy().into_owned(), self.seq)

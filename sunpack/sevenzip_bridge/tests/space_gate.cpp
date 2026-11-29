@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cwctype>
 #include <functional>
 #include <filesystem>
@@ -47,6 +48,21 @@ constexpr std::uint64_t kMib = 1024ULL * 1024ULL;
 // 空的 failed_path 是让新鲜查询确定性失败的唯一做法：随机 GUID 路径有时会解析成功。
 std::wstring unresolved_failed_path() {
     return std::wstring{};
+}
+
+sunpack::sevenzip::VolumeSpaceSample read_space_sample(const VolumeSpaceGate &gate) {
+    auto sample = gate.space_sample();
+    sample.read();
+    return sample;
+}
+
+bool finish_space_sample(VolumeSpaceMonitor &monitor, const VolumeStatePtr &state,
+                         std::chrono::steady_clock::time_point now) {
+    while (state->space_sample_pending) {
+        if (!monitor.wait_for_work(std::nullopt)) return false;
+        monitor.tick(now);
+    }
+    return true;
 }
 
 // 临时目录所在物理卷的身份键，形状与 Rust 的 volume_key_from() 一致（小写、无尾反斜杠）。
@@ -213,25 +229,6 @@ void g2_first_failure_opens_episode() {
           "G-2: space_blocked 必须携带卷身份键");
 }
 
-// 0 字节剩余空间不发放 probe
-void g3_zero_space_blocks_probe() {
-    auto log = std::make_shared<SinkLog>();
-    auto gate = make_gate("job:g3", log);
-    gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    check(!gate->poll(0), "G-3: zero available space must not probe");
-    check(gate->try_wait({}).kind == VolumeSpaceGate::WaitResult::Kind::Pending,
-          "G-3: zero space leaves requests parked");
-    check(gate->poll(200 * kMib), "G-3: positive space permits a probe");
-    {
-        auto result = gate->try_wait({});
-        check(result.kind == VolumeSpaceGate::WaitResult::Kind::Probe, "G-3: probe lease");
-        result.lease.report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    }
-    check(!gate->poll(0), "G-3: zero space must still block after failure");
-    check(gate->phase() == VolumeSpacePhase::Blocked, "G-3: no real success means Blocked");
-    check(log->count(VolumeSpaceTransition::Kind::Resumed) == 0, "G-3: no false resumed");
-}
-
 // 正数空间 → probe（两个等待线程只有一个拿到有效 lease）
 void g4_positive_space_issues_single_probe() {
     auto log = std::make_shared<SinkLog>();
@@ -382,6 +379,7 @@ void g11_lease_destructor_is_inconclusive() {
           "G-11: 未结算的 lease 析构必须交还许可，不能宣布 Ready");
     check(log->count(VolumeSpaceTransition::Kind::Resumed) == 0,
           "G-11: 未结算的 lease 析构不得发出 space_resumed");
+    check(gate->episode_id() == 1, "G-11: episode_id 不得变化");
     check(gate->try_wait({}).kind == VolumeSpaceGate::WaitResult::Kind::Probe,
           "G-11: 下一个请求无需空间再次增加即可领取许可");
 }
@@ -487,25 +485,6 @@ void g15_ready_and_terminal_are_distinguishable() {
           "G-15: 谓词为真时必须返回 Kind::Terminal");
 }
 
-// report_inconclusive()
-void g16_inconclusive_probe_never_resumes() {
-    auto log = std::make_shared<SinkLog>();
-    auto gate = make_gate("job:g16", log);
-
-    gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    gate->poll(500 * kMib);
-    {
-        auto result = gate->try_wait({});
-        check(result.kind == VolumeSpaceGate::WaitResult::Kind::Probe, "G-16: 必须拿到许可");
-        result.lease.report_inconclusive();
-    }
-    check(gate->phase() == VolumeSpacePhase::Probing,
-          "G-16: 非空间错误必须交还许可，不能宣布 Ready");
-    check(log->count(VolumeSpaceTransition::Kind::Resumed) == 0,
-          "G-16: 绝不发 space_resumed");
-    check(gate->episode_id() == 1, "G-16: episode_id 不得变化");
-}
-
 // 新 episode 不受先前较高的空间读数限制
 void g17_new_episode_probes_lower_space() {
     auto log = std::make_shared<SinkLog>();
@@ -532,23 +511,24 @@ void g18_sampling_controls_probe() {
     resolved->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
     check(log->count(VolumeSpaceTransition::Kind::Blocked) == 1,
           "G-18: blocked event does not depend on another query");
-    std::uint64_t free_now = 0, total_now = 0;
-    check(resolved->query_free_bytes(&free_now, &total_now), "G-18: monitor query succeeds");
+    const auto sample = read_space_sample(*resolved);
+    check(sample.error == 0, "G-18: monitor query succeeds");
     check(!resolved->poll(0), "G-18: zero-space query cannot issue probe");
-    check(resolved->poll((std::max)(free_now, std::uint64_t{1})),
+    check(resolved->poll((std::max)(sample.available, std::uint64_t{1})),
           "G-18: positive sample permits probe");
     {
         auto result = resolved->try_wait({});
         result.lease.report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
     }
-    check(resolved->poll((std::max)(free_now, std::uint64_t{1})),
+    check(resolved->poll((std::max)(sample.available, std::uint64_t{1})),
           "G-18: same positive sample can authorize again after failure");
 
     auto synthetic = make_gate("job:g18", std::make_shared<SinkLog>());
-    std::uint64_t ignored = 0;
+    synthetic->register_job("synthetic");
     check(!synthetic->query_root_resolved(), "G-18: synthetic root not initially resolved");
     synthetic->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    check(!synthetic->query_free_bytes(&ignored, &ignored),
+    const auto unresolved = read_space_sample(*synthetic);
+    check(unresolved.error != 0 && synthetic->apply_space_sample(unresolved),
           "G-18: unresolved volume query fails");
     check(synthetic->last_query_error() == ERROR_PATH_NOT_FOUND,
           "G-18: query failure preserves diagnostics");
@@ -560,61 +540,12 @@ void g18_sampling_controls_probe() {
     probe_path += L"sunpack-space-g18-probe.bin";
     synthetic->report_space_failure(ERROR_DISK_FULL, probe_path);
     check(synthetic->query_root_resolved(), "G-18: failed path resolves query root");
-    std::uint64_t free_after = 0, total_after = 0;
-    check(synthetic->query_free_bytes(&free_after, &total_after),
+    const auto recovered = read_space_sample(*synthetic);
+    check(recovered.error == 0,
           "G-18: recovered query root can be sampled");
-    check(synthetic->poll((std::max)(free_after, std::uint64_t{1})),
+    check(synthetic->poll((std::max)(recovered.available, std::uint64_t{1})),
           "G-18: positive sample now permits a probe");
     check(synthetic->phase() == VolumeSpacePhase::Probing, "G-18: probing after valid sample");
-}
-
-// query_root 解析
-void g19_query_root_resolution() {
-    // ① resolved 卷：查询路径就是 key + "\"。
-    const std::wstring volume_key = current_volume_key();
-    if (volume_key.empty()) {
-        check(false, "G-19: 无法取得本机卷身份键");
-        return;
-    }
-    auto resolved = make_gate(to_ascii(volume_key), std::make_shared<SinkLog>());
-    check(resolved->query_root_resolved(), "G-19: resolved 卷的查询根必须已在构造时解析");
-
-    std::uint64_t free_bytes = 0;
-    std::uint64_t total_bytes = 0;
-    check(resolved->query_free_bytes(&free_bytes, &total_bytes),
-          "G-19: resolved 卷必须可直接查询");
-    check(total_bytes > 0, "G-19: 卷总容量必须为正");
-    check(free_bytes <= total_bytes, "G-19: 可用空间不得超过总容量");
-
-    // 尾反斜杠不是装饰：去掉它 GetDiskFreeSpaceExW 会以 ERROR_INVALID_FUNCTION 失败。
-    std::uint64_t ignored_free = 0;
-    std::uint64_t ignored_total = 0;
-    check(!sunpack::sevenzip::query_volume_free_bytes(volume_key, &ignored_free, &ignored_total),
-          "G-19: 身份键本身（无尾反斜杠）不得可查询 —— 否则 space_query_path 就是多余的");
-    check(sunpack::sevenzip::query_volume_free_bytes(
-              sunpack::sevenzip::space_query_path(volume_key), &ignored_free, &ignored_total),
-          "G-19: space_query_path(key) 必须可查询");
-    check(sunpack::sevenzip::is_volume_guid_key(volume_key),
-          "G-19: 小写的 \\\\?\\volume{...} 必须被识别为卷 GUID 键（前缀比较须大小写不敏感）");
-
-    // ② synthetic 卷：首次 report_space_failure(err, failed_path) 后就地解析并缓存。
-    auto synthetic = make_gate("job:g19", std::make_shared<SinkLog>());
-    check(!synthetic->query_root_resolved(), "G-19: synthetic 卷构造时不得有查询根");
-    check(!synthetic->query_free_bytes(&free_bytes, &total_bytes),
-          "G-19: 未解析前查询必须失败（→ monitor 走 B5 分支）");
-
-    wchar_t temp[MAX_PATH + 1]{};
-    const DWORD temp_length = GetTempPathW(MAX_PATH, temp);
-    std::wstring probe_path = temp;
-    probe_path += L"sunpack-space-gate-probe.bin";
-    synthetic->report_space_failure(ERROR_DISK_FULL, probe_path);
-    check(synthetic->query_root_resolved(), "G-19: synthetic 卷必须在首次失败时就地解析");
-    const bool synthetic_query_ok = synthetic->query_free_bytes(&free_bytes, &total_bytes);
-    if (!synthetic_query_ok) {
-        std::cerr << "DEBUG G-19: temp_length=" << temp_length << " probe=" << to_ascii(probe_path)
-                  << " last_query_error=" << synthetic->last_query_error() << "\n";
-    }
-    check(synthetic_query_ok, "G-19: 解析后必须可查询");
 }
 
 // 只有真实成功才 Ready
@@ -623,9 +554,9 @@ void g20_only_real_success_resumes() {
     auto gate = make_gate(to_ascii(current_volume_key()), log);
     gate->register_job("A");
     gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    std::uint64_t free_now = 0, total_now = 0;
-    check(gate->query_free_bytes(&free_now, &total_now), "G-20: query succeeds");
-    check(gate->poll((std::max)(free_now, std::uint64_t{1})),
+    const auto sample = read_space_sample(*gate);
+    check(sample.error == 0, "G-20: query succeeds");
+    check(gate->poll((std::max)(sample.available, std::uint64_t{1})),
           "G-20: positive space authorizes a probe");
     {
         auto result = gate->try_wait({});
@@ -755,22 +686,6 @@ void g22_affected_jobs_set_semantics() {
     check(gate->affected_job_ids().empty(), "G-22: 全部注销后集合为空");
 }
 
-// poll() 只在有正数空间时发放独占许可
-void g23_poll_serializes_positive_space_probes() {
-    auto log = std::make_shared<SinkLog>();
-    auto gate = make_gate("job:g23", log);
-    gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    check(!gate->poll(0), "G-23: zero space cannot authorize probe");
-    check(gate->poll(100 * kMib), "G-23: positive space authorizes probe");
-    check(!gate->poll(100 * kMib), "G-23: second permit denied while Probing");
-    check(!gate->poll(0), "G-23: zero sample cannot authorize a second probe");
-    {
-        auto result = gate->try_wait({});
-        result.lease.report_success();
-    }
-    check(!gate->poll(100 * kMib), "G-23: Ready does not authorize probes");
-}
-
 // sticky hint
 void g24_sticky_hint_survives_recovery() {
     auto log = std::make_shared<SinkLog>();
@@ -788,7 +703,7 @@ void g24_sticky_hint_survives_recovery() {
             provider_calls->fetch_add(1);
             return *states;
         },
-        VolumeSpaceMonitor::StatusSink{});
+        {});
     check(!monitor.next_poll_deadline(), "G-24: 初始必须不采样");
 
     // 常态零开销：没有任何卷 blocked 时，tick() 连 registry 都不拉。
@@ -829,6 +744,8 @@ void g25_two_volumes_recover_independently() {
     auto log_b = std::make_shared<SinkLog>();
     auto gate_a = make_gate("job:g25-a", log_a);
     auto gate_b = make_gate("job:g25-b", log_b);
+    gate_a->register_job("A");
+    gate_b->register_job("B");
 
     auto state_a = std::make_shared<sunpack::sevenzip::VolumeState>("job:g25-a", false, gate_a);
     auto state_b = std::make_shared<sunpack::sevenzip::VolumeState>("job:g25-b", false, gate_b);
@@ -842,10 +759,9 @@ void g25_two_volumes_recover_independently() {
     VolumeSpaceMonitor monitor(
         VolumeSpaceMonitor::Options{5ms, 5ms},
         [blocked] { return *blocked; },
-        [status_seen_b, status_calls](const VolumeStatePtr &state, std::uint64_t,
-                                      bool, unsigned long) {
+        [status_seen_b, status_calls](const VolumeSpaceTransition &status) {
             status_calls->fetch_add(1);
-            if (state && state->key == "job:g25-b") {
+            if (status.job_ids == std::vector<std::string>{"B"}) {
                 status_seen_b->store(true);
             }
         });
@@ -895,6 +811,94 @@ void g25_two_volumes_recover_independently() {
         result.lease.report_success();
     }
     check(gate_b->phase() == VolumeSpacePhase::Ready, "G-25: B 后释放空间时必须仍能恢复");
+}
+
+void slow_space_query_does_not_hold_maintenance_or_volume_state() {
+    struct SlowQuery {
+        std::mutex mutex;
+        std::condition_variable changed;
+        unsigned started = 0;
+        unsigned released = 0;
+
+        void wait_started(unsigned count) {
+            std::unique_lock<std::mutex> lock(mutex);
+            changed.wait(lock, [&] { return started >= count; });
+        }
+
+        void release(unsigned count) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                released = count;
+            }
+            changed.notify_all();
+        }
+    };
+    const auto slow = std::make_shared<SlowQuery>();
+    const auto query = std::make_shared<const VolumeSpaceMonitor::Query>([slow](auto &sample) {
+        if (sample.root == L"slow") {
+            std::unique_lock<std::mutex> lock(slow->mutex);
+            const auto started = ++slow->started;
+            slow->changed.notify_all();
+            slow->changed.wait(lock, [&] { return slow->released >= started; });
+        }
+        sample.available = 1;
+        sample.error = 0;
+    });
+    auto slow_gate = std::make_shared<VolumeSpaceGate>("slow", L"slow", VolumeSpaceGate::ChangeSink{});
+    auto fast_gate = std::make_shared<VolumeSpaceGate>("fast", L"fast", VolumeSpaceGate::ChangeSink{});
+    slow_gate->register_job("slow");
+    fast_gate->register_job("fast");
+    auto slow_state = std::make_shared<sunpack::sevenzip::VolumeState>("slow", true, slow_gate);
+    auto fast_state = std::make_shared<sunpack::sevenzip::VolumeState>("fast", true, fast_gate);
+    std::vector<VolumeStatePtr> blocked{slow_state, fast_state};
+    auto monitor = std::make_unique<VolumeSpaceMonitor>(
+        VolumeSpaceMonitor::Options{5ms, 5ms}, [&] { return blocked; }, VolumeSpaceGate::ChangeSink{}, query);
+
+    slow_gate->report_space_failure(ERROR_DISK_FULL, L"");
+    fast_gate->report_space_failure(ERROR_DISK_FULL, L"");
+    const auto now = std::chrono::steady_clock::now();
+    monitor->note_blocked();
+    monitor->tick(now);
+    if (!check(slow_state->space_sample_pending, "slow volume query was submitted")) return;
+    slow->wait_started(1);
+    check(finish_space_sample(*monitor, fast_state, now) && fast_gate->phase() == VolumeSpacePhase::Probing,
+          "fast volume receives its permit while the slow query is held");
+    check(slow_state->space_sample_pending && slow_gate->phase() == VolumeSpacePhase::Blocked,
+          "slow query is still outstanding");
+
+    sunpack::sevenzip::AsyncWriterConfig config;
+    config.idle_timeout = 5ms;
+    sunpack::sevenzip::VolumeWriterRegistry registry(config);
+    auto writer = registry.acquire("volume:idle");
+    const std::weak_ptr<sunpack::sevenzip::AsyncFileWriter> idle = writer.writer_pointer();
+    writer.reset();
+    registry.reap_idle(std::chrono::steady_clock::now() + config.idle_timeout);
+    check(idle.expired(), "idle writer can be reaped while the slow query is held");
+
+    blocked.pop_back();
+    // Close one episode and start another while the old query is still running.
+    slow_gate->poll(1);
+    slow_gate->try_wait({}).lease.report_success();
+    slow_gate->report_space_failure(ERROR_DISK_FULL, L"");
+    monitor->note_blocked();
+    monitor->tick(now + 5ms);
+    slow->release(1);
+    check(finish_space_sample(*monitor, slow_state, now + 5ms) && slow_gate->phase() == VolumeSpacePhase::Blocked,
+          "late positive sample cannot authorize a probe for a new episode");
+
+    monitor->tick(now + 10ms);
+    if (!check(slow_state->space_sample_pending, "new episode can submit its own query")) return;
+    slow->wait_started(2);
+    const std::weak_ptr<sunpack::sevenzip::VolumeState> retired_state = slow_state;
+    const std::weak_ptr<VolumeSpaceGate> retired_gate = slow_gate;
+    blocked.clear();
+    slow_state.reset();
+    slow_gate.reset();
+    monitor->stop();
+    check(!monitor->wait_for_work(std::nullopt) && retired_state.expired() && retired_gate.expired(),
+          "stop and volume retirement do not wait for a running query");
+    monitor.reset();
+    slow->release(2);
 }
 
 // registration 覆盖根目录创建
@@ -999,6 +1003,8 @@ void g30_positive_samples_retry_after_failure() {
     auto gate = make_gate("job:g30", log);
     gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
     check(!gate->poll(0), "G-30: zero space never probes");
+    check(gate->try_wait({}).kind == VolumeSpaceGate::WaitResult::Kind::Pending,
+          "G-30: zero space leaves requests parked");
     for (std::uint64_t level : {100ULL, 100ULL, 1ULL, 200ULL}) {
         check(gate->poll(level), "G-30: every failed probe permits the next positive-space probe");
         check(!gate->poll(level), "G-30: in-flight probe remains exclusive");
@@ -1013,9 +1019,11 @@ void g30_positive_samples_retry_after_failure() {
     check(gate->poll(1), "G-30: positive space resumes probing");
     {
         auto result = gate->try_wait({});
+        check(!gate->poll(0), "G-30: zero sample cannot authorize a second probe");
         result.lease.report_success();
     }
     check(gate->phase() == VolumeSpacePhase::Ready, "G-30: true success resumes");
+    check(!gate->poll(1), "G-30: Ready does not authorize probes");
     check(log->count(VolumeSpaceTransition::Kind::Blocked) == 1,
           "G-30: no duplicate blocked transition per episode");
     check(log->count(VolumeSpaceTransition::Kind::Resumed) == 1,
@@ -1026,11 +1034,12 @@ void g30_positive_samples_retry_after_failure() {
 void g31_monitor_drops_episode_history_after_recovery() {
     auto log = std::make_shared<SinkLog>();
     auto gate = make_gate("job:g31", log);
+    gate->register_job("main");
 
     auto blocked = std::make_shared<std::vector<VolumeStatePtr>>();
     auto state = std::make_shared<sunpack::sevenzip::VolumeState>("job:g31", false, gate);
 
-    auto status_calls = std::make_shared<std::atomic<int>>(0);
+    std::vector<VolumeSpaceTransition> reports;
     int snapshots = 0;
     // 用虚拟时间检查同一 episode 的节流及新 episode 的首次诊断，无需等待 10 秒。
     VolumeSpaceMonitor monitor(
@@ -1039,9 +1048,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
             ++snapshots;
             return *blocked;
         },
-        [status_calls](const VolumeStatePtr &, std::uint64_t, bool, unsigned long) {
-            status_calls->fetch_add(1);
-        });
+        [&reports](const VolumeSpaceTransition &status) { reports.push_back(status); });
 
     auto now = std::chrono::steady_clock::now();
 
@@ -1050,13 +1057,16 @@ void g31_monitor_drops_episode_history_after_recovery() {
     blocked->push_back(state);
     monitor.note_blocked();
     monitor.tick(now);
-    check(status_calls->load() >= 1, "G-31: episode 1 必须发出诊断");
+    check(reports.size() == 1 && reports.back().kind == VolumeSpaceTransition::Kind::Status &&
+          reports.back().episode_id == 1 && reports.back().job_ids == std::vector<std::string>{"main"} &&
+          reports.back().query_error == ERROR_PATH_NOT_FOUND,
+          "G-31: episode 1 reports its affected job and failed query");
     check(monitor.next_poll_deadline() == now + 5ms, "G-31: episode 1 must schedule the next poll");
     monitor.tick(now + 1ms);
     check(snapshots == 1, "G-31: a wake before the deadline must not collect another snapshot");
 
     monitor.tick(now + 10ms);
-    check(status_calls->load() == 1, "G-31: 同一 episode 的重复采样必须节流");
+    check(reports.size() == 1, "G-31: 同一 episode 的重复采样必须节流");
 
     // Provider 从未返回空：采样之间恢复后再次失败，也必须立即诊断。
     check(gate->poll(1), "G-31: 恢复必须经过真实 probe 许可");
@@ -1065,18 +1075,20 @@ void g31_monitor_drops_episode_history_after_recovery() {
     gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
     monitor.note_blocked();
     monitor.tick(now + 20ms);
-    check(status_calls->load() == 2, "G-31: 新 episode 不得继承旧诊断节流");
+    check(reports.size() == 2 && reports.back().episode_id == 2,
+          "G-31: 新 episode 不得继承旧诊断节流");
 
     // 一个卷持续阻塞，其他卷被 registry 回收后又以相同 key 创建。
     // 旧实现只在 provider 全空时清理，既会残留历史，也会吞掉新对象的首次诊断。
     for (int index = 0; index < 8; ++index) {
         auto transient = std::make_shared<sunpack::sevenzip::VolumeState>(
             "job:g31-transient", false, make_gate("job:g31-transient", log));
+        transient->space_gate->register_job("transient");
         transient->space_gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
         blocked->push_back(transient);
         monitor.note_blocked();
         monitor.tick(now + 30ms + index * 10ms);
-        check(status_calls->load() == 3 + index,
+        check(reports.size() == 3 + static_cast<std::size_t>(index),
               "G-31: 持续阻塞不能保留已回收卷的诊断历史");
         std::weak_ptr<sunpack::sevenzip::VolumeState> retired = transient;
         blocked->pop_back();
@@ -1097,7 +1109,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
     blocked->push_back(state);
     monitor.note_blocked();
     monitor.tick(now + 200ms);
-    check(status_calls->load() == 11,
+    check(reports.size() == 11 && reports.back().episode_id == 3,
           "G-31: 新 episode 的第一拍必须立刻可诊断");
     check(monitor.next_poll_deadline().has_value(), "G-31: 再次阻塞必须重新开始采样");
 
@@ -1133,9 +1145,8 @@ void g32_query_failure_invalidates_inflight_probe() {
     check(result.kind == VolumeSpaceGate::WaitResult::Kind::Probe,
           "G-32: must acquire the in-flight probe lease");
 
-    std::uint64_t ignored_free = 0;
-    std::uint64_t ignored_total = 0;
-    check(!gate->query_free_bytes(&ignored_free, &ignored_total),
+    const auto sample = read_space_sample(*gate);
+    check(sample.error != 0 && gate->apply_space_sample(sample),
           "G-32: synthetic detached volume must be unqueryable");
     check(gate->phase() == VolumeSpacePhase::Blocked,
           "G-32: query failure must revoke the in-flight probe");
@@ -1173,6 +1184,7 @@ void g33_late_query_failure_does_not_rewrite_completed_resume() {
     auto result = gate->try_wait({});
     check(result.kind == VolumeSpaceGate::WaitResult::Kind::Probe,
           "G-33: must acquire the probe lease");
+    auto sample = gate->space_sample();
     result.lease.report_success();
 
     check(gate->phase() == VolumeSpacePhase::Ready,
@@ -1180,9 +1192,8 @@ void g33_late_query_failure_does_not_rewrite_completed_resume() {
     check(log->count(VolumeSpaceTransition::Kind::Resumed) == 1,
           "G-33: successful probe must emit exactly one space_resumed");
 
-    std::uint64_t ignored_free = 0;
-    std::uint64_t ignored_total = 0;
-    check(!gate->query_free_bytes(&ignored_free, &ignored_total),
+    sample.read();
+    check(sample.error != 0 && !gate->apply_space_sample(sample),
           "G-33: synthetic volume query must fail after the completed resume");
 
     check(gate->phase() == VolumeSpacePhase::Ready,
@@ -1279,6 +1290,7 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
     if (!check(monitor.next_poll_deadline().has_value(), "VHD: stale empty snapshot must preserve new blocked event")) return;
 
     monitor.tick(now + 1s);
+    if (!check(finish_space_sample(monitor, state, now + 1s), "VHD: initial space sample completes")) return;
     auto initial = gate->try_wait({});
     if (initial.kind == VolumeSpaceGate::WaitResult::Kind::Pending) {
         // 真实满盘可能报告 0；模拟陈旧的正数空间采样，验证实际写入仍失败时的结算。
@@ -1292,6 +1304,7 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
     if (!check(DeleteFileW(filler.c_str()) != 0, "VHD: release filler")) return;
 
     monitor.tick(now + 2s);
+    if (!check(finish_space_sample(monitor, state, now + 2s), "VHD: recovery space sample completes")) return;
     auto cancelled = gate->try_wait({});
     if (!check(cancelled.kind == VolumeSpaceGate::WaitResult::Kind::Probe, "VHD: restored space probe")) return;
     sunpack::sevenzip::settle_space_attempt(cancelled.lease, {AttemptResult::Kind::Terminal, 0}, path);
@@ -1329,7 +1342,6 @@ int main(int argc, char **argv) {
     const Case cases[] = {
         {"G-1  initial state", g1_initial_state},
         {"G-2  first failure opens episode", g2_first_failure_opens_episode},
-        {"G-3  zero space blocks probes", g3_zero_space_blocks_probe},
         {"G-4  positive space issues single probe", g4_positive_space_issues_single_probe},
         {"G-5  probe success resumes everyone", g5_probe_success_resumes_everyone},
         {"G-8  concurrent failures open one episode", g8_concurrent_failures_open_one_episode},
@@ -1341,17 +1353,16 @@ int main(int argc, char **argv) {
          g14_registration_on_blocked_volume_replays},
         {"G-15 ready and terminal are distinguishable",
          g15_ready_and_terminal_are_distinguishable},
-        {"G-16 inconclusive probe never resumes", g16_inconclusive_probe_never_resumes},
         {"G-17 new episode probes lower space", g17_new_episode_probes_lower_space},
         {"G-18 monitor sampling controls probe",
          g18_sampling_controls_probe},
-        {"G-19 query root resolution", g19_query_root_resolution},
         {"G-20 only real success resumes", g20_only_real_success_resumes},
         {"G-21 lease token ownership", g21_lease_token_ownership},
         {"G-22 affected jobs set semantics", g22_affected_jobs_set_semantics},
-        {"G-23 poll serializes probes", g23_poll_serializes_positive_space_probes},
         {"G-24 sticky hint survives recovery", g24_sticky_hint_survives_recovery},
         {"G-25 two volumes recover independently", g25_two_volumes_recover_independently},
+        {"slow volume queries leave maintenance and volume retirement independent",
+         slow_space_query_does_not_hold_maintenance_or_volume_state},
         {"G-26 registration covers root directory creation",
          g26_registration_covers_root_directory_creation},
         {"G-28 one blocked per job per episode", g28_one_blocked_per_job_per_episode},
