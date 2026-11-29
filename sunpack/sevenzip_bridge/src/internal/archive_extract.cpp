@@ -262,7 +262,7 @@ namespace sunpack::sevenzip
         Int32 last_op_res = kOpOk;
         bool last_encryption_evidence = false;
 
-        auto output_root = std::filesystem::path(win32_extended_path(output_dir));
+        const std::filesystem::path output_root(win32_extended_path(output_dir));
         {
             // The space gate must come from the already existing shared_writer: this runs
             // before ExtractToDiskCallback exists, and the writer is the only gate source.
@@ -522,7 +522,7 @@ namespace sunpack::sevenzip
                 raw_extract_callback = new ExtractToDiskCallback(
                     archive.Interface(),
                     password,
-                    std::move(output_root),
+                    output_root,
                     progress,
                     result.output_trace,
                     num_items,
@@ -669,6 +669,8 @@ namespace sunpack::sevenzip
             set_failure(result, "item_extract", result.unsupported_method ? "unsupported_method" : "unknown", hr);
 
             result.message = result.unsupported_method ? "archive uses an unsupported method" : "archive could not be extracted";
+            // Reopening the same handler with signature search cannot add a missing decoder.
+            if (result.unsupported_method && formats.count == 1) return result;
         }
 
         if (!any_format_created)
