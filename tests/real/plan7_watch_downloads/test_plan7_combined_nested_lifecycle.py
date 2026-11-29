@@ -84,11 +84,12 @@ def test_plan7_disguised_encrypted_split_nested_carrier(package, tmp_path, scena
     if scenario["volume_recovery"] == "volume-restart":
         watch.restart()
 
-    full_passwords = ["wrong-again", *case.passwords]
+    # Use the scoped CLI writer so the edit shares the mutex with Watch history writes.
+    add_leaf_password = ("password", "add", case.passwords[2], "-p", watch.root)
     if leaf_recovery == "leaf-early":
         # The password reload happens while the outer volume is still absent.
         prior = time()
-        watch.passwords(full_passwords)
+        assert package.json(*add_leaf_password)["summary"]["added"]
         package.await_watch_event("password_source_changed", after=prior)
     download(watch, withheld)
 
@@ -109,7 +110,7 @@ def test_plan7_disguised_encrypted_split_nested_carrier(package, tmp_path, scena
             watch.start()
             assert retry.is_file()
             assert not marker_present(watch.output, case.blocked.marker_name)
-        watch.passwords(full_passwords)
+        assert package.json(*add_leaf_password)["summary"]["added"]
     watch.await_archive(case.blocked)
     watch.stop()
     if retry is None:

@@ -10,6 +10,7 @@ from pathlib import Path
 import psutil
 import pytest
 
+from tests.helpers.marker_utils import replace_shared_file
 from tests.helpers.native_fixture import native_fixture
 
 
@@ -442,10 +443,10 @@ def test_invalid_password_edit_keeps_watch_running_with_last_valid_passwords(pac
 
     malformed = table.with_suffix(".tmp")
     malformed.write_text('{"passwords":[', encoding="utf-8")
-    malformed.replace(table)
+    replace_shared_file(malformed, table)
     assert not package.json("watch", "reload")["summary"]["reloaded"]
     encrypted.replace(watched / encrypted.name)
-    _wait_for(lambda: any(output.rglob(payload.name)), "Watch stopped after a malformed password edit")
+    package.await_watch_event("done", path=encrypted.name, root=watched)
     assert [path.read_bytes() for path in output.rglob(payload.name)] == [payload.read_bytes()]
 
 
