@@ -1,10 +1,15 @@
+import csv
+import ctypes
 import json
 import os
 import random
+import stat
 import subprocess
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from ctypes import wintypes
+from pathlib import Path
 
 import psutil
 import pytest
@@ -37,6 +42,76 @@ def _staged_worker(package):
     workers = [child for child in owner.children() if child.name() == "sunpack_sevenzip_worker.exe"]
     assert len(workers) == 1, (owner, workers)
     return workers[0]
+
+
+def _recycled_files(source):
+    identity = subprocess.check_output(
+        ["whoami", "/user", "/fo", "csv", "/nh"], text=True, errors="replace",
+    )
+    _, sid = next(csv.reader(identity.splitlines()))
+    recycle_bin = Path(source.anchor) / "$Recycle.Bin" / sid
+    for record in recycle_bin.glob("$I*"):
+        try:
+            metadata = record.read_bytes()
+        except FileNotFoundError:
+            continue
+        if len(metadata) >= 28 and int.from_bytes(metadata[:8], "little") == 2:
+            original = metadata[28:].decode("utf-16-le", errors="replace").rstrip("\0")
+            if Path(original) == source:
+                yield record, record.with_name("$R" + record.name[2:])
+
+
+@pytest.mark.parametrize("mode", ["r", "d", "k"], ids=["recycle", "delete", "keep"])
+def test_watch_source_cleanup_after_metadata_change(package, tmp_path, mode):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    output = tmp_path / "output"
+    incoming = tmp_path / "source.zip"
+    source = watched / incoming.name
+    payload = b"metadata change during extraction"
+    _zip(incoming, "member.txt", payload)
+    original = incoming.read_bytes()
+
+    package.configure(runtime={"process_mode": "high"},
+                      post_extract={"archive_cleanup_mode": mode})
+    package.json("watch", "add", watched, "-o", output)
+    with package.watch_session():
+        worker = _staged_worker(package)
+        worker.suspend()
+        try:
+            incoming.replace(source)
+            # The output directory is reserved after the source snapshot.
+            _wait_for((output / "source").is_dir, "Watch did not reserve the output")
+            before = source.stat()
+            set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
+            set_attributes.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
+            set_attributes.restype = wintypes.BOOL
+            attributes = before.st_file_attributes ^ stat.FILE_ATTRIBUTE_ARCHIVE
+            if not set_attributes(str(source), attributes or stat.FILE_ATTRIBUTE_NORMAL):
+                raise ctypes.WinError(ctypes.get_last_error())
+            after = source.stat()
+            assert (after.st_file_attributes ^ before.st_file_attributes) & stat.FILE_ATTRIBUTE_ARCHIVE
+            assert after.st_mtime_ns == before.st_mtime_ns
+        finally:
+            worker.resume()
+        package.await_watch_event("done", path=source.name, root=watched)
+
+    recycled = list(_recycled_files(source))
+    try:
+        assert [path.read_bytes() for path in output.rglob("member.txt")] == [payload]
+        if mode == "k":
+            assert source.read_bytes() == original
+        else:
+            assert not source.exists()
+        if mode == "r":
+            (_, recycled_source), = recycled
+            assert recycled_source.read_bytes() == original
+        else:
+            assert not recycled
+    finally:
+        for record, recycled_source in recycled:
+            recycled_source.unlink(missing_ok=True)
+            record.unlink(missing_ok=True)
 
 
 def test_live_watch_cancel_preserves_concurrent_cli_output_with_same_name(package, tmp_path):

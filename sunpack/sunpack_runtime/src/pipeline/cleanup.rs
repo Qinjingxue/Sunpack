@@ -43,7 +43,8 @@ pub(crate) fn clean_source(source: &CleanupSource, durable: bool) -> io::Result<
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0
-        || crate::io::reader::physical_file_generation_from_metadata(&file, &metadata)? != source.generation
+        || !crate::io::reader::physical_file_generation_from_metadata(&file, &metadata)?
+            .matches_input(&source.generation)
     {
         return departed();
     }

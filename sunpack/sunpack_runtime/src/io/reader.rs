@@ -661,8 +661,8 @@ impl PhysicalFileGeneration {
             None
         }
     }
-    /// Input recovery follows the source identity, size and last-write time.
-    /// Cache and mutation receipts keep the stronger full-generation equality.
+    /// Input recovery and source cleanup compare identity, size and last-write time.
+    /// Cache validation uses full-generation equality.
     pub(crate) fn matches_input(&self, saved: &Self) -> bool {
         self.len == saved.len
             && {
