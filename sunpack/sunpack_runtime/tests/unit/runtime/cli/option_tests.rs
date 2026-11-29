@@ -138,9 +138,10 @@ fn argparse_option_resolution_and_boundaries() {
     assert!(!value.json && !value.verbose && !value.pause);
     assert_eq!(value.paths, ["-j", "-v", "-pa"]);
     // The token after standalone -p is always a literal password.
-    for password in ["-j", "-v", "-pa", "-npa", "--", "-p", "", "=x"] {
+    for password in ["-h", "-j", "-v", "-pa", "-npa", "--", "-p", "", "=x"] {
         let value = parse(&["extract", "-p", password, "a.zip"]).unwrap();
         assert_eq!(value.passwords[0].as_ref(), password);
+        assert!(!value.help);
         assert!(!value.json && !value.verbose && !value.pause);
     }
     let value = parse(&["watch", "-jv", "status"]).unwrap();
@@ -215,14 +216,14 @@ fn argparse_option_resolution_and_boundaries() {
         vec!["daemon", "-nt", "start", "-h"],
         vec!["daemon", "start", "--unknown", "-h"],
         vec!["watch", "-h", "invalid"],
+        vec!["extract", "-p", "-h"], // Literal password, with no archive path.
+    ] { assert!(parse(&args).unwrap().help, "{args:?}"); }
+    for args in [
         vec!["--unknown", "extract"],
         vec!["watch", "--unknown", "add"],
         vec!["--unknown", "watch"],
-    ] { assert!(parse(&args).unwrap().help, "{args:?}"); }
-    for args in [
         vec!["-hx"],
         vec!["extract", "-hx"],
-        vec!["extract", "-p", "-h"],
         vec!["extract", "-hp", "-h"],
         vec!["extract", "-hvp", "-h"],
         vec!["extract", "-hj=true"],

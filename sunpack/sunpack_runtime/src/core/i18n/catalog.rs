@@ -656,13 +656,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "{program}：エラー：{message}",
         "{program}: 오류: {message}",
     ]),
-    ("cli.parser.expected_argument", [
-        "expected one argument",
-        "需要一个参数值",
-        "需要一個引數值",
-        "値を 1 つ指定してください",
-        "값을 하나 지정하세요",
-    ]),
     ("cli.parser.explicit_argument", [
         "ignored explicit argument {value}",
         "忽略显式指定的值 {value}",
@@ -690,13 +683,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "recursive_extract 必須為 \"*\"、\"?\" 或正整數",
         "recursive_extract には \"*\"、\"?\"、正の整数のいずれかを指定してください",
         "recursive_extract는 \"*\", \"?\" 또는 양의 정수여야 합니다",
-    ]),
-    ("cli.parser.required_arguments", [
-        "the following arguments are required: {arguments}",
-        "缺少必需的参数：{arguments}",
-        "缺少必要引數：{arguments}",
-        "必須の引数が指定されていません：{arguments}",
-        "필수 인수가 누락되었습니다: {arguments}",
     ]),
     ("cli.parser.unrecognized_arguments", [
         "unrecognized arguments: {arguments}",

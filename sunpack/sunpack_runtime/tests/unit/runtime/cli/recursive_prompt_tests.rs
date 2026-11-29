@@ -175,11 +175,7 @@ fn disk_episode_survives_worker_and_reporting_coalescing() {
 
 #[test]
 fn parser_errors_preserve_english_text_and_translate_configured_language() {
-    // Captured by executing main's real parser classes, registrations and
-    // value converters. Usage is suppressed; diagnostics remain on stderr.
     let cases: &[(&[&str], &str)] = &[
-        (&["extract", "x", "-p"], "sunpack extract: error: argument -p: expected one argument\n"),
-        (&["e", "x", "-p"], "sunpack extract: error: argument -p: expected one argument\n"),
         (&["password", "show", "-j=x"], "sunpack password show: error: argument -j: ignored explicit argument 'x'\n"),
         (&["scan", "x", "-pa", "-npa"], "sunpack scan: error: argument -npa: not allowed with argument -pa\n"),
         (&["extract", "x", "-nf", "-f"], "sunpack extract: error: argument -f: not allowed with argument -nf\n"),
@@ -187,14 +183,9 @@ fn parser_errors_preserve_english_text_and_translate_configured_language() {
         (&["nonsense"], "sunpack: error: argument command: invalid choice: 'nonsense' (choose from extract, e, watch, w, scan, s, password, pw, config, cfg, daemon, d, doctor, doc, version, ver)\n"),
         (&["watch", "nonsense"], "sunpack watch: error: argument watch_action: invalid choice: 'nonsense' (choose from enable, ea, disable, da, add, remove, rm, list, ls, reload, rl, relog, rlg, status, st)\n"),
         (&["config", "nonsense"], "sunpack config: error: argument config_action: invalid choice: 'nonsense' (choose from show, s, validate, v, edit, e)\n"),
-        (&["watch", "-j"], "sunpack watch: error: the following arguments are required: watch_action\n"),
-        (&["config", "-j"], "sunpack config: error: the following arguments are required: config_action\n"),
-        (&["config", "--"], "sunpack config: error: the following arguments are required: config_action\n"),
         (&["daemon", "startup", "nonsense"], "sunpack daemon startup: error: argument action: invalid choice: 'nonsense' (choose from enable, disable, status)\n"),
         (&["daemon", "startup", "enable", "disable"], "sunpack: error: unrecognized arguments: disable\n"),
-        (&["scan", "-j"], "sunpack scan: error: the following arguments are required: paths\n"),
-        (&["--foo"], "sunpack: error: the following arguments are required: command\n"),
-        (&["--"], "sunpack: error: the following arguments are required: command\n"),
+        (&["--foo"], "sunpack: error: unrecognized arguments: --foo\n"),
         (&["version", "-h=x"], "sunpack version: error: argument -h: ignored explicit argument 'x'\n"),
         (&["extract", "x", "-h=x"], "sunpack extract: error: argument -h: ignored explicit argument 'x'\n"),
         (&["scan", "x", "-jp"], "sunpack scan: error: argument -j: ignored explicit argument 'p'\n"),
@@ -208,10 +199,8 @@ fn parser_errors_preserve_english_text_and_translate_configured_language() {
         (&["scan", "x", "-j=thing"], "sunpack scan: error: argument -j: ignored explicit argument 'thing'\n"),
         (&["watch", "rm", "-pa", "-npa"], "sunpack watch remove: error: argument -npa: not allowed with argument -pa\n"),
         (&["watch", "--foo", "nonsense"], "sunpack watch: error: argument watch_action: invalid choice: 'nonsense' (choose from enable, ea, disable, da, add, remove, rm, list, ls, reload, rl, relog, rlg, status, st)\n"),
-        (&["extract", "--foo"], "sunpack extract: error: the following arguments are required: paths\n"),
-        (&["extract", "--foo", "--bar"], "sunpack extract: error: the following arguments are required: paths\n"),
+        (&["extract", "--foo", "--bar"], "sunpack: error: unrecognized arguments: --foo --bar\n"),
         (&["--foo", "scan", "x", "--bar"], "sunpack: error: unrecognized arguments: --foo --bar\n"),
-        (&["daemon", "startup", "-j"], "sunpack daemon startup: error: the following arguments are required: action\n"),
         (&["daemon", "startup", "bad", "-h"], "sunpack daemon startup: error: argument action: invalid choice: 'bad' (choose from enable, disable, status)\n"),
     ];
     for &(args, expected) in cases {
@@ -219,9 +208,9 @@ fn parser_errors_preserve_english_text_and_translate_configured_language() {
         let error = Options::parse(&argv, &Language::default).err().expect("invalid arguments");
         assert_eq!(format!("{error}\n"), expected, "{args:?}");
     }
-    let args = ["scan".into(), "x".into(), "-p".into()];
-    let error = Options::parse(&args, &|| Language::Ja).err().expect("missing password");
-    assert_eq!(error.to_string(), "sunpack scan：エラー：引数 -p：値を 1 つ指定してください");
+    let args = ["scan".into(), "x".into(), "--foo".into()];
+    let error = Options::parse(&args, &|| Language::Ja).err().expect("unknown option");
+    assert_eq!(error.to_string(), "sunpack：エラー：認識できない引数：--foo");
 }
 
 #[test]

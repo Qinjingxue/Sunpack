@@ -37,17 +37,18 @@ def test_config_reload_and_literal_password_sources(package, tmp_path):
 
 def test_cli_and_watch_localization_after_config_reload(package):
     # Use one installed launcher and resident runtime while changing the language.
-    for language, help_text, watch_text, argument_error in [
-        (" ZH-tw ", "解壓縮", "監控服務已停止", "需要一個引數值"),
-        ("ja", "アーカイブを展開", "監視サービスは停止しています", "値を 1 つ指定してください"),
-        ("ko", "압축 파일 풀기", "모니터링 서비스가 중지되었습니다", "값을 하나 지정하세요"),
-        ("unknown", "Extract archives", "Watch service is stopped", "expected one argument"),
+    for language, help_text, watch_text in [
+        (" ZH-tw ", "解壓縮", "監控服務已停止"),
+        ("ja", "アーカイブを展開", "監視サービスは停止しています"),
+        ("ko", "압축 파일 풀기", "모니터링 서비스가 중지되었습니다"),
+        ("unknown", "Extract archives", "Watch service is stopped"),
     ]:
         package.configure(cli={"language": language})
         help_result = package.run("-h")
         assert help_result.returncode == 0 and help_text in help_result.stdout
-        invalid = package.run("scan", "input.zip", "-p")
-        assert invalid.returncode == 2 and not invalid.stdout and argument_error in invalid.stderr
+        incomplete = package.run("scan", "input.zip", "-p")
+        assert incomplete.returncode == 0 and not incomplete.stderr
+        assert incomplete.stdout == package.run("scan", "-h").stdout
         status = package.run("watch", "status")
         assert status.returncode == 0 and watch_text in status.stdout
         report = package.json("watch", "status")
@@ -109,7 +110,7 @@ def test_config_and_password_subcommands_and_append_scopes(package):
     contents = {"passwords": [], "clipboard_history": ["clipboard"], "recent_success_history": ["recent"]}
     path.write_bytes(b"\xef\xbb\xbf" + json.dumps(contents, indent=2).encode())
     password = '  -密"码  '
-    first_scope = package.data / "first folder"
+    first_scope = package.data / "-j"
     second_scope = package.data / "second"
     third_scope = package.data / "third"
     assert package.json("pw", "add", "-p", first_scope.name, password)["summary"]["added"]
@@ -138,17 +139,25 @@ def test_config_and_password_subcommands_and_append_scopes(package):
     show = package.json("pw", "s", "-p", "recent", "-p", "explicit", "-p", "clipboard")
     assert show["items"][0]["combined_passwords"] == ["recent", "explicit", "clipboard", password]
     assert show["summary"]["combined_password_count"] == 4
-    assert package.run("pw", "add").returncode == 2
-    assert package.run("pw", "add", password, "-p", "-j").returncode == 2
 
 
 def test_cli_password_values_and_noninteractive_prompt_contract(package):
-    missing = package.run("password", "show", "-j", "-p")
-    assert missing.returncode == 2 and not missing.stdout
-    assert "-p" in missing.stderr
+    passwords = ["-h", "-pa", "-npa", "--", "-j", "-42", "with spaces"]
+    arguments = [argument for password in passwords for argument in ("-p", password)]
+    report = package.json("password", "show", *arguments)
+    assert report["items"][0]["user_passwords"] == passwords
+    help_result = package.run("pw", "show", "-h", "-p", "-h")
+    assert help_result.returncode == 0 and not help_result.stderr
+    assert help_result.stdout == package.run("pw", "show", "-h").stdout
 
-    report = package.json("password", "show", "-p", "-pa", "-p", "-npa", "-p", "--", "-p", "-j", "-p", "-42")
-    assert report["items"][0]["user_passwords"] == ["-pa", "-npa", "--", "-j", "-42"]
+    runtime = package.launcher.parent.parent / "sunpack-runtime.exe"
+    literal = "--_sunpack-runtime-id=literal"
+    direct = subprocess.run(
+        [str(runtime), "pw", "show", "-p", literal, "-j"], cwd=package.data,
+        env=package.env, text=True, encoding="utf-8", capture_output=True, timeout=60,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert json.loads(direct.stdout)["items"][0]["user_passwords"] == [literal]
     for argument in ("-psecret", "-p=secret", "-vpsecret"):
         assert package.run("password", "show", argument).returncode == 2
 
@@ -237,6 +246,18 @@ def test_launcher_preserves_flag_like_operands_and_validates_pause_flags(package
     for flags in [("-pa", "-npa"), ("-npa", "-pa")]:
         result = package.run("scan", archive, *flags)
         assert result.returncode == 0, (result.stdout, result.stderr)
+
+    password_file = tmp_path / "passwords" / "-pa"
+    password_file.parent.mkdir()
+    password_file.write_text("from-file\n", encoding="utf-8")
+    passwords = package.run("pw", "show", "-jP", password_file.name, cwd=password_file.parent)
+    assert passwords.returncode == 0, passwords.stderr
+    assert json.loads(passwords.stdout)["items"][0]["user_passwords"] == ["from-file"]
+
+    output_root = tmp_path / "outputs"
+    output_root.mkdir()
+    package.json("extract", "-vo", "-pa", archive, cwd=output_root)
+    assert [path.read_text() for path in (output_root / "-pa").rglob("member.txt")] == ["payload"]
 
 
 def test_version_uses_package_metadata_only(package, tmp_path):
@@ -605,9 +626,31 @@ def test_main_cli_contracts_preserve_parent_flags_and_reject_abbreviations(packa
         assert "unrecognized" in result.stderr
     abbreviated_help = package.run("--hel")
     assert abbreviated_help.returncode == 2
-    assert "the following arguments are required: command" in abbreviated_help.stderr
+    assert "unrecognized arguments: --hel" in abbreviated_help.stderr
     empty = package.json("password", "show", "-P=", "-p", "explicit")
     assert empty["items"][0]["user_passwords"] == ["explicit"]
+
+
+def test_incomplete_cli_commands_show_the_same_help_as_explicit_help(package):
+    for scope, arguments in [
+        ((), [(), ("--",)]),
+        (("extract",), [("e", "-R"), ("e", "input.zip", "-vP"), ("e", "input.zip", "-o")]),
+        (("scan",), [("s", "-j")]),
+        (("watch",), [("w", "-j")]),
+        (("watch", "add"), [("w", "add", "-o", "dest")]),
+        (("watch", "remove"), [("w", "rm", "-j")]),
+        (("daemon",), [("d", "-j")]),
+        (("daemon", "startup"), [("d", "startup", "-j")]),
+        (("config",), [("cfg", "--")]),
+        (("password",), [("pw", "-j")]),
+        (("password", "add"), [("pw", "add"), ("pw", "add", "test-password", "-p")]),
+        (("password", "show"), [("pw", "s", "-j", "-p")]),
+    ]:
+        expected = package.run(*scope, "-h")
+        assert expected.returncode == 0 and expected.stdout and not expected.stderr
+        for args in arguments:
+            actual = package.run(*args)
+            assert (actual.returncode, actual.stdout, actual.stderr) == (0, expected.stdout, ""), args
 
 
 def test_watch_drive_relative_receipts_preserve_client_path_spelling(package, tmp_path):
@@ -621,3 +664,12 @@ def test_watch_drive_relative_receipts_preserve_client_path_spelling(package, tm
             report = package.json("watch", action, operand, cwd=tmp_path)
             assert report["inputs"]["paths"] == [requested]
             assert [os.path.normcase(path) for path in report["summary"][key]] == [os.path.normcase(inbox)]
+
+    runtime = package.launcher.parent.parent / "sunpack-runtime.exe"
+    direct = subprocess.run(
+        [str(runtime), "watch", "add", "-o", "-h", "inbox", "-j"], cwd=tmp_path,
+        env=package.env, text=True, encoding="utf-8", capture_output=True, timeout=60,
+    )
+    assert direct.returncode == 0, direct.stderr
+    assert json.loads(direct.stdout)["inputs"]["output_dir"] == "-h"
+    assert package.json("watch", "list")["summary"]["count"] == 1

@@ -49,9 +49,15 @@ pub fn main() -> i32 {
         }
     };
     let mut identity = None;
-    let mut args = Vec::new();
+    let mut args: Vec<String> = Vec::new();
     for arg in std::env::args().skip(1) {
-        if let Some(id) = arg.strip_prefix("--_sunpack-runtime-id=") {
+        if let Some(id) = arg.strip_prefix("--_sunpack-runtime-id=").filter(|_| {
+            // The launcher appends the identity to internal commands. Public
+            // command operands can spell the same prefix as literal text.
+            args.is_empty() || matches!(args.as_slice(), [command] if matches!(
+                command.as_str(), "--persistent-server" | "--persistent-shutdown" | "--toast-activated"
+            ))
+        }) {
             if identity.is_some() || !valid_identity(id) {
                 eprintln!("Invalid SunPack runtime identity");
                 return 2;
@@ -68,9 +74,7 @@ pub fn main() -> i32 {
         Some("--persistent-shutdown") => pipe::shutdown(&cwd, runtime_id).map(|()| 0),
         Some("--toast-activated") => windows::activate_toast(&cwd, runtime_id),
         Some("watch" | "w" | "daemon" | "d" | "--watch-status-follow")
-            if !args
-                .iter()
-                .any(|arg| arg == "-h") =>
+            if !(args.iter().any(|arg| arg == "-h") && cli::shows_help(&cwd, &args)) =>
         {
             windows::launch_watch_request(&cwd, &args)
         }

@@ -313,6 +313,12 @@ struct OptionSpec {
 
 impl OptionSpec {
     fn takes_value(&self) -> bool { !self.metavar.is_empty() }
+
+    fn accepts_separate_value(&self, value: &str) -> bool {
+        // Text and paths are literal. Only the constrained options distinguish
+        // a following flag from their own value.
+        !matches!(self.id, OptionId::Recur | OptionId::Cleanup) || !looks_like_option(value)
+    }
 }
 
 const OPTION_SPECS: &[OptionSpec] = &[
@@ -356,20 +362,15 @@ impl Options {
         let mut unrecognized = Vec::new();
         let command = loop {
             let Some(arg) = args.pop_front() else {
-                if !unrecognized.is_empty() { return Err(root.required("command")); }
+                if !unrecognized.is_empty() { return Err(root.unrecognized(&unrecognized)); }
                 return Ok(Self { help: true, ..Self::default() });
             };
             if arg == "--" && args.is_empty() {
-                return Err(root.required("command"));
+                continue;
             }
             if arg == "--" || !looks_like_option(&arg) { break arg; }
-            if arg.starts_with("-h") && !arg.starts_with("--") {
+            if arg.starts_with("-h") {
                 validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), root)?;
-                return Ok(Self { help: true, ..Self::default() });
-            }
-            let (flag, inline) = arg.split_once('=').map_or((arg.as_ref(), None), |(f, v)| (f, Some(v)));
-            if flag == "-h" {
-                if let Some(value) = inline { return Err(root.explicit_argument(flag, value)); }
                 return Ok(Self { help: true, ..Self::default() });
             }
             unrecognized.push(arg.into_owned());
@@ -385,8 +386,6 @@ impl Options {
             ..Self::default()
         };
         let mut positional = false;
-        let mut supplied = false;
-        let mut after_action = false;
         let mut paths_closed = false;
         let mut parent_flags = (false, false, false);
         let mut in_cluster = false;
@@ -395,7 +394,6 @@ impl Options {
         while let Some(mut arg) = args.pop_front() {
             let scope = root.with(command, options.action);
             let from_cluster = std::mem::take(&mut in_cluster);
-            supplied = true;
             if arg == "--" && !positional {
                 // Only a command with positional operands consumes the
                 // separator. A subcommand selector instead sees it as a value.
@@ -407,7 +405,6 @@ impl Options {
                 };
                 positional = true;
                 if (has_operands && !paths_closed) || (action_missing && args.is_empty()) {
-                    after_action |= !options.action.is_empty();
                     continue;
                 }
             }
@@ -441,7 +438,6 @@ impl Options {
                         unrecognized.push(arg.into_owned());
                         continue;
                     }
-                    after_action = true;
                     if !matches!(command, "extract" | "scan")
                         && !matches!((command, options.action), ("watch", "add" | "remove") | ("daemon", "startup"))
                     {
@@ -462,7 +458,10 @@ impl Options {
                 continue;
             }
             paths_closed |= !options.paths.is_empty() || options.new_password.is_some();
-            validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), scope)?;
+            if !validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), scope)? {
+                options.help = true;
+                break;
+            }
             if !from_cluster && !actions.is_empty() && options.action.is_empty() {
                 match arg.as_ref() {
                     "-j" => parent_flags.0 = true,
@@ -483,121 +482,89 @@ impl Options {
                     arg = Cow::Owned(arg[..2].to_owned());
                 }
             }
-            after_action |= !options.action.is_empty();
             let (flag, inline) = arg
                 .split_once('=')
                 .map_or((arg.as_ref(), None), |(flag, value)| (flag, Some(value)));
-            let selected = option_spec(flag, scope);
-            let id = selected.map(|spec| spec.id);
-            let mut take = || {
-                inline
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        args.pop_front()
-                            .filter(|value| id == Some(OptionId::Password) || !looks_like_option(value))
-                            .map(Cow::into_owned)
-                    })
-                    .ok_or_else(|| scope.argument_error(flag, "cli.parser.expected_argument", &[]))
+            let Some(spec) = option_spec(flag, scope) else {
+                unrecognized.push(arg.into_owned());
+                continue;
             };
-            if let (Some(spec), Some(value)) = (selected, inline) {
+            if let Some(value) = inline {
                 if !spec.takes_value() || matches!(spec.id, OptionId::Password | OptionId::PasswordScope) {
                     return Err(scope.explicit_argument(flag, value));
                 }
             }
-            match id {
-                Some(OptionId::Help) => {
+            let value = if spec.takes_value() {
+                let Some(value) = inline.map(Cow::Borrowed).or_else(|| {
+                    args.pop_front().filter(|value| spec.accepts_separate_value(value))
+                }) else {
+                    options.help = true;
+                    break;
+                };
+                value.into_owned()
+            } else {
+                String::new()
+            };
+            match spec.id {
+                OptionId::Help => {
                     options.help = true;
                     break;
                 }
-                Some(OptionId::Json) => options.json = true,
-                Some(OptionId::Verbose) => options.verbose = true,
-                Some(OptionId::Pause) => {
+                OptionId::Json => options.json = true,
+                OptionId::Verbose => options.verbose = true,
+                OptionId::Pause => {
                     if options.no_pause { return Err(scope.conflict("-pa", "-npa")); }
                     options.pause = true;
                 }
-                Some(OptionId::NoPause) => {
+                OptionId::NoPause => {
                     if options.pause { return Err(scope.conflict("-npa", "-pa")); }
                     options.no_pause = true;
                 }
-                Some(OptionId::Recursive) => options.recursive = true,
-                Some(OptionId::Deep) => options.deep = true,
-                Some(OptionId::Flatten) => {
+                OptionId::Recursive => options.recursive = true,
+                OptionId::Deep => options.deep = true,
+                OptionId::Flatten => {
                     if options.flatten == Some(false) { return Err(scope.conflict("-f", "-nf")); }
                     options.flatten = Some(true)
                 }
-                Some(OptionId::NoFlatten) => {
+                OptionId::NoFlatten => {
                     if options.flatten == Some(true) { return Err(scope.conflict("-nf", "-f")); }
                     options.flatten = Some(false)
                 }
-                Some(OptionId::Recur) => {
-                    let value = take()?.trim().to_owned();
+                OptionId::Recur => {
+                    let value = value.trim().to_owned();
                     let depth = Recursion::parse(&value).map_err(|_| scope.argument_error(flag, "cli.parser.invalid_recursion", &[]))?;
                     options.depth = Some((depth, value));
-                    continue;
                 }
-                Some(OptionId::Cleanup) => {
-                    let value = take()?.trim().to_ascii_lowercase();
+                OptionId::Cleanup => {
+                    let value = value.trim().to_ascii_lowercase();
                     options.cleanup = Some(CleanupMode::parse(&value)
                         .map_err(|_| scope.argument_error(flag, "cli.parser.invalid_cleanup_mode", &[]))?);
-                    continue;
                 }
-                Some(OptionId::Output) => {
+                OptionId::Output => {
                     // Extract treats an empty destination as absent; watch must
                     // retain explicit presence for its single-root validation.
-                    options.output = Some(take()?).filter(|value| command != "extract" || !value.is_empty());
-                    continue;
+                    options.output = Some(value).filter(|value| command != "extract" || !value.is_empty());
                 }
-                Some(OptionId::PasswordScope) => {
-                    options.password_scopes.push(take()?);
-                    continue;
-                }
-                Some(OptionId::Password) => {
-                    options.passwords.push(take()?.into());
-                    continue;
-                }
-                Some(OptionId::PasswordFile) => {
-                    options.password_file = Some(take()?).filter(|value| !value.is_empty());
-                    continue;
-                }
-                Some(OptionId::AskPassword) => options.prompt_passwords = true,
-                Some(OptionId::NoTray) => options.no_tray = true,
-                Some(OptionId::RuleStdin) => {
-                    options.rule_stdin = true
-                }
-                _ => {
-                    unrecognized.push(arg.into_owned());
-                    continue;
-                }
+                OptionId::PasswordScope => options.password_scopes.push(value),
+                OptionId::Password => options.passwords.push(value.into()),
+                OptionId::PasswordFile => options.password_file = Some(value).filter(|value| !value.is_empty()),
+                OptionId::AskPassword => options.prompt_passwords = true,
+                OptionId::NoTray => options.no_tray = true,
+                OptionId::RuleStdin => options.rule_stdin = true,
             }
         }
-        let scope = root.with(command, options.action);
-        let wants_paths = matches!((command, options.action),
-            ("extract" | "scan", "") | ("watch", "add" | "remove") | ("daemon", "startup"));
         if options.help {
             return Ok(options);
         }
-        if command == "password" && options.action == "add" && options.new_password.is_none() {
-            return Err(scope.required("password"));
-        }
-        if wants_paths && options.paths.is_empty() {
-            if !supplied || (matches!(command, "watch" | "daemon") && !after_action) {
-                options.help = true;
-            } else {
-                return Err(scope.required(if options.action == "startup" { "action" } else { "paths" }));
-            }
-        }
-        if !actions.is_empty() && options.action.is_empty() {
-            if supplied {
-                return Err(scope.required(&format!("{command}_action")));
-            }
-            options.help = true;
-        }
-        // An empty required subparser invokes help before the parent reports
-        // unknown arguments, just like _ContextArgumentParser in main.
-        if options.help { return Ok(options); }
         if !unrecognized.is_empty() {
-            return Err(root.error("cli.parser.unrecognized_arguments", &[("arguments", &unrecognized.join(" "))]));
+            return Err(root.unrecognized(&unrecognized));
         }
+        options.help = match (command, options.action) {
+            ("extract" | "scan", "") | ("watch", "add" | "remove") | ("daemon", "startup") => options.paths.is_empty(),
+            ("password", "add") => options.new_password.is_none(),
+            (_, "") => !actions.is_empty(),
+            _ => false,
+        };
         options.json |= parent_flags.0;
         options.verbose |= parent_flags.1;
         options.pause |= parent_flags.2 && !options.no_pause;
@@ -606,9 +573,9 @@ impl Options {
 }
 
 // argparse validates the arity of an entire short-option cluster before
-// executing any of its actions, including help.
-fn validate_short_cluster(arg: &str, next: Option<&str>, scope: ParserScope<'_>) -> io::Result<()> {
-    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 2 { return Ok(()); }
+// executing any of its actions, including help. A missing value also shows help.
+fn validate_short_cluster(arg: &str, next: Option<&str>, scope: ParserScope<'_>) -> io::Result<bool> {
+    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 2 { return Ok(true); }
     for index in 1..arg.len() {
         let flag = arg.as_bytes()[index];
         let Some(spec) = short_option(flag).filter(|spec| spec.scope.accepts(scope.command, scope.action)) else {
@@ -621,17 +588,14 @@ fn validate_short_cluster(arg: &str, next: Option<&str>, scope: ParserScope<'_>)
         let takes_value = spec.takes_value();
         let tail = &arg[index + 1..]; // recognized option letters are ASCII
         if takes_value {
-            if tail.is_empty() && next.is_none_or(looks_like_option) {
-                return Err(scope.argument_error(&format!("-{}", char::from(flag)), "cli.parser.expected_argument", &[]));
-            }
-            break;
+            return Ok(!tail.is_empty() || next.is_some_and(|value| spec.accepts_separate_value(value)));
         }
         if tail.starts_with('=') || tail.starts_with('-') {
             let value = if index == 1 { tail.strip_prefix('=').unwrap_or(tail) } else { tail };
             return Err(scope.explicit_argument(&format!("-{}", char::from(flag)), value));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn looks_like_option(arg: &str) -> bool {
@@ -666,8 +630,8 @@ impl<'a> ParserScope<'a> {
         ParserScope { command, action, load_language: self.load_language }
     }
 
-    fn required(self, arguments: &str) -> io::Error {
-        self.error("cli.parser.required_arguments", &[("arguments", arguments)])
+    fn unrecognized(self, arguments: &[String]) -> io::Error {
+        self.error("cli.parser.unrecognized_arguments", &[("arguments", &arguments.join(" "))])
     }
 
     fn error(self, key: &str, params: &[(&str, &str)]) -> io::Error {
@@ -822,6 +786,10 @@ fn write_json(session: &dyn Session, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()
+}
+
+pub(super) fn shows_help(cwd: &Path, args: &[String]) -> bool {
+    Options::parse(args, &|| config::load_language(cwd)).is_ok_and(|options| options.help)
 }
 
 pub(super) fn run_console(

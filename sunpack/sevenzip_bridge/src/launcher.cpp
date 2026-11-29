@@ -831,17 +831,26 @@ void write_stream(DWORD handle_id, std::string_view text) {
     }
 }
 
-// The installed launcher owns pause, as in main. Only consume actual flags:
-// Passwords following -p and operands following -- remain untouched.
+bool takes_separate_text_value(std::wstring_view argument) {
+    if (argument == L"-p") return true;
+    // -P and -o can end a short-option cluster. Only leading switches
+    // can precede them without already consuming the rest of the token.
+    return argument.size() >= 2 && argument.front() == L'-'
+        && (argument.back() == L'P' || argument.back() == L'o')
+        && argument.find_first_not_of(L"hjvRdaf", 1) == argument.size() - 1;
+}
+
+// The installed launcher owns pause, as in main. Preserve literal option
+// values and operands following -- when extracting the pause flags.
 bool consume_pause(std::vector<std::wstring>& arguments) {
     bool pause = false;
     bool no_pause = false;
     bool options = true;
-    bool password_value = false;
+    bool text_value = false;
     size_t pause_position = 0;
     auto output = arguments.begin();
     for (auto input = arguments.begin(); input != arguments.end(); ++input) {
-        if (options && !password_value) {
+        if (options && !text_value) {
             if (*input == L"-pa") {
                 if (!pause) pause_position = static_cast<size_t>(output - arguments.begin());
                 pause = true;
@@ -849,9 +858,9 @@ bool consume_pause(std::vector<std::wstring>& arguments) {
             }
             if (*input == L"-npa") no_pause = true;
             if (*input == L"--") options = false;
-            password_value = *input == L"-p";
+            text_value = takes_separate_text_value(*input);
         } else {
-            password_value = false;
+            text_value = false;
         }
         if (output != input) *output = std::move(*input);
         ++output;
@@ -859,7 +868,7 @@ bool consume_pause(std::vector<std::wstring>& arguments) {
     arguments.erase(output, arguments.end());
     if (pause && !no_pause) {
         // Keep the replacement at the original option position so it cannot
-        // become the value of a trailing -p that is missing its password.
+        // become the value of a trailing text option that is missing its value.
         arguments.insert(arguments.begin() + pause_position, L"-npa");
     }
     return pause;
