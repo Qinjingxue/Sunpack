@@ -145,7 +145,7 @@ int main() {
                 {L"extract", L"archive.zip", L"-pa"},
                 {L"extract", L"-j", L"-pa"},
                 {L"watch", L"list", L"-pa"}}) {
-            require(consume_pause(arguments), "client owns pause regardless of command result");
+            require(consume_pause(arguments), "client consumes the pause request");
         }
         for (auto arguments : std::vector<std::vector<std::wstring>>{
                 {L"extract", L"--", L"-pa"},
@@ -180,6 +180,9 @@ int main() {
                 supports_cancellation({L"extract"}) && supports_cancellation({L"e"}) &&
                 !supports_cancellation({L"watch", L"status"}) && !supports_cancellation({}),
                 "workload cancellation aliases");
+        require(!should_pause_on_exit({L"extract"}, 0) && !should_pause_on_exit({L"e"}, 0) &&
+                should_pause_on_exit({L"extract"}, 1) && !should_pause_on_exit({L"extract"}, 130) &&
+                should_pause_on_exit({L"scan"}, 0), "extract pauses only on failure");
         FreeConsole();
         require(AllocConsole() != 0, "allocate console");
         ShowWindow(GetConsoleWindow(), SW_HIDE);
@@ -225,8 +228,7 @@ int main() {
             controls.pause();
             expect_empty(server); // Cancellation remains idempotent.
         }
-        // This is the same final client boundary for success, cancellation and
-        // startup/transport failure: no runtime response is needed to pause.
+        // Once the launcher selects a pause, the local console handles Enter.
         key(input, L'\r');
         pause_on_exit(Language::En);
         key(input, L'\r');

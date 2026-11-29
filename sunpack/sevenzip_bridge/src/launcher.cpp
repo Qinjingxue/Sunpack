@@ -512,9 +512,14 @@ std::string read_input_line() {
 // it may already be executing, and resending it could run the command twice.
 enum class RequestOutcome { NotDelivered, Completed, DeliveryUncertain };
 
+bool is_extract_command(std::wstring_view command) {
+    return command == L"extract" || command == L"e";
+}
+
 bool supports_cancellation(const std::vector<std::wstring>& arguments) {
     if (arguments.empty()) return false;
-    return arguments[0] == L"extract" || arguments[0] == L"e" || arguments[0] == L"scan" || arguments[0] == L"s";
+    const auto& command = arguments.front();
+    return is_extract_command(command) || command == L"scan" || command == L"s";
 }
 
 class ConsoleCancellation {
@@ -860,6 +865,11 @@ bool consume_pause(std::vector<std::wstring>& arguments) {
     return pause;
 }
 
+bool should_pause_on_exit(const std::vector<std::wstring>& arguments, int code) {
+    if (arguments.empty() || !is_extract_command(arguments.front())) return true;
+    return code != 0 && code != 130;
+}
+
 void pause_on_exit(Language language) {
     const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
@@ -966,7 +976,7 @@ int wmain(int argc, wchar_t** argv) {
             "{\"command\":\"daemon\",\"inputs\":{\"action\":\"stop\"},"
             "\"summary\":{\"running\":false},\"errors\":[],\"items\":[],\"tasks\":[],\"logs\":[]}\n");
     }
-    if (pause) pause_on_exit(language());
+    if (pause && should_pause_on_exit(request_arguments, code)) pause_on_exit(language());
     return code;
 }
 

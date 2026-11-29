@@ -42,7 +42,7 @@ sunpack w st
 | `-R` | 递归发现输入子目录；与嵌套解压的 `-r` 独立。 |
 | `-j` | 以 JSON 格式输出结果，适合脚本调用。 |
 | `-v` | 输出更多检测和诊断细节。 |
-| `-pa` | 命令结束后等待按键退出。 |
+| `-pa` | 退出前等待回车。`extract` 仅在失败时等待。 |
 | `-npa` | 命令结束后不暂停。 |
 
 `extract` 和 `scan` 在有前台归档请求运行期间使用高进程优先级。最后一个前台请求结束后，如果 Watch 正在运行，则保留前台优先级直到 Watch 的空闲期限；没有运行 Watch 时，共享运行时和原生 worker 立即恢复配置中的 `runtime.process_mode`。Watch 缓存清理遵循 `watch.runtime_cache_cleanup_idle_seconds`。

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import psutil
 
-from tests.helpers.marker_utils import marker_was_extracted, open_shared_file
+from tests.helpers.marker_utils import marker_was_extracted, open_shared_file, replace_shared_file
 from tests.helpers.native_fixture import file_inventory
 from tests.helpers.package import wait_for as wait_for
 from tests.helpers.real_archives import ArchiveFixtureFactory, STREAM_FORMATS
@@ -79,7 +79,7 @@ def write_passwords(package, root, passwords):
     pending = path.with_suffix(".tmp")
     entries = [{"enabled": True, "value": password, "scopes": [str(root)]} for password in passwords]
     pending.write_text(json.dumps({"passwords": entries, "recent_success_history": []}), encoding="utf-8")
-    pending.replace(path)
+    replace_shared_file(pending, path)
 
 
 def watch_setup(package, base, *, passwords=(*WRONG_PASSWORDS, PASSWORD),
@@ -108,6 +108,12 @@ def source_directory_cleaned(directory):
             return next(entries, None) is None
     except FileNotFoundError:
         return True
+    except PermissionError as error:
+        # Windows can deny enumeration while removal of this directory is pending.
+        # The caller's wait must still observe an empty or missing directory.
+        if getattr(error, "winerror", None) != 5:
+            raise
+        return False
 
 
 def download(watch, source, *, mode="rename", directory=None, interrupt=False, resume=False,

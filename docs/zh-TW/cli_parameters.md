@@ -42,7 +42,7 @@ sunpack w st
 | `-R` | 遞迴發現輸入子目錄；與巢狀解壓縮的 `-r` 獨立。 |
 | `-j` | 以 JSON 格式輸出結果，適合腳本調用。 |
 | `-v` | 輸出更多偵測和診斷細節。 |
-| `-pa` | 命令結束後等待按鍵退出。 |
+| `-pa` | 離開前等待 Enter。`extract` 僅在失敗時等待。 |
 | `-npa` | 命令結束後不暫停。 |
 
 `extract` 和 `scan` 在有前景封存檔請求執行期間使用高程序優先順序。最後一個前景請求結束後，如果 Watch 正在執行，則保留前景優先順序直到 Watch 的閒置期限；沒有執行 Watch 時，共用執行階段和原生 worker 立即復原設定中的 `runtime.process_mode`。Watch 快取清理遵循 `watch.runtime_cache_cleanup_idle_seconds`。

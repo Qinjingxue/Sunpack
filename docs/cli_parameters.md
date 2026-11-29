@@ -42,7 +42,7 @@ These options apply to `extract` and `scan`:
 | `-R` | Discover input subdirectories; independent of nested extraction with `-r`. |
 | `-j` | Output results as JSON; suitable for scripting. |
 | `-v` | Output more detection and diagnostic detail. |
-| `-pa` | Wait for a key press before exiting. |
+| `-pa` | Wait for Enter before exiting. For `extract`, pause only on failure. |
 | `-npa` | Do not pause after the command finishes. |
 
 `extract` and `scan` use high process priority while any foreground archive request is active. After the last foreground request finishes, an active Watch retains foreground priority until its idle deadline; without Watch, the shared runtime and native worker immediately return to the configured `runtime.process_mode`. Watch cache cleanup follows `watch.runtime_cache_cleanup_idle_seconds`.

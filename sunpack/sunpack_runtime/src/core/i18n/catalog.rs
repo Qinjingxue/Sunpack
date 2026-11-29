@@ -786,7 +786,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "  ユーザー入力：{value}",
         "  사용자 입력: {value}",
     ]),
-    ("cli.pause", ["Wait for a key press before exit", "退出前等待按键", "等候按鍵再離開", "キー入力を待ってから終了", "키 입력 후 종료"]),
+    ("cli.pause", ["Wait for Enter before exit (extract only on failure)", "退出前等待回车（解压仅在失败时等待）", "離開前等待 Enter（解壓縮僅在失敗時等待）", "Enter キーを押して終了（展開は失敗時のみ）", "Enter를 눌러 종료 (압축 풀기는 실패한 경우에만 대기)"]),
     ("cli.persistent_identity_required", [
         "sunpack persistent process requires the native launcher runtime identity",
         "sunpack 持久进程需要 native 启动器提供运行时标识",
