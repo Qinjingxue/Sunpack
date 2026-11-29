@@ -61,7 +61,7 @@ Rust 和 C++ 内部测试放在各组件的 `tests/` 里。Rust 私有模块测�
 - [三卷混合视图](blackbox/test_read_views.py) 将五种卷布局的视图深度、卷角色、原名或伪装名、CLI 目标、发现模式和遮罩分别建模。默认组覆盖所声明的交互，保留可暴露重复逻辑输入的 ZIP 见证。默认和补充组合计覆盖每种格式三卷深度 0 至 3 的全部组合，并保留旧全排列中的观察点。更大深度、遮罩内容和文件名按行为分区验证。
 - [空 ZIP 交付](real/test_external_structure_corpus.py) 由单一外部样本覆盖呈现形式、CLI 或 Watch、压平配置。默认六行覆盖所声明的两两交互，补充组执行其余六行。外部语料测试里的三项重复空包交付归入这套场景。
 - [嵌套 CLI](real/test_combined_nested_lifecycle.py) 覆盖外层卷布局、内层载体视图、叶归档密码状态和清理策略。嵌套的连续切分 7z 与 AES PKZIP 需在缺中间卷时保留已提升的头尾卷及其原始内容，补齐后交付一次并清理已使用的物理文件。
-- [嵌套 Watch](real/plan7_watch_downloads/test_plan7_combined_nested_lifecycle.py) 覆盖缺中卷或尾卷、头或续卷先到、卷与密码阻塞分别在线恢复或重启、保留或清理。缺卷位置、首个实际到达的卷与卷恢复方式按三因素覆盖。 [共享头载体](real/test_composed_archive_inputs.py) 还检查多个分支共用物理源时只重试阻塞分支。
+- [嵌套 Watch](real/plan7_watch_downloads/test_plan7_combined_nested_lifecycle.py) 覆盖缺中卷或尾卷、头或续卷先到、卷与密码阻塞分别在线恢复或重启、保留或清理。缺卷位置、首个实际到达的卷与卷恢复方式按三因素覆盖。 [共享头载体](real/test_composed_archive_inputs.py) 检查多个分支共用物理源时只重试阻塞分支，覆盖同尺寸和异尺寸错卷、实际缺卷和已确认尾卷中的成员损坏。
 
 混合视图矩阵保留两类回归见证。`7z-original-200-directory-normal-mask3-plain` 等组合要求 plain 和 Apate 视图映射到同一物理卷头时只交付一次。`zip-numbered-302-directory-deep-mask0-plain` 等组合要求完整 ZIP 卷组交付成功，且与已确认卷头共用物理签名的中间视图不产生缺卷结果。
 

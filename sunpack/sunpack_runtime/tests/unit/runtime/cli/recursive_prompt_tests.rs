@@ -621,7 +621,7 @@ fn scan_sparse_layout_is_shared_by_text_and_json() {
         descriptor.mode = mode;
         descriptor.analysis.origin = origin;
         descriptor.parts = vec![InputPart {
-            role: InputRole::Main, extent: InputExtent { view: None, path: "carrier.bin".into(), start, end: Some(100) },
+            role: InputRole::Main, extent: InputExtent { unconfirmed_volume: false, view: None, path: "carrier.bin".into(), start, end: Some(100) },
             volume_number: None, canonical_name: String::new(),
         }].into_boxed_slice();
         for json in [false, true] {

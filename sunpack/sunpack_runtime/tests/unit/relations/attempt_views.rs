@@ -9,7 +9,7 @@ fn zip_disk_matching_counts_equivalent_views_only_once() {
     };
     let source = |path: &str| AttemptSource {
         path: path.into(), view: None, start: 2, end: 8, terminal: path == "tail",
-        proven_end: None, head_size: None, zip_eocd_offset: None,
+        proven_end: None, head_size: None, zip_eocd_offset: None, zip_membership_proven: false,
     };
     let middle = Arc::new(vec![1, 3]);
     let mut attempts = VolumeAttempts {

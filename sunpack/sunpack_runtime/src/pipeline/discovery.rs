@@ -1302,7 +1302,7 @@ fn file_segment(
     let mut input = ArchiveInput::file(path.to_owned(), format.to_owned(), name);
     if view.is_some() || start != 0 || end.is_some_and(|end| end < size) {
         input.mode = OpenMode::FileRange;
-        input.parts = Box::new([InputPart::range(InputExtent {
+        input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
             path: path.to_owned(), start, end, view: view.cloned(),
         })]);
     }

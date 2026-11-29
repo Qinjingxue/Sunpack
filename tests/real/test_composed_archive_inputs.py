@@ -26,11 +26,11 @@ def entry_mode(request):
 
 
 @pytest.fixture
-def shared_head(tmp_path):
+def shared_head(request, tmp_path):
     fixtures = tmp_path / "fixtures"
     seven = FACTORY.create(
         fixtures, "seven", "7z", split=True, password="seven-key",
-        payload_size=104 * 1024, split_volume_size=40 * 1024,
+        payload_size=104 * 1024, split_volume_size=getattr(request, "param", 40 * 1024),
     )
     zip_case = create_zip_multidisk_archive(
         fixtures, "pkzip", password="zip-key", encryption="AES256",
@@ -73,31 +73,52 @@ def test_one_carrier_supplies_two_independent_split_heads(package, tmp_path, ent
 
 
 @pytest.mark.requires_watch_broker
-@pytest.mark.parametrize("recovery", ["password-live", "password-after-restart"])
-def test_watch_shared_head_recovers_only_the_blocked_split_input(package, tmp_path, shared_head, recovery):
-    # Only the PKZIP disks are blocked. The successful 7z still shares their
-    # physical head, which must survive until the ZIP password is supplied.
+@pytest.mark.parametrize(("shared_head", "blocker", "restart"), [
+    pytest.param(40 * 1024, "password", False, id="password-live"),
+    pytest.param(40 * 1024, "password", True, id="password-after-restart"),
+    pytest.param(40 * 1024, "volume", False, id="foreign-equal-size-live"),
+    pytest.param(48 * 1024, "volume", True, id="foreign-other-size-restart"),
+], indirect=["shared_head"])
+def test_watch_shared_head_recovers_only_the_blocked_split_input(package, tmp_path, shared_head, blocker, restart):
+    # The successful 7z shares the blocked PKZIP head. Its middle disk can
+    # also appear to fill the ZIP slot until the right disk arrives.
     carrier, seven, zip_case = shared_head
     original = carrier.read_bytes()
-    watch = watch_setup(package, tmp_path, passwords=["wrong", seven.password], cleanup="d", recursive=True)
+    passwords = ["wrong", seven.password]
+    if blocker == "volume":
+        middle = carrier.parent / "同名.z02.图片"
+        withheld = middle.rename(tmp_path / middle.name)
+        passwords.append(zip_case.password)
+    watch = watch_setup(package, tmp_path, passwords=passwords, cleanup="d", recursive=True)
     sources = carrier.parent.rename(watch.root / carrier.parent.name)
     carrier = sources / carrier.name
-    package.await_watch_event("failed_password", path=carrier.name, root=sources)
+    if blocker == "volume":
+        row = package.await_watch_event("archive_failure_evidence", path=carrier.name, root=sources, raw=True)
+        failure = row["failure"]
+        assert failure["kind"] == "missing_volume", row
+        assert failure["evidence"]["missing_volume_evidence"] == "volume_attempts_exhausted", row
+        assert failure["evidence"]["native_kind"] == "checksum_error", row
+        package.await_watch_event("suspended_missing_volume", path=carrier.name, root=sources)
+    else:
+        package.await_watch_event("failed_password", path=carrier.name, root=sources)
     watch.await_archive(seven)
-    restart = recovery == "password-after-restart"
     if restart:
         watch.stop()
 
     first = _payload_directory(watch.output, seven) / seven.marker_name
     before = first.stat()
-    assert not marker_present(watch.output, zip_case.marker_name)
+    if blocker == "password":
+        assert not marker_present(watch.output, zip_case.marker_name)
     assert carrier.read_bytes() == original
 
     # Drop the successful branch's password as the other input becomes ready.
     # Its previous result must survive both live reload and persisted recovery.
     if restart:
         assert package.run("--persistent-shutdown").returncode == 0
-    watch.passwords(["wrong", zip_case.password])
+    if blocker == "volume":
+        withheld.rename(sources / withheld.name)
+    else:
+        watch.passwords(["wrong", zip_case.password])
     if restart:
         watch.start()
     wait_for(lambda: source_directory_cleaned(sources), "cleanup of the shared carrier and both sets of volumes")
@@ -108,6 +129,31 @@ def test_watch_shared_head_recovers_only_the_blocked_split_input(package, tmp_pa
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
     assert _payload_directory(watch.output, zip_case) != first.parent
     watch.assert_no_terminal_failures()
+
+
+@pytest.mark.parametrize("fault", ["missing-middle", "unmatched-middle", "damaged-tail-member"])
+def test_pkzip_distinguishes_a_gap_from_damage_in_a_confirmed_disk(package, tmp_path, fault):
+    case = create_zip_multidisk_archive(tmp_path, "pkzip", payload_size=104 * 1024,
+                                       split_volume_size=40 * 1024)
+    head, middle, tail = case.metadata["volume_paths"]
+    if fault == "missing-middle":
+        middle.unlink()
+    elif fault == "unmatched-middle":
+        middle.write_bytes(bytes(middle.stat().st_size))
+    else:
+        # The first member reads the opaque middle disk successfully. The
+        # second member's data and directory record both live on the tail.
+        data = bytearray(tail.read_bytes())
+        marker = case.marker_text.encode()
+        assert data.count(marker) == 1
+        data[data.index(marker)] ^= 1
+        tail.write_bytes(data)
+    report = package.json("extract", "-c", "k", "-o", tmp_path / "out", head, code=1)
+    failures = [failure for task in report["tasks"] for failure in task["failures"]]
+    assert len(failures) == 1, report
+    expected = "damaged" if fault == "damaged-tail-member" else "missing_volume"
+    leaves = failures[0]["causes"] or failures
+    assert [failure["kind"] for failure in leaves] == [expected], report
 
 
 def test_compressed_tar_recovers_pkzip_disks_and_an_enc_inside_lz4(package, tmp_path, entry_mode):

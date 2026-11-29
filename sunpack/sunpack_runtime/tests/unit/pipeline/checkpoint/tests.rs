@@ -128,7 +128,7 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
     input.mode = OpenMode::NativeVolumes;
     input.parts = vec![InputPart {
         role: crate::io::archive_state::InputRole::First,
-        extent: InputExtent { view: None, path: input.entry_path.clone(), start: 0, end: Some(7) },
+        extent: InputExtent { unconfirmed_volume: false, view: None, path: input.entry_path.clone(), start: 0, end: Some(7) },
         volume_number: Some(1),
         canonical_name: "archive.7z.001".into(),
     }].into_boxed_slice();
@@ -198,7 +198,7 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
     let mut alternatives = input.clone();
     let alternative_path = source.with_extension("alternative");
     alternatives.volume_attempts = Some(Arc::new(VolumeAttemptPlan {
-        sources: vec![input.parts[0].extent.clone(), InputExtent {
+        sources: vec![input.parts[0].extent.clone(), InputExtent { unconfirmed_volume: false,
             view: None,
             path: alternative_path.to_string_lossy().into_owned(),
             start: 0, end: Some(7),

@@ -30,6 +30,9 @@ pub(crate) struct InputExtent {
     pub start: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<u64>,
+    // The source fits the slot, but its bytes have no independent slot identity.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unconfirmed_volume: bool,
 }
 
 #[derive(PartialEq, Eq, Hash)]

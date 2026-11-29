@@ -316,6 +316,7 @@ pub(super) struct AttemptSource {
     pub terminal: bool,
     pub zip_eocd_offset: Option<u64>,
     pub head_size: Option<u64>,
+    pub zip_membership_proven: bool,
 }
 impl AttemptSource {
     fn key_with_end(&self, end: u64) -> (Option<&crate::io::view::ReadView>, &str, u64, u64, Option<u64>, bool, Option<u64>) {
@@ -334,6 +335,7 @@ impl AttemptSource {
             terminal: anchor.has_any(TERMINAL),
             zip_eocd_offset: anchor.zip_eocd_offset,
             head_size: anchor.zip_head_size,
+            zip_membership_proven: anchor.has_any(ZIP_DIRECTORY_MEMBER | ZIP_SPLIT_START | ZIP_SPLIT_END),
         }
     }
 }
@@ -1089,13 +1091,14 @@ impl VolumeAttempts {
         // Root and embedded facts may normalize to the same disk extent.
         // Intern after carrier geometry so the verifier and the worker see one
         // source per byte sequence and cannot consume its duplicate as a disk.
-        let mut sources = Vec::with_capacity(self.sources.len());
+        let mut sources: Vec<InputExtent> = Vec::with_capacity(self.sources.len());
         let mut remap = Vec::new();
         let mut tail_totals = Vec::new();
         let mut indexed = HashMap::new();
         let variants = self.sources.len() != self.base_source_count;
         for (source, total) in self.sources_with_totals() {
             let next = sources.len();
+            let unconfirmed_volume = zip_spanned && !source.zip_membership_proven;
             if variants {
                 // A file-level transform may move the same ordered runs to a
                 // different logical offset. They still represent one disk.
@@ -1105,10 +1108,13 @@ impl VolumeAttempts {
                 let key = (&source.path, runs, total);
                 let index = *indexed.entry(key).or_insert(next);
                 remap.push(index);
-                if index != next { continue; }
+                if index != next {
+                    sources[index].unconfirmed_volume &= unconfirmed_volume;
+                    continue;
+                }
             }
             if let Some(total) = total { tail_totals.push(TailTotal { source: next, total }); }
-            sources.push(InputExtent { path: source.path.clone(), view: source.view.clone(),
+            sources.push(InputExtent { unconfirmed_volume, path: source.path.clone(), view: source.view.clone(),
                 start: source.start, end: Some(source.end) });
         }
         let collapsed = sources.len() < self.sources.len();

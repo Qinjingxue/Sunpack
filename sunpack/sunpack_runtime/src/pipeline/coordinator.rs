@@ -3408,6 +3408,13 @@ impl<'run, O: Observer> Run<'run, O> {
                     }));
                 }
                 if succeeded {
+                    if self.request.mode == Mode::Extract && input.analysis.zip_spanned
+                        && input.parts.iter().any(|p| p.extent.unconfirmed_volume) {
+                        let confirmed = Arc::make_mut(&mut input);
+                        for part in &mut confirmed.parts { part.extent.unconfirmed_volume = false; }
+                        confirmed.analysis.volume_completeness = Some(VolumeCompleteness::Complete);
+                        result.volume_completeness = Some(VolumeCompleteness::Complete);
+                    }
                     if let Some(output) = &output {
                         let collect_rows = depth <= self.request.max_depth;
                         let stats = frame.manifest.take()

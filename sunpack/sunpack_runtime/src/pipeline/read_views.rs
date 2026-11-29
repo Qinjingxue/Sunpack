@@ -468,7 +468,7 @@ pub(super) fn refine_stream_masks(
                 input.parts[0].extent.end = Some(first);
             } else {
                 input.mode = OpenMode::FileRange;
-                input.parts = Box::new([InputPart::range(InputExtent {
+                input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
                     path: input.entry_path.clone(), start: 0, end: Some(first), view: None,
                 })]);
             }

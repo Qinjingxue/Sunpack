@@ -178,7 +178,7 @@ impl CandidateSet {
         let offset = anchor.structure_offset.unwrap_or(0);
         if offset != 0 || anchor.carrier_limit.is_some() || anchor.view.is_some() {
             input.mode = OpenMode::FileRange;
-            input.parts = vec![InputPart::range(InputExtent {
+            input.parts = vec![InputPart::range(InputExtent { unconfirmed_volume: false,
                 view: anchor.view.clone(),
                 path: anchor.path.clone(),
                 start: offset,

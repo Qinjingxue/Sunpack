@@ -165,6 +165,7 @@ struct ExtractInputRange {
     unsigned long long end = 0;
     bool has_end = false;
     std::shared_ptr<const ReadView> view;
+    bool unconfirmed_volume = false;
 };
 
 struct VolumeAttemptPlan;

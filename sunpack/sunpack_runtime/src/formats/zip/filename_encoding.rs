@@ -106,7 +106,7 @@ pub(crate) fn analyze_zip_filename_encoding(
         return Ok(encoding);
     }
     let mut extents = archive_input.physical_extents().peekable();
-    let fallback = extents.peek().is_none().then(|| InputExtent {
+    let fallback = extents.peek().is_none().then(|| InputExtent { unconfirmed_volume: false,
         view: None,
         path: archive_input.entry_path.clone(),
         start: 0,

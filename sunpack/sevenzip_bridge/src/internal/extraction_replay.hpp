@@ -93,6 +93,11 @@ struct VolumeReadUncertainty {
 };
 struct ExtractionReplay : VolumeReadUncertainty {
     VolumeAttemptCursor volumes;
+    std::vector<std::size_t> unconfirmed_slots;
+    std::atomic<bool> member_read_unconfirmed{false};
+    std::optional<bool> failed_member_read_unconfirmed;
+    bool member_has_mac = false;
+    bool failed_member_passed_verifier = false;
     bool volume_password_uncertain = false;
     bool volume_password_ambiguous = false;
 #ifdef SUP7Z_DEBUG
@@ -101,7 +106,13 @@ struct ExtractionReplay : VolumeReadUncertainty {
     std::size_t scheduled_volume_probes = 0;
 #endif
     void observe_volume_read(std::uint64_t offset, std::uint32_t size, std::optional<std::size_t> named_slot) {
-        if (!volumes.started || !size) return;
+        if (!size) return;
+        if (named_slot && !unconfirmed_slots.empty() &&
+            !member_read_unconfirmed.load(std::memory_order_relaxed) &&
+            std::binary_search(unconfirmed_slots.begin(), unconfirmed_slots.end(), *named_slot)) {
+            member_read_unconfirmed.store(true, std::memory_order_relaxed);
+        }
+        if (!volumes.started) return;
         if (named_slot) observe_named_volume(*named_slot);
         else observe_logical_read(offset, size);
     }

@@ -32,7 +32,7 @@ fn recovery_descriptor_exports_only_supported_missing_volume_evidence() {
         .get("analysis")
         .is_none());
     input.mode = OpenMode::NativeVolumes;
-    input.parts = Box::new([InputPart::range(InputExtent {
+    input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
         view: None,
         path: input.entry_path.clone(),
         start: 0,
@@ -48,7 +48,7 @@ fn recovery_descriptor_exports_only_supported_missing_volume_evidence() {
         .is_none());
     input.parts = vec![
         input.parts[0].clone(),
-        InputPart::range(InputExtent {
+        InputPart::range(InputExtent { unconfirmed_volume: false,
             view: None,
             path: "truncated.7z.002".into(),
             start: 0,
@@ -91,7 +91,7 @@ fn recovery_volume_descriptor_preserves_style_roles_and_plan_order() {
     input.analysis.zip_spanned = true;
     input.parts = Box::new([InputPart {
         role: InputRole::Terminal,
-        extent: InputExtent {
+        extent: InputExtent { unconfirmed_volume: false,
             view: None,
             path: "first.zip".into(),
             start: 0,
@@ -142,7 +142,7 @@ fn scan_removes_only_discarded_combinations_in_original_order() {
         number: domain as u32 + 1, canonical_name: domain.to_string(), domain,
     }).into() };
     let plan = VolumeAttemptPlan {
-        sources: (0..6).map(|i| InputExtent { view: None, path: i.to_string(), start: 0, end: Some(1) }).collect(),
+        sources: (0..6).map(|i| InputExtent { unconfirmed_volume: false, view: None, path: i.to_string(), start: 0, end: Some(1) }).collect(),
         layouts: vec![layout.clone(), layout].into(), domains: domains.into(),
         tail_totals: Box::default(), minimum_size: None, head_size_from_total: None,
     };
@@ -173,7 +173,7 @@ fn trimmed_head_admission_keeps_first_sufficient_duplicate_extent() {
         sources: [None, Some(4), Some(12), Some(8), Some(20), Some(10)]
             .into_iter()
             .enumerate()
-            .map(|(i, end)| InputExtent {
+            .map(|(i, end)| InputExtent { unconfirmed_volume: false,
                 view: None,
                 path: if i == 5 { "tail" } else { "carrier" }.into(),
                 start: 0,
@@ -239,7 +239,7 @@ fn shared_volume_domains_are_indexed_once_and_validate_checkpoint_geometry() {
     let choices = Arc::new((0..count).collect::<Vec<_>>());
     let mut plan = VolumeAttemptPlan {
         sources: (0..count)
-            .map(|i| InputExtent {
+            .map(|i| InputExtent { unconfirmed_volume: false,
                 view: None,
                 path: format!("part-{i}"),
                 start: 0,
@@ -410,7 +410,7 @@ fn project_input_slice(
         let begin = start.max(cursor);
         let finish = end.min(stop);
         if begin < finish {
-            mapped.push(InputExtent {
+            mapped.push(InputExtent { unconfirmed_volume: false,
                 view: None,
                 path: path.clone(),
                 start: base + (begin - cursor),

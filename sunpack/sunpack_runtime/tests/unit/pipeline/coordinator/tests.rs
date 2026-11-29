@@ -622,7 +622,7 @@ fn verified_scan_finishes_without_starting_worker() {
         let mut input = ArchiveInput::file(path.clone(), "rar".into(), "encrypted".into());
         input.analysis.password_required = true;
         if projected {
-            let extent = InputExtent { view: None, path, start: 0, end: Some(fs::metadata(&source).unwrap().len()) };
+            let extent = InputExtent { unconfirmed_volume: false, view: None, path, start: 0, end: Some(fs::metadata(&source).unwrap().len()) };
             let mut part = InputPart::range(extent.clone());
             part.volume_number = Some(1);
             part.canonical_name = "archive.part1.rar".into();
@@ -731,7 +731,7 @@ fn recovery_selection_uses_unique_physical_anchors_without_io() {
     // retaining the previous second volume as a physical source anchor.
     arrived.entry_path = source.with_extension("first").to_string_lossy().into_owned();
     arrived.parts = Box::new([crate::io::archive_state::InputPart::range(
-        crate::io::archive_state::InputExtent { view: None, path: old.entry_path.clone(), start: 0, end: None })]);
+        crate::io::archive_state::InputExtent { unconfirmed_volume: false, view: None, path: old.entry_path.clone(), start: 0, end: None })]);
     let logical = |input| LogicalInput { input, password: None, failure: None };
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let observer = |_: Event| {};
@@ -945,7 +945,7 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     let task = |path: &Path| {
         let mut input = ArchiveInput::file(path.to_string_lossy().into_owned(), "7z".into(), "split".into());
         input.mode = OpenMode::FileRange;
-        input.parts = Box::new([crate::io::archive_state::InputPart::range(crate::io::archive_state::InputExtent {
+        input.parts = Box::new([crate::io::archive_state::InputPart::range(crate::io::archive_state::InputExtent { unconfirmed_volume: false,
             path: input.entry_path.clone(), start: 0, end: Some(5), view: None,
         })]);
         Task {
@@ -1067,7 +1067,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     let mut input = ArchiveInput::file(head.to_string_lossy().into_owned(), "zip".into(), "archive".into());
     input.mode = OpenMode::NativeVolumes;
     input.parts = [&head, &tail].map(|path| crate::io::archive_state::InputPart::range(
-        crate::io::archive_state::InputExtent { view: None, path: path.to_string_lossy().into_owned(), start: 0, end: None },
+        crate::io::archive_state::InputExtent { unconfirmed_volume: false, view: None, path: path.to_string_lossy().into_owned(), start: 0, end: None },
     )).into();
     let mut task = Task {
         primary: None, owned_paths: [&head, &tail, &launcher].map(|path| path.to_string_lossy().into_owned()).into(),
@@ -1121,7 +1121,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     let alternative = crate::test_support::temp_file("completed_family_alternative", b"candidate");
     let mut alternative_input = task.entry().clone();
     alternative_input.volume_attempts = Some(Arc::new(crate::io::archive_state::VolumeAttemptPlan {
-        sources: [&head, &tail, &alternative].map(|path| crate::io::archive_state::InputExtent {
+        sources: [&head, &tail, &alternative].map(|path| crate::io::archive_state::InputExtent { unconfirmed_volume: false,
             view: None,
             path: path.to_string_lossy().into_owned(), start: 0, end: None,
         }).into(),
@@ -1208,7 +1208,7 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
         let mut input = ArchiveInput::file(path.to_string_lossy().into_owned(), "rar".into(), "archive".into());
         input.mode = OpenMode::NativeVolumes;
         input.parts = [&path, &missing].map(|path| crate::io::archive_state::InputPart::range(
-            crate::io::archive_state::InputExtent { view: None, path: path.to_string_lossy().into_owned(), start: 0, end: None },
+            crate::io::archive_state::InputExtent { unconfirmed_volume: false, view: None, path: path.to_string_lossy().into_owned(), start: 0, end: None },
         )).into();
         let companion = missing.with_extension("exe");
         let mut task = Task {
@@ -2111,7 +2111,7 @@ fn a_same_size_replacement_cannot_execute_an_old_read_view() {
 
     let mut input = ArchiveInput::file(spelled.clone(), "tar".into(), "mapped".into());
     input.mode = OpenMode::FileRange;
-    input.parts = [crate::io::archive_state::InputPart::range(InputExtent {
+    input.parts = [crate::io::archive_state::InputPart::range(InputExtent { unconfirmed_volume: false,
         path: spelled.clone(), start: 0, end: Some(2), view: Some(view),
     })].into();
     let task = Task {
@@ -2317,7 +2317,7 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
             "7z".into(), "archive".into());
         if candidate {
             input.volume_attempts = Some(Arc::new(VolumeAttemptPlan {
-                sources: Box::new([InputExtent {
+                sources: Box::new([InputExtent { unconfirmed_volume: false,
                     view: None,
                     path: input.entry_path.clone(), start: 0, end: None,
                 }]),
@@ -2340,7 +2340,7 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
     }
     let mut first = make(&path, false, true);
     first.inputs[0].input.mode = OpenMode::FileRange;
-    first.inputs[0].input.parts = Box::new([InputPart::range(InputExtent {
+    first.inputs[0].input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
         view: None,
         path: path.to_string_lossy().into_owned(), start: 0, end: Some(4),
     })]);

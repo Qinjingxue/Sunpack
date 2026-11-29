@@ -939,6 +939,12 @@ namespace sunpack::sevenzip
 
             current_trace_index_ = kNoTrace;
 
+            const bool track_membership = replay_ && !replay_->unconfirmed_slots.empty();
+            if (track_membership) {
+                replay_->member_read_unconfirmed.store(false, std::memory_order_relaxed);
+                replay_->member_has_mac = false;
+            }
+
             current_async_file_.reset();
 
             if (askExtractMode != kExtractMode)
@@ -1031,8 +1037,10 @@ namespace sunpack::sevenzip
                     else if (strong_member_crc(proof_size)) password_proof = OutputPasswordProof::Strong;
                 }
                 clear_prop(value);
-                if (password_proof != OutputPasswordProof::Strong &&
-                    get_item_property(archive_, index, kpidSunpackMacPackedSize, value))
+                const bool has_mac = (track_membership || password_proof != OutputPasswordProof::Strong) &&
+                    get_item_property(archive_, index, kpidSunpackMacPackedSize, value);
+                if (track_membership) replay_->member_has_mac = has_mac;
+                if (has_mac)
                     password_proof = OutputPasswordProof::Strong;
                 clear_prop(value);
             }
@@ -1189,6 +1197,14 @@ namespace sunpack::sevenzip
             }
 
             const bool had_data = async_writer_->record_operation_result(current_async_file_, opRes);
+
+            if (replay_ && !replay_->unconfirmed_slots.empty() && opRes != kOpOk &&
+                !unsupported_method(opRes) && !replay_->failed_member_read_unconfirmed.has_value()) {
+                replay_->failed_member_read_unconfirmed = replay_->member_read_unconfirmed.load(std::memory_order_relaxed);
+                // WinZip AES reports WrongPassword before decoding when its
+                // verifier mismatches. CRCError here can be a failed MAC.
+                replay_->failed_member_passed_verifier = replay_->member_has_mac && opRes == kOpCrcError;
+            }
 
             if (opRes != kOpOk || operation_result_ == kOpOk)
             {

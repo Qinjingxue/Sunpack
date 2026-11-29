@@ -339,7 +339,7 @@ impl NativeRelationGroup {
                     let start = anchor.structure_offset.unwrap_or(0);
                     if anchor.view.is_some() || start > 0 && (anchor.sfx || data.needs_password || anchor.has_any(EMBEDDED_VOLUME)) {
                         input.mode = OpenMode::FileRange;
-                        input.parts = Box::new([InputPart::range(InputExtent {
+                        input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
                             view: anchor.view.clone(),
                             path: data.entry_path.to_owned(),
                             start,
@@ -1196,6 +1196,8 @@ fn project_proposal(
             InputPart {
                 role: if *number == 0 { InputRole::Main } else if terminal { InputRole::Terminal } else if *number == 1 { InputRole::First } else { InputRole::Member },
                 extent: InputExtent {
+                    unconfirmed_volume: input.analysis.zip_spanned && *number > 1 && !terminal
+                        && anchor.is_none_or(|a| !a.has_any(ZIP_DIRECTORY_MEMBER)),
                     view: anchor.and_then(|a| a.view.clone()),
                     path: path.clone(),
                     start: anchor.and_then(|a| a.structure_offset).unwrap_or(0),
@@ -1224,7 +1226,8 @@ fn project_proposal(
     input.analysis.volume_completeness = Some(
         if missing_disks {
             VolumeCompleteness::Missing
-        } else if input.volume_attempts.is_some() || validation.status == ProposalStatus::NeedsPassword {
+        } else if input.volume_attempts.is_some() || validation.status == ProposalStatus::NeedsPassword
+            || !incomplete && input.parts.iter().any(|p| p.extent.unconfirmed_volume) {
             VolumeCompleteness::Unknown
         } else if incomplete {
             VolumeCompleteness::Missing

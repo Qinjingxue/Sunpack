@@ -415,21 +415,21 @@ fn byte_stream_identity_ignores_carrier_and_split_boundaries_but_tracks_every_so
     assert!(!admit(&mut index, &whole, true));
     let mut carrier = dir.file("carrier.bin", b"junkABCDEFtail");
     carrier.mode = OpenMode::FileRange;
-    carrier.parts = vec![InputPart::range(InputExtent { view: None, path: carrier.entry_path.clone(), start: 4, end: Some(10) })].into();
+    carrier.parts = vec![InputPart::range(InputExtent { unconfirmed_volume: false, view: None, path: carrier.entry_path.clone(), start: 4, end: Some(10) })].into();
     assert!(admit(&mut index, &carrier, false));
     let left = dir.file("part-1", b"ABC"); let right = dir.file("part-2", b"DEF");
     let mut split = left.clone(); split.mode = OpenMode::NativeVolumes;
     split.parts = [left.entry_path.clone(), right.entry_path.clone()].into_iter()
-        .map(|path| InputPart::range(InputExtent { view: None, path, start: 0, end: None })).collect::<Vec<_>>().into();
+        .map(|path| InputPart::range(InputExtent { unconfirmed_volume: false, view: None, path, start: 0, end: None })).collect::<Vec<_>>().into();
     assert!(admit(&mut index, &split, false));
     let one = dir.file("other-1", b"A"); let two = dir.file("other-2", b"BCDEF");
     let mut other = one.clone(); other.mode = OpenMode::NativeVolumes;
-    other.parts = [InputExtent { view: None, path: one.entry_path.clone(), start: 0, end: Some(1) },
-        InputExtent { view: None, path: two.entry_path.clone(), start: 0, end: Some(5) }].into_iter().map(InputPart::range).collect();
+    other.parts = [InputExtent { unconfirmed_volume: false, view: None, path: one.entry_path.clone(), start: 0, end: Some(1) },
+        InputExtent { unconfirmed_volume: false, view: None, path: two.entry_path.clone(), start: 0, end: Some(5) }].into_iter().map(InputPart::range).collect();
     assert!(admit(&mut index, &other, false));
     let mut reversed = right.clone(); reversed.mode = OpenMode::NativeVolumes;
-    reversed.parts = [InputExtent { view: None, path: right.entry_path.clone(), start: 0, end: Some(3) },
-        InputExtent { view: None, path: left.entry_path.clone(), start: 0, end: Some(3) }].into_iter().map(InputPart::range).collect();
+    reversed.parts = [InputExtent { unconfirmed_volume: false, view: None, path: right.entry_path.clone(), start: 0, end: Some(3) },
+        InputExtent { unconfirmed_volume: false, view: None, path: left.entry_path.clone(), start: 0, end: Some(3) }].into_iter().map(InputPart::range).collect();
     assert!(!admit(&mut index, &reversed, false));
     // Independent archives keep their boundaries even when their bytes join to the same stream.
     let multi_owner = dir.0.join("group").to_string_lossy().into_owned();
@@ -462,7 +462,7 @@ fn logical_archive_boundaries_and_formats_survive_dedup_replay() {
     let range = |input: &ArchiveInput, view, start, end| {
         let mut input = input.clone();
         input.mode = OpenMode::FileRange;
-        input.parts = Box::new([InputPart::range(InputExtent {
+        input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
             path: input.entry_path.clone(), view, start, end: Some(end),
         })]);
         input
@@ -556,7 +556,7 @@ fn old_watch_request_cannot_index_a_disabled_view_after_reload() {
     let input = dir.file("same-content", b"ABC");
     let mut mapped = input.clone();
     mapped.mode = OpenMode::FileRange;
-    mapped.parts = Box::new([InputPart::range(InputExtent {
+    mapped.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
         path: input.entry_path.clone(), start: 0, end: Some(3), view: Some(Arc::new(ReadView {
             generation: None,
             method: ViewMethod::Apate, depth: 1, physical_size: 3,
@@ -584,7 +584,7 @@ fn mapped_file_id_survives_different_reverse_run_boundaries_and_reload() {
         if path != carrier.entry_path { fs::hard_link(&carrier.entry_path, &path).unwrap(); }
         let mut input = ArchiveInput::file(path.clone(), "zip".into(), name.into());
         input.mode = OpenMode::FileRange;
-        input.parts = Box::new([InputPart::range(InputExtent { path, start: 0, end: Some(6),
+        input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false, path, start: 0, end: Some(6),
             view: Some(Arc::new(ReadView { method: ViewMethod::Apate, depth: 1, physical_size: 6, spans, generation: None })),
         })]);
         input
@@ -616,8 +616,8 @@ fn mapped_parts_keep_exact_physical_source_paths() {
     let mut input = first.clone();
     input.mode = OpenMode::NativeVolumes;
     input.parts = [
-        InputExtent { view: None, path: first.entry_path.clone(), start: 0, end: Some(3) },
-        InputExtent {
+        InputExtent { unconfirmed_volume: false, view: None, path: first.entry_path.clone(), start: 0, end: Some(3) },
+        InputExtent { unconfirmed_volume: false,
             path: second.to_string_lossy().into_owned(),
             start: 0,
             end: Some(4),
@@ -660,8 +660,8 @@ fn recursion_scope_removes_whole_cross_level_input_and_persists_removal() {
         let dir = Sandbox::new(); fs::create_dir_all(dir.0.join("child")).unwrap();
         let head = dir.file("head", b"ABC"); let tail = dir.file("child/tail", b"DEF");
         let mut input = head.clone(); input.mode = OpenMode::NativeVolumes;
-        input.parts = [InputExtent { view: None, path: head.entry_path.clone(), start: 0, end: Some(3) },
-            InputExtent { view: None, path: tail.entry_path.clone(), start: 0, end: Some(3) }].into_iter().map(InputPart::range).collect();
+        input.parts = [InputExtent { unconfirmed_volume: false, view: None, path: head.entry_path.clone(), start: 0, end: Some(3) },
+            InputExtent { unconfirmed_volume: false, view: None, path: tail.entry_path.clone(), start: 0, end: Some(3) }].into_iter().map(InputPart::range).collect();
         let recursive = NativeDiscoveryScope::new(dir.0.to_string_lossy().into_owned(), None, vec![]);
         let flat = NativeDiscoveryScope::new(dir.0.to_string_lossy().into_owned(), Some(0), vec![]);
         let folder = dir.0.join("index");

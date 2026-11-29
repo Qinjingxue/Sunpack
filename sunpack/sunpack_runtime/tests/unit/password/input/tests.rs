@@ -5,7 +5,7 @@ use crate::test_support::temp_file;
 fn available_prefix_visits_each_range_once_before_a_gap() {
     let file = temp_file("password_available_prefix", b"volume");
     let path = file.to_string_lossy().into_owned();
-    let ranges: Vec<_> = (0..256).map(|i| InputExtent {
+    let ranges: Vec<_> = (0..256).map(|i| InputExtent { unconfirmed_volume: false,
         view: None,
         path: path.clone(), start: if i == 128 { 10 } else { 0 }, end: Some(6),
     }).collect();
@@ -58,7 +58,7 @@ fn disk_relative_reads_visit_only_the_requested_volume_edges() {
     let file = temp_file("native_disk_edges", &bytes);
     let path = file.to_string_lossy().into_owned();
     let plan = VolumeAttemptPlan {
-        sources: (0..128).map(|start| InputExtent {
+        sources: (0..128).map(|start| InputExtent { unconfirmed_volume: false,
             view: None,
             path: path.clone(), start, end: Some(start + 1),
         }).collect(),
@@ -101,7 +101,7 @@ fn logical_crc_reuses_geometry_between_volume_boundaries() {
     let mut start = 0;
     let sources = (0..VOLUMES).map(|i| {
         let end = start + if i < 2 { 4 * CHUNK as u64 } else { 1 };
-        let extent = InputExtent { view: None, path: path.to_string(), start, end: Some(end) };
+        let extent = InputExtent { unconfirmed_volume: false, view: None, path: path.to_string(), start, end: Some(end) };
         start = end;
         extent
     }).collect();
@@ -155,7 +155,7 @@ fn tail_total_table_prefers_source_then_falls_back_to_global_trim() {
     ];
     let sources: Vec<_> = paths
         .iter()
-        .map(|path| InputExtent {
+        .map(|path| InputExtent { unconfirmed_volume: false,
             view: None,
             path: path.to_string_lossy().into_owned(),
             start: 0,
@@ -258,7 +258,7 @@ fn delayed_read_keeps_unavailable_choices_separate_from_readable_bytes() {
     ];
     std::fs::remove_file(&paths[3]).unwrap();
     let plan = VolumeAttemptPlan {
-        sources: paths.iter().map(|path| InputExtent {
+        sources: paths.iter().map(|path| InputExtent { unconfirmed_volume: false,
             view: None,
             path: path.to_string_lossy().into_owned(), start: 0, end: Some(1),
         }).collect(),
@@ -315,11 +315,11 @@ fn same_size_replacement_cannot_supply_projected_volume_evidence() {
     let view = ConfiguredViews::parse([Some("apate:1")].into_iter()).unwrap()
         .derive_views(&file, &mut Default::default()).unwrap().pop().unwrap();
     drop(file);
-    let extent = |path: &std::path::Path, start| InputExtent {
+    let extent = |path: &std::path::Path, start| InputExtent { unconfirmed_volume: false,
         view: None, path: path.to_string_lossy().into_owned(), start, end: Some(start + 1),
     };
     let plain = extent(&carrier, 1);
-    let mapped = InputExtent { view: Some(view), ..plain.clone() };
+    let mapped = InputExtent { unconfirmed_volume: false, view: Some(view), ..plain.clone() };
     let plan = VolumeAttemptPlan {
         sources: Box::new([extent(&head, 0), plain, mapped]),
         domains: [vec![0], vec![1, 2]].map(|choices| VolumeDomain { choices: Arc::new(choices) }).into(),
@@ -373,7 +373,7 @@ fn equal_volume_evidence_reuses_its_comparison_bytes() {
     }
     let mut paths = vec![temp_file("shared_evidence_head", b"H--"), temp_file("distinct_tail", &carrier)];
     paths.extend((0..COPIES).map(|_| temp_file("repeated_tail", b"B")));
-    let mut sources: Vec<_> = paths.iter().map(|path| InputExtent {
+    let mut sources: Vec<_> = paths.iter().map(|path| InputExtent { unconfirmed_volume: false,
         view: None,
         path: path.to_string_lossy().into_owned(), start: 0, end: Some(1),
     }).collect();
@@ -387,7 +387,7 @@ fn equal_volume_evidence_reuses_its_comparison_bytes() {
     assert_eq!(views.len(), 8);
     drop(file);
     for view in views {
-        sources.push(InputExtent { view: Some(view), ..sources[1].clone() });
+        sources.push(InputExtent { unconfirmed_volume: false, view: Some(view), ..sources[1].clone() });
     }
     let plan = VolumeAttemptPlan {
         domains: [vec![0], (1..sources.len()).collect()].map(|choices|
@@ -404,7 +404,7 @@ fn equal_volume_evidence_reuses_its_comparison_bytes() {
         tail_totals: Box::default(),
     };
     // Relations kept the plain representative of this exact mapped head.
-    let head = InputExtent { start: 1, end: Some(2), view: Some(Arc::new(crate::io::view::ReadView {
+    let head = InputExtent { unconfirmed_volume: false, start: 1, end: Some(2), view: Some(Arc::new(crate::io::view::ReadView {
         generation: None,
         method: crate::io::view::ViewMethod::Apate, depth: 1, physical_size: 3,
         spans: vec![crate::io::view::Span { start: 2, end: 3, reverse: false },
@@ -433,7 +433,7 @@ fn length_partitions_preserve_all_offsets_and_prune_impossible_prefixes() {
     let file = temp_file("volume_length_frontier", &[b'x'; 512]);
     let path = file.to_string_lossy().into_owned();
     for (slots, only_longest) in [(8, false), (32, true)] {
-        let mut sources = vec![InputExtent {
+        let mut sources = vec![InputExtent { unconfirmed_volume: false,
             path: path.clone(),
             start: 0,
             end: Some(1),
@@ -445,7 +445,7 @@ fn length_partitions_preserve_all_offsets_and_prune_impossible_prefixes() {
         for index in 0..slots {
             let first = sources.len();
             for length in [1, 1 + (1u64 << index)] {
-                sources.push(InputExtent {
+                sources.push(InputExtent { unconfirmed_volume: false,
                     path: path.clone(),
                     start: index + 1,
                     end: Some(index + 1 + length),

@@ -378,7 +378,7 @@ fn shared_logical_order_does_not_replace_relation_primary() {
 #[test]
 fn prepared_continuation_requires_one_plan_to_cover_all_members() {
     let part = |path: &str, number, start| {
-        let mut part = InputPart::range(InputExtent {
+        let mut part = InputPart::range(InputExtent { unconfirmed_volume: false,
             path: path.into(), view: None, start, end: Some(start + 20),
         });
         part.volume_number = Some(number);

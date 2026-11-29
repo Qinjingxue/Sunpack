@@ -34,7 +34,7 @@ pub(crate) fn common_attempt_prefix(
         end = end.min(source_end);
     }
     if !admitted || end <= head.start { return prefix; }
-    vec![InputExtent { end: Some(end), ..head.clone() }]
+    vec![InputExtent { unconfirmed_volume: false, end: Some(end), ..head.clone() }]
 }
 
 fn common_prefix_with_head_len(
@@ -124,7 +124,7 @@ fn common_prefix_with_head_len(
         if !seen.insert((&extent.path, extent.view.as_deref(), extent.start, end)) {
             break;
         }
-        result.push(InputExtent {
+        result.push(InputExtent { unconfirmed_volume: false,
             view: extent.view.clone(),
             path: extent.path.clone(),
             start: extent.start,
@@ -144,7 +144,7 @@ mod tests {
         VolumeAttemptPlan {
             sources: ["head", "middle", "tail", "other"]
                 .into_iter()
-                .map(|path| InputExtent {
+                .map(|path| InputExtent { unconfirmed_volume: false,
                     view: None,
                     path: path.into(),
                     start: 10,

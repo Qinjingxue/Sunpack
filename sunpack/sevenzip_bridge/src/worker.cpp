@@ -175,6 +175,7 @@ bool read_extent_field(wire::RequestReader& reader, std::string_view key,
                        sunpack::sevenzip::ExtractInputRange& range) {
     if (key == "path") range.path = utf8_to_wide(reader.text());
     else if (key == "start") range.start = reader.number();
+    else if (key == "unconfirmed_volume") range.unconfirmed_volume = reader.boolean();
     else if (key == "end") {
         range.end = reader.number();
         range.has_end = true;
@@ -332,7 +333,7 @@ void read_input_parts(wire::RequestReader& reader, WorkerArchiveInput& input) {
             if (!input.missing_volume_number && number != previous + 1)
                 input.missing_volume_number = static_cast<int>(previous + 1);
             previous = number;
-            if (input.ranges.empty() && range.start == 0 && !range.has_end && !range.view) {
+            if (input.ranges.empty() && range.start == 0 && !range.has_end && !range.view && !range.unconfirmed_volume) {
                 input.part_paths.push_back(std::move(range.path));
             } else {
                 // Keep whole-file volumes in the compact path representation.
@@ -1269,13 +1270,13 @@ bool uncertain_volume_password(const sunpack::sevenzip::ExtractArchiveResult& re
 
 bool volume_composition_failure(const sunpack::sevenzip::ExtractArchiveResult& result,
                                 const sunpack::sevenzip::ExtractionReplay& replay,
-                                bool password_verified) {
+                                bool password_verified, bool membership_failure) {
     using namespace sunpack::sevenzip;
     if (result.status == PasswordTestStatus::Ok ||
         result.unsupported_method || result.status == PasswordTestStatus::BackendUnavailable ||
         result.status == PasswordTestStatus::Error ||
         (FAILED(result.input_trace.read_hresult) && result.missing_volume_evidence != "open_volume_file_missing")) return false;
-    const bool can_attribute_to_volume = password_verified || result.password_crc_proven_items != 0 ||
+    const bool can_attribute_to_volume = membership_failure || password_verified || result.password_crc_proven_items != 0 ||
         uncertain_volume_password(result, replay);
     if (!can_attribute_to_volume && (result.encrypted || result.wrong_password || result.password_rejected)) return false;
     if (result.missing_volume) return true;
@@ -1286,7 +1287,19 @@ bool volume_composition_failure(const sunpack::sevenzip::ExtractArchiveResult& r
         result.failure_kind != "unexpected_end" && result.failure_kind != "missing_volume_or_tail") return false;
     // Binary readers record whether a variable source/range participated.
     // Seeks, fixed tails and failures confined to the fixed head are not proof.
-    return replay.uncertain_read.load(std::memory_order_relaxed);
+    return membership_failure || replay.uncertain_read.load(std::memory_order_relaxed);
+}
+
+bool unconfirmed_volume_failure(const sunpack::sevenzip::ExtractArchiveResult& result,
+                                const sunpack::sevenzip::ExtractionReplay& replay, bool password_verified) {
+    using namespace sunpack::sevenzip;
+    if (replay.unconfirmed_slots.empty() || result.status != PasswordTestStatus::Damaged ||
+        result.missing_volume || FAILED(result.input_trace.read_hresult) ||
+        (result.encrypted && !password_verified && !result.password_crc_proven_items &&
+            !replay.failed_member_passed_verifier)) return false;
+    if (result.failure_stage == "item_extract")
+        return replay.failed_member_read_unconfirmed.value_or(false);
+    return result.failure_stage == "archive_open" && replay.member_read_unconfirmed.load(std::memory_order_relaxed);
 }
 
 using RequestExecution = std::variant<RequestOutcome, sunpack::sevenzip::ExtractArchiveResult>;
@@ -1387,6 +1400,18 @@ RequestExecution execute_request(
         if (measure_resolution) ++extract_calls;
 #endif
         if (volume_trials) volume_replay->volume_output_started = true;
+        if (volume_replay) {
+            volume_replay->unconfirmed_slots.clear();
+            volume_replay->failed_member_read_unconfirmed.reset();
+            volume_replay->failed_member_passed_verifier = false;
+            volume_replay->member_read_unconfirmed.store(false, std::memory_order_relaxed);
+            // PKZIP uses named, disk-relative streams. Record the actual
+            // selected disk ordinals, including an unopposed candidate.
+            if (format_hint == L"zip" && uses_named_volume_streams(request.archive_input.mode)) {
+                for (std::size_t i = 1; i < archive_input.ranges.size(); ++i)
+                    if (archive_input.ranges[i].unconfirmed_volume) volume_replay->unconfirmed_slots.push_back(i);
+            }
+        }
         // The callback is synchronous and its emit() serializes calls. Each
         // password/composition keeps its own progress counters on this stack.
         auto attempt_progress = progress;
@@ -1398,6 +1423,7 @@ RequestExecution execute_request(
     };
 
     ExtractArchiveResult result;
+    bool membership_failure = false;
     for (;;) {
         if (volume_trials) {
             auto& cursor = volume_replay->volumes;
@@ -1424,7 +1450,8 @@ RequestExecution execute_request(
                     result.wrong_password = result.password_rejected = result.password_candidates_all_rejected = false;
                     result.missing_volume_evidence = ambiguous ? "" : "volume_attempts_exhausted";
                     if (result.failure_stage.empty()) result.failure_stage = "archive_open";
-                    result.failure_kind = ambiguous ? "password_or_volume_inconclusive" : "missing_volume";
+                    if (ambiguous || !membership_failure)
+                        result.failure_kind = ambiguous ? "password_or_volume_inconclusive" : "missing_volume";
                     result.message = ambiguous ? "password or volume composition remains unconfirmed" :
                         "no supplied volume composition completed the archive";
                     break;
@@ -1716,6 +1743,7 @@ RequestExecution execute_request(
         if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
 
         const bool password_verified = request.password_verified || (volume_replay && volume_replay->confirmed_candidate_index >= 0);
+        membership_failure = volume_replay && unconfirmed_volume_failure(result, *volume_replay, password_verified);
         if (volume_trials && (uncertain_volume_password(result, *volume_replay) ||
             (volume_replay->volume_password_uncertain && result.password_candidates_all_rejected))) {
             if (!password_verified) volume_replay->volume_password_ambiguous = true;
@@ -1729,7 +1757,7 @@ RequestExecution execute_request(
         if (result.status == PasswordTestStatus::Ok && result.matched_index == probe_index)
             result.resolution_probe_qpc = probe_qpc;
 #endif
-        if (!volume_trials || !volume_composition_failure(result, *volume_replay, password_verified)) break;
+        if (!volume_trials || !volume_composition_failure(result, *volume_replay, password_verified, membership_failure)) break;
         if (archive_input.missing_volume_number > 0 &&
             std::none_of(request.archive_input.volume_attempts.layouts.begin(), request.archive_input.volume_attempts.layouts.end(),
                 [&](const auto& layout) {
@@ -1779,6 +1807,12 @@ RequestExecution execute_request(
             result.failure_kind = "missing_volume";
             result.message = "archive split volume appears incomplete";
         }
+    }
+
+    if (membership_failure && !result.missing_volume && result.status == PasswordTestStatus::Damaged) {
+        result.missing_volume = true;
+        result.missing_volume_evidence = "volume_attempts_exhausted";
+        result.message = "no supplied volume composition completed the archive";
     }
 
     return RequestExecution{std::move(result)};
