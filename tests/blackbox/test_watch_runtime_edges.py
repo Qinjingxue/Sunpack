@@ -441,7 +441,7 @@ def test_settled_outputs_ignore_old_writes_but_admit_changes_after_restart(
         package.json("daemon", "start", "-nt")
         package.await_watch_admission()
         assert not list(real.rglob("generated.txt"))
-        history = native_fixture("display_events", path=str(package.data / ".sunpack_watch" / "events.json"))["history"]
+        history = package.watch_display()["history"]
         assert not [row for row in history if row["event"] in {"candidate_active", "pipeline_request_started"}
                     and Path(row.get("path", "")).name == inner.name], history
         nested, = real.rglob(inner.name)

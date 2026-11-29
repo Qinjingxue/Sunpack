@@ -1590,7 +1590,7 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     pending.get_mut(&changed).unwrap().candidate.size += 1;
     let mut inputs = Vec::new();
     let mut trackers = HashMap::new();
-    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, &groups, &captured, &mut inputs, &mut trackers);
+    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &captured, &mut inputs, &mut trackers);
     let tracker = trackers.remove(&watch_path_key("split.002")).unwrap();
     let learned = tracker.summary().0;
     tracker.observe(23.5, false, false, true);
@@ -1891,10 +1891,14 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     drop(deferred);
     assert_eq!(observer.outputs.lock().unwrap().paths.len(), 2);
     assert!(observer.claimed.lock().unwrap().finished.is_empty());
+    // A directly admitted head can itself be a physical input of another root.
+    observer.groups.lock().unwrap().owners.insert(key(head), head.to_str().unwrap().into());
+    observer.roots_planned([("third", &[head.to_string_lossy().into_owned()][..])].into_iter());
     {
         let mut groups = observer.groups.lock().unwrap();
+        assert!(!groups.can_finish_root(&key(head)));
         groups.take(&key(head));
-        assert!(!groups.can_finish_alias(&key(other)));
+        assert!(!groups.can_finish_root(&key(other)));
     }
 
     // A single head can finish independently when only the tail was

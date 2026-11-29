@@ -5,7 +5,6 @@ import subprocess
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import psutil
 import pytest
@@ -31,15 +30,13 @@ def _zip(path, name, payload):
         archive.writestr(name, payload)
 
 
-def _staged_worker(package, tmp_path):
-    warmup = tmp_path / "warmup.zip"
-    _zip(warmup, "warmup.txt", b"warmup")
-    package.json("extract", "-o", tmp_path / "warmup-out", warmup)
-    worker_path = package.launcher.parent.parent / "tools" / "sunpack_sevenzip_worker.exe"
-    return next(
-        process for process in psutil.process_iter(["exe"])
-        if process.info["exe"] and Path(process.info["exe"]) == worker_path
-    )
+def _staged_worker(package):
+    # Watch startup has already handshaken with this runtime's worker.
+    state, = package.data.glob("runtime-*.state")
+    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    workers = [child for child in owner.children() if child.name() == "sunpack_sevenzip_worker.exe"]
+    assert len(workers) == 1, (owner, workers)
+    return workers[0]
 
 
 def test_live_watch_cancel_preserves_concurrent_cli_output_with_same_name(package, tmp_path):
@@ -56,10 +53,11 @@ def test_live_watch_cancel_preserves_concurrent_cli_output_with_same_name(packag
     foreground = tmp_path / "same.zip"
     _zip(incoming, "member.txt", b"cancelled Watch archive")
     _zip(foreground, "member.txt", b"successful CLI archive")
-    package.configure(post_extract={"archive_cleanup_mode": "d"})
+    # A suspended worker cannot acknowledge the foreground CLI priority change.
+    package.configure(runtime={"process_mode": "high"}, post_extract={"archive_cleanup_mode": "d"})
     package.json("watch", "add", watched, "-o", output)
     with package.watch_session(), ThreadPoolExecutor(max_workers=1) as executor:
-        worker = _staged_worker(package, tmp_path)
+        worker = _staged_worker(package)
         worker.suspend()
         try:
             incoming.replace(source)
@@ -100,7 +98,7 @@ def test_live_watch_cancel_replays_the_new_generation_of_the_same_file(package, 
 
     package.json("watch", "add", watched, "-o", output)
     with package.watch_session():
-        worker = _staged_worker(package, tmp_path)
+        worker = _staged_worker(package)
         worker.suspend()
         try:
             incoming.replace(source)
@@ -134,12 +132,14 @@ def test_foreground_nested_output_survives_watch_pause_during_extraction(package
     incoming = tmp_path / "live.zip"
     _zip(incoming, "live.txt", b"independent Watch work")
 
+    # Start in the foreground CLI's mode before suspending the shared worker.
+    package.configure(runtime={"process_mode": "high"})
     package.json("watch", "add", "-R", watched, "-o", watch_output)
     package.json("daemon", "start", "-nt")
     produced = watched / "outer" / inner.name
     try:
         with ThreadPoolExecutor(max_workers=1) as executor:
-            worker = _staged_worker(package, tmp_path)
+            worker = _staged_worker(package)
             owner = worker.parent()
             worker.suspend()
             try:
@@ -257,7 +257,7 @@ def test_watch_replays_changed_source_without_cancelling_its_batch_siblings(pack
     # directory into place admits both inputs in the same checkpoint.
     package.json("watch", "add", watched, "-o", output)
     package.json("daemon", "start", "-nt")
-    worker = _staged_worker(package, tmp_path)
+    worker = _staged_worker(package)
     owner = worker.parent()
     worker.suspend()
     try:
@@ -340,7 +340,7 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
         )
     package.json("watch", "add", watched, "-o", output, "-d")
     package.json("daemon", "start", "-nt")
-    worker = _staged_worker(package, tmp_path)
+    worker = _staged_worker(package)
     owner = worker.parent()
     events = package.data / ".sunpack_watch" / "events.json"
     batch = None

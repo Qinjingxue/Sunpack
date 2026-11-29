@@ -525,11 +525,10 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let request = serde_json::from_reader(io::stdin().lock())?;
     let is_display = matches!(&request, Request::DisplayEvents { .. });
     let result = match run(request) {
-        // Let an external test distinguish a live snapshot's sharing conflict
-        // from a broken snapshot without depending on the error's language.
-        Err(error) if is_display && cfg!(windows) && error.raw_os_error() == Some(32) => {
+        // Publication can replace the manifest or retire a run between opens.
+        Err(error) if is_display && cfg!(windows) && matches!(error.raw_os_error(), Some(2 | 32)) => {
             eprintln!("{error}");
-            return Ok(std::process::ExitCode::from(32));
+            return Ok(std::process::ExitCode::from(error.raw_os_error().unwrap() as u8));
         }
         result => result?,
     };

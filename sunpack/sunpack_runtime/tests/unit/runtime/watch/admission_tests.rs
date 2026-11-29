@@ -1018,6 +1018,57 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
 }
 
 #[test]
+fn completing_volume_alias_preserves_independently_admitted_head() {
+    let marker = crate::test_support::temp_file("watch_alias_owner", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let directory = base.join("input");
+    let head = directory.join("archive.part1.exe");
+    let tail = directory.join("archive.part2.rar");
+    let candidates = [&head, &tail].map(|path| {
+        fs::write(path, b"volume").unwrap();
+        watch_candidate_for_path(path, None).unwrap().unwrap()
+    });
+    scheduler.journal.commit(true, |state| Ok(state.pending_operations(
+        candidates.iter().map(|c| (pending_observation(c), directory.to_string_lossy().into_owned(), None)),
+        false, "", false, None,
+    ))).unwrap();
+    let [first, last] = candidates;
+    scheduler.active_paths.insert(key(&head), Arc::from("head-request"));
+    scheduler.active_paths.insert(key(&tail), Arc::from("tail-request"));
+    let group = Arc::new(SourceGroup { path: head.clone(), members: vec![first.path.clone(), last.path.clone()] });
+    let mut archive = super::tests::completion_archive(&first.path, 1, None);
+    archive.source_paths.push(tail.clone());
+    let mut outcome = Outcome::default();
+    outcome.archives.push(archive);
+    let (outcome, _) = scheduler.apply_completion("tail-request", CompletionContext {
+        max_depth: 1, deep: false, root: key(&directory), recovery: None, password_scope: directory.clone(),
+        password_signature: Arc::default(), inputs: vec![last], quiet: HashMap::new(), dirty: HashSet::new(),
+        groups: HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
+        claimed: Arc::default(), toast: None, task: None,
+    }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+    assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
+    let observer = WatchObserver {
+        deep: false, dedup_generation: None, dedup: Arc::clone(&scheduler.dedup),
+        dedup_scope: scheduler.roots[&key(&directory)].1.clone(), catalog: Arc::clone(&scheduler.catalog),
+        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("head-request"),
+        toast: None, hub: Arc::clone(&scheduler.hub), claimed: Arc::default(),
+        groups: Arc::new(Mutex::new(SourceGroups {
+            owners: HashMap::from([(key(&head), SourceOwner::from(first.path.as_str()))]), ..Default::default()
+        })),
+    };
+    observer.register_output(&outcome.archives[0], &base.join("extracted")).unwrap();
+    // An invalidated recovery source can be reported while extraction owns
+    // the output. Its rollback receipt must remain with the in-flight request.
+    scheduler.retire_recovery(std::iter::once(first.path.clone())).unwrap();
+    assert!(scheduler.journal.state().pending(&first.path).unwrap().has_output_work());
+    drop(observer);
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn password_reload_during_extraction_retries_the_completed_blocker() {
     let marker = crate::test_support::temp_file("watch_password_during_request", b"");
     let base = marker.with_extension("watch");

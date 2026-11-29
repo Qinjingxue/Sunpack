@@ -2228,16 +2228,17 @@ fn park_claimed_deadlines(
 // Claimed siblings cannot be admitted while the owner runs. Transfer their old
 // queued observations into its completion. Events during ownership are only
 // dirty names, re-observed after completion.
-fn consume_claimed_pending(
+fn consume_claimed_pending<'a>(
     pending: &mut HashMap<String, Pending>,
     due: &mut BTreeMap<(Instant, String), ()>,
     unpublished: &mut HashSet<String>,
-    groups: &HashMap<String, Arc<SourceGroup>>,
+    paths: impl Iterator<Item = &'a String>,
     captured: &HashMap<String, Option<WatchCandidateRow>>,
     inputs: &mut Vec<WatchCandidateRow>,
     quiet: &mut HashMap<String, quiet::Activity>,
 ) {
-    for path in groups.keys() {
+    if pending.is_empty() { return; }
+    for path in paths {
         if captured.get(path).and_then(Option::as_ref).is_some_and(|before|
             pending.get(path).is_some_and(|queued| quiet::changed(before, &queued.candidate))) {
             continue;
@@ -2506,7 +2507,10 @@ impl SourceGroups {
         self.roots.insert(root, group);
     }
 
-    fn can_finish_alias(&self, root: &str) -> bool {
+    fn can_finish_root(&self, root: &str) -> bool {
+        if let Some(owner) = self.owners.get(root) {
+            return !owner.shared && self.members.get(root).is_none_or(|&count| count <= 1);
+        }
         let Some(group) = self.roots.get(root) else { return false; };
         let mut has_owner = false;
         for member in &group.members {
@@ -3937,8 +3941,9 @@ impl Scheduler {
         let mut retired = Vec::new();
         for path in paths {
             let id = watch_path_key(&path);
+            // Reobserve a changed recovery source when its active owner settles.
+            if self.defer_claimed_path(&id) { continue; }
             let entry = self.journal.state().entry_by_key(&id);
-            if entry.as_deref().is_some_and(|entry| self.claimed_continuation(entry, &id)) { continue; }
             if !self.pending.contains_key(&id) && entry.is_none()
                 && self.journal.state().pending(&path).is_none() { continue; }
             if let Some(pending) = self.pending.remove(&id) { self.due.remove(&(pending.due, id.clone())); }
@@ -6203,7 +6208,8 @@ impl Scheduler {
         // Root and request completion already run on the shared blocking stage.
         consume_claimed_pending(
             &mut self.pending, &mut self.due, &mut self.unpublished,
-            &active.groups, &active.claimed.lock().unwrap().candidates, &mut active.inputs, &mut active.quiet,
+            active.groups.keys().filter(|path| self.active_paths.get(*path).is_none_or(|owner| owner.as_ref() == batch)),
+            &active.claimed.lock().unwrap().candidates, &mut active.inputs, &mut active.quiet,
         );
         let mut quiet = std::mem::take(&mut active.quiet);
         let dirty = std::mem::take(&mut active.dirty);
@@ -6556,11 +6562,7 @@ impl Scheduler {
             // the other volumes, retire only their physical pending records.
             if !completed.cancelled {
                 if id != canonical_id {
-                    if resumed.is_some() {
-                        operations.settle_pending(&candidate.path, None);
-                    } else {
-                        operations.finish_pending(&candidate.path, None);
-                    }
+                    operations.complete_entry(&candidate.path, None, resumed.is_some(), true);
                 }
                 if self.pending.contains_key(&canonical_id)
                     || !projected_groups.insert(canonical_id.clone())
@@ -6598,13 +6600,15 @@ impl Scheduler {
                 && group.is_some_and(|group| group.members.len() > 1);
             let blocker = input_failure.filter(|input| watch_retryable(input, multipart_failure));
             let retryable = blocker.is_some();
-            let candidate = if completed.cancelled || id == canonical_id {
-                std::borrow::Cow::Borrowed(candidate)
-            } else if let Some(&head) = canonical_inputs.get_or_init(|| {
-                active.inputs.iter().map(|candidate| (watch_path_key(&candidate.path), candidate))
-                    .collect::<HashMap<_, _>>()
-            }).get(&canonical_id) {
-                std::borrow::Cow::Borrowed(head)
+            let admitted = if completed.cancelled || id == canonical_id {
+                Some(candidate)
+            } else {
+                canonical_inputs.get_or_init(|| active.inputs.iter()
+                    .map(|candidate| (watch_path_key(&candidate.path), candidate)).collect::<HashMap<_, _>>())
+                    .get(&canonical_id).copied()
+            };
+            let candidate = if let Some(input) = admitted {
+                std::borrow::Cow::Borrowed(input)
             } else if error.is_none() {
                 // Successful source cleanup may already have removed the
                 // head. No blocker observation is needed for a success.
@@ -6616,6 +6620,11 @@ impl Scheduler {
                     continue;
                 };
                 std::borrow::Cow::Owned(head)
+            };
+            // Project a tail's result onto its head, but only this completion's
+            // admitted observations can release a durable output owner.
+            let finish = |ops: &mut crate::watch_store::NativeWatchOperations, entry, settled| {
+                ops.complete_entry(&candidate.path, entry, settled, admitted.is_some());
             };
             let stale = error.is_some()
                 // A retained terminal child may outlive its successfully
@@ -6638,16 +6647,15 @@ impl Scheduler {
                 // being renamed or consumed by a different request. Its old
                 // name no longer represents a live extraction failure.
                 let entry = (canonical != candidate.path)
-                    .then(|| self.journal.state().entry(&candidate.path))
-                    .flatten();
-                operations.finish_pending(&candidate.path, entry);
+                    .then(|| self.journal.state().entry(&candidate.path)).flatten();
+                finish(&mut operations, entry, false);
                 continue;
             }
             if (retryable || discovery_failure.is_some_and(|failure| failure.kind == FailureKind::MissingVolume || failure.is_password_retry()))
                 && (failed_archive.is_some() || !self.settings.filesystem.read_views.has_mapped_views())
                 && failed_archive.is_none_or(|archive| is_only_blocked_layout(archive, archives.map_or(&[], Vec::as_slice)))
                 && self.hub.completed_families.covers(Path::new(&canonical), active.deep, failed_archive) {
-                operations.finish_pending(&candidate.path, None);
+                finish(&mut operations, None, false);
                 continue;
             }
             // An ordinary arrival can resolve to a generated head. That is a
@@ -6740,7 +6748,7 @@ impl Scheduler {
                 if let Some(input_error) = input_error.filter(|_| discovery_failure.is_some()) {
                     reported_discovery.insert(input_error.path.as_path());
                 }
-                operations.finish_pending(&candidate.path, record);
+                finish(&mut operations, record, false);
                 continue;
             }
             let event = if completed.cancelled {
@@ -6811,15 +6819,15 @@ impl Scheduler {
             if defer_output {
                 // Keep the failed generation for the next normal Watch startup. Repeated
                 // writes against the same failing device must not drive a live retry loop.
-                let update = (pending_observation(&candidate), self.roots[&active.root].1.root.clone(),
-                    recovery.map(|r| Arc::new(r.record())));
-                operations.extend(self.journal.state().pending_operations([update], true,
-                    &active.password_scope.to_string_lossy(), recovery.is_some(), None));
+                if admitted.is_some() || !self.active_paths.contains_key(&watch_path_key(&candidate.path)) {
+                    let update = (pending_observation(&candidate), self.roots[&active.root].1.root.clone(),
+                        recovery.map(|r| Arc::new(r.record())));
+                    operations.extend(self.journal.state().pending_operations([update], true,
+                        &active.password_scope.to_string_lossy(), recovery.is_some(), None));
+                }
                 if let Some(entry) = record { operations.put_entry(entry); }
-            } else if resumed.is_some() {
-                operations.settle_pending(&candidate.path, record);
             } else {
-                operations.finish_pending(&candidate.path, record);
+                finish(&mut operations, record, resumed.is_some());
             }
         }
         if !completed.cancelled {
@@ -6912,7 +6920,7 @@ impl Scheduler {
         operations: &mut crate::watch_store::NativeWatchOperations,
     ) -> io::Result<()> {
         let id = watch_path_key(path);
-        if self.pending.contains_key(&id) { return Ok(()); }
+        if self.pending.contains_key(&id) || self.defer_claimed_path(&id) { return Ok(()); }
         if recorded_file_is_absent(path) {
             operations.finish_pending(path, None);
             return Ok(());
@@ -7565,7 +7573,7 @@ impl Observer for WatchObserver {
         let mut groups = self.groups.lock().unwrap();
         // A tail can own the WAL and outputs of several independent heads.
         // Keep their aggregate until request finish, even after a peer settles.
-        if !groups.owners.contains_key(&root) && !groups.can_finish_alias(&root) {
+        if !groups.can_finish_root(&root) {
             return Ok(outcome);
         }
         let aliases = groups.take(&root);

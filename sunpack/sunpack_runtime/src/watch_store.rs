@@ -734,21 +734,18 @@ impl NativeWatchOperations {
     }
 
     pub(crate) fn finish_pending(&mut self, path: &str, entry: Option<Arc<EntryRecord>>) {
-        self.finish_pending_as(path, entry, Collection::Entries);
+        self.complete_entry(path, entry, false, true);
     }
 
-    pub(crate) fn settle_pending(&mut self, path: &str, entry: Option<Arc<EntryRecord>>) {
-        self.finish_pending_as(path, entry, Collection::SettledEntries);
-    }
-
-    fn finish_pending_as(&mut self, path: &str, entry: Option<Arc<EntryRecord>>, collection: Collection) {
+    pub(crate) fn complete_entry(&mut self, path: &str, entry: Option<Arc<EntryRecord>>, settled: bool, retire_pending: bool) {
         let key = watch_path_key(path);
+        let collection = if settled { Collection::SettledEntries } else { Collection::Entries };
+        if retire_pending { self.retire_pending(key.clone()); }
         let retry = match entry {
-            Some(entry) => Operation::PutEntry(key.clone(), entry),
-            None => Operation::Delete(collection, key.clone()),
+            Some(entry) => Operation::PutEntry(key, entry),
+            None => Operation::Delete(collection, key),
         };
         self.0.push(retry);
-        self.retire_pending(key);
     }
 
     pub(crate) fn retire_pending(&mut self, key: String) {

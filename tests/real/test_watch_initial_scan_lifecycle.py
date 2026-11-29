@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import io
 import shutil
-import subprocess
 import zipfile
 from pathlib import Path
 
@@ -49,19 +48,8 @@ def test_scan_flags_survive_live_edits_restart_and_split_recovery(package, tmp_p
         next_file.write_text(text, encoding="utf-8")
         next_file.replace(roots_file)
 
-    def read_display():
-        try:
-            return pending.display()
-        except subprocess.CalledProcessError as error:
-            # Publication can race a read of the manifest or its data files.
-            if error.returncode != 32 and not error.stderr.startswith(
-                ("Error: Os { code: 2,", "Error: Os { code: 32,")
-            ):
-                raise
-            return None
-
     def scan_events(*, wait=True):
-        display = wait_for(read_display, "readable Watch event snapshot") if wait else read_display()
+        display = package.watch_display() if wait else package.try_watch_display()
         if display is None:
             return None
         return [

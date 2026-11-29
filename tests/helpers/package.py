@@ -73,16 +73,24 @@ class Package:
     def watch_event_file(self):
         return self.data / ".sunpack_watch" / "events.json"
 
+    def try_watch_display(self):
+        try:
+            return native_fixture("display_events", path=str(self.watch_event_file))
+        except subprocess.CalledProcessError as error:
+            # A manifest or run can be replaced between the reader's opens.
+            if error.returncode in (2, 32):
+                return None
+            raise
+
     def watch_display(self):
-        return native_fixture("display_events", path=str(self.watch_event_file))
+        return wait_for(self.try_watch_display, "readable Watch event snapshot")
 
     def watch_event(self, *kinds, path=None, after=None, root=None, raw=False):
         if not self.watch_event_file.is_file():
             return None
-        try:
-            display = self.watch_display()
-        except subprocess.CalledProcessError:
-            return None  # The display store can be publishing its manifest.
+        display = self.try_watch_display()
+        if display is None:
+            return None
         if raw:
             # Download scenarios also inspect grouped cards and historical events.
             rows = chain(display["history"], display["live"])
