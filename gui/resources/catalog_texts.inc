@@ -1771,11 +1771,11 @@ constexpr Message setting_messages[] = {
         "CLI에서 클립보드 암호 사용",
     }},
     {"fields/passwords/recent_success_enabled/description", {
-        "自动保存成功解压所用的密码。关闭后仍可使用已有历史。",
-        "Save passwords used in successful extractions. Existing history remains available when disabled.",
-        "自動儲存成功解壓縮所用的密碼。關閉後仍可使用既有記錄。",
-        "展開に成功したパスワードを自動保存します。無効にしても既存の履歴は使用できます。",
-        "압축 해제에 성공한 암호를 자동으로 저장합니다. 꺼도 기존 기록은 사용할 수 있습니다.",
+        "自动保存成功解压所用的密码",
+        "Save passwords used in successful extractions",
+        "自動儲存成功解壓縮所用的密碼",
+        "展開に成功したパスワードを自動保存します",
+        "압축 해제에 성공한 암호를 자동으로 저장합니다",
     }},
     {"fields/passwords/recent_success_enabled/label", {
         "保存最近成功密码",
