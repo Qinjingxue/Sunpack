@@ -57,7 +57,8 @@ fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
     // An editor can unlink the old name before publishing an invalid replacement.
     fs::remove_file(&path).unwrap();
     assert!(store.snapshot_for_request().global().iter().next().is_none());
-    assert!(store.snapshot().global().iter().next().is_none());
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.snapshot()));
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.validated_fallback().unwrap()));
     let invalid = br#"{"recent_success_history":[],"passwords":[],"clipboard_history":null}"#;
     fs::write(&path, invalid).unwrap();
 

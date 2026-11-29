@@ -543,13 +543,6 @@ struct StoreState {
     snapshot: Arc<PasswordSnapshot>,
 }
 
-impl StoreState {
-    fn current(&self) -> Arc<PasswordSnapshot> {
-        static EMPTY: std::sync::LazyLock<Arc<PasswordSnapshot>> = std::sync::LazyLock::new(Arc::default);
-        if self.missing_since.is_some() { Arc::clone(&EMPTY) } else { Arc::clone(&self.snapshot) }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadMode {
     Refresh,
@@ -606,12 +599,12 @@ impl BuiltinStore {
     }
 
     pub fn snapshot(&self) -> Arc<PasswordSnapshot> {
-        self.state.lock().unwrap_or_else(|error| error.into_inner()).current()
+        self.state.lock().unwrap_or_else(|error| error.into_inner()).snapshot.clone()
     }
 
     pub(crate) fn validated_fallback(&self) -> Option<Arc<PasswordSnapshot>> {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.validated_records.map(|_| state.current())
+        state.validated_records.map(|_| Arc::clone(&state.snapshot))
     }
 
     pub(crate) fn release_missing_snapshot(&self) {
@@ -642,9 +635,13 @@ impl BuiltinStore {
 
     fn request_snapshot(&self, mode: ReadMode) -> Arc<PasswordSnapshot> {
         self.read_snapshot(mode).unwrap_or_else(|error| {
-            if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("Cannot load password JSON; keeping the last valid snapshot: {error}");
+            if error.kind() == io::ErrorKind::NotFound {
+                // This request observed an absent file. Watch keeps its published
+                // generation until reload confirms the deletion or replacement.
+                static EMPTY: std::sync::LazyLock<Arc<PasswordSnapshot>> = std::sync::LazyLock::new(Arc::default);
+                return Arc::clone(&EMPTY);
             }
+            eprintln!("Cannot load password JSON; keeping the last valid snapshot: {error}");
             self.snapshot()
         })
     }
@@ -655,16 +652,15 @@ impl BuiltinStore {
         // Concurrent readers must wait for this reload before using the cache.
         let dirty = self.dirty.swap(false, Ordering::AcqRel);
         if !dirty && mode == ReadMode::Observe {
-            return Ok(state.current());
+            return Ok(state.snapshot.clone());
         }
         let mut file = match TrackedFile::open_reader(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 if state.observed.is_some() {
                     // ReplaceFileW can briefly remove the name before installing its
-                    // replacement. Only a later open that still finds it absent
-                    // retires the last validated document. Requests see no candidates
-                    // while absent, and an invalid replacement keeps its fallback.
+                    // replacement. Keep the published snapshot until a later
+                    // open confirms deletion or reads a valid replacement.
                     let now = std::time::Instant::now();
                     if now.duration_since(*state.missing_since.get_or_insert(now)) < resources::EDITABLE_FILE_RETRY {
                         self.invalidate();
