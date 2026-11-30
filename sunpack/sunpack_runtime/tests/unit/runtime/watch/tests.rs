@@ -3,6 +3,35 @@ use crate::io::reader::capture_file_generation;
 use crate::watch_store::{NativeWatchOperations, PendingObservation};
 
 #[test]
+fn tray_refresh_follows_running_phase_even_when_monitoring_remains_enabled() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WM_USER,
+    };
+
+    let window = unsafe { CreateWindowExW(0, windows_sys::core::w!("STATIC"),
+        std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(),
+        std::ptr::null_mut(), std::ptr::null()) };
+    assert!(!window.is_null());
+    let refreshed = || unsafe {
+        PeekMessageW(&mut MSG::default(), window, WM_USER, 0x7fff, PM_REMOVE) != 0
+    };
+    let hub = Hub::new();
+    hub.set_tray_window(Some(window as usize));
+    for (phase, green, changed) in [
+        ("starting", false, false), ("running", true, true), ("error", false, true),
+        ("disabled", false, false), ("enabling", false, false), ("running", true, true),
+        ("running", true, false), ("disabling", false, true),
+    ] {
+        hub.set_phase(phase);
+        assert_eq!((hub.monitoring(), refreshed()), (green, changed), "{phase}");
+    }
+    hub.set_tray_window(None);
+    hub.set_phase("running");
+    assert!(!refreshed());
+    unsafe { DestroyWindow(window); }
+}
+
+#[test]
 fn cancelling_watch_status_removes_only_the_cancelled_waiter() {
     use std::future::Future;
     use std::task::{Context, Wake};

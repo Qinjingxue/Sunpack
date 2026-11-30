@@ -24,3 +24,21 @@ foreach ($size in $sizes) {
 $arguments += $destination
 & $magick @arguments
 if ($LASTEXITCODE -ne 0) { throw 'SunPack icon generation failed' }
+
+# Badge the existing small-icon frames at their native DPI (100% through 500%).
+$resources = Join-Path $repoRoot 'sunpack/sunpack_runtime/resources'
+foreach ($state in @('idle', 'running')) {
+    $fill = if ($state -eq 'running') { '#6ccb5f' } else { 'white' }
+    $frames = @()
+    for ($i = 0; $i -lt $sizes.Count -and $sizes[$i] -le 80; $i++) {
+        $size = $sizes[$i]
+        $radius = [math]::Round($size * 0.19)
+        $stroke = [math]::Max(1, [math]::Round($size / 24))
+        $edge = $size - 1 - [math]::Ceiling($stroke / 2)
+        $center = $edge - $radius
+        $frames += @('(', "${destination}[$i]", '-fill', $fill, '-stroke', '#354239',
+            '-strokewidth', $stroke, '-draw', "circle $center,$center $edge,$center", ')')
+    }
+    & $magick @frames (Join-Path $resources "tray-$state.ico")
+    if ($LASTEXITCODE -ne 0) { throw "SunPack $state tray icon generation failed" }
+}

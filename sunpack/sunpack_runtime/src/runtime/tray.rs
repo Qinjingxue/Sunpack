@@ -1,4 +1,4 @@
-use super::windows;
+use super::{watch::Hub, windows};
 use crate::core::{
     i18n::Language, process::launch_unelevated, resources, windows_message::pump_until_stop,
 };
@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
@@ -37,6 +37,7 @@ use windows_sys::Win32::{
 };
 
 const TRAY_EVENT: u32 = WM_USER + 20;
+const REFRESH_ICON: u32 = WM_USER + 21;
 const OPEN: i32 = 1001;
 const RELOAD: i32 = 1003;
 const STOP: i32 = 1004;
@@ -45,14 +46,13 @@ const MONITOR: i32 = 1006;
 
 pub(super) enum Action {
     Reload,
-    Monitor(bool),
+    Monitor,
     Stop,
 }
 
 pub(super) struct Tray {
     stop: Arc<windows::Event>,
     language: Arc<AtomicU8>,
-    enabled: Arc<AtomicBool>,
     window: usize,
     thread: Option<JoinHandle<io::Result<()>>>,
 }
@@ -61,22 +61,20 @@ impl Tray {
     pub(super) fn start(
         cwd: &Path,
         language: Language,
-        notify: impl Fn(Action) + Send + 'static,
+        hub: Arc<Hub>,
         report_error: impl Fn(Option<u32>, &io::Error) + Send + 'static,
     ) -> io::Result<Self> {
         let stop = Arc::new(windows::Event::new(true)?);
         let event = stop.clone();
         let selected_language = Arc::new(AtomicU8::new(language as u8));
         let tray_language = Arc::clone(&selected_language);
-        let enabled = Arc::new(AtomicBool::new(true));
-        let monitor = Arc::clone(&enabled);
         let cwd = cwd.to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("sunpack-tray".into())
             .spawn(move || {
                 let mut ready = Some(ready);
-                let result = run_tray(cwd, tray_language, monitor, Box::new(notify), Box::new(report_error), &event, &mut ready);
+                let result = run_tray(cwd, tray_language, hub, Box::new(report_error), &event, &mut ready);
                 if let Some(ready) = ready {
                     let error = result.as_ref().err().map_or_else(
                         || io::Error::other(language.text("tray.exit_before_start")),
@@ -90,7 +88,6 @@ impl Tray {
             Ok(Ok(window)) => Ok(Self {
                 stop,
                 language: selected_language,
-                enabled,
                 window,
                 thread: Some(thread),
             }),
@@ -103,8 +100,6 @@ impl Tray {
             }
         }
     }
-
-    pub(super) fn set_enabled(&self, enabled: bool) { self.enabled.store(enabled, Ordering::Release); }
 
     pub(super) fn set_language(&self, language: Language) {
         self.language.store(language as u8, Ordering::Relaxed);
@@ -130,8 +125,7 @@ impl Drop for Tray {
 struct Context {
     cwd: PathBuf,
     language: Arc<AtomicU8>,
-    enabled: Arc<AtomicBool>,
-    notify: Box<dyn Fn(Action) + Send>,
+    hub: Arc<Hub>,
     report_error: Box<dyn Fn(Option<u32>, &io::Error) + Send>,
     taskbar_created: u32,
     icon_registered: Cell<bool>,
@@ -140,8 +134,7 @@ struct Context {
 fn run_tray(
     cwd: PathBuf,
     language: Arc<AtomicU8>,
-    enabled: Arc<AtomicBool>,
-    notify: Box<dyn Fn(Action) + Send>,
+    hub: Arc<Hub>,
     report_error: Box<dyn Fn(Option<u32>, &io::Error) + Send>,
     stop: &windows::Event,
     ready: &mut Option<mpsc::SyncSender<io::Result<usize>>>,
@@ -157,8 +150,7 @@ fn run_tray(
     let mut context = Context {
         cwd,
         language,
-        enabled,
-        notify,
+        hub,
         report_error,
         taskbar_created,
         icon_registered: Cell::new(false),
@@ -197,6 +189,7 @@ fn run_tray(
             return Err(error);
         }
         context.allow_taskbar_message(window);
+        context.hub.set_tray_window(Some(window as usize));
         // Explorer might not be ready. TaskbarCreated will retry registration.
         context.install_icon(window, None);
         let _ = ready
@@ -204,6 +197,7 @@ fn run_tray(
             .expect("one tray startup notification")
             .send(Ok(window as usize));
         let result = pump_until_stop(stop.raw());
+        context.hub.set_tray_window(None);
         Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
         DestroyWindow(window);
         UnregisterClassW(class_name.as_ptr(), module);
@@ -223,7 +217,11 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn load_icon() -> (HICON, bool) {
+pub(super) fn refresh_icon(window: usize) {
+    unsafe { PostMessageW(window as HWND, REFRESH_ICON, 0, 0); }
+}
+
+fn load_icon(monitoring: bool) -> (HICON, bool) {
     unsafe {
         let tray = windows::wide(OsStr::new("Shell_TrayWnd"));
         let taskbar = FindWindowW(tray.as_ptr(), null());
@@ -237,7 +235,7 @@ fn load_icon() -> (HICON, bool) {
         let height = icon_size(SM_CYSMICON);
         let icon = LoadImageW(
             GetModuleHandleW(null()),
-            1usize as *const u16,
+            (if monitoring { 3usize } else { 2usize }) as *const u16,
             IMAGE_ICON,
             width,
             height,
@@ -265,7 +263,7 @@ impl Context {
     fn update_icon(&self, window: HWND, add: bool) -> io::Result<()> {
         #[cfg(test)]
         if ICON_UPDATE_FAILURE.get() { return Err(io::Error::from_raw_os_error(1400)); }
-        let (icon, owned) = load_icon();
+        let (icon, owned) = load_icon(self.hub.monitoring());
         if icon.is_null() { return Err(io::Error::last_os_error()); }
         let mut data = icon_data(window);
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
@@ -319,15 +317,15 @@ impl Context {
                 Ok(())
             }
             RELOAD => {
-                (self.notify)(Action::Reload);
+                self.hub.tray_action(Action::Reload);
                 Ok(())
             }
             MONITOR => {
-                (self.notify)(Action::Monitor(!self.enabled.load(Ordering::Acquire)));
+                self.hub.tray_action(Action::Monitor);
                 Ok(())
             }
             STOP => {
-                (self.notify)(Action::Stop);
+                self.hub.tray_action(Action::Stop);
                 Ok(())
             }
             _ => Ok(()),
@@ -348,7 +346,7 @@ impl Context {
             for (id, key) in [
                 (OPEN, "tray.open_manager"),
                 (STARTUP, startup_label),
-                (MONITOR, if self.enabled.load(Ordering::Acquire) { "tray.disable_watch" } else { "tray.enable_watch" }),
+                (MONITOR, if self.hub.enabled() { "tray.disable_watch" } else { "tray.enable_watch" }),
                 (RELOAD, "tray.reload"),
                 (STOP, "tray.exit"),
             ] {
@@ -427,7 +425,7 @@ unsafe extern "system" fn window_proc(
                 context.install_icon(window, Some(message));
                 Ok(())
             }
-            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            REFRESH_ICON | WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 if context.icon_registered.get() {
                     context.update_icon(window, false)
                 } else {

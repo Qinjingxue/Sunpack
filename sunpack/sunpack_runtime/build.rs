@@ -88,18 +88,24 @@ fn embed_windows_resources(target: &str) {
     let root =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("crate directory")).join("../..");
     let icon = root.join("sunpack.ico");
+    let tray_idle = root.join("sunpack/sunpack_runtime/resources/tray-idle.ico");
+    let tray_running = tray_idle.with_file_name("tray-running.ico");
     let manifest = root.join("sunpack.manifest");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
     let source = out.join("sunpack.rc");
     let resource = out.join("sunpack.res");
     println!("cargo:rerun-if-changed={}", icon.display());
+    println!("cargo:rerun-if-changed={}", tray_idle.display());
+    println!("cargo:rerun-if-changed={}", tray_running.display());
     println!("cargo:rerun-if-changed={}", manifest.display());
     let quoted = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
     fs::write(
         &source,
         format!(
-            "1 ICON \"{}\"\r\n1 24 \"{}\"\r\n",
+            "1 ICON \"{}\"\r\n2 ICON \"{}\"\r\n3 ICON \"{}\"\r\n1 24 \"{}\"\r\n",
             quoted(&icon),
+            quoted(&tray_idle),
+            quoted(&tray_running),
             quoted(&manifest)
         ),
     )

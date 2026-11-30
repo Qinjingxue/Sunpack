@@ -519,10 +519,20 @@ impl Drop for FinishRun {
 }
 
 #[derive(Default)]
+struct WatchPhase {
+    name: &'static str,
+    tray_window: Option<usize>,
+}
+
+impl WatchPhase {
+    fn monitoring(&self) -> bool { self.name == "running" }
+}
+
+#[derive(Default)]
 struct WatchStatus {
     revision: AtomicU64,
     waiters: WatchWaiters,
-    phase: Mutex<&'static str>,
+    phase: Mutex<WatchPhase>,
     shutdown: AtomicBool,
 }
 impl WatchStatus {
@@ -650,8 +660,8 @@ impl Watch {
     fn read_activity(&self, run: Option<&Running>) -> WatchActivity {
         WatchActivity {
             running: run.is_some(),
-            enabled: run.is_some_and(|run| run.hub.enabled.load(Ordering::Acquire)),
-            phase: if run.is_some() { *self.status.phase.lock().unwrap() } else { "stopped" },
+            enabled: run.is_some_and(|run| run.hub.enabled()),
+            phase: if run.is_some() { self.status.phase.lock().unwrap().name } else { "stopped" },
         }
     }
 
@@ -1271,7 +1281,7 @@ impl RootChanges {
 
 }
 
-struct Hub {
+pub(super) struct Hub {
     enabled: AtomicBool,
     initial_enabled: Mutex<Option<bool>>,
     status: Arc<WatchStatus>,
@@ -1486,7 +1496,7 @@ impl CompletedFamilies {
 }
 
 impl Hub {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             enabled: AtomicBool::new(true),
             initial_enabled: Mutex::new(None),
@@ -1505,8 +1515,40 @@ impl Hub {
 
     fn publish_status(&self) { self.status.notify(); }
     fn set_phase(&self, phase: &'static str) {
-        *self.status.phase.lock().unwrap() = phase;
+        {
+            let mut current = self.status.phase.lock().unwrap();
+            let was_monitoring = current.monitoring();
+            current.name = phase;
+            if was_monitoring != current.monitoring() {
+                if let Some(window) = current.tray_window {
+                    super::tray::refresh_icon(window);
+                }
+            }
+        }
         self.publish_status();
+    }
+
+    pub(super) fn set_tray_window(&self, window: Option<usize>) {
+        self.status.phase.lock().unwrap().tray_window = window;
+    }
+
+    pub(super) fn monitoring(&self) -> bool { self.status.phase.lock().unwrap().monitoring() }
+    pub(super) fn enabled(&self) -> bool { self.enabled.load(Ordering::Acquire) }
+
+    pub(super) fn tray_action(&self, action: super::tray::Action) {
+        match action {
+            super::tray::Action::Reload => self.queue_reload(None),
+            super::tray::Action::Monitor => {
+                let (reply, _) = command_reply();
+                let enabled = !self.enabled();
+                self.update(|signals| signals.monitor_commands.push((enabled, reply)));
+            }
+            super::tray::Action::Stop => {
+                self.status.shutdown.store(true, Ordering::Release);
+                self.publish_status();
+                if let Some(wake) = &self.wake_host { wake(); }
+            }
+        }
     }
 
     fn stop(&self) {
@@ -2647,7 +2689,7 @@ impl Drop for Scheduler {
 }
 
 impl Scheduler {
-    fn enabled(&self) -> bool { self.hub.enabled.load(Ordering::Acquire) }
+    fn enabled(&self) -> bool { self.hub.enabled() }
 
     /// A mode/scope rebuild uses the ordinary executor, not the service thread.
     /// Pending proposals keep collecting USN/quiet evidence until this baseline
@@ -3021,22 +3063,8 @@ impl Scheduler {
         log: &Arc<crate::event_log::NativeEventLog>, tray: &mut Option<super::tray::Tray>) {
         let show_tray = enabled && settings.watch.tray_enabled;
         if show_tray && tray.is_none() {
-            let hub = Arc::clone(hub);
             let diagnostic = Arc::downgrade(log);
-            match super::tray::Tray::start(cwd, settings.cli.language, move |action| {
-                match action {
-                    super::tray::Action::Reload => hub.queue_reload(None),
-                    super::tray::Action::Monitor(enabled) => {
-                        let (reply, _) = command_reply();
-                        hub.update(|signals| signals.monitor_commands.push((enabled, reply)));
-                    },
-                    super::tray::Action::Stop => {
-                        hub.status.shutdown.store(true, Ordering::Release);
-                        hub.publish_status();
-                        if let Some(wake) = &hub.wake_host { wake(); }
-                    },
-                }
-            }, move |message, error| {
+            match super::tray::Tray::start(cwd, settings.cli.language, Arc::clone(hub), move |message, error| {
                 if let Some(log) = diagnostic.upgrade() {
                     let _ = log.write(json!({"event":"tray_callback_error", "error":error.to_string(),
                         "error_type":format!("{:?}", error.kind()), "message":message}));
@@ -3050,7 +3078,6 @@ impl Scheduler {
         } else if let Some(tray) = tray {
             tray.set_language(settings.cli.language);
         }
-        if let Some(tray) = tray { tray.set_enabled(hub.enabled.load(Ordering::Acquire)); }
     }
 
     fn reconcile_shell(&mut self) {

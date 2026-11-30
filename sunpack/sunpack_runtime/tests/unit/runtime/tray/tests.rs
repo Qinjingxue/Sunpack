@@ -6,11 +6,10 @@ fn invalid_window_reports_filter_and_icon_failures_without_stopping_tray() {
     let errors = Arc::new(Mutex::new(Vec::new()));
     let recorded = Arc::clone(&errors);
     let context = Context {
-        enabled: Arc::new(AtomicBool::new(true)),
+        hub: Arc::new(Hub::new()),
         cwd: PathBuf::new(), language: Arc::new(AtomicU8::new(Language::En as u8)),
-        notify: Box::new(|_| {}),
         report_error: Box::new(move |message, _| recorded.lock().unwrap().push(message)),
-        taskbar_created: WM_USER + 21, icon_registered: Cell::new(false),
+        taskbar_created: 0xc000, icon_registered: Cell::new(false),
     };
     context.allow_taskbar_message(null_mut());
     assert_eq!(*errors.lock().unwrap(), [None]);
