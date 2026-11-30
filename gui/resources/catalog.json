@@ -250,8 +250,7 @@
     "/watch/event_log_retention_days": {
       "label": "fields/watch/event_log_retention_days/label",
       "min": 1,
-      "integer": true,
-      "description": "fields/watch/event_log_retention_days/description"
+      "integer": true
     },
     "/filesystem/scan_filters/@blacklist/paths": {
       "label": "fields/filesystem/scan_filters/@blacklist/paths/label",

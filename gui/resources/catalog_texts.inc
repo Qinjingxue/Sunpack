@@ -2009,11 +2009,11 @@ constexpr Message setting_messages[] = {
         "클립보드 모니터링",
     }},
     {"fields/watch/deduplication/description", {
-        "去重相同文件",
-        "Deduplicate identical files",
-        "排除重複檔案。",
-        "同一のファイルを重複処理しません。",
-        "동일한 파일의 중복 처리를 방지합니다.",
+        "开启后不处理同目录的相同文件",
+        "When enabled, identical files in the same folder are skipped.",
+        "啟用後，不處理同一資料夾中的相同檔案。",
+        "有効にすると、同じフォルダー内の同一ファイルは処理されません。",
+        "활성화하면 같은 폴더에 있는 동일한 파일은 처리하지 않습니다.",
     }},
     {"fields/watch/deduplication/label", {
         "监控去重",
@@ -2063,13 +2063,6 @@ constexpr Message setting_messages[] = {
         "目前的監控資料夾",
         "現在の監視フォルダー",
         "현재 모니터링 폴더",
-    }},
-    {"fields/watch/event_log_retention_days/description", {
-        "保留最近指定天数的任务历史和事件",
-        "Retain task history and events for this many days",
-        "保留指定天數內的工作歷程記錄與事件。",
-        "タスク履歴とイベントを指定の日数だけ保持します。",
-        "지정한 일수만큼 작업 기록과 이벤트를 보관합니다.",
     }},
     {"fields/watch/event_log_retention_days/label", {
         "日志保留天数",

@@ -817,20 +817,67 @@ std::string root_row_id(Application& app,const fs::path& path) {
 
 void password_history(Application& app,const fs::path& dir) {
     const auto path=dir/"builtin_passwords.json";
+    auto text_position=[&](const std::string& id,const std::string& prefix) {
+        ui_window_relayout(app.window());
+        const auto card=rect(app,"password-"+id);
+        auto* value=window(app).Root()->FindById(prefix+id);
+        assert(value);
+        auto& renderer=window(app).GetRenderer();
+        ui::DisplayListRecorder recorder;
+        renderer.SetDisplayListRecorder(&recorder);
+        value->OnDraw(renderer);
+        renderer.SetDisplayListRecorder(nullptr);
+        auto list=recorder.Finish();
+        auto text=std::find_if(list.commands.begin(),list.commands.end(),[](const auto& command) {
+            return command.type==ui::DrawCommandType::DrawText;
+        });
+        assert(text!=list.commands.end());
+        const auto& box=text->rect;
+        float top=box.top;
+        if(text->text_style.paragraph_alignment==DWRITE_PARAGRAPH_ALIGNMENT_CENTER) {
+            const float height=renderer.MeasureTextHeight(list.text_pool[text->text_index],
+                box.right-box.left,text->text_style.font_size);
+            top+=(box.bottom-box.top-height)/2;
+        }
+        return std::array{box.left-card.left,top-card.top,card.bottom-card.top};
+    };
+    auto assert_aligned=[](const auto& first,const auto& second,const char* phase) {
+        for(size_t i=0;i<first.size();++i) {
+            if(std::abs(first[i]-second[i])>=1)
+                throw std::runtime_error(std::string(phase)+" differs: "+Json(first).dump()+" vs "+Json(second).dump());
+        }
+    };
     navigate(app,"tabPasswords","passwords");
     click(app,"clipboardHistory");
     pump([&]{return state(app.page(),"passwords")["scope"]=="@history";},"Show clipboard passwords");
-    assert(state(app.page(),"passwords")["rows"][0]["value"]=="history");
+    const auto clipboard=state(app.page(),"passwords")["rows"][0];
+    assert(clipboard["value"]=="history");
+    const auto origin=text_position(clipboard["id"].get<std::string>(),"history-value-");
 
     click(app,"recentSuccessHistory");
     pump([&]{return state(app.page(),"passwords")["scope"]=="@recent";},"Show recently successful passwords");
     const auto recent=state(app.page(),"passwords")["rows"][0];
     assert(recent["value"]=="recent-key");
+    assert_aligned(origin,text_position(recent["id"].get<std::string>(),"history-value-"),"Recent password");
     click(app,("save-history-"+recent["id"].get<std::string>()).c_str());
     finish_input(app);
     auto saved=read_json(path);
     assert(saved["passwords"].back()["value"]=="recent-key");
 
+    click(app,"savedPasswords");
+    pump([&]{return state(app.page(),"passwords")["scope"]=="@all";},"Show saved passwords");
+    const auto rows=state(app.page(),"passwords")["rows"];
+    for(const auto& row:rows) {
+        const auto id=row["id"].get<std::string>();
+        const auto preview=text_position(id,"password-value-");
+        assert_aligned(origin,preview,"Saved password");
+        click(app,("password-text-"+id).c_str());
+        focus(app,"password-input-"+id);
+        assert_aligned(preview,text_position(id,"password-input-"),"Editing password");
+        click(app,"passwordSearch");
+    }
+    click(app,"recentSuccessHistory");
+    pump([&]{return state(app.page(),"passwords")["scope"]=="@recent";},"Return to recently successful passwords");
     click(app,"selectAllPasswords");
     click(app,"deleteSelectedPasswords");
     finish_input(app);

@@ -1000,6 +1000,10 @@ export default {
   .dark .password-text:hover .password-hover-line { background:#ffffff8a; }
   .light .password-text:hover { background:#00000008; }
   .dark .password-text:hover { background:#ffffff08; }
+  /* Match the inline textarea's 8px text inset and single-line height. */
+  .password-value-column .password-text, .password-value-column .password-text-value { height:35px; }
+  .password-value-column .record-editor, .history-text { min-height:35px; }
+  .password-value-column .password-text-value, .history-text { padding:0px 8px; color:var(--fg); }
   .history-text { width:100%; white-space:pre-wrap; }
   .root-table { flex:1; gap:6px; }
   .root-columns { flex-direction:row; align-items:center; gap:8px; }
