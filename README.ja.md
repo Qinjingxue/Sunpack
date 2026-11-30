@@ -78,7 +78,7 @@ sunpack daemon start
 
 インストール版のパスワードファイルは `%ProgramData%\SunPack\builtin_passwords.json` です。パスワード管理画面でフォルダー別に編集したり、クリップボード履歴から候補を保存したりできます。JSON では `value` にパスワード、`enabled` に有効状態を指定し、任意の `scopes` に絶対パスを指定します。`scopes` を省略すると全フォルダーが対象になります。Watch は別の `clipboard_history` を管理し、既定で最新 30 件を残します。
 
-CLI の `-p`・`-P`・対話入力と、現在のクリップボードも候補になります。直近に成功したパスワードは、有効な候補の順序を調整するために使われます。候補や分割巻を検証している間は 0% の表示が続く場合があります。進捗通知から取り消せます。
+CLI の `-p`・`-P`・対話入力と、現在のクリップボードも候補になります。候補や分割巻を検証している間は 0% の表示が続く場合があります。進捗通知から取り消せます。
 
 ![SunPack の設定画面（英語 UI）](docs/images/gui.en.png)
 
@@ -200,8 +200,6 @@ CLI / Watch / Explorer (runtime)
 ## ライセンス
 
 Worker のアプリケーションコードを含め、SunPack が独自に作成したコードには [MIT ライセンス](LICENSE) が適用されます。Worker には改変した 7-Zip が、Runtime には 7-Zip の Deflate64 デコーダーが組み込まれています。該当する 7-Zip コードとその利用には GNU LGPL 2.1 以降が適用されます。7-Zip、zlib-ng、LZ4、RustCrypto 由来の実装など、第三者のコードやバイナリにはそれぞれのライセンスが適用されます。構成要素、著作権、配布に必要な資料は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[licenses/](licenses/)、[ライセンスと配布](docs/ja/licensing.md) を参照してください。7-Zip のソースライセンスは [7zip-source-license.txt](licenses/7zip-source-license.txt)、LGPL 2.1 の全文は [LGPL-2.1.txt](licenses/LGPL-2.1.txt) にあります。
-
-入力先読みの最適化は、単一・並行の両負荷で効果が維持されなかったため採用されませんでした。
 
 ## 連絡先
 

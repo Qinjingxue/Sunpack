@@ -78,7 +78,7 @@ sunpack daemon start
 
 설치 버전의 암호 파일은 `%ProgramData%\SunPack\builtin_passwords.json`입니다. 암호 관리 화면에서 폴더별 암호를 편집하거나 클립보드 기록을 암호 후보로 저장할 수 있습니다. JSON의 `value`에는 암호를, `enabled`에는 사용 여부를 지정합니다. 선택 항목인 `scopes`에는 절대 경로를 지정하며, 생략하면 모든 폴더에 적용됩니다. Watch는 별도의 `clipboard_history`에 기본적으로 최근 30개 항목을 보관합니다.
 
-CLI의 `-p`, `-P`, 대화형 입력 및 현재 클립보드도 후보가 될 수 있습니다. 최근 성공한 암호는 유효한 후보의 순서를 조정하는 데만 사용됩니다. 암호 후보와 분할 볼륨을 확인하는 동안 진행률이 0%에 머물 수 있습니다. 진행 알림에서 작업을 취소할 수 있습니다.
+CLI의 `-p`, `-P`, 대화형 입력 및 현재 클립보드도 후보가 될 수 있습니다. 암호 후보와 분할 볼륨을 확인하는 동안 진행률이 0%에 머물 수 있습니다. 진행 알림에서 작업을 취소할 수 있습니다.
 
 ![SunPack 설정 화면(영어 UI)](docs/images/gui.en.png)
 
@@ -102,7 +102,7 @@ CLI의 `-p`, `-P`, 대화형 입력 및 현재 클립보드도 후보가 될 수
 
 ### 안정성과 WAL 복구
 
-디스크 공간이 부족하면 일시 중지하고 공간이 확보되면 재개합니다. worker가 완료한 파일을 이용한 선택적 부분 복구를 지원하며, 전체·부분 결과와 원본 정리는 공통 정책을 따릅니다. WAL을 사용해 충돌이나 정전 후 복구하며 복잡한 형식, 동시 처리 및 복구를 테스트합니다.
+디스크 공간이 부족하면 일시 중지하고 공간이 확보되면 재개합니다. worker가 완료한 파일을 이용한 선택적 부분 복구를 지원하며, WAL을 사용해 충돌이나 정전 후 복구하며 복잡한 형식, 동시 처리 및 복구를 테스트합니다.
 
 ### 동시 처리와 속도 최적화
 
@@ -200,8 +200,6 @@ CLI / Watch / Explorer (runtime)
 ## 라이선스
 
 Worker의 애플리케이션 코드를 포함해 SunPack이 독자적으로 작성한 코드는 [MIT 라이선스](LICENSE)를 따릅니다. Worker는 수정된 7-Zip을, Runtime은 7-Zip의 Deflate64 디코더를 내장합니다. 해당 7-Zip 코드와 그 사용에는 GNU LGPL 2.1 이상이 적용됩니다. 7-Zip, zlib-ng, LZ4, RustCrypto에서 가져온 구현 등 타사 코드와 바이너리에는 각각의 원래 라이선스가 적용됩니다. 구성 요소, 저작권 및 배포에 필요한 자료는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [licenses/](licenses/), [라이선스와 배포](docs/ko/licensing.md)를 참고하세요. 7-Zip 소스 라이선스는 [7zip-source-license.txt](licenses/7zip-source-license.txt), LGPL 2.1 전문은 [LGPL-2.1.txt](licenses/LGPL-2.1.txt)에 있습니다.
-
-입력 프리페치 최적화는 단일 및 동시 작업 모두에서 효과가 유지되지 않아 채택하지 않았습니다.
 
 ## 연락처
 

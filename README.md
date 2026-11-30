@@ -94,8 +94,6 @@ For maximum convenience, SunPack gathers passwords from several sources at run t
 - User input: the context menu, and the interactive password prompt launched from the CLI.
 - Clipboard: the clipboard text is read as a password before extraction.
 
-Recent successes only reorder currently eligible candidates and never expand their scope. File events refresh the password snapshot when the JSON file changes.
-
 Progress stays at 0% while password and volume candidates are being verified. Large candidate lists or expensive checks can take longer; the progress notification can cancel the task.
 
 ### GUI manager
@@ -139,7 +137,7 @@ Open the manager from the Watch tray or by searching for Sunpackgui in the Start
 ### Robustness and WAL crash recovery
 
 - Automatically pauses extraction tasks when disk space runs out, and resumes them once enough disk space is available again — no manual retry needed.
-- Uses the worker’s completed-file results to support optional partial recovery. Complete results, partial results and source cleanup follow one coordinator policy.
+- Uses the worker’s completed-file results to support optional partial recovery.
 - Adopts a database-like WAL design: an unexpected power loss or process crash during extraction leaves no half-finished or corrupted state; the program handles it correctly and completes the task after recovery.
 - The test suite covers a wide range of complex archive formats, concurrency scenarios, and crash recovery cases to continuously verify processing correctness.
 
@@ -302,9 +300,6 @@ SunPack's independently written code, including original Worker application code
 The repository includes several third-party components, including a trimmed 7-Zip 26.05 source tree at `sunpack/sevenzip_bridge/7z2604-src/`, zlib-ng 2.3.3 at `sunpack/sevenzip_bridge/zlib-ng-2.3.3/`, LZ4 1.10.0 at `sunpack/third_party/lz4/`, and cryptographic algorithm implementations adapted from RustCrypto. These components remain subject to their respective original licenses. For component scope, copyright and license information, and the license materials required for releases, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), [licenses/](licenses/), and [docs/licensing.md](docs/licensing.md).
 
 The 7-Zip source license is copied at [licenses/7zip-source-license.txt](licenses/7zip-source-license.txt), and the full GNU LGPL 2.1 text is available at [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt). License copies for other components are in [licenses/](licenses/).
-
-The [input prefetch optimization experiments](docs/zh-CN/benchmark_worker_prefetch_300m.md)
-were rejected because gains did not hold across single-job and concurrent workloads.
 
 ## Contact
 
