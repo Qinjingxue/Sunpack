@@ -2070,7 +2070,7 @@ struct BusyRetry {
 impl BusyRetry {
     fn update(&mut self, readiness: Readiness, now: impl FnOnce() -> Instant) {
         if readiness == Readiness::Busy {
-            let delay = (25u64 << self.streak.min(4)).min(250);
+            let delay = (25u64 << self.streak.min(4)).min(220);
             self.streak = self.streak.saturating_add(1);
             self.until = Some(now() + Duration::from_millis(delay));
         } else {

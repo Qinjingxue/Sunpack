@@ -330,8 +330,8 @@ impl Quiet {
         }
         samples.push_back((value, now));
         self.cadence = quantile(samples, now);
-        let scaled = self.cadence / 0.84;
-        self.seconds = 1.52 * (0.5 * scaled + 0.5 * scaled.ln_1p()).ln_1p();
+        let scaled = self.cadence / 0.65;
+        self.seconds = 1.05 * (0.5 * scaled + 0.5 * scaled.ln_1p()).ln_1p();
     }
 }
 
@@ -350,7 +350,7 @@ fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
     let mut weighted = [(0.0_f64, 0.0_f64); WINDOW];
     let mut total = 0.0;
     for (index, &(interval, at)) in samples.iter().enumerate() {
-        let weight = 0.5_f64.powf((now - at) / scale / 2.0);
+        let weight = 0.5_f64.powf((now - at) / scale / 1.5);
         weighted[index] = (interval, weight);
         total += weight;
     }

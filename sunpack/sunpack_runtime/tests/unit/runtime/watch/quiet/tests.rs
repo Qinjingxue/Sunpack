@@ -28,7 +28,7 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
             after(now, candidate.mtime), candidate.mtime, false, None);
     }
     let before = owner.summary();
-    assert!((before.0 - 0.30950540136780874).abs() < 1e-9);
+    assert!((before.0 - 0.26572734408646687).abs() < 1e-9);
     assert_eq!(owner.sample_count(), WINDOW);
     let deadline = owner.deadline().unwrap();
     assert_eq!(owner.content_deadline(&candidate, after(now, 100.0), 100.0,
