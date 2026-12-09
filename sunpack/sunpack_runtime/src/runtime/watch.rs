@@ -2075,11 +2075,15 @@ impl BusyRetry {
         now: impl FnOnce() -> Instant,
     ) {
         if readiness == Readiness::Busy {
-            // Reuse the current write cadence on every conflict. Retain the
-            // previous delay across ordinary writes so contention still backs off.
+            // Start at a longer interval, then grow by the current cadence's
+            // base step on each conflict.
             let base_ms = cadence.map_or(45.0, |seconds| (500.0 * seconds).clamp(35.0, 70.0));
-            let next_ms = 1.25 * f64::from(self.delay_ms) + base_ms;
             let cap_ms = 150.0 + base_ms;
+            let next_ms = if self.delay_ms == 0 {
+                base_ms.hypot(cap_ms / 2.0)
+            } else {
+                f64::from(self.delay_ms) + base_ms
+            };
             self.delay_ms = next_ms.min(cap_ms).round() as u16;
             self.until = Some(now() + Duration::from_millis(u64::from(self.delay_ms)));
         } else {
@@ -5689,7 +5693,16 @@ impl Scheduler {
             pending.candidate = current;
             if readiness != Readiness::Ready {
                 self.candidate_diagnostics.log_wait(&self.journal, admission_now(), &id, &pending.candidate.path, None);
-                self.delay(id, pending, admission_now());
+                if let (Readiness::Busy, false, Some(retry)) =
+                    (readiness, content_changed, pending.busy_retry.until)
+                {
+                    // An unchanged file keeps its content deadline. Only the
+                    // sharing conflict starts a new wait.
+                    let content_due = pending.quiet.deadline().unwrap_or(retry);
+                    self.defer_admission(id, pending, content_due);
+                } else {
+                    self.delay(id, pending, admission_now());
+                }
                 continue;
             }
             if let Err(deadline) = pending.quiet.admit(observed_now, admission_now()) {
@@ -5846,11 +5859,15 @@ impl Scheduler {
         Ok(())
     }
 
-    fn delay(&mut self, id: String, mut pending: Pending, now: Instant) {
+    fn delay(&mut self, id: String, pending: Pending, now: Instant) {
         let quiet_due = pending.quiet.boundary_deadline(
             now, self.settings.watch.boundary_confirmation_seconds,
         );
-        pending.due = pending.busy_retry.until.map_or(quiet_due, |retry| quiet_due.max(retry));
+        self.defer_admission(id, pending, quiet_due);
+    }
+
+    fn defer_admission(&mut self, id: String, mut pending: Pending, content_due: Instant) {
+        pending.due = pending.busy_retry.until.map_or(content_due, |retry| content_due.max(retry));
         self.due.insert((pending.due, id.clone()), ());
         self.pending.insert(id, pending);
     }

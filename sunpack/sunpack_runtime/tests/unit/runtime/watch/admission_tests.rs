@@ -275,12 +275,12 @@ fn sharing_backoff_recalculates_each_delay_and_limits_close_acceleration() {
     assert!(retry.close_can_accelerate(at(100), now));
 
     retry.update(Readiness::Busy, Some(0.070), || now);
-    assert_eq!(retry.until, Some(at(35)));
-    retry.update(Readiness::Busy, Some(0.240), || now);
-    assert_eq!(retry.until, Some(at(114)));
+    assert_eq!(retry.until, Some(at(99)));
+    retry.update(Readiness::Busy, Some(0.080), || now);
+    assert_eq!(retry.until, Some(at(139)));
     assert!(!retry.close_can_accelerate(at(100), now));
-    retry.update(Readiness::Busy, Some(0.070), || now);
-    assert_eq!(retry.until, Some(at(178)));
+    retry.update(Readiness::Busy, Some(0.240), || now);
+    assert_eq!(retry.until, Some(at(209)));
     assert!(retry.close_can_accelerate(at(100), now));
     retry.update(Readiness::Busy, Some(0.070), || now);
     assert_eq!(retry.until, Some(at(185)));
@@ -292,7 +292,7 @@ fn sharing_backoff_recalculates_each_delay_and_limits_close_acceleration() {
     retry.update(Readiness::Ready, None, || now);
     assert_eq!(retry.until, None);
     retry.update(Readiness::Busy, None, || now);
-    assert_eq!(retry.until, Some(at(45)));
+    assert_eq!(retry.until, Some(at(107)));
 }
 
 #[test]
@@ -331,6 +331,17 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert_eq!(scheduler.pending[&id].busy_retry.until, Some(retry));
     assert!(scheduler.prepare_ready_blocking(retry - Duration::from_millis(1), 1).unwrap().is_empty());
     assert_eq!(scheduler.pending[&id].busy_retry.delay_ms, first_delay);
+
+    // Another conflict without a new write reuses the content deadline.
+    // A newly started content timer would outlast the sharing backoff.
+    let pending = &scheduler.pending[&id];
+    pending.quiet.set_seconds(30.0);
+    let content_due = pending.quiet.deadline().unwrap();
+    let check_at = pending.due.max(content_due).max(retry);
+    assert!(scheduler.prepare_ready_blocking(check_at, 1).unwrap().is_empty());
+    let pending = &scheduler.pending[&id];
+    assert!(pending.busy_retry.delay_ms > first_delay);
+    assert_eq!(pending.due, content_due.max(pending.busy_retry.until.unwrap()));
 
     let due = scheduler.pending[&id].due;
     scheduler.candidate_diagnostics.admit(due, &id, 0);
