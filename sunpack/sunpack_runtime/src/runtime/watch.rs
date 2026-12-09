@@ -2064,18 +2064,35 @@ fn due_admissions(
 #[derive(Default)]
 struct BusyRetry {
     until: Option<Instant>,
-    streak: u8,
+    delay_ms: u16,
 }
 
 impl BusyRetry {
-    fn update(&mut self, readiness: Readiness, now: impl FnOnce() -> Instant) {
+    fn update(
+        &mut self,
+        readiness: Readiness,
+        cadence: Option<f64>,
+        now: impl FnOnce() -> Instant,
+    ) {
         if readiness == Readiness::Busy {
-            let delay = (25u64 << self.streak.min(4)).min(220);
-            self.streak = self.streak.saturating_add(1);
-            self.until = Some(now() + Duration::from_millis(delay));
+            // Reuse the current write cadence on every conflict. Retain the
+            // previous delay across ordinary writes so contention still backs off.
+            let base_ms = cadence.map_or(45.0, |seconds| (500.0 * seconds).clamp(35.0, 70.0));
+            let next_ms = 1.25 * f64::from(self.delay_ms) + base_ms;
+            let cap_ms = 150.0 + base_ms;
+            self.delay_ms = next_ms.min(cap_ms).round() as u16;
+            self.until = Some(now() + Duration::from_millis(u64::from(self.delay_ms)));
         } else {
             *self = Self::default();
         }
+    }
+
+    fn close_can_accelerate(&self, due: Instant, now: Instant) -> bool {
+        let effective_due = self.until.map_or(due, |retry| retry.max(due));
+        // Require a larger saving after a known conflict, when a short
+        // close/reopen gap could otherwise cause an extra admission.
+        let minimum = if self.until.is_some() { 150 } else { 100 };
+        effective_due.saturating_duration_since(now) >= Duration::from_millis(minimum)
     }
 }
 
@@ -4782,7 +4799,7 @@ impl Scheduler {
                     pending.quiet.metadata(&candidate, observed_now);
                     // CLOSE is a useful hint only if a writer hasn't reopened
                     // the file. Keep short existing waits on their cadence.
-                    if pending.due.saturating_duration_since(now).as_millis() >= 100
+                    if pending.busy_retry.close_can_accelerate(pending.due, now)
                         && admission_readable(&candidate.path).unwrap_or(false)
                     {
                         self.due.remove(&(pending.due, id.clone()));
@@ -5588,6 +5605,11 @@ impl Scheduler {
                             continue;
                         }
                         Err(error) => {
+                            if matches!(fallback, Ok(AdmissionSnapshot::NotReady(Readiness::Busy))) {
+                                pending.busy_retry.update(
+                                    Readiness::Busy, pending.quiet.retry_cadence(), admission_now,
+                                );
+                            }
                             self.candidate_diagnostics.log_wait(&self.journal, admission_now(), &id, path, Some(&error));
                             self.delay(id, pending, admission_now());
                             continue;
@@ -5608,18 +5630,16 @@ impl Scheduler {
                     (current, readiness, stamp, at)
                 }
             };
-            // Keep sharing backoff independent of quiet history and ordinary writes.
-            pending.busy_retry.update(readiness, admission_now);
             // A callback can arrive while the filesystem readiness probe runs.
-            // Read its generation and deadline atomically, not as independent
-            // matches/deadline checks that could accept a just-written file.
+            // Read its generation, deadline and learned cadence atomically.
             if pending.recovery.is_some() && crate::postprocess::watch_source_changed(
                 pending.candidate.size, pending.candidate.mtime, &pending.candidate.observation.file_id,
                 previous_usn, &current) {
                 self.retire_recovery(std::iter::once(pending.candidate.path.clone()))?;
                 continue;
             }
-            let (captured, deadline) = pending.quiet.observation(&current);
+            let (captured, deadline, cadence) = pending.quiet.observation(&current, readiness == Readiness::Busy);
+            pending.busy_retry.update(readiness, cadence, admission_now);
             if let Some(deadline) = deadline.filter(|deadline| *deadline > now && *deadline > pending.due) {
                 pending.due = deadline;
                 self.due.insert((deadline, id.clone()), ());

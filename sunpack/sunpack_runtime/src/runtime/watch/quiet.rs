@@ -132,11 +132,22 @@ impl Activity {
         state.due.unwrap_or(now)
     }
 
-    pub(super) fn observation(&self, candidate: &WatchCandidateRow) -> (bool, Option<Instant>) {
+    pub(super) fn observation(
+        &self,
+        candidate: &WatchCandidateRow,
+        busy: bool,
+    ) -> (bool, Option<Instant>, Option<f64>) {
         let state = self.0.state.lock().unwrap();
-        (state.baseline.as_ref().is_some_and(|(size, mtime, id, usn)|
+        let captured = state.baseline.as_ref().is_some_and(|(size, mtime, id, usn)| {
             *size == candidate.size && *mtime == candidate.mtime && *id == candidate.observation.file_id
-                && *usn == candidate.observation.change_usn), state.due)
+                && *usn == candidate.observation.change_usn
+        });
+        let cadence = if busy { state.retry_cadence() } else { None };
+        (captured, state.due, cadence)
+    }
+
+    pub(super) fn retry_cadence(&self) -> Option<f64> {
+        self.0.state.lock().unwrap().retry_cadence()
     }
 
     // Linearize admission with native captures, after the readability check.
@@ -198,6 +209,10 @@ impl Activity {
 }
 
 impl ActivityState {
+    fn retry_cadence(&self) -> Option<f64> {
+        self.quiet.samples.as_ref().filter(|samples| samples.len() >= 2).map(|_| self.quiet.cadence)
+    }
+
     fn remember(&mut self, candidate: &WatchCandidateRow, now: Instant) {
         self.observed = Some(now);
         let observation = &candidate.observation;
@@ -347,10 +362,12 @@ fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
     } else {
         recent[n / 2]
     };
+    // Keep a short history conservative, since one short gap can dominate it.
+    let (half_life, percentile) = if samples.len() >= 4 { (0.5, 0.5) } else { (1.5, 0.9) };
     let mut weighted = [(0.0_f64, 0.0_f64); WINDOW];
     let mut total = 0.0;
     for (index, &(interval, at)) in samples.iter().enumerate() {
-        let weight = 0.5_f64.powf((now - at) / scale / 1.5);
+        let weight = 0.5_f64.powf((now - at) / scale / half_life);
         weighted[index] = (interval, weight);
         total += weight;
     }
@@ -358,7 +375,7 @@ fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
     let mut cumulative = 0.0;
     for &(interval, weight) in &weighted[..samples.len()] {
         cumulative += weight;
-        if weight > 0.0 && cumulative >= 0.9 * total {
+        if weight > 0.0 && cumulative >= percentile * total {
             return interval;
         }
     }

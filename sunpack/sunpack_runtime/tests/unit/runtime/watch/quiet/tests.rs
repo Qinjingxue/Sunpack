@@ -1,6 +1,15 @@
 use super::*;
 
 #[test]
+fn short_gap_gets_more_weight_once_history_has_enough_samples() {
+    let mut samples = VecDeque::from([(0.56, 0.56), (0.56, 1.12), (0.14, 1.26)]);
+    assert_eq!(quantile(&samples, 1.26), 0.56);
+
+    samples.push_back((0.14, 1.40));
+    assert_eq!(quantile(&samples, 1.40), 0.14);
+}
+
+#[test]
 fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     use std::sync::Arc;
     let registry = Arc::new(Activities::default());

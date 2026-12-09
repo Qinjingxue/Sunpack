@@ -1622,10 +1622,13 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &captured, &mut inputs, &mut trackers);
     let tracker = trackers.remove(&watch_path_key("split.002")).unwrap();
     let learned = tracker.summary().0;
+    assert_eq!(tracker.sample_count(), 4);
+    assert_eq!(tracker.summary().2, 5.0);
     tracker.observe(23.5, false, false, true);
     tracker.observe(24.5, false, false, true);
-    assert_eq!(tracker.summary().2, 5.0);
-    assert_eq!(tracker.summary().0, learned);
+    assert_eq!(tracker.sample_count(), 5);
+    assert_eq!(tracker.summary().2, 1.0);
+    assert!(tracker.summary().0 < learned);
     assert!(trackers.is_empty());
     assert_eq!(inputs.len(), 1);
     assert_eq!(inputs[0].path, "split.002");

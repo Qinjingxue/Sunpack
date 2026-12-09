@@ -268,6 +268,34 @@ fn admission_rejects_capture_during_readiness_without_losing_deadline() {
 }
 
 #[test]
+fn sharing_backoff_recalculates_each_delay_and_limits_close_acceleration() {
+    let now = Instant::now();
+    let mut retry = BusyRetry::default();
+    let at = |delay| now + Duration::from_millis(delay);
+    assert!(retry.close_can_accelerate(at(100), now));
+
+    retry.update(Readiness::Busy, Some(0.070), || now);
+    assert_eq!(retry.until, Some(at(35)));
+    retry.update(Readiness::Busy, Some(0.240), || now);
+    assert_eq!(retry.until, Some(at(114)));
+    assert!(!retry.close_can_accelerate(at(100), now));
+    retry.update(Readiness::Busy, Some(0.070), || now);
+    assert_eq!(retry.until, Some(at(178)));
+    assert!(retry.close_can_accelerate(at(100), now));
+    retry.update(Readiness::Busy, Some(0.070), || now);
+    assert_eq!(retry.until, Some(at(185)));
+    retry.update(Readiness::Busy, Some(0.240), || now);
+    assert_eq!(retry.until, Some(at(220)));
+    retry.update(Readiness::Busy, Some(0.070), || now);
+    assert_eq!(retry.until, Some(at(185)));
+
+    retry.update(Readiness::Ready, None, || now);
+    assert_eq!(retry.until, None);
+    retry.update(Readiness::Busy, None, || now);
+    assert_eq!(retry.until, Some(at(45)));
+}
+
+#[test]
 fn sharing_backoff_survives_writes_and_admits_after_release() {
     const CHILD: &str = "SUNPACK_WATCH_SHARING_RETRY_TEST";
     let Some(base) = std::env::var_os(CHILD) else {
@@ -293,7 +321,8 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert!(scheduler.prepare_ready_blocking(first, 1).unwrap().is_empty());
     assert_eq!(scheduler.pending[&id].candidate.size, b"first chunk without notification".len() as u64);
     let retry = scheduler.pending[&id].busy_retry.until.unwrap();
-    assert_eq!(scheduler.pending[&id].busy_retry.streak, 1);
+    let first_delay = scheduler.pending[&id].busy_retry.delay_ms;
+    assert!(first_delay > 0);
 
     // A normal same-object write can requeue the input but cannot force
     // a strict open before the busy floor.
@@ -301,7 +330,7 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     scheduler.enqueue(&root, name, CandidateAdmission::Retry).unwrap();
     assert_eq!(scheduler.pending[&id].busy_retry.until, Some(retry));
     assert!(scheduler.prepare_ready_blocking(retry - Duration::from_millis(1), 1).unwrap().is_empty());
-    assert_eq!(scheduler.pending[&id].busy_retry.streak, 1);
+    assert_eq!(scheduler.pending[&id].busy_retry.delay_ms, first_delay);
 
     let due = scheduler.pending[&id].due;
     scheduler.candidate_diagnostics.admit(due, &id, 0);
