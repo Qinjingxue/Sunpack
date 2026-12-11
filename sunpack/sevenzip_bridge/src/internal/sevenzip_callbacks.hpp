@@ -380,7 +380,6 @@ namespace sunpack::sevenzip
         {
             if (writer_ && file_)
             {
-                std::lock_guard<std::mutex> lock(mutex_);
                 writer_->close_file(file_, &magic_);
             }
         }
@@ -388,7 +387,6 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE Write(const void *data, UInt32 size, UInt32 *processedSize) SUP7Z_NOEXCEPT override
         {
-            std::lock_guard<std::mutex> lock(mutex_);
             if (!writer_ || !file_)
             {
                 if (processedSize)
@@ -397,6 +395,7 @@ namespace sunpack::sevenzip
                 }
                 return E_FAIL;
             }
+            std::lock_guard<std::mutex> lock(file_->producer_mutex);
             const auto prefix_size = magic_.size() + std::min<std::size_t>(prefix_limit_ - magic_.size(), size);
             if (prefix_size > magic_.capacity())
             {
@@ -417,18 +416,18 @@ namespace sunpack::sevenzip
                     const auto amount = static_cast<UInt32>(length);
                     UInt32 done = 0;
                     if (covered) {
-                        hr = writer_->skip_written(file_, amount);
+                        hr = writer_->skip_written_for_producer(file_, amount);
                         if (hr == S_OK) done = amount;
                     } else {
                         const auto *source = static_cast<const unsigned char *>(data);
-                        hr = writer_->write(file_, source ? source + consumed : nullptr, amount, &done);
+                        hr = writer_->write_for_producer(file_, source ? source + consumed : nullptr, amount, &done);
                     }
                     consumed += done;
                     position_ += done;
                     if (hr != S_OK || done != amount) break;
                 }
             } else {
-                hr = writer_->write(file_, data, size, &consumed);
+                hr = writer_->write_for_producer(file_, data, size, &consumed);
             }
             if (consumed != 0 && magic_.size() < prefix_limit_)
             {
@@ -449,7 +448,6 @@ namespace sunpack::sevenzip
         const std::size_t prefix_limit_;
         std::vector<unsigned char> magic_;
         UInt64 position_ = 0;
-        std::mutex mutex_;
     };
 
     inline std::wstring normalized_output_path_key(const std::filesystem::path &path)
@@ -832,11 +830,9 @@ namespace sunpack::sevenzip
             // Decoder callbacks are over. Release per-file collision names
             // before waiting for output, keeping only directory replay data.
             output_paths_->retire_names();
-            decltype(last_created_directory_){}.swap(last_created_directory_);
             // Archives without hard links have no further use for member names.
             if (hard_links_.empty()) decltype(hard_link_names_){}.swap(hard_link_names_);
             const HRESULT writer_error = async_writer_->finish_job(async_job_, cpu);
-            current_async_file_.reset();
             bool has_failed_file = false;
             for (const auto &state : async_files_)
             {
@@ -854,6 +850,7 @@ namespace sunpack::sevenzip
                 }
             }
             if (!hard_links_.empty()) finalize_hard_links();
+            decltype(hard_links_){}.swap(hard_links_);
             restore_directory_metadata();
             if (!is_cancelled())
             {
@@ -867,6 +864,7 @@ namespace sunpack::sevenzip
             }
             // The namespace fence was the last consumer of these paths.
             // Release them before allocating any output receipts for replay.
+            last_created_directory_ = nullptr;
             created_directories_.reset();
             if (output_error_ && operation_result_ == kOpOk)
             {
@@ -879,18 +877,24 @@ namespace sunpack::sevenzip
                 is_memory_hresult(writer_error) || (memory && (memory->revoked.load() || memory->denied.load())))) {
                 replay_->initialized = true;
                 output_paths_->preserve_replay();
-                for (const auto &state : async_files_) AsyncFileWriter::save_drained_receipt(*state, *replay_);
-                for (const auto &item : output_trace_.items)
-                    if (!item.is_dir && item.done && !item.output_path.empty()) {
-                        auto [entry, inserted] = replay_->files.try_emplace(item.index);
-                        if (!inserted) continue;
-                        auto &receipt = entry->second;
-                        receipt.path = (output_root_ / item.output_path).make_preferred().native();
-                        receipt.created = receipt.complete = true;
-                        receipt.written.add(0, item.bytes_written);
-                        receipt.has_mtime = item.has_mtime_ns;
-                        receipt.mtime = item.mtime_ns;
-                    }
+                try {
+                    for (const auto &state : async_files_) AsyncFileWriter::save_drained_receipt(*state, *replay_);
+                    for (const auto &item : output_trace_.items)
+                        if (!item.is_dir && item.done && !item.output_path.empty()) {
+                            auto [entry, inserted] = replay_->files.try_emplace(item.index);
+                            if (!inserted) continue;
+                            auto &receipt = entry->second;
+                            receipt.path = (output_root_ / item.output_path).make_preferred().native();
+                            receipt.created = receipt.complete = true;
+                            receipt.written.add(0, item.bytes_written);
+                            receipt.has_mtime = item.has_mtime_ns;
+                            receipt.mtime = item.mtime_ns;
+                        }
+                } catch (const std::bad_alloc &) {
+                    // Restarting with incomplete receipts could duplicate files
+                    // already written. Preserve those outputs and fail the job.
+                    replay_->receipt_allocation_failed = true;
+                }
             }
             decltype(async_files_){}.swap(async_files_);
             output_paths_.reset();
@@ -956,8 +960,6 @@ namespace sunpack::sevenzip
                 replay_->member_read_unconfirmed.store(false, std::memory_order_relaxed);
                 replay_->member_has_mac = false;
             }
-
-            current_async_file_.reset();
 
             if (askExtractMode != kExtractMode)
             {
@@ -1129,19 +1131,19 @@ namespace sunpack::sevenzip
 
                 if (is_dir)
                 {
-                    directory_ready = ensure_directory(target, &directory_error);
-                    if (directory_ready)
+                    const auto *verified = ensure_directory(target, &directory_error);
+                    if (verified)
                     {
                         const auto metadata = read_item_metadata(index, true);
                         if (metadata.defined)
                         {
-                            const auto &text = target.native();
                             const auto depth = static_cast<std::size_t>(std::count_if(
-                                text.begin(), text.end(), [](wchar_t c) { return c == L'/' || c == L'\\'; }));
-                            directory_metadata_.push_back({std::move(target), metadata, depth, index});
+                                verified->begin(), verified->end(), [](wchar_t c) { return c == L'/' || c == L'\\'; }));
+                            directory_metadata_.push_back({verified, metadata, depth, index});
                         }
                         return S_OK;
                     }
+                    directory_ready = false;
                 }
                 else
                 {
@@ -1184,13 +1186,10 @@ namespace sunpack::sevenzip
             // receive a null stream, otherwise it tries to decode an empty body.
             if (is_hard_link) return defer_hard_link(std::move(hard_link));
             const auto metadata = read_item_metadata(index, false);
-            current_async_file_ = async_writer_->make_file(async_job_,
-                                                           target.native(), index, current_trace_index_, metadata
-                                                           , receipt
-                                                           );
-            async_files_.push_back(current_async_file_);
-
-            CMyComPtr<ISequentialOutStream> stream_owner(new AsyncFileOutStream(async_writer_, current_async_file_));
+            auto file = async_writer_->make_file(
+                async_job_, target.native(), index, current_trace_index_, metadata, receipt);
+            async_files_.push_back(file);
+            CMyComPtr<ISequentialOutStream> stream_owner(new AsyncFileOutStream(async_writer_, std::move(file)));
             *outStream = stream_owner.Detach();
 
             return S_OK;
@@ -1208,7 +1207,10 @@ namespace sunpack::sevenzip
                 return E_ABORT;
             }
 
-            const bool had_data = async_writer_->record_operation_result(current_async_file_, opRes);
+            // Only the last pending file can belong to this decoder callback.
+            // Directory and link callbacks do not add a pending file.
+            const bool had_data = !async_files_.empty() && async_files_.back()->trace_index == current_trace_index_ &&
+                async_writer_->record_operation_result(async_files_.back(), opRes);
 
             if (replay_ && replay_->has_unconfirmed_volumes && opRes != kOpOk &&
                 !unsupported_method(opRes) && !replay_->failed_member_read_unconfirmed.has_value()) {
@@ -1466,7 +1468,6 @@ namespace sunpack::sevenzip
             {
                 for (auto &link : hard_links_) if (link.state != 2) fail(link, ERROR_NOT_ENOUGH_MEMORY, true);
             }
-            std::vector<HardLink>{}.swap(hard_links_);
         }
 
         ArchiveItemMetadata read_item_metadata(UInt32 index, bool is_dir)
@@ -1522,7 +1523,7 @@ namespace sunpack::sevenzip
 
         struct DirectoryMetadata
         {
-            std::filesystem::path target;
+            const std::wstring *target;
             ArchiveItemMetadata metadata;
             std::size_t depth;
             UInt32 index;
@@ -1570,8 +1571,8 @@ namespace sunpack::sevenzip
             {
                 try
                 {
-                    ensure_no_reparse_ancestors(directory.target);
-                    const HANDLE handle = CreateFileW(directory.target.c_str(),
+                    ensure_no_reparse_ancestors(std::filesystem::path(*directory.target));
+                    const HANDLE handle = CreateFileW(directory.target->c_str(),
                         FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
                     if (handle != INVALID_HANDLE_VALUE)
@@ -1619,27 +1620,27 @@ namespace sunpack::sevenzip
         // 可暂停的目录创建，与根输出目录创建共用同一个原语。
         // Cache only successful directory creation.
         // ensure_no_reparse_ancestors() 会抛 filesystem_error，必须在 noexcept 的 helper 之外 catch。
-        bool ensure_directory(const std::filesystem::path &directory, std::error_code *out_error)
+        const std::wstring *ensure_directory(const std::filesystem::path &directory, std::error_code *out_error)
         {
             if (out_error)
             {
                 out_error->clear();
             }
 
-            if (!last_created_directory_.empty() && directory.native() == last_created_directory_)
+            if (last_created_directory_ && directory.native() == *last_created_directory_)
             {
-                return true;
+                return last_created_directory_;
             }
 #ifdef SUP7Z_DEBUG
             ++directory_keys_built_;
 #endif
             auto checked = directory.lexically_normal();
-            if (created_directories_->find(checked.native()) != created_directories_->end())
+            const auto found = created_directories_->find(checked.native());
+            if (found != created_directories_->end())
             {
                 // Successful checks/creation belong to this extraction callback.
                 // Repeated files in the same directory reuse that result.
-                last_created_directory_ = directory.native();
-                return true;
+                return last_created_directory_ = &*found;
             }
 
             try
@@ -1652,7 +1653,7 @@ namespace sunpack::sevenzip
                 {
                     *out_error = error.code();
                 }
-                return false;
+                return nullptr;
             }
             catch (const std::bad_alloc &)
             {
@@ -1664,7 +1665,7 @@ namespace sunpack::sevenzip
                 {
                     *out_error = std::make_error_code(std::errc::permission_denied);
                 }
-                return false;
+                return nullptr;
             }
 
             std::error_code create_error;
@@ -1675,19 +1676,21 @@ namespace sunpack::sevenzip
                 {
                     *out_error = create_error;
                 }
-                return false;
+                return nullptr;
             }
 
             // Keep the verified paths, including parents created by the same
             // mkdir call, so finalization can persist their directory entries.
-            while (created_directories_->insert(checked.native()).second && checked != output_root_)
+            const auto inserted = created_directories_->insert(checked.native());
+            last_created_directory_ = &*inserted.first;
+            while (checked != output_root_)
             {
                 auto parent = checked.parent_path();
                 if (parent.empty() || parent == checked || !relative_to_output(parent)) break;
+                if (!created_directories_->insert(parent.native()).second) break;
                 checked = std::move(parent);
             }
-            last_created_directory_ = directory.native();
-            return true;
+            return last_created_directory_;
         }
 
         bool relative_to_output(const std::filesystem::path &directory) const
@@ -1772,8 +1775,6 @@ namespace sunpack::sevenzip
         std::size_t next_snapshot_sweep_ = kSnapshotBatch;
         std::size_t deferred_item_reservation_ = 0;
 
-        AsyncFileWriter::FileStatePtr current_async_file_;
-
         bool is_cancelled() const noexcept
         {
             return cancel_token_ && cancel_token_->load(std::memory_order_acquire);
@@ -1786,8 +1787,9 @@ namespace sunpack::sevenzip
 
         std::optional<OutputPathAllocator> output_paths_;
 
+        // Set entries are stable during insertion and outlive metadata restoration.
         std::optional<std::unordered_set<std::wstring>> created_directories_{std::in_place};
-        std::wstring last_created_directory_;
+        const std::wstring *last_created_directory_ = nullptr;
 #ifdef SUP7Z_DEBUG
         std::size_t directory_keys_built_ = 0;
 #endif

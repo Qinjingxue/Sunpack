@@ -222,7 +222,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
     let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
     let (anchor, matched) = resolve_encrypted_relation_anchor(&anchor, &reader, &passwords, true, None).unwrap();
     assert_eq!(matched, Some(0));
-    assert_eq!(anchor.internal_volume_number, Some(3), "{}", anchor.error);
+    assert_eq!(anchor.internal_volume_number, Some(3), "{anchor:?}");
 
     // A large unrelated member after this encrypted header must not enter
     // preparation or be retained for the password batch.

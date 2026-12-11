@@ -4,7 +4,6 @@ use crate::core::i18n::Language;
 use crate::pipeline::{ArchiveResult, DiscoverySource, Failure, FailureContext, FailureKind, InputError};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
 
 pub(in crate::runtime) struct Report<'a> {
     kind: &'static str,
@@ -275,17 +274,6 @@ fn aggregate<'a>(causes: Vec<Report<'a>>, count: usize, language: Language) -> R
         details: json!({"segment_count": count, "failed_segment_count": causes.len()}), causes, recovery: None }
 }
 
-pub(in crate::runtime) fn archive_groups<'a>(archives: impl IntoIterator<Item = &'a ArchiveResult>) -> Vec<Vec<&'a ArchiveResult>> {
-    let mut positions = HashMap::new();
-    let mut groups: Vec<Vec<&ArchiveResult>> = Vec::new();
-    for archive in archives {
-        let key = (crate::watch_store::watch_path_key(&archive.path.to_string_lossy()), archive.depth);
-        let position = *positions.entry(key).or_insert_with(|| { groups.push(Vec::new()); groups.len() - 1 });
-        groups[position].push(archive);
-    }
-    groups
-}
-
 pub(in crate::runtime) fn archive_report<'a>(entries: &[&'a ArchiveResult], language: Language) -> Option<Report<'a>> {
     archive_projection(entries, language, has_recovery_warning(entries))
 }
@@ -296,25 +284,31 @@ pub(in crate::runtime) fn recovery_warning<'a>(entries: &[&'a ArchiveResult], la
 }
 
 pub(in crate::runtime) fn has_recovery_warning(entries: &[&ArchiveResult]) -> bool {
-    let failures = || entries.iter().filter_map(|entry| entry.failure.as_ref());
-    !failures().any(|failure| failure.kind == FailureKind::MissingVolume)
-        && failures().any(|failure| failure.evidence.as_deref().is_some_and(|e| e.possible_missing_volume))
+    let mut possible = false;
+    for failure in entries.iter().filter_map(|entry| entry.failure.as_ref()) {
+        if failure.kind == FailureKind::MissingVolume { return false; }
+        possible |= failure.evidence.as_deref().is_some_and(|e| e.possible_missing_volume);
+    }
+    possible
 }
 
 fn archive_projection<'a>(entries: &[&'a ArchiveResult], language: Language, warning: bool) -> Option<Report<'a>> {
-    let mut causes: Vec<_> = entries.iter().filter_map(|entry| entry.failure.as_ref())
-        .map(|failure| Report::from_failure(failure, language)).collect();
-    if causes.is_empty() { return None; }
-    let recovery = entries.iter().filter_map(|entry| entry.failure.as_ref()).find_map(recovery);
+    let mut failures = entries.iter().filter_map(|entry| entry.failure.as_ref());
+    let first = failures.next()?;
+    let recovery = recovery(first).or_else(|| failures.clone().find_map(recovery));
     let report_count = recovery.map_or(entries.len(), |recovery| recovery.input_count());
     let aggregated = entries.len() > 1 || recovery.is_some_and(|recovery| recovery.aggregated());
     // Admission inspects the physical task before per-input execution.
     // Its repeated receipts are one task failure, not failed segments.
     let admission = entries.iter().all(|entry| entry.failure.as_ref().is_some_and(|failure|
         matches!(failure.context.as_deref(), Some(FailureContext::InputAdmission { .. }))));
-    let mut report = if admission { causes.remove(0) } else if aggregated {
+    let mut report = if aggregated && !admission {
+        let causes = std::iter::once(first).chain(failures)
+            .map(|failure| Report::from_failure(failure, language)).collect();
         aggregate(causes, report_count, language)
-    } else { causes.remove(0) };
+    } else {
+        Report::from_failure(first, language)
+    };
     if let Some(recovery) = recovery { report.attach_recovery(recovery, language); }
     if warning {
         let partial = entries.iter().any(|entry| entry.partial)

@@ -269,7 +269,12 @@ std::wstring quote_arg(const std::wstring& arg) {
 }
 fs::path executable_path() { std::wstring s(32768, 0); auto n = GetModuleFileNameW(nullptr, s.data(), DWORD(s.size())); s.resize(n); return s; }
 namespace {
-HANDLE launch_cli(const CliCommand& cli,std::wstring command,HANDLE writer,HANDLE reader) {
+HANDLE launch_cli(const CliCommand& cli,const std::vector<std::wstring>& args,HANDLE writer,HANDLE reader) {
+    auto command=quote_arg(cli.executable.wstring());
+    for(const auto* group:{&cli.prefix,&args}) for(const auto& arg:*group) {
+        command.push_back(L' ');
+        command.append(quote_arg(arg));
+    }
     STARTUPINFOEXW si{}; si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.StartupInfo.wShowWindow = SW_HIDE;
@@ -293,9 +298,6 @@ HANDLE launch_cli(const CliCommand& cli,std::wstring command,HANDLE writer,HANDL
 }
 CliResult run_cli(const CliCommand& cli, const std::vector<std::wstring>& args, HANDLE stop,const std::string* input) {
     if (!fs::is_regular_file(cli.executable)) throw std::runtime_error("cliMissing");
-    std::wstring command = quote_arg(cli.executable.wstring());
-    for (auto& arg : cli.prefix) command += L" " + quote_arg(arg);
-    for (auto& arg : args) command += L" " + quote_arg(arg);
     // A delete-on-close temporary handle captures CLI output without a reader thread,
     // pipe backpressure, or a shutdown join that could outlive the manager window.
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -314,7 +316,7 @@ CliResult run_cli(const CliCommand& cli, const std::vector<std::wstring>& args, 
         if(!WriteFile(reader,input->data(),DWORD(input->size()),&written,nullptr) || written!=input->size()) win_error("opCaptureCli");
         LARGE_INTEGER start{}; if(!SetFilePointerEx(reader,start,nullptr,FILE_BEGIN)) win_error("opCaptureCli");
     }
-    Handle process(launch_cli(cli,std::move(command),writer,reader));
+    Handle process(launch_cli(cli,args,writer,reader));
     HANDLE waits[] = {stop, process};
     auto signal = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
     if(signal==WAIT_FAILED) win_error("opReadCliOutput");
@@ -333,7 +335,7 @@ CliResult run_cli(const CliCommand& cli, const std::vector<std::wstring>& args, 
 
     return {code, std::move(output)};
 }
-DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<void(const std::string&)>& received) {
+DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<void(std::string_view)>& received) {
     if(!fs::is_regular_file(cli.executable)) throw std::runtime_error("cliMissing");
     GUID id{}; CoCreateGuid(&id); wchar_t token[40]; StringFromGUID2(id,token,40);
     const auto name=std::wstring(L"\\\\.\\pipe\\SunPack-GUI-status-")+token;
@@ -345,16 +347,13 @@ DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<
     if(writer.value==INVALID_HANDLE_VALUE) win_error("opCaptureCli");
     Handle input(CreateFileW(L"NUL",GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,&sa,OPEN_EXISTING,0,nullptr));
     if(input.value==INVALID_HANDLE_VALUE) win_error("opCaptureCli");
-    std::wstring command=quote_arg(cli.executable.wstring());
-    for(const auto& arg:cli.prefix) command+=L" "+quote_arg(arg);
-    command+=L" --watch-status-follow";
     Handle ready(CreateEventW(nullptr,TRUE,FALSE,nullptr));
     if(!ready.value) win_error("opCaptureCli");
-    Handle process(launch_cli(cli,std::move(command),writer,input));
+    Handle process(launch_cli(cli,{L"--watch-status-follow"},writer,input));
     CloseHandle(writer.value); writer.value=INVALID_HANDLE_VALUE;
     std::string pending;
     try {
-        for(;;) {
+        while(WaitForSingleObject(stop,0)!=WAIT_OBJECT_0) {
             char buffer[4096]; DWORD size=0;
             OVERLAPPED operation{}; operation.hEvent=ready;
             ResetEvent(ready);
@@ -374,11 +373,17 @@ DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<
                 }
             }
             if(!size) break;
-            pending.append(buffer,size);
-            size_t consumed=0;
-            for(size_t end;(end=pending.find('\n',consumed))!=std::string::npos;consumed=end+1)
-                received(pending.substr(consumed,end-consumed));
-            pending.erase(0,consumed);
+            std::string_view chunk(buffer,size);
+            for(size_t end;(end=chunk.find('\n'))!=std::string_view::npos;chunk.remove_prefix(end+1)) {
+                const auto line=chunk.substr(0,end);
+                if(pending.empty()) received(line);
+                else {
+                    pending.append(line);
+                    received(pending);
+                    pending.clear();
+                }
+            }
+            if(!chunk.empty()) pending.append(chunk);
         }
     } catch(...) {
         TerminateProcess(process,1); WaitForSingleObject(process,INFINITE); throw;

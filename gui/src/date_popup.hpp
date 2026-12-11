@@ -16,8 +16,9 @@ class DatePopup {
     DYNAMIC_TIME_ZONE_INFORMATION zone_{};
     std::string language_;
     std::string rendered_month_;
-    bool cancelled_ = false, confirming_ = false, positioning_ = false;
-    bool closing_ = false, closed_ = false;
+    enum class State { editing, confirming, closing, closed };
+    State state_ = State::editing;
+    bool positioning_ = false;
     void render();
     void focus_day();
     void move_days(int days);
@@ -36,9 +37,8 @@ public:
     DatePopup& operator=(const DatePopup&) = delete;
     void show();
     void close();
-    bool closed() const { return closed_; }
-    bool cancelled() const { return cancelled_; }
-    bool confirming() const { return confirming_; }
+    bool closed() const { return state_==State::closed; }
+    bool confirming() const { return state_==State::confirming; }
     std::string value() const;
     const DYNAMIC_TIME_ZONE_INFORMATION* zone() const { return &zone_; }
     void error(const std::string& key);

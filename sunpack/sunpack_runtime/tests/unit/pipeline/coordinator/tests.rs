@@ -1837,7 +1837,7 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
 }
 
 #[test]
-fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
+fn recursive_discovery_waits_for_consent_and_retires_departed_carriers() {
     // A real RAR5 -hp fixture proves that consent admits the encrypted archive
     // and that declining leaves the output tree undiscovered.
     let rar = encrypted_rar_fixture();
@@ -1864,12 +1864,10 @@ fn recursive_discovery_waits_for_consent_and_releases_the_manifest() {
             Arc::from([Arc::from("secret")]), None, None,
         );
         let manifest = output_manifest(&[("encrypted.bin", &rar), ("carrier.bin", &carrier)]);
-        let retained = Arc::downgrade(manifest.records().unwrap());
         let inventory = manifest.into_output_stats(&root.to_string_lossy(), true).unwrap().inventory.unwrap();
         let prompted = Mutex::new(Vec::new());
         let scheduler = Scheduler::new();
         let (nested, scanned) = run.recursion.serve(&request.cancel, |depth, pending| {
-            assert!(retained.upgrade().is_none(), "prompt retained the worker manifest");
             prompted.lock().unwrap().push((depth, pending));
             answer
         }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {

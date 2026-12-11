@@ -1,4 +1,5 @@
 use super::*;
+use crate::path_keys::path_key_into;
 use std::hash::{Hash, Hasher};
 
 /// Borrow physical rows until a selected file or an entire active bucket needs
@@ -36,11 +37,7 @@ impl<'a> RelationSource<'a> {
     fn anchor(&self, row: usize, key: Option<&str>) -> Option<&'a Arc<VolumeAnchor>> {
         match self {
             Self::Snapshot(snapshot, cached) => cached
-                .filter(|cache| !cache.anchors.is_empty())
-                .and_then(|cache| match key {
-                    Some(key) => cache.anchors.get(key),
-                    None => cache.anchors.get(&path_key(self.path(row))),
-                })
+                .and_then(|cache| cache.anchors.get(key?))
                 .or(snapshot.table.relation_anchors[row]
                     .as_ref()
                     .and_then(CheapAnchor::shared_anchor)),
@@ -54,7 +51,7 @@ impl<'a> RelationSource<'a> {
         let path_key = path_key(path);
         let (size, relation_member_eligible) = match self {
             Self::Snapshot(snapshot, _) => (
-                snapshot.table.sizes[row],
+                snapshot.table.size(row),
                 snapshot.table.relation_member_eligible(row),
             ),
             #[cfg(test)]
@@ -122,72 +119,72 @@ impl Hash for CaseKey<'_> {
     }
 }
 
-pub(super) struct RelationScopeIndex {
-    pub rows: Vec<usize>,
-}
-
-impl RelationScopeIndex {
-    pub fn build(
-        source: &RelationSource<'_>,
-        filtered_keys: &HashSet<String>,
-        excluded: Option<&HashSet<String>>,
-    ) -> Self {
-        if filtered_keys.is_empty() {
-            return Self { rows: Vec::new() };
-        }
-        let excluded = excluded.filter(|keys| !keys.is_empty());
-        let admitted = |row| excluded.is_none_or(|keys| !keys.contains(&path_key(source.path(row))));
-        let selected: HashSet<_> = filtered_keys.iter().map(|key| CaseKey::new(key)).collect();
-        let mut rows = Vec::new();
-        let mut all_selected = true;
-        for row in source.indices() {
-            if selected.contains(&CaseKey::new(source.path(row))) && admitted(row) {
-                rows.push(row);
-            } else {
-                all_selected = false;
-            }
-        }
-        if all_selected || rows.is_empty() {
-            return Self { rows };
-        }
-        let stem = |row| CaseKey::new(first_dot_stem(physical_filename(source.path(row))));
-        let stems: HashSet<_> = rows.iter().copied().map(stem).collect();
-        let mut active = HashSet::new();
-        // Snapshot facts without overrides can cheaply rule out seeds before
-        // parsing filenames. With overrides, first narrow the scope by name
-        // to avoid a path-key lookup for unrelated rows.
-        let direct_anchors = !matches!(source, RelationSource::Snapshot(_, Some(cache)) if !cache.anchors.is_empty());
-        let has_seed = |row| source.anchor(row, None).is_some_and(|anchor| BucketIndex::has_seed(anchor));
-        for row in source.indices() {
-            if direct_anchors && !has_seed(row) {
-                continue;
-            }
-            let key = stem(row);
-            if stems.contains(&key) && !active.contains(&key)
-                && admitted(row) && (direct_anchors || has_seed(row))
-            {
-                active.insert(key);
-                if active.len() == stems.len() {
-                    break;
-                }
-            }
-        }
-        if active.is_empty() {
-            return Self { rows };
-        }
-        // Both iterations follow the same source order, so selected rows
-        // merge back into the retained scopes without a second row index.
-        let mut selected_rows = rows.into_iter().peekable();
-        Self {
-            rows: source
-                .indices()
-                .filter(|&row| {
-                    selected_rows.next_if_eq(&row).is_some()
-                        || (active.contains(&stem(row)) && admitted(row))
-                })
-                .collect(),
+pub(super) fn related_rows(
+    source: &RelationSource<'_>,
+    filtered_keys: &HashSet<String>,
+    excluded: Option<&HashSet<String>>,
+) -> Vec<usize> {
+    if filtered_keys.is_empty() {
+        return Vec::new();
+    }
+    let excluded = excluded.filter(|keys| !keys.is_empty());
+    let admitted = |key: &str| excluded.is_none_or(|keys| !keys.contains(key));
+    let mut path = String::new();
+    let mut rows = Vec::new();
+    let mut all_selected = true;
+    for row in source.indices() {
+        path_key_into(source.path(row), &mut path);
+        if filtered_keys.contains(path.as_str()) && admitted(&path) {
+            rows.push(row);
+        } else {
+            all_selected = false;
         }
     }
+    if all_selected || rows.is_empty() {
+        return rows;
+    }
+    let stem = |row| CaseKey::new(first_dot_stem(physical_filename(source.path(row))));
+    let stems: HashSet<_> = rows.iter().copied().map(stem).collect();
+    let mut active = HashSet::new();
+    // Snapshot facts without overrides can cheaply rule out seeds before
+    // parsing filenames. With overrides, first narrow the scope by name
+    // to avoid a path-key lookup for unrelated rows.
+    let direct_anchors = !matches!(source, RelationSource::Snapshot(_, Some(cache)) if !cache.anchors.is_empty());
+    let has_seed = |row, key: Option<&str>| {
+        source.anchor(row, key).is_some_and(|anchor| BucketIndex::has_seed(anchor))
+    };
+    for row in source.indices() {
+        if direct_anchors && !has_seed(row, None) {
+            continue;
+        }
+        let key = stem(row);
+        if !stems.contains(&key) || active.contains(&key) {
+            continue;
+        }
+        if !direct_anchors || excluded.is_some() {
+            path_key_into(source.path(row), &mut path);
+            if !admitted(&path) || !direct_anchors && !has_seed(row, Some(&path)) {
+                continue;
+            }
+        }
+        active.insert(key);
+        if active.len() == stems.len() {
+            break;
+        }
+    }
+    if active.is_empty() {
+        return rows;
+    }
+    // Both iterations follow the same source order, so selected rows
+    // merge back into the retained scopes without a second row index.
+    let mut selected_rows = rows.into_iter().peekable();
+    source.indices().filter(|&row| {
+        selected_rows.next_if_eq(&row).is_some()
+            || active.contains(&stem(row)) && excluded.is_none_or(|keys| {
+                path_key_into(source.path(row), &mut path);
+                !keys.contains(path.as_str())
+            })
+    }).collect()
 }
 
 #[cfg(test)]

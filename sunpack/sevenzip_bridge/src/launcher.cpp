@@ -32,9 +32,17 @@ constexpr std::size_t kMaxFieldBytes = 16u * 1024u * 1024u;
 constexpr std::uint32_t kResizeControl = 0xfffffffeu;
 
 std::wstring current_executable_path() {
-    std::vector<wchar_t> buffer(32768);
-    const DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
-    std::wstring path(buffer.data(), size);
+    std::array<wchar_t, MAX_PATH> buffer;
+    DWORD size = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+    std::wstring path;
+    if (size < buffer.size()) {
+        path.assign(buffer.data(), size);
+    } else {
+        path.resize(32768);
+        size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (size >= path.size()) return {};
+        path.resize(size);
+    }
     CharLowerBuffW(path.data(), static_cast<DWORD>(path.size()));
     return path;
 }
@@ -51,10 +59,15 @@ std::string utf8(const std::wstring& value) {
 }
 
 std::wstring current_directory() {
-    std::vector<wchar_t> buffer(32768);
-    const DWORD size = GetCurrentDirectoryW(static_cast<DWORD>(buffer.size()), buffer.data());
-    if (size == 0 || size >= buffer.size()) return {};
-    return std::wstring(buffer.data(), size);
+    std::array<wchar_t, MAX_PATH> buffer;
+    DWORD size = GetCurrentDirectoryW(static_cast<DWORD>(buffer.size()), buffer.data());
+    if (size < buffer.size()) return std::wstring(buffer.data(), size);
+    // The insufficient-buffer result includes the trailing null.
+    std::wstring path(size, L'\0');
+    size = GetCurrentDirectoryW(static_cast<DWORD>(path.size()), path.data());
+    if (size >= path.size()) return {};
+    path.resize(size);
+    return path;
 }
 
 std::wstring wide_utf8(std::string_view value) {
@@ -778,12 +791,12 @@ std::wstring quote_argument(const std::wstring& value) {
     return result;
 }
 
-bool spawn_runtime(const InstallContext& context, const std::vector<std::wstring>& arguments, bool detached,
+bool spawn_runtime(const InstallContext& context, const wchar_t* mode, bool detached,
                    DWORD* exit_code = nullptr, DWORD* spawn_error = nullptr,
                    HANDLE* detached_process = nullptr) {
-    const std::wstring runtime = context.runtime;
-    std::wstring command = quote_argument(runtime);
-    for (const auto& argument : arguments) command += L" " + quote_argument(argument);
+    std::wstring command = quote_argument(context.runtime);
+    command += L' ';
+    command += mode;
     command += L" " + quote_argument(wide_utf8(std::string(kRuntimeIdentityArgumentPrefix) + context.runtime_id));
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -792,7 +805,7 @@ bool spawn_runtime(const InstallContext& context, const std::vector<std::wstring
     if (detached_process) *detached_process = nullptr;
     const DWORD flags = detached ? CREATE_NO_WINDOW : 0;
     const wchar_t* child_cwd = context.directory.empty() ? nullptr : context.directory.c_str();
-    const BOOL created = CreateProcessW(runtime.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
+    const BOOL created = CreateProcessW(context.runtime.c_str(), command.data(), nullptr, nullptr, FALSE, flags,
                                         nullptr, child_cwd, &startup, &process);
     const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
     if (!created) {
@@ -893,17 +906,16 @@ void pause_on_exit(Language language) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    const std::wstring invocation_cwd = current_directory();
     const InstallContext context = install_context();
-    const std::wstring& launcher_cwd = context.directory;
-    if (!launcher_cwd.empty()) SetCurrentDirectoryW(launcher_cwd.c_str());
     // COM activation needs this install's identity before it registers the
     // callback, so it runs outside the resident Watch server.
     if (argc >= 2 && wcscmp(argv[1], L"--toast-activated") == 0) {
         DWORD exit_code = 1;
-        if (!spawn_runtime(context, {L"--toast-activated"}, false, &exit_code)) return 1;
+        if (!spawn_runtime(context, L"--toast-activated", false, &exit_code)) return 1;
         return static_cast<int>(exit_code);
     }
+    const std::wstring invocation_cwd = current_directory();
+    if (!context.directory.empty()) SetCurrentDirectoryW(context.directory.c_str());
     bool daemon_stop = false;
     bool daemon_stop_json = false;
     if (argc >= 3 && (wcscmp(argv[1], L"daemon") == 0 || wcscmp(argv[1], L"d") == 0)) {
@@ -945,7 +957,7 @@ int wmain(int argc, wchar_t** argv) {
         bool runtime_failed = false;
         if (outcome == RequestOutcome::NotDelivered && startup.held) {
             ResetEvent(startup.ready);
-            if (spawn_runtime(context, {L"--persistent-server"}, true, nullptr, &spawn_error, &runtime_process)) {
+            if (spawn_runtime(context, L"--persistent-server", true, nullptr, &spawn_error, &runtime_process)) {
                 const HANDLE handles[] = {startup.ready, runtime_process};
                 const DWORD ready = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
                 outcome = request(context, request_arguments, false, code, invocation_cwd, &startup);

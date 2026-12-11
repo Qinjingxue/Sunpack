@@ -290,11 +290,11 @@ impl NativeCandidateTable {
         }
     }
 
-    fn relation_cache(&self) -> RelationCache {
+    fn relation_cache(&self, include_names: bool) -> RelationCache {
         collect_relation_cache(self.rows.iter().filter_map(|row| match row {
             Candidate::Relation(group) => Some(group),
             Candidate::File(..) => None,
-        }))
+        }), include_names)
     }
 
     fn relation_groups(
@@ -1091,7 +1091,7 @@ impl NativeCandidateTable {
         anchors: impl IntoIterator<Item = crate::analysis_native::volume_anchor::VolumeAnchor>,
         departed: &HashSet<String>,
     ) {
-        let mut cached = self.relation_cache();
+        let mut cached = self.relation_cache(true);
         let mut previous: HashSet<_> = cached.anchors.iter()
             .filter(|(_, a)| a.needs_password && a.rar5_encryption.is_some())
             .map(|(path, _)| path.clone()).collect();
@@ -1360,7 +1360,7 @@ impl NativeCandidateTable {
 
     fn embedded_size(&self, index: usize) -> u64 {
         match &self.rows[index] {
-            Candidate::File(table, row) => table.sizes[*row],
+            Candidate::File(table, row) => table.size(*row),
             Candidate::Relation(group) => group.entry_size(),
         }.unwrap_or(0)
     }
@@ -1408,7 +1408,7 @@ impl NativeCandidateTable {
             let read_scopes = std::mem::take(&mut self.read_scopes);
             let mut plain_volume_anchors = std::mem::take(&mut self.plain_volume_anchors);
             if !read_scopes.is_empty() {
-                for (key, anchor) in self.relation_cache().anchors {
+                for (key, anchor) in self.relation_cache(false).anchors {
                     plain_volume_anchors.entry(key).or_default().push(anchor);
                 }
             }
@@ -1424,7 +1424,7 @@ impl NativeCandidateTable {
         // Keep only the evidence used by volume recovery, not resolved groups
         // and their execution metadata from every root. Raw snapshots still
         // supply all eligible peers; primary decisions have been projected.
-        let relation_cache = self.relation_cache();
+        let relation_cache = self.relation_cache(true);
         if !self.read_scopes.is_empty() {
             for (key,anchor) in &relation_cache.anchors {
                 self.plain_volume_anchors.entry(key.clone()).or_default().push(anchor.clone());

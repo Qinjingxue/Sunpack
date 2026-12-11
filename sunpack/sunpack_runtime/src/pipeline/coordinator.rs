@@ -3564,6 +3564,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut inventory = None;
         match native {
             Ok(mut frame) => {
+                let manifest = frame.take_manifest();
                 let value = &frame.summary;
                 let format = worker::string(value, "archive_type");
                 if !format.is_empty()
@@ -3671,7 +3672,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     if let Some(output) = &output {
                         let collect_rows = depth <= self.request.max_depth;
-                        let stats = frame.manifest.take()
+                        let stats = manifest
                             .and_then(|manifest| manifest.into_output_stats(&output_string, collect_rows))
                             .unwrap_or_else(|| scan_output_stats(&output_string, collect_rows));
                         result.files = stats.file_count;
@@ -3708,7 +3709,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             failure.kind, complete_files,
                         );
                         let stats = scan_output_stats(&output_string, false);
-                        if let Some(manifest) = frame.manifest.take() {
+                        if let Some(manifest) = manifest {
                             let (verified, excluded) = manifest.partial_inventory(&output_string,
                                 self.request.origin == Origin::Watch, partial && depth <= self.request.max_depth);
                             if !excluded.is_empty() { self.observer.exclude_recovery_files(&result, excluded)?; }

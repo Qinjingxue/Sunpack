@@ -152,25 +152,27 @@ impl Journal {
         let mut segment_start = checkpoint + 1;
         let mut tail = None;
         let mut retirement_boundary = checkpoint;
-        for (start, path) in segments(dir)? {
-            let replay = state.replay_segment(&path, checkpoint, frontier.seq + 1)?;
+        let mut paths = segments(dir)?;
+        paths.sort_unstable_by_key(|(start, _)| *start);
+        for (start, path) in &paths {
+            let replay = state.replay_segment(path, checkpoint, frontier.seq + 1)?;
             if replay.records != 0 {
                 retirement_boundary = retirement_boundary.min(start.saturating_sub(1));
                 frontier.seq = replay.applied_seq;
                 frontier.records += replay.records;
                 frontier.bytes += replay.bytes;
             }
-            tail = Some((start, path, replay.records, replay.truncate_to));
+            tail = Some((*start, path, replay.records, replay.truncate_to));
         }
         if let Some((start, path, records, truncate_to)) = tail {
             if records != 0 || start == frontier.seq + 1 {
                 if let Some(valid_bytes) = truncate_to {
-                    NativeWatchState::truncate_journal_tail(&path, valid_bytes)?;
+                    NativeWatchState::truncate_journal_tail(path, valid_bytes)?;
                 }
                 segment_start = start;
             }
         }
-        if retire_segments(dir, retirement_boundary) {
+        if retire_segments(dir, retirement_boundary, || Ok(paths)) {
             frontier.retirement = Some(retirement_boundary);
         }
         frontier.open = Some(OpenJournal {
@@ -470,7 +472,7 @@ impl Journal {
                     let job = thread::Builder::new().name("sunpack-watch-retirement".into())
                         .stack_size(512 * 1024)
                         .spawn(move || {
-                            let retirement = retire_segments(&dir, boundary).then_some(boundary);
+                            let retirement = retire_segments(&dir, boundary, || segments(&dir)).then_some(boundary);
                             // A persistent sharing conflict gets one immediate
                             // retry; only success wakes another maintenance turn.
                             if retirement.is_none() {
@@ -518,7 +520,7 @@ impl Journal {
                 if let Err(error) = publication {
                     return Ok(CheckpointResult::SnapshotFailed(error));
                 }
-                let retirement = retire_segments(dir, boundary).then_some(boundary);
+                let retirement = retire_segments(dir, boundary, || segments(dir)).then_some(boundary);
                 // Make the result harvestable before waking idle maintenance:
                 // the callback can run before JoinHandle::is_finished flips.
                 completed.store(true, Ordering::Release);
@@ -589,13 +591,15 @@ fn ensure_healthy(frontier: &Frontier) -> io::Result<()> {
 
 // A published snapshot covers this prefix. Failure only leaves redundant WAL;
 // retry on an existing idle maintenance or the next open, never on a timer.
-fn retire_segments(dir: &Path, boundary: u64) -> bool {
+fn retire_segments(
+    dir: &Path, boundary: u64, list: impl FnOnce() -> io::Result<Vec<(u64, PathBuf)>>,
+) -> bool {
     // A hard stop can leave a large unpublished checkpoint. The journal's
     // exclusive service lock and single active checkpoint own this path.
     let mut pending = fs::remove_file(dir.join(SNAPSHOT_TEMP_NAME))
         .is_err_and(|error| error.kind() != io::ErrorKind::NotFound);
-    let Ok(paths) = segments(dir) else { return true; };
-    for (_, path) in paths.into_iter().take_while(|(start, _)| *start <= boundary) {
+    let Ok(paths) = list() else { return true; };
+    for (_, path) in paths.into_iter().filter(|(start, _)| *start <= boundary) {
         if let Err(error) = fs::remove_file(path) {
             pending |= error.kind() != io::ErrorKind::NotFound;
         }
@@ -627,7 +631,6 @@ fn segments(dir: &Path) -> io::Result<Vec<(u64, PathBuf)>> {
         };
         paths.push((start, entry.path()));
     }
-    paths.sort_unstable_by_key(|(start, _)| *start);
     Ok(paths)
 }
 

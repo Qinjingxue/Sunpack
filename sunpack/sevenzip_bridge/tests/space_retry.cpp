@@ -315,66 +315,6 @@ void r4_producer_backpressure(const std::filesystem::path &directory) {
     check(read_file(path) == payload, "R-4: 数据必须逐字节完整");
 }
 
-// R-7 取消穿透
-void r7_cancel_pierces_pause(const std::filesystem::path &directory) {
-    Harness harness(directory, 1, 8);
-    auto &writer = *harness.writer;
-
-    constexpr std::size_t kPayload = 2 * kMib;
-    const auto payload = make_payload(kPayload);
-    const auto path = directory / L"r7-cancel.bin";
-    writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
-
-    const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
-
-    std::uint32_t processed = 0;
-    check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
-                       &processed) == S_OK,
-          "R-7: 写入必须被接受");
-    check(wait_until([&] { return harness.gate->blocked(); }, 5s), "R-7: 必须进入暂停");
-
-    const auto started = std::chrono::steady_clock::now();
-    writer.cancel_job(job);
-    const HRESULT result = writer.finish_job(job);
-    const auto elapsed = std::chrono::steady_clock::now() - started;
-
-    check(result != S_OK, "R-7: 取消后 finish_job 必须返回非 S_OK");
-    check(elapsed < 1s, "R-7: 取消必须能穿透暂停（1s 内返回）");
-    const auto metrics = writer.snapshot_meters();
-    check(metrics.pending_bytes == 0, "R-7: 取消后 pending 必须归零");
-    check(metrics.accepted_bytes == metrics.written_bytes + metrics.discarded_bytes,
-          "R-7: 取消后必须保持 accepted == written + discarded");
-}
-
-// R-8 finish() 可关停（暂停期间）
-void r8_finish_while_paused(const std::filesystem::path &directory) {
-    Harness harness(directory, 1, 8);
-    auto &writer = *harness.writer;
-
-    constexpr std::size_t kPayload = 2 * kMib;
-    const auto payload = make_payload(kPayload);
-    const auto path = directory / L"r8-finish.bin";
-    writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
-
-    const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
-    std::uint32_t processed = 0;
-    writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()), &processed);
-    check(wait_until([&] { return harness.gate->blocked(); }, 5s), "R-8: 必须进入暂停");
-
-    const auto started = std::chrono::steady_clock::now();
-    writer.finish();
-    const auto elapsed = std::chrono::steady_clock::now() - started;
-    check(elapsed < 1s, "R-8: 暂停期间 finish() 必须能在 1s 内返回");
-
-    // 关停不得改变 gate 状态（没有 aborted_ 永久闩锁）。
-    check(harness.gate->phase() != VolumeSpacePhase::Ready,
-          "R-8: finish() 只唤醒，绝不能把 gate 伪造成 Ready");
-    check(harness.log->count(VolumeSpaceTransition::Kind::Resumed) == 0,
-          "R-8: finish() 不得发出 space_resumed");
-}
-
 // R-11a 无卷 gate —— Data 路径
 void r11a_no_volume_gate_data_failure(const std::filesystem::path &directory) {
     // gate == nullptr：无卷身份。
@@ -437,7 +377,7 @@ void r13_abort_then_finish(const std::filesystem::path &directory) {
     const auto key = std::string("volume:r13");
     auto lease = registry->acquire(key);
     check(lease.valid(), "R-13: lease 必须有效");
-    auto gate = lease.volume()->space_gate;
+    auto gate = lease.writer().volume_state()->space_gate;
     check(static_cast<bool>(gate), "R-13: 功能开启时必须有 gate");
     auto &writer = lease.writer();
 
@@ -512,7 +452,7 @@ void r15_space_job_registration(const std::filesystem::path &directory) {
     VolumeWriterRegistry registry(config, VolumeSpaceGate::ChangeSink{});
 
     auto lease = registry.acquire("volume:r15");
-    auto gate = lease.volume()->space_gate;
+    auto gate = lease.writer().volume_state()->space_gate;
     check(static_cast<bool>(gate), "R-15: 必须有 gate");
 
     {
@@ -552,7 +492,7 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
     std::weak_ptr<AsyncFileWriter> first_writer;
     {
         auto lease = registry->acquire(key);
-        first_state = lease.volume();
+        first_state = lease.writer().volume_state();
         first_writer = lease.writer_pointer();
         auto &writer = lease.writer();
         auto gate = first_state->space_gate;
@@ -587,9 +527,9 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
     // 重建 writer 后必须仍能正常等待与恢复。
     {
         auto lease = registry->acquire(key);
-        check(lease.volume().get() == first_state.get(),
+        check(lease.writer().volume_state().get() == first_state.get(),
               "R-16: 必须是同一个 VolumeState（因此同一个 gate）");
-        auto gate = lease.volume()->space_gate;
+        auto gate = lease.writer().volume_state()->space_gate;
         check(static_cast<bool>(gate), "R-16: gate 必须仍在");
         check(gate->phase() == VolumeSpacePhase::Ready,
               "R-16: 回收不得改变 gate 状态（没有 aborted_ 永久闩锁）");
@@ -885,21 +825,13 @@ void r11c_no_volume_gate_directory(const std::filesystem::path &directory) {
     std::error_code reference;
     std::filesystem::create_directories(blocked_path, reference);
 
-    // 直接观察"只尝试一次"：用一个会失败一次后即可成功的路径不行（没有 gate 就没有
-    // 重试），因此这里断言错误码原样外泄 + 目录确实没有被创建。
-    std::error_code helper_error;
-    const bool ready =
-        create_directories_with_space_gate(blocked_path, nullptr, TerminalPredicate{}, &helper_error);
-    check(!ready, "R-11c: 目录创建失败必须返回 false");
-    check(helper_error == reference,
-          "R-11c: 必须返回**原始** std::error_code（不是 E_FAIL / PATH_NOT_FOUND）");
-    check(!std::filesystem::is_directory(blocked_path),
-          "R-11c: 失败时不得创建出目录");
     const auto extraction = sunpack::sevenzip::extract_archive(
         {}, {}, {}, {}, {}, blocked_path.wstring(), {}, std::make_shared<AsyncFileWriter>());
     check(extraction.failure_stage == "output_prepare" &&
           extraction.hresult == HRESULT_FROM_WIN32(static_cast<DWORD>(reference.value())),
           "R-11c: root creation reports the original error in the extraction result");
+    check(!std::filesystem::is_directory(blocked_path),
+          "R-11c: 失败时不得创建出目录");
 
     // Terminal：有 gate 且谓词为真时必须放弃，且不能把 0 当成"成功"的错误码。
     // （gate == nullptr 时骨架按定义只尝试一次、不求值谓词 —— 见 error_code_contract 的
@@ -1079,6 +1011,11 @@ void r25_cancel_blocked_producer(const std::filesystem::path &directory) {
         const auto metrics = writer.snapshot_meters();
         check(metrics.pending_bytes == 0 && metrics.accepted_bytes == metrics.written_bytes + metrics.discarded_bytes,
               "R-25: blocked producer cancellation must settle all bytes");
+        if (shutdown) {
+            check(harness.gate->phase() != VolumeSpacePhase::Ready &&
+                  harness.log->count(VolumeSpaceTransition::Kind::Resumed) == 0,
+                  "R-25: writer shutdown must preserve the pause without reporting a resume");
+        }
     }
 }
 
@@ -1212,8 +1149,6 @@ int main(int argc, char **argv) {
         {"R-1/2/3/5/6/20 pause and resume",
          [&] { r1_to_r6_and_r20_pause_and_resume(directory); }},
         {"R-4  producer backpressure", [&] { r4_producer_backpressure(directory); }},
-        {"R-7  cancel pierces pause", [&] { r7_cancel_pierces_pause(directory); }},
-        {"R-8  finish while paused", [&] { r8_finish_while_paused(directory); }},
         {"R-9  flush space error", [&] { r9_flush_space_error(directory); }},
         {"R-10 directory retry and memo", [&] { r10_directory_retry_and_memo(directory); }},
         {"R-11a flag off data legacy", [&] { r11a_no_volume_gate_data_failure(directory); }},

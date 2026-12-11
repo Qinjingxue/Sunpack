@@ -146,10 +146,10 @@ fn keeps_io_slots_independent_of_slow_scan_workers() {
 
 #[test]
 fn short_job_sets_drain_with_overlap_and_no_spare_tail_buffers() {
-    // The slow-worker test uses the full pool. This catches omitted or
-    // stalled final completions when fewer real jobs than buffers exist.
+    // Cover the inline read, fewer chunks than slots, and multiple waves
+    // with a partial last chunk.
     let chunk = 64 * 1024;
-    for chunks in [1, 2, 3, 8, 9] {
+    for chunks in [1, 3, 9] {
         let data = (0..chunk * chunks - 17)
             .map(|i| (i % 251) as u8)
             .collect::<Vec<_>>();

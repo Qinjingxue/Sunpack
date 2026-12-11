@@ -131,8 +131,8 @@ struct Admission {
 
 #[derive(Default)]
 struct Queue {
-    order: VecDeque<u64>,
-    requests: HashMap<u64, StageQueue>,
+    order: BTreeMap<u64, u64>,
+    requests: HashMap<u64, (u64, StageQueue)>,
 }
 
 struct Grant {
@@ -167,12 +167,16 @@ impl StageQueue {
         let priority = self.0.iter().enumerate().filter_map(|(priority, bucket)| {
             bucket.front().map(|grant| (priority, priority as u64 * 10 + (sequence - grant.sequence) / 32, grant.sequence))
         }).max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2))).unwrap().0;
-        self.0[priority].pop_front().unwrap()
+        let bucket = &mut self.0[priority];
+        let grant = bucket.pop_front().unwrap();
+        if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
+        grant
     }
     fn remove(&mut self, id: usize) -> bool {
         for bucket in &mut self.0 {
             if let Some(index) = bucket.iter().position(|grant| grant.id == id) {
                 bucket.remove(index);
+                if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
                 return true;
             }
         }
@@ -191,33 +195,31 @@ fn stage_priority(stage: &str) -> usize {
 
 impl Queue {
     fn push(&mut self, request: u64, grant: Grant) {
-        self.requests.entry(request).or_insert_with(|| {
-            self.order.push_back(request);
-            StageQueue::default()
-        }).push(grant);
+        let (_, tasks) = self.requests.entry(request).or_insert_with(|| {
+            self.order.insert(grant.sequence, request);
+            (grant.sequence, StageQueue::default())
+        });
+        tasks.push(grant);
     }
     fn pop(&mut self, sequence: u64) -> Option<Grant> {
-        let request = self.order.pop_front()?;
-        let tasks = self.requests.get_mut(&request).unwrap();
+        // Keep the first batch at the head until its ready stages drain.
+        let (&position, &request) = self.order.first_key_value()?;
+        let (_, tasks) = self.requests.get_mut(&request).unwrap();
         let grant = tasks.pop(sequence);
-        if tasks.is_empty() { self.requests.remove(&request); }
-        else {
-            // User policy: drain a ready batch instead of main's per-stage
-            // request rotation. Foreground selection remains above Watch.
-            self.order.push_front(request);
+        if tasks.is_empty() {
+            self.requests.remove(&request);
+            self.order.remove(&position);
+            crate::collections::trim_map(&mut self.requests);
         }
-        crate::collections::trim_map(&mut self.requests);
-        crate::collections::trim_deque(&mut self.order);
         Some(grant)
     }
     fn remove(&mut self, request: u64, id: usize) -> bool {
-        let Some(tasks) = self.requests.get_mut(&request) else { return false };
+        let Some((position, tasks)) = self.requests.get_mut(&request) else { return false };
         let removed = tasks.remove(id);
         if tasks.is_empty() {
+            self.order.remove(position);
             self.requests.remove(&request);
-            self.order.retain(|item| *item != request);
             crate::collections::trim_map(&mut self.requests);
-            crate::collections::trim_deque(&mut self.order);
         }
         removed
     }
@@ -380,19 +382,20 @@ impl Scheduler {
         }
     }
 
-    fn withdraw(&self, request: u64, id: usize) -> bool {
+    fn withdraw(&self, request: u64, origin: Origin, id: usize) -> bool {
         let mut state = self.state.lock().unwrap();
+        let queue = match origin { Origin::Foreground => &mut state.foreground, Origin::Watch => &mut state.watch };
+        if queue.remove(request, id) {
+            state.pending -= 1;
+            state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
+            return true;
+        }
         if let Some(index) = state.waiting.iter().position(|(owner, _, grant)| *owner == request && grant.id == id) {
             state.waiting.remove(index);
             crate::collections::trim_deque(&mut state.waiting);
             return true;
         }
-        let removed = state.foreground.remove(request, id) || state.watch.remove(request, id);
-        if removed {
-            state.pending -= 1;
-            state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
-        }
-        removed
+        false
     }
 
     fn release(self: &Arc<Self>) {
@@ -618,7 +621,7 @@ impl<'a> RequestState<'a> {
                         Status::Running { notified } => *notified = true,
                         Status::Queued => {
                             let cancelled = task.wake.stage.lock().unwrap().as_ref().is_some_and(|stage| stage.cancel.cancelled());
-                            if cancelled && self.scheduler.withdraw(self.request, id) {
+                            if cancelled && self.scheduler.withdraw(self.request, self.origin, id) {
                                 return Some(self.job(id, None));
                             }
                         }

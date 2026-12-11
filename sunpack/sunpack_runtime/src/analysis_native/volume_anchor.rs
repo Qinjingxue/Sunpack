@@ -47,6 +47,7 @@ pub(crate) const ZIP_AWAITING_TAIL: u32 = 1 << 24;
 // The structure of this standalone input requires bytes beyond the observed end.
 pub(crate) const STANDALONE_TRUNCATED: u32 = 1 << 25;
 pub(crate) const BOUNDED_SOURCE: u32 = 1 << 26;
+pub(crate) const PROBE_FAILED: u32 = 1 << 27;
 // View probe evidence uses bits 15 and above.
 const TAR_HEADER: u32 = 1;
 
@@ -86,7 +87,6 @@ pub(crate) struct VolumeAnchor {
     pub(crate) sfx: bool,
     pub(crate) pe_state: PeState,
     pub(crate) pe_image_end: Option<u64>,
-    pub(crate) error: String,
     #[cfg(test)]
     pub(crate) bytes_read: u64,
     pub(crate) probe_evidence: u32,
@@ -179,6 +179,10 @@ impl VolumeAnchor {
     pub(crate) fn open(&self) -> std::io::Result<ManagedReader> { ManagedReader::open(&self.path)?.with_view(self.view.as_ref()) }
     pub(crate) fn has_any(&self, flags: u32) -> bool {
         self.flags & flags != 0
+    }
+
+    pub(crate) fn probe_failed(&self) -> bool {
+        self.has_any(PROBE_FAILED)
     }
 
     pub(crate) fn detection_stream(&self) -> bool {
@@ -324,7 +328,6 @@ impl CheapAnchor {
     fn from_probe(path: &str, mut anchor: VolumeAnchor) -> Self {
         if anchor.format.is_empty()
             && anchor.pe_state == PeState::None
-            && anchor.error.is_empty()
             && anchor.flags == 0
         {
             Self::Negative {
@@ -379,7 +382,7 @@ impl CheapAnchor {
     }
 
     pub(crate) fn reusable(&self) -> bool {
-        self.anchor().is_none_or(|anchor| anchor.error.is_empty())
+        self.anchor().is_none_or(|anchor| !anchor.probe_failed())
     }
 }
 
@@ -415,11 +418,11 @@ pub(crate) fn probe_volume_anchor_record_cheap(
         });
     let anchor = match read {
         Ok(anchor) => anchor,
-        Err(error) => CheapAnchor::from_probe(
+        Err(_) => CheapAnchor::from_probe(
             path,
             VolumeAnchor {
                 size,
-                error: error.to_string(),
+                flags: PROBE_FAILED,
                 ..VolumeAnchor::default()
             },
         ),
@@ -476,8 +479,8 @@ pub(crate) fn probe_volume_anchor_path_cheap(path: &str) -> VolumeAnchor {
     };
     let reader = match ManagedReader::open(path) {
         Ok(reader) => reader,
-        Err(error) => {
-            result.error = error.to_string();
+        Err(_) => {
+            result.flags |= PROBE_FAILED;
             return result;
         }
     };
@@ -489,8 +492,8 @@ pub(crate) fn probe_volume_anchor_reader(mut result: VolumeAnchor, reader: &Mana
     result.size = size;
     let prefix = match reader.read_at(0, size.min(512) as usize) {
         Ok(prefix) => prefix,
-        Err(error) => {
-            result.error = error.to_string();
+        Err(_) => {
+            result.flags |= PROBE_FAILED;
             return result;
         }
     };
@@ -607,7 +610,7 @@ fn complete_anchor_prefix<'a>(
 fn merge_rar_volume(out: &mut VolumeAnchor, number: Option<u32>) {
     if let Some(number) = number {
         if out.internal_volume_number.is_some_and(|old| old != number) {
-            out.error = "rar_volume_identity_conflict".into();
+            out.flags |= PROBE_FAILED;
         } else {
             out.internal_volume_number = Some(number);
         }
@@ -920,7 +923,7 @@ fn probe_zip_eocd(
                         crate::formats::zip::zip64_relation_disk_numbers(tail, index, tail_start)
                     })
                 else {
-                    out.error = "zip64_disk_identity_missing".into();
+                    out.flags |= PROBE_FAILED;
                     out.strong = false;
                     out.flags |= TERMINAL;
                     return true;
@@ -933,7 +936,7 @@ fn probe_zip_eocd(
                 }
             }
             if cd_disk > disk {
-                out.error = "invalid_zip_multidisk_order".to_string();
+                out.flags |= PROBE_FAILED;
                 out.strong = false;
                 return true;
             }
@@ -1055,8 +1058,7 @@ pub(crate) fn apply_relation_zip_tail(out: &mut VolumeAnchor, reader: &ManagedRe
     out.zip_eocd_offset = terminal.zip_eocd_offset;
     out.zip_directory = terminal.zip_directory;
     out.continuation_from_previous = terminal.continuation_from_previous;
-    out.error = terminal.error;
-    out.flags |= terminal.flags;
+    out.flags = (out.flags & !PROBE_FAILED) | terminal.flags;
     if out.has_any(ZIP_SPLIT_END) {
         out.multivolume = true;
         out.flags &= !FIRST;
@@ -1153,7 +1155,7 @@ pub(crate) fn upgrade_relation_zip_carrier_tail(
                 ..Default::default()
             };
             if !probe_zip_reader(&[], tail, offset, &mut candidate, &reader, 0)
-                || !candidate.error.is_empty()
+                || candidate.probe_failed()
             {
                 continue;
             }
@@ -1337,7 +1339,7 @@ pub(crate) fn upgrade_relation_rar_end_reader(
             let data_size;
             if rar5 {
                 if u32_le(&header, 0) != Some(crc32(&header[4..])) {
-                    out.error = "rar_header_crc_mismatch".into();
+                    out.flags |= PROBE_FAILED;
                     break;
                 }
                 let Some((kind, pos)) = read_vint(&header, body_start) else {
@@ -1376,7 +1378,7 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                 }
             } else {
                 if u16_le(&header, 0) != Some((crc32(&header[2..]) & 0xffff) as u16) {
-                    out.error = "rar_header_crc_mismatch".into();
+                    out.flags |= PROBE_FAILED;
                     break;
                 }
                 let flags = u16_le(&header, 3).unwrap();
@@ -1429,19 +1431,19 @@ pub(crate) fn probe_volume_anchor_at_offset(
 ) -> VolumeAnchor {
     let reader = match ManagedReader::open(path) {
         Ok(reader) => reader,
-        Err(error) => {
+        Err(_) => {
             return VolumeAnchor {
                 path: path.to_string(),
-                error: error.to_string(),
+                flags: PROBE_FAILED,
                 ..VolumeAnchor::default()
             };
         }
     };
     probe_volume_anchor_reader_at_offset(&reader, path, offset, format).unwrap_or_else(
-        |error| VolumeAnchor {
+        |_| VolumeAnchor {
             path: path.to_string(),
             size: reader.len(),
-            error: error.to_string(),
+            flags: PROBE_FAILED,
             ..VolumeAnchor::default()
         },
     )
@@ -1461,7 +1463,7 @@ pub(crate) fn probe_volume_anchor_reader_at_offset(
     let size = reader.len();
     result.size = size;
     if offset >= size {
-        result.error = "archive_offset_out_of_range".to_string();
+        result.flags |= PROBE_FAILED;
         return Ok(result);
     }
 
@@ -1473,7 +1475,7 @@ pub(crate) fn probe_volume_anchor_reader_at_offset(
     let recognized =
         probe_anchor_reader_prefix(reader, offset, format, &prefix, &mut result)?;
     if !recognized {
-        result.error = "archive_structure_not_confirmed".to_string();
+        result.flags |= PROBE_FAILED;
         return Ok(result);
     }
 

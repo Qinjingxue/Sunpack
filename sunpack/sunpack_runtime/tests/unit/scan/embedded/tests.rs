@@ -860,53 +860,29 @@ fn leading_v7_tar_owns_member_archives_and_keeps_an_appended_peer() {
 }
 
 #[test]
-fn aggregates_concatenated_bzip2_streams_into_one_logical_archive() {
-    let mut data = b"carrier-prefix".to_vec();
-    let start = data.len() as u64;
-    let mut first = BzEncoder::new(Vec::new(), BzCompression::fast());
-    first.write_all(b"first payload").unwrap();
-    data.extend_from_slice(&first.finish().unwrap());
-    let mut second = BzEncoder::new(Vec::new(), BzCompression::fast());
-    second.write_all(b"second payload").unwrap();
-    data.extend_from_slice(&second.finish().unwrap());
-    let end = data.len() as u64;
-    let path = temp_file("embedded_concatenated_bzip2", &data);
-
-    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
-    let bzip2 = result
-        .candidates
-        .iter()
-        .filter(|candidate| candidate.format == "bzip2")
-        .collect::<Vec<_>>();
-
-    assert_eq!(bzip2.len(), 1);
-    assert_eq!(bzip2[0].offset, start);
-    assert_eq!(bzip2[0].end_offset, Some(end));
-    let _ = fs::remove_file(path);
-}
-
-#[test]
-fn keeps_bzip2_streams_separate_across_invalid_gap() {
+fn bzip2_contiguous_members_share_an_archive_and_gapped_members_do_not() {
     let mut first = BzEncoder::new(Vec::new(), BzCompression::fast());
     first.write_all(b"first payload").unwrap();
     let mut data = first.finish().unwrap();
+    let first_end = data.len() as u64;
     data.extend_from_slice(b"invalid gap");
     let second_start = data.len() as u64;
     let mut second = BzEncoder::new(Vec::new(), BzCompression::fast());
     second.write_all(b"second payload").unwrap();
     data.extend_from_slice(&second.finish().unwrap());
-    let path = temp_file("embedded_gapped_bzip2", &data);
+    data.extend_from_within(..first_end as usize);
+    let path = temp_file("embedded_bzip2_boundaries", &data);
 
     let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
-    let bzip2_offsets = result
+    let bzip2_ranges = result
         .candidates
         .iter()
         .filter(|candidate| candidate.format == "bzip2")
-        .map(|candidate| candidate.offset)
+        .map(|candidate| (candidate.offset, candidate.end_offset))
         .collect::<Vec<_>>();
 
-    assert_eq!(bzip2_offsets, [0, second_start]);
     let _ = fs::remove_file(path);
+    assert_eq!(bzip2_ranges, [(0, Some(first_end)), (second_start, Some(data.len() as u64))]);
 }
 
 #[test]

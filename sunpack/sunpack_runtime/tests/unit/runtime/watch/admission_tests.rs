@@ -378,6 +378,30 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     scheduler.dispatch_ready().unwrap();
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.cache_deadline.is_some());
+
+    let directory = base.join("input/removed");
+    fs::create_dir(&directory).unwrap();
+    let root = key(&base.join("input"));
+    let paths = ["queued.zip", "recover.zip", "memory-only.zip"].map(|name| directory.join(name));
+    for path in &paths[..2] {
+        fs::write(path, b"archive generation").unwrap();
+        scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+    }
+    scheduler.persist_candidates(BTreeMap::new(), true).unwrap();
+    let owner = paths[1].to_str().unwrap();
+    let output = base.join("output/recover").to_string_lossy().into_owned();
+    scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
+        owner.to_owned(), output,
+        OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())).unwrap();
+    fs::write(&paths[2], b"not yet committed").unwrap();
+    scheduler.enqueue(&root, paths[2].to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+    fs::remove_dir_all(&directory).unwrap();
+    let before = scheduler.journal.frontier_seq_for_test();
+    scheduler.departed(directory.to_str().unwrap(), true, None).unwrap();
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    assert_eq!(scheduler.journal.frontier_seq_for_test(), before + 1);
+    assert!(scheduler.journal.state().pending(paths[0].to_str().unwrap()).is_none());
+    assert!(scheduler.journal.state().pending(owner).unwrap().has_output_work());
 }
 
 #[test]
@@ -1089,8 +1113,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
     let observer = WatchObserver {
-        deep: false, dedup_generation: None, dedup: Arc::clone(&scheduler.dedup),
-        dedup_scope: scheduler.roots[&key(&directory)].1.clone(), catalog: Arc::clone(&scheduler.catalog),
+        deep: false, dedup: None, catalog: Arc::clone(&scheduler.catalog),
         journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("head-request"),
         toast: None, hub: Arc::clone(&scheduler.hub), claimed: Arc::default(),
         groups: Arc::new(Mutex::new(SourceGroups {

@@ -75,5 +75,6 @@ struct CliResult { DWORD code; std::string output; };
 CliResult run_cli(const CliCommand& cli, const std::vector<std::wstring>& args, HANDLE stop,const std::string* input=nullptr);
 fs::path executable_path();
 // Blocks on streamed runtime state; stop cancels I/O and joins the hidden client.
-DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<void(const std::string&)>& received);
+// The callback borrows the line for the duration of the call.
+DWORD follow_watch_status(const CliCommand& cli,HANDLE stop,const std::function<void(std::string_view)>& received);
 }

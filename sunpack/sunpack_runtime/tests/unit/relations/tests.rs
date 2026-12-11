@@ -282,7 +282,7 @@ fn encrypted_relations_require_readable_anchors_even_with_existing_failure() {
 
         validation.reason = reason;
         let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(path).unwrap();
-        Arc::make_mut(anchor).error = "input could not be read".into();
+        Arc::make_mut(anchor).flags |= crate::analysis_native::volume_anchor::PROBE_FAILED;
         validate::validate(&mut validation);
         assert_eq!(validation.status, ProposalStatus::Reject);
         assert_eq!(

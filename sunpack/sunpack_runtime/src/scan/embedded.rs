@@ -1983,11 +1983,11 @@ pub(crate) fn validate_rar(
     offset: u64,
 ) -> io::Result<Option<EmbeddedCandidate>> {
     let anchor = probe_volume_anchor_reader_at_offset(file, "", offset, "rar")?;
-    if anchor.format != "rar" || !anchor.error.is_empty() {
+    if anchor.format != "rar" || anchor.probe_failed() {
         return Ok(None);
     }
     let anchor = upgrade_relation_rar_end_reader(&anchor, file)?;
-    if !anchor.error.is_empty() {
+    if anchor.probe_failed() {
         return Ok(None);
     }
     let kind = if anchor.needs_password {

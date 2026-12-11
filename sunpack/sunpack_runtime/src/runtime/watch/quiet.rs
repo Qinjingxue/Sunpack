@@ -1,6 +1,5 @@
 use crate::postprocess::WatchCandidateRow;
 use crate::scan::catalog::NativeWatchObservation;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -163,7 +162,7 @@ impl Activity {
     }
     #[cfg(test)]
     pub(super) fn sample_count(&self) -> usize {
-        self.0.state.lock().unwrap().quiet.samples.as_ref().map_or(0, |samples| samples.len())
+        self.0.state.lock().unwrap().quiet.samples.as_ref().map_or(0, |samples| samples.len)
     }
 
     #[cfg(test)]
@@ -210,7 +209,7 @@ impl Activity {
 
 impl ActivityState {
     fn retry_cadence(&self) -> Option<f64> {
-        self.quiet.samples.as_ref().filter(|samples| samples.len() >= 2).map(|_| self.quiet.cadence)
+        self.quiet.samples.as_ref().filter(|samples| samples.len >= 2).map(|_| self.quiet.cadence)
     }
 
     fn remember(&mut self, candidate: &WatchCandidateRow, now: Instant) {
@@ -269,7 +268,33 @@ pub(super) struct Quiet {
     pub(super) cadence: f64,
     pub(super) tentative: f64,
     pub(super) last: Option<f64>,
-    samples: Option<Box<VecDeque<(f64, f64)>>>,
+    samples: Option<Box<Samples>>,
+}
+
+// Allocate the fixed window only when cadence is learned; keep indices and
+// values in the same allocation for every active path.
+#[derive(Default)]
+struct Samples {
+    values: [(f64, f64); WINDOW],
+    start: usize,
+    len: usize,
+}
+
+impl Samples {
+    fn push(&mut self, sample: (f64, f64)) {
+        self.values[(self.start + self.len) % WINDOW] = sample;
+        if self.len < WINDOW {
+            self.len += 1;
+        } else {
+            self.start = (self.start + 1) % WINDOW;
+        }
+    }
+
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &(f64, f64)> {
+        let first = self.len.min(WINDOW - self.start);
+        self.values[self.start..self.start + first].iter()
+            .chain(&self.values[..self.len - first])
+    }
 }
 
 impl Quiet {
@@ -332,27 +357,23 @@ impl Quiet {
             self.tentative = value;
             return;
         }
-        let samples = self
-            .samples
-            .get_or_insert_with(|| Box::new(VecDeque::with_capacity(WINDOW)));
+        let samples = self.samples.get_or_insert_with(Box::default);
         if new_phase {
-            samples.clear();
-            samples.push_back((self.tentative, last));
+            samples.start = 0;
+            samples.len = 0;
+            samples.push((self.tentative, last));
         }
         self.tentative = 0.0;
-        if samples.len() == WINDOW {
-            samples.pop_front();
-        }
-        samples.push_back((value, now));
+        samples.push((value, now));
         self.cadence = quantile(samples, now);
         let scaled = self.cadence / 0.65;
         self.seconds = 1.05 * (0.5 * scaled + 0.5 * scaled.ln_1p()).ln_1p();
     }
 }
 
-fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
+fn quantile(samples: &Samples, now: f64) -> f64 {
     let mut recent = [0.0_f64; 3];
-    let n = recent.len().min(samples.len());
+    let n = recent.len().min(samples.len);
     for (index, (value, _)) in samples.iter().rev().take(n).enumerate() {
         recent[index] = *value;
     }
@@ -363,7 +384,7 @@ fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
         recent[n / 2]
     };
     // Keep a short history conservative, since one short gap can dominate it.
-    let (half_life, percentile) = if samples.len() >= 4 { (0.5, 0.5) } else { (1.5, 0.9) };
+    let (half_life, percentile) = if samples.len >= 4 { (0.5, 0.5) } else { (1.5, 0.9) };
     let mut weighted = [(0.0_f64, 0.0_f64); WINDOW];
     let mut total = 0.0;
     for (index, &(interval, at)) in samples.iter().enumerate() {
@@ -371,15 +392,15 @@ fn quantile(samples: &VecDeque<(f64, f64)>, now: f64) -> f64 {
         weighted[index] = (interval, weight);
         total += weight;
     }
-    weighted[..samples.len()].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    weighted[..samples.len].sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
     let mut cumulative = 0.0;
-    for &(interval, weight) in &weighted[..samples.len()] {
+    for &(interval, weight) in &weighted[..samples.len] {
         cumulative += weight;
         if weight > 0.0 && cumulative >= percentile * total {
             return interval;
         }
     }
-    weighted[samples.len() - 1].0
+    weighted[samples.len - 1].0
 }
 
 pub(super) use crate::postprocess::watch_content_changed as content_changed;

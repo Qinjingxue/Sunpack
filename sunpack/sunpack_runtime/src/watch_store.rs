@@ -437,9 +437,9 @@ pub(crate) const SOURCE_DELETE_PREFIX: &str = "delete-source|";
 #[derive(Debug, Clone)]
 enum Operation {
     Output(String, OutputChange),
-    PutPending(String, Arc<PendingRecord>),
     ObservePending(String, Box<PendingRefresh>),
     PutEntry(String, Arc<EntryRecord>),
+    RefreshEntry(String, f64, i64),
     Delete(Collection, String),
     SetMetadata(i64, String),
     SetCursors(BTreeMap<String, Cursor>),
@@ -451,9 +451,9 @@ impl Serialize for Operation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Output(key, change) => (7u8, key, change).serialize(serializer),
-            Self::PutPending(_, record) => (0u8, record).serialize(serializer),
             Self::ObservePending(_, refresh) => (9u8, refresh).serialize(serializer),
             Self::PutEntry(_, record) => (1u8, record).serialize(serializer),
+            Self::RefreshEntry(key, mtime, usn) => (10u8, key, mtime, usn).serialize(serializer),
             Self::Delete(Collection::Pending, key) => (2u8, key).serialize(serializer),
             Self::Delete(Collection::Entries, key) => (3u8, key).serialize(serializer),
             Self::Delete(Collection::SettledEntries, key) => (8u8, key).serialize(serializer),
@@ -486,10 +486,6 @@ impl<'de> Deserialize<'de> for Operation {
                 }
                 let tag: u8 = field(&mut seq)?;
                 let op = match tag {
-                    0 => {
-                        let record: Arc<PendingRecord> = field(&mut seq)?;
-                        Operation::PutPending(watch_path_key(&record.path), record)
-                    }
                     1 => {
                         let record: Arc<EntryRecord> = field(&mut seq)?;
                         Operation::PutEntry(watch_path_key(&record.path), record)
@@ -531,6 +527,13 @@ impl<'de> Deserialize<'de> for Operation {
                         let refresh: Box<PendingRefresh> = field(&mut seq)?;
                         let (PendingObservation(path, ..), _, _) = &refresh.update;
                         Operation::ObservePending(crate::path_keys::path_key(path), refresh)
+                    }
+                    10 => {
+                        let key: String = field(&mut seq)?;
+                        if key.is_empty() {
+                            return Err(A::Error::custom("empty record key"));
+                        }
+                        Operation::RefreshEntry(key, field(&mut seq)?, field(&mut seq)?)
                     }
                     _ => return Err(A::Error::custom("unknown operation opcode")),
                 };
@@ -623,9 +626,6 @@ impl StateData {
                     self.runtime.remove(key);
                 }
             }
-            Operation::PutPending(key, record) => {
-                self.pending.insert(key.clone(), Arc::clone(record));
-            }
             Operation::ObservePending(key, refresh) => {
                 // Preserve output changes already applied at this WAL position.
                 if let Some(record) = self.pending.get_mut(key) {
@@ -648,6 +648,13 @@ impl StateData {
                     if !waiting || before.is_missing_volume() != record.is_missing_volume() || before.file_id != record.file_id || before.size != record.size {
                         return self.volume_checks.remove(key).and_then(|check| check.prepared);
                     }
+                }
+            }
+            Operation::RefreshEntry(key, mtime, usn) => {
+                if let Some(record) = self.entries.get_mut(key) {
+                    let record = Arc::make_mut(record);
+                    record.mtime = *mtime;
+                    record.change_usn = *usn;
                 }
             }
             Operation::Delete(Collection::Pending, key) => {
@@ -1038,6 +1045,16 @@ pub(crate) enum OutputAction<'a> {
 }
 
 impl NativeWatchState {
+    pub(crate) fn refresh_entry_observation(
+        &self, key: &str, before: &EntryRecord, mtime: f64, change_usn: i64,
+    ) -> NativeWatchOperations {
+        if self.lock().entries.get(key).is_some_and(|entry| std::ptr::eq(entry.as_ref(), before)) {
+            NativeWatchOperations(vec![Operation::RefreshEntry(key.to_owned(), mtime, change_usn)])
+        } else {
+            NativeWatchOperations::empty()
+        }
+    }
+
     /// Preserve output ownership while updating the input observation. The same
     /// operations back in-memory queues, admissions and durable USN checkpoints.
     pub(crate) fn pending_operations(
@@ -1222,7 +1239,11 @@ impl NativeWatchState {
     }
 
     pub(crate) fn pending(&self, path: &str) -> Option<Arc<PendingRecord>> {
-        self.lock().pending.get(&watch_path_key(path)).cloned()
+        self.pending_by_key(&watch_path_key(path))
+    }
+
+    pub(crate) fn pending_by_key(&self, key: &str) -> Option<Arc<PendingRecord>> {
+        self.lock().pending.get(key).cloned()
     }
 
     pub(crate) fn entry(&self, path: &str) -> Option<Arc<EntryRecord>> {
@@ -1387,16 +1408,47 @@ impl NativeWatchState {
         &self,
         key: Option<&str>,
         recursive: bool,
-    ) -> Vec<Arc<EntryRecord>> {
+    ) -> Vec<(String, Arc<EntryRecord>)> {
         let data = self.lock();
+        let owned = |(key, record): (&String, &Arc<EntryRecord>)| (key.clone(), Arc::clone(record));
         match key {
-            None => data.entries.values().cloned().collect(),
-            Some(key) if !recursive => data.entries.get(key).cloned().into_iter().collect(),
+            None => data.entries.iter().map(owned).collect(),
+            Some(key) if !recursive => data.entries.get_key_value(key).map(owned).into_iter().collect(),
             Some(key) => data.entries.iter()
                 .filter(|(candidate, _)| *candidate == key || is_path_under(candidate, key))
-                .map(|(_, record)| Arc::clone(record))
+                .map(owned)
                 .collect(),
         }
+    }
+
+    pub(crate) fn departure_operations(
+        &self,
+        missing: impl Iterator<Item = (String, Arc<EntryRecord>)>,
+        departed_admissions: Vec<String>,
+    ) -> NativeWatchOperations {
+        let mut operations = NativeWatchOperations::empty();
+        let mut entries = {
+            let data = self.lock();
+            let mut entries: Vec<_> = missing.filter_map(|(key, entry)| {
+                data.entries.get(&key).is_some_and(|current| Arc::ptr_eq(&entry, current)).then_some(key)
+            }).collect();
+            for key in departed_admissions {
+                let pending = data.pending.get(&key);
+                if pending.is_some_and(|record| record.has_output_work()) { continue; }
+                let has_entry = data.entries.contains_key(&key);
+                match (pending.is_some(), has_entry) {
+                    (true, true) => { operations.retire_pending(key.clone()); entries.push(key); }
+                    (true, false) => operations.retire_pending(key),
+                    (false, true) => entries.push(key),
+                    (false, false) => (),
+                }
+            }
+            entries
+        };
+        entries.sort_unstable();
+        entries.dedup();
+        operations.0.extend(entries.into_iter().map(|key| Operation::Delete(Collection::Entries, key)));
+        operations
     }
 
     #[cfg(test)]

@@ -27,7 +27,7 @@ private:
     int tag_at(float x,float y) const;
     D2D1_RECT_F bounds(size_t index) const;
 public:
-    std::function<void(size_t,const std::wstring&,bool)> onRemove, onEdit;
+    std::function<void(bool,size_t,const std::wstring&,bool)> onAction;
     void SetItems(const std::string& source);
     void SetHighlights(std::vector<Highlight> highlights,int active_tag);
     void SetActiveHighlight(size_t tag,size_t range,bool active);

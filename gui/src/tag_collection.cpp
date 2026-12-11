@@ -129,9 +129,9 @@ bool TagCollection::OnMouseDown(const ui::MouseEvent& e) { pressed_=tag_at(e.x,e
 bool TagCollection::OnMouseUp(const ui::MouseEvent& e) {
     int pressed=pressed_; pressed_=-1;
     if(pressed<0 || pressed!=tag_at(e.x,e.y) || pressed_close_!=(e.x>=bounds(size_t(pressed)).right-closeWidth)) return false;
-    auto action=pressed_close_?onRemove:onEdit;
+    auto action=onAction;
     if(!action) return false;
     auto value=tags_[pressed].value; bool regex=tags_[pressed].regex;
-    action(size_t(pressed),value,regex); return true;
+    action(pressed_close_,size_t(pressed),value,regex); return true;
 }
 }

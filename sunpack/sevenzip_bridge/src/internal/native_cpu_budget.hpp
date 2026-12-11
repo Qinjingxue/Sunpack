@@ -53,7 +53,6 @@ public:
         const std::atomic<bool> *backlog = nullptr;
     };
 
-    explicit NativeCpuJobContext(NativeCpuBudget &budget) noexcept;
     NativeCpuJobContext(NativeCpuBudget &budget, OutputDrainHandoff handoff) noexcept;
     bool may_handoff_output_drain() const noexcept
     {

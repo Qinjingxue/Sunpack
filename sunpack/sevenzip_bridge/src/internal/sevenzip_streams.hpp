@@ -733,7 +733,14 @@ namespace sunpack::sevenzip
         {
             ranges_.reserve(count);
             paths_.reserve(count);
-            UInt64 file_size = 0;
+            struct PhysicalInput
+            {
+                std::size_t path_index = SIZE_MAX;
+                UInt64 size = 0;
+            };
+            // Reuse geometry across adjacent slices and slices interleaved
+            // between two carriers without indexing all the volume paths.
+            PhysicalInput current, previous;
 
             for (std::size_t index = 0; index < count; ++index)
             {
@@ -745,24 +752,36 @@ namespace sunpack::sevenzip
                     continue;
                 }
 
-                if (paths_.empty() || paths_.back() != input.path)
+                const auto matches = [&](const PhysicalInput &source)
                 {
-                    std::error_code error;
-#ifdef SUP7Z_DEBUG
-                    ++observed_range_size_queries;
-#endif
-                    const auto size = input_file_size(input.path, error);
-                    if (error)
+                    return source.path_index < paths_.size() && paths_[source.path_index] == input.path;
+                };
+                if (!matches(current))
+                {
+                    if (matches(previous))
                     {
-                        open_hresult_ = HRESULT_FROM_WIN32(error.value());
-                        record_input_error(trace_, input.path, open_hresult_);
-                        continue;
+                        std::swap(current, previous);
                     }
-                    file_size = size;
-                    paths_.push_back(input.path);
+                    else
+                    {
+                        std::error_code error;
+#ifdef SUP7Z_DEBUG
+                        ++observed_range_size_queries;
+#endif
+                        const auto size = input_file_size(input.path, error);
+                        if (error)
+                        {
+                            open_hresult_ = HRESULT_FROM_WIN32(error.value());
+                            record_input_error(trace_, input.path, open_hresult_);
+                            continue;
+                        }
+                        previous = current;
+                        current = {paths_.size(), size};
+                        paths_.push_back(input.path);
+                    }
                 }
 
-                const auto path_index = paths_.size() - 1;
+                const auto [path_index, file_size] = current;
                 if (input.view) {
                     const auto *generation = input.view->file_generation ? input.view.get() : nullptr;
                     if (generation) views_.push_back(input.view);

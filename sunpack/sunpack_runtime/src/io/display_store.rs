@@ -74,8 +74,19 @@ impl HistoryRun {
     fn open(folder: &Path, run: &Run) -> io::Result<Self> {
         let (data, index) = files(folder, &run.name);
         let mut data = open_sparse(&data)?;
-        let index = open_sparse(&index)?;
-        let end = data.seek(SeekFrom::End(0))?;
+        let mut index = open_sparse(&index)?;
+        // Reading the last published entry also positions the index handle
+        // at its append offset. Expiration uses separate handles.
+        let end = if run.count == 0 {
+            0
+        } else {
+            let last = entry(&mut index, run.count - 1)?;
+            let end = offset(&last).saturating_add(record_size(&mut data, &last)?);
+            data.set_len(end)?;
+            data.seek(SeekFrom::Start(end))?;
+            index.set_len(run.count * ENTRY_BYTES as u64)?;
+            end
+        };
         Ok(Self { data, index, end })
     }
 }
@@ -467,16 +478,7 @@ impl Store {
             }
         }
         if let Some(run) = store.manifest.runs.last() {
-            let mut current = HistoryRun::open(&store.folder, run)?;
-            if run.count > 0 {
-                let last = entry(&mut current.index, run.count - 1)?;
-                let length = record_size(&mut current.data, &last)?;
-                current.end = offset(&last).saturating_add(length);
-                current.data.set_len(current.end)?;
-                current.data.seek(SeekFrom::Start(current.end))?;
-            }
-            current.index.set_len(run.count * ENTRY_BYTES as u64)?;
-            store.current = Some(current);
+            store.current = Some(HistoryRun::open(&store.folder, run)?);
         }
         Ok(store)
     }
@@ -494,6 +496,8 @@ impl Store {
         }
     }
 
+    // Both handles are positioned by the caller: history appends sequentially,
+    // while live records can overwrite an existing index slot.
     fn write_record(
         compressed: &mut Vec<u8>,
         data: &mut TrackedFile,
@@ -538,7 +542,6 @@ impl Store {
         for (i, bits) in record.filter.iter().enumerate() {
             bytes[32 + i * 8..40 + i * 8].copy_from_slice(&bits.to_le_bytes());
         }
-        index.seek(SeekFrom::Start(slot * ENTRY_BYTES as u64))?;
         index.write_all(&bytes)?;
         Ok(LiveRow {
             slot,
@@ -663,6 +666,7 @@ impl Store {
             }
             .map_err(io::Error::other)?;
             let position = live.data.seek(SeekFrom::End(0))?;
+            live.index.seek(SeekFrom::Start(slot * ENTRY_BYTES as u64))?;
             let row = Self::write_record(
                 &mut self.compressed,
                 &mut live.data,

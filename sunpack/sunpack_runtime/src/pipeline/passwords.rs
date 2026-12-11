@@ -1,5 +1,5 @@
 use super::{Failure, FailureKind, Mode};
-use crate::core::passwords::{Bucket, PasswordSnapshot};
+use crate::core::passwords::{hash_passwords, password_source_signature, Bucket, PasswordSnapshot};
 use crate::io::archive_state::{ArchiveInput, OpenMode};
 use crate::io::cancellation::Cancellation;
 use crate::io::reader::NativeArchiveSession;
@@ -19,7 +19,7 @@ pub(super) struct CandidateSet {
 struct CandidateSources {
     explicit: Arc<[Arc<str>]>,
     snapshot: Arc<PasswordSnapshot>,
-    explicit_signature: OnceLock<String>,
+    explicit_signature: OnceLock<[u8; 32]>,
 }
 
 struct ScopedCandidates<'a> {
@@ -91,22 +91,10 @@ impl CandidateSet {
         // password strings for every entry.
         let explicit = self.sources.explicit_signature.get_or_init(|| {
             let mut hash = crate::fast_hash_core::Hash128::new();
-            hash.update(&(self.sources.explicit.len() as u64).to_le_bytes());
-            for password in self.sources.explicit.iter() {
-                hash.update(&(password.len() as u64).to_le_bytes());
-                hash.update(password.as_bytes());
-            }
-            hash.hexdigest()
+            hash_passwords(&mut hash, self.sources.explicit.len(), self.sources.explicit.iter());
+            hash.hex_digest()
         });
-        let mut hash = crate::fast_hash_core::Hash128::new();
-        hash.update(explicit.as_bytes());
-        hash.update(
-            self.sources
-                .snapshot
-                .scope_signature(self.scope(path))
-                .as_bytes(),
-        );
-        hash.hexdigest()
+        password_source_signature(explicit, self.sources.snapshot.scope_signature(self.scope(path)))
     }
 
     fn scope<'b>(&'b self, path: &'b str) -> &'b Path {

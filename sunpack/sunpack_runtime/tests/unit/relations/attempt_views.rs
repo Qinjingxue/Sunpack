@@ -81,3 +81,35 @@ fn raw_zip_disk_bound_counts_distinct_physical_extents() {
     assert_eq!(raw_zip_disk_bound(&view, &[0, 1, 2, 3], [&0].into_iter()), Some(4));
     assert_eq!(raw_zip_disk_bound(&view, &[0, 1, 2, 4], [&0].into_iter()), Some(3));
 }
+
+#[test]
+fn changing_the_physical_head_preserves_attempt_order() {
+    let rows = [3, 5, 4, 6].map(|size| RelationInput {
+        path: "head".into(),
+        path_key: "head".into(),
+        size: Some(size),
+        relation_member_eligible: true,
+        anchor_cell: None,
+        anchor: Some(Arc::new(VolumeAnchor {
+            path: "head".into(),
+            format: "zip",
+            structure_offset: Some(1),
+            size,
+            view: Some(Arc::new(ReadView {
+                generation: None,
+                method: ViewMethod::Apate,
+                depth: 1,
+                physical_size: 6,
+                spans: vec![Span { start: 0, end: size, reverse: false }],
+            })),
+            ..Default::default()
+        })),
+    });
+    let facts = HashMap::new();
+    let features = HashMap::new();
+    let view = BucketView::new(&rows, &[], &facts, &features, "zip", true);
+    let mut heads = vec![(0, 0), (1, 0), (2, 0), (3, 0)];
+    let aliases = group_physical_head_views(&view, &mut heads);
+    assert_eq!(heads, [(3, 0)]);
+    assert_eq!(aliases[&3], [1, 0, 2]);
+}

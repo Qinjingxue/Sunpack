@@ -129,10 +129,17 @@ fn replay_only_transport_failures_not_permission_or_protocol_failures() {
         "disconnected",
     )));
     assert!(!is_transient_broker_io(&io::Error::from_raw_os_error(5)));
-    assert!(!is_transient_broker_io(&io::Error::new(
-        io::ErrorKind::InvalidData,
-        "invalid reply",
-    )));
+    let name = wide(&format!(
+        r"\\.\pipe\SunPack.WatchBroker.Test.short-message.{}",
+        std::process::id()
+    ));
+    let server = listen(&name, 1);
+    let client = open_pipe(&name).unwrap();
+    accept(&server);
+    write_exact(server.0, &[0; RESPONSE_BYTES - 1]).unwrap();
+    let error = read_exact(client.0, &mut [0; RESPONSE_BYTES]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert!(!is_transient_broker_io(&error));
 }
 
 #[test]

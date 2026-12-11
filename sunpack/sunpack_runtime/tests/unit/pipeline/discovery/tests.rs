@@ -286,12 +286,13 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     let options =
         NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
             .unwrap();
-    let mut snapshots = HashMap::new();
-    let (_, outer_raw) =
-        scan_discovery_scope(&options, &outer, true, &roots, &mut snapshots).unwrap();
-    let (_, inner_raw) =
-        scan_discovery_scope(&options, &inner, true, &roots, &mut snapshots).unwrap();
-    assert_eq!(snapshots.len(), 1);
+    let request = Request::new(vec![root.clone(), child.clone()], super::super::Mode::Scan);
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let completed = build_scope_group(vec![(0, outer.clone(), None), (1, inner.clone(), None)],
+        &roots, &options, &request, &candidates, true).unwrap();
+    let [(0, outer_scan), (1, inner_scan)] = completed.as_slice() else { panic!("scope order changed"); };
+    let outer_raw = outer_scan.retry.as_ref().unwrap().snapshot.as_ref().unwrap().clone();
+    let inner_raw = inner_scan.retry.as_ref().unwrap().snapshot.as_ref().unwrap();
     assert!(Arc::ptr_eq(&outer_raw.table, &inner_raw.table));
     let paths: Vec<_> = inner_raw
         .rows()

@@ -466,7 +466,10 @@ if(SUP7Z_DEBUG)
 
     add_worker_test_target(sunpack_zlib_ng_deflate_contract zlib_ng_deflate_decoder.cpp)
     add_test(NAME sunpack_zlib_ng_deflate_contract COMMAND sunpack_zlib_ng_deflate_contract)
+
+    # The LZ4 fixture/benchmark driver is invoked explicitly, outside CTest.
     add_worker_test_target(sunpack_sevenzip_lz4 lz4.cpp)
+    set_target_properties(sunpack_sevenzip_lz4 PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
     add_executable(sunpack_sevenzip_volume_attempts tests/volume_attempts.cpp)
     apply_release_optimizations(sunpack_sevenzip_volume_attempts)

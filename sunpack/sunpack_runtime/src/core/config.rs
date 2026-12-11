@@ -918,8 +918,7 @@ impl Config {
             Some(value) => serde::Deserialize::deserialize(value)
                 .map_err(|_| invalid("user_passwords must be an array of strings"))?,
         };
-        let mut seen = std::collections::HashSet::new();
-        user_passwords.retain(|password| seen.insert(password.clone()));
+        crate::password::lists::dedupe(&mut user_passwords);
         Ok(Self {
             user_passwords: user_passwords.into(),
             cli: CliConfig {

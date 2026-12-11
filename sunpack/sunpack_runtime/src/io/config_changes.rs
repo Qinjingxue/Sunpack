@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Mutex;
 use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED};
 
@@ -159,7 +159,7 @@ pub(crate) struct NativeConfigChanges {
 }
 
 impl NativeConfigChanges {
-    pub(crate) fn observe(path: PathBuf, recursive: bool, filter: u32, buffer_bytes: usize) -> io::Result<Self> {
+    pub(crate) fn observe(path: &Path, recursive: bool, filter: u32, buffer_bytes: usize) -> io::Result<Self> {
         let stopped = event(false)?;
         // Shares deletion, so promotion never needs to drain this subscription.
         let file = OpenOptions::new()

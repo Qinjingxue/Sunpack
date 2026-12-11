@@ -1,8 +1,8 @@
 use crate::protocol::{FILE_ID_BYTES, MAX_DIRECTORY_RESPONSE_BYTES};
 use crate::ChangeReasons;
 use std::collections::{hash_map::Entry, HashMap};
-use std::hash::BuildHasher;
 use std::ffi::c_void;
+use std::hash::BuildHasher;
 use std::io;
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::ptr::{null, null_mut};
@@ -350,6 +350,35 @@ fn next_journal_record<'a>(records: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     Ok(record)
 }
 
+struct UsnRecordLayout {
+    id_width: usize,
+    usn: usize,
+    reason: usize,
+    name_length: Option<usize>,
+}
+
+fn record_layout(record: &[u8]) -> io::Result<Option<UsnRecordLayout>> {
+    if record.len() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated USN record",
+        ));
+    }
+    let major = u16::from_le_bytes(record[4..6].try_into().unwrap());
+    let (id_width, usn, reason, name_length) = match major {
+        2 => (8, 24, 40, Some(56)),
+        3 => (16, 40, 56, Some(72)),
+        4 => (16, 40, 48, None),
+        _ => return Ok(None),
+    };
+    Ok(Some(UsnRecordLayout {
+        id_width,
+        usn,
+        reason,
+        name_length,
+    }))
+}
+
 #[derive(Default)]
 struct DirectoryPageBuilder {
     payload: Vec<u8>,
@@ -358,7 +387,7 @@ struct DirectoryPageBuilder {
 }
 
 impl DirectoryPageBuilder {
-    fn contains(&self, hash: u64, (index, name): &DirectoryChange) -> bool {
+    fn contains(&self, hash: u64, (index, name): DirectoryChange<'_>) -> bool {
         let matches = |offset: u32| {
             let record = &self.payload[offset as usize..];
             record[..4] == index.to_le_bytes()
@@ -375,7 +404,7 @@ impl DirectoryPageBuilder {
         })
     }
 
-    fn append(&mut self, hash: u64, (index, name): &DirectoryChange) {
+    fn append(&mut self, hash: u64, (index, name): DirectoryChange<'_>) {
         let offset = self.payload.len() as u32;
         let needed = self.payload.len() + 8 + name.len();
         if needed > self.payload.capacity() {
@@ -383,7 +412,8 @@ impl DirectoryPageBuilder {
             self.payload.reserve_exact(capacity - self.payload.len());
         }
         self.payload.extend_from_slice(&index.to_le_bytes());
-        self.payload.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        self.payload
+            .extend_from_slice(&(name.len() as u32).to_le_bytes());
         self.payload.extend_from_slice(name.as_bytes());
         match self.offsets.entry(hash) {
             Entry::Vacant(entry) => {
@@ -414,7 +444,7 @@ fn scan_directories_page(
 ) -> io::Result<DirectoryChangesPage> {
     let mut cursor = start_usn;
     let mut page = DirectoryPageBuilder::default();
-    let mut scratch = Default::default();
+    let mut name = String::new();
     let mut output = vec![0u8; JOURNAL_BUFFER_BYTES];
     'journal: while cursor < end_usn {
         let bytes_returned = read(cursor, &mut output)?;
@@ -427,13 +457,7 @@ fn scan_directories_page(
         }
         while !records.is_empty() {
             let record = next_journal_record(&mut records)?;
-            let record = record_directory_changes(
-                record,
-                parents,
-                cursor,
-                end_usn,
-                &mut scratch,
-            )?;
+            let record = record_directory_changes(record, parents, cursor, end_usn, &mut name)?;
             if record.usn >= end_usn {
                 break 'journal;
             }
@@ -442,7 +466,11 @@ fn scan_directories_page(
                 let hash = page.offsets.hasher().hash_one(change);
                 (!page.contains(hash, change)).then_some((hash, change))
             });
-            let added: usize = changes.iter().flatten().map(|(_, change)| 8 + change.1.len()).sum();
+            let added: usize = changes
+                .iter()
+                .flatten()
+                .map(|(_, change)| 8 + change.1.len())
+                .sum();
             if added > MAX_DIRECTORY_RESPONSE_BYTES {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -468,11 +496,11 @@ fn scan_directories_page(
     Ok(page.finish(journal_id, end_usn))
 }
 
-type DirectoryChange = (u32, String);
+type DirectoryChange<'a> = (u32, &'a str);
 
 struct DirectoryRecord<'a> {
     usn: i64,
-    changes: [Option<&'a DirectoryChange>; 2],
+    changes: [Option<DirectoryChange<'a>>; 2],
 }
 
 fn record_directory_changes<'a>(
@@ -480,25 +508,19 @@ fn record_directory_changes<'a>(
     parents: &HashMap<[u8; FILE_ID_BYTES], u16>,
     start_usn: i64,
     end_usn: i64,
-    scratch: &'a mut [DirectoryChange; 2],
+    name: &'a mut String,
 ) -> io::Result<DirectoryRecord<'a>> {
-    if record.len() < 8 {
+    let Some(UsnRecordLayout {
+        id_width,
+        usn: usn_offset,
+        name_length,
+        ..
+    }) = record_layout(record)?
+    else {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN record",
+            io::ErrorKind::Unsupported,
+            "unknown USN record; fallback scan required",
         ));
-    }
-    let major = u16::from_le_bytes(record[4..6].try_into().unwrap());
-    let (width, usn_offset, name_offsets) = match major {
-        2 => (8, 24, Some((56, 58))),
-        3 => (16, 40, Some((72, 74))),
-        4 => (16, 40, None),
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unknown USN record; fallback scan required",
-            ))
-        }
     };
     if record.len() < usn_offset + 8 {
         return Err(io::Error::new(
@@ -507,24 +529,26 @@ fn record_directory_changes<'a>(
         ));
     }
     let usn = i64::from_le_bytes(record[usn_offset..usn_offset + 8].try_into().unwrap());
-    let mut result = DirectoryRecord { usn, changes: [None; 2] };
+    let mut result = DirectoryRecord {
+        usn,
+        changes: [None; 2],
+    };
     if usn < start_usn || usn >= end_usn {
         return Ok(result);
     }
-    let file = file_id_value(&record[8..8 + width]).to_le_bytes();
-    let parent = file_id_value(&record[8 + width..8 + 2 * width]).to_le_bytes();
-    let [directory, child] = scratch;
+    let file = file_id_value(&record[8..8 + id_width]).to_le_bytes();
+    let parent = file_id_value(&record[8 + id_width..8 + 2 * id_width]).to_le_bytes();
     if let Some(index) = parents.get(&file) {
-        directory.0 = u32::from(*index);
-        result.changes[0] = Some(directory);
+        result.changes[0] = Some((u32::from(*index), ""));
     }
     if let Some(index) = parents.get(&parent) {
-        let Some((length_offset, offset_offset)) = name_offsets else {
+        let Some(length_offset) = name_length else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "USN V4 record requires fallback scan",
             ));
         };
+        let offset_offset = length_offset + 2;
         if record.len() < offset_offset + 2 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -549,23 +573,24 @@ fn record_directory_changes<'a>(
         }
         // Retain scratch capacity when a journal repeats the same child name.
         // The page only allocates an owned copy for a new directory/name pair.
-        child.0 = u32::from(*index);
-        child.1.clear();
-        child.1.reserve(length / 2);
+        name.clear();
+        name.reserve(length / 2);
         let units = record[offset..offset + length]
             .chunks_exact(2)
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
         for ch in char::decode_utf16(units) {
-            child.1.push(ch.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid USN UTF-16"))?);
+            name.push(
+                ch.map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid USN UTF-16"))?,
+            );
         }
-        let name = child.1.as_str();
+        let name = name.as_str();
         if name.contains(['/', '\\', '\0']) || name == "." || name == ".." {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid USN child name",
             ));
         }
-        result.changes[1] = Some(child);
+        result.changes[1] = Some((u32::from(*index), name));
     }
     Ok(result)
 }
@@ -614,18 +639,14 @@ fn record_change_reason(
     previous_usn: i64,
     current_usn: i64,
 ) -> io::Result<ControlFlow<(), Option<(i64, u32)>>> {
-    if record.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN record",
-        ));
-    }
-    let major = u16::from_le_bytes(record[4..6].try_into().unwrap());
-    let (file_id_end, usn_offset, reason_offset) = match major {
-        2 => (16usize, 24usize, 40usize),
-        3 => (24usize, 40usize, 56usize),
-        4 => (24usize, 40usize, 48usize),
-        _ => return Ok(Continue(None)),
+    let Some(UsnRecordLayout {
+        id_width,
+        usn: usn_offset,
+        reason: reason_offset,
+        ..
+    }) = record_layout(record)?
+    else {
+        return Ok(Continue(None));
     };
     if record.len() < reason_offset + 4 {
         return Err(io::Error::new(
@@ -638,7 +659,7 @@ fn record_change_reason(
     if usn > current_usn {
         return Ok(Break(()));
     }
-    if usn <= previous_usn || file_id_value(&record[8..file_id_end]) != expected_file_id {
+    if usn <= previous_usn || file_id_value(&record[8..8 + id_width]) != expected_file_id {
         return Ok(Continue(None));
     }
     let reason = u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());

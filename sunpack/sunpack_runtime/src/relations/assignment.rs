@@ -974,7 +974,7 @@ fn resolve_buckets_inner(
                 if !row.relation_member_eligible {
                     continue;
                 }
-                if row.anchor.as_ref().is_some_and(|a| !a.error.is_empty()) {
+                if row.anchor.as_ref().is_some_and(|a| a.probe_failed()) {
                     continue;
                 }
                 let f = StructuralFacts::from_row(row, format);

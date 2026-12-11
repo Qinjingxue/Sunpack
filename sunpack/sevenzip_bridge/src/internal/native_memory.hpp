@@ -33,9 +33,11 @@ struct NativeMemoryJob final {
 // One arbitrator per worker. No Python scheduling or per-codec memory policy.
 class NativeMemoryManager final {
 public:
-    using WaitNotice = std::function<void(bool, std::int64_t, std::uint64_t)>;
 #ifdef SUP7Z_DEBUG
+    using WaitNotice = std::function<void(bool, std::int64_t, std::uint64_t)>;
     using Query = std::function<std::int64_t()>; // headroom after reserve and unresident commitment
+#else
+    using WaitNotice = std::function<void(bool)>;
 #endif
     static constexpr std::uint64_t small_workspace_bytes_per_credit = 16ULL << 20;
     // Fixed recovery room plus the measured small-workspace growth per CPU

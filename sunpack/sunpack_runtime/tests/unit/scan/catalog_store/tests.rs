@@ -1,6 +1,28 @@
 use super::*;
 
 #[test]
+fn checkpoint_reopens_the_live_catalog_but_leaves_the_closed_catalog_recoverable() {
+    let marker = crate::test_support::temp_file("catalog_checkpoint", b"");
+    let folder = marker.with_extension("catalog");
+    let mut catalogs = HashMap::new();
+    let scope = r"C:\watched";
+    let mut store = CatalogStore::open(&folder, &mut catalogs).unwrap();
+    for (next_usn, reopen) in [(10, true), (20, false)] {
+        let stamp = Stamp { cursor: Some(("volume".into(), 1, next_usn)), ..Stamp::default() };
+        store.append(DeltaView { scope, removed: &[], rows: Vec::new(), stamp: Some(stamp) }).unwrap();
+        store.checkpoint(&catalogs, reopen).unwrap();
+        assert_eq!(store.handle.is_some(), reopen);
+    }
+    drop(store);
+
+    let recovered = CatalogStore::open(&folder, &mut catalogs).unwrap();
+    assert_eq!(recovered.stamps[scope].cursor.as_ref().unwrap().2, 20);
+    drop(recovered);
+    fs::remove_dir_all(folder).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn saved_catalog_rows_keep_the_legacy_messagepack_format() {
     #[derive(Serialize)]
     struct LegacyRow {

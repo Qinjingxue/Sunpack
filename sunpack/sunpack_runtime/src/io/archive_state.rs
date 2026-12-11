@@ -553,24 +553,24 @@ impl VolumeAttemptPlan {
     /// that exhaust their free choices need an augmenting path.
     pub(crate) fn prune_missing_zip_layouts(&mut self) -> bool {
         let domains = &self.domains;
-        let feasible = |layout: &VolumeLayout, mut omitted: Option<&mut Vec<u32>>| {
+        let feasible = |layout: &VolumeLayout, mut omitted: Option<&mut [bool]>| {
+            if omitted.is_none() && layout.slots.len() > self.sources.len() {
+                return false;
+            }
             let mut owner = HashMap::new();
             let mut cursors = HashMap::new();
             // Preserve both disk-number anchors when projecting a partial family.
-            let first = layout.slots.first();
-            let remaining = layout.slots.get(1..).unwrap_or_default();
-            let tail_then_members = remaining
-                .split_last()
-                .into_iter()
-                .flat_map(|(tail, members)| std::iter::once(tail).chain(members));
-            for slot in first.into_iter().chain(tail_then_members) {
+            let mut members = layout.slots.iter().enumerate();
+            let first = members.next();
+            let tail = members.next_back();
+            for (index, slot) in first.into_iter().chain(tail).chain(members) {
                 let domain = slot.domain;
                 let cursor = cursors.entry(domain).or_insert(Some(0));
                 // A failed augmentation proves that one more disk from this
                 // domain cannot fit. Later assignments only add demands.
                 if let Some(missing) = omitted.as_deref_mut() {
                     if cursor.is_none() || owner.len() == self.sources.len() {
-                        missing.push(slot.number);
+                        missing[index] = true;
                         continue;
                     }
                 }
@@ -606,7 +606,7 @@ impl VolumeAttemptPlan {
                 };
                 if replacement.is_none() {
                     if let Some(missing) = omitted.as_deref_mut() {
-                        missing.push(slot.number);
+                        missing[index] = true;
                         *cursor = None;
                         continue;
                     }
@@ -640,12 +640,14 @@ impl VolumeAttemptPlan {
         } else {
             // With no feasible full layout, retain recoverable disks and their
             // original numbers for partial extraction and Watch retries.
+            let mut missing = Vec::new();
             for layout in &mut layouts {
-                let mut missing = Vec::new();
+                missing.clear();
+                missing.resize(layout.slots.len(), false);
                 feasible(layout, Some(&mut missing));
-                missing.sort_unstable();
                 let mut slots = std::mem::take(&mut layout.slots).into_vec();
-                slots.retain(|slot| missing.binary_search(&slot.number).is_err());
+                let mut missing = missing.iter();
+                slots.retain(|_| !missing.next().unwrap());
                 layout.slots = slots.into_boxed_slice();
             }
         }

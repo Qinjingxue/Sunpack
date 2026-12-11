@@ -1030,20 +1030,15 @@ async fn cli_passwords(
     crate::pipeline::stage("password_file", &Cancellation::new()).await?;
     let mut result = options.passwords.clone();
     if let Some(file) = &options.password_file {
-        result = crate::password::lists::read_password_file(resolve(cwd, file)?, Some(result))?;
+        result = crate::password::lists::read_password_file(resolve(cwd, file)?, result)?;
     }
     if options.prompt_passwords {
         result.extend(prompt_passwords(session, language).await?);
     }
     if options.password_file.is_none() || options.prompt_passwords {
-        dedupe(&mut result);
+        crate::password::lists::dedupe(&mut result);
     }
     Ok(result)
-}
-
-fn dedupe(values: &mut Vec<Arc<str>>) {
-    let mut seen = HashSet::with_capacity(values.len());
-    values.retain(|value| seen.insert(Arc::clone(value)));
 }
 
 fn cli_clipboard(settings: &Config) -> Vec<Arc<str>> {
@@ -1150,7 +1145,7 @@ fn password_retry_paths(archives: &[ArchiveResult]) -> Vec<PathBuf> {
 use super::failure::message as failure_message;
 
 #[derive(Default)]
-struct ArchiveSummary {
+struct ArchiveSummary<'a> {
     success: usize,
     partial: usize,
     failed: usize,
@@ -1158,13 +1153,13 @@ struct ArchiveSummary {
     processed: usize,
     nested: usize,
     depth: usize,
-    recovered: Vec<RecoveredOutput>,
+    recovered: Vec<RecoveredOutput<'a>>,
     errors: Vec<String>,
 }
 
 #[derive(Serialize)]
-struct RecoveredOutput {
-    archive: PathBuf,
+struct RecoveredOutput<'a> {
+    archive: &'a Path,
     out_dir: PathBuf,
     complete_files: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1173,22 +1168,23 @@ struct RecoveredOutput {
     has_warning: bool,
 }
 
-impl ArchiveSummary {
-    fn collect<'a>(
+impl<'a> ArchiveSummary<'a> {
+    fn collect(
         archives: impl IntoIterator<Item = &'a ArchiveResult>,
         language: Language,
         json: bool,
     ) -> Self {
-        let groups = failures::archive_groups(archives);
+        let groups = crate::pipeline::group_archives(archives, crate::watch_store::watch_path_key);
         Self::from_groups(&groups, language, json)
     }
 
-    fn from_groups(groups: &[Vec<&ArchiveResult>], language: Language, json: bool) -> Self {
+    fn from_groups(groups: &[crate::pipeline::ArchiveGroup<&'a ArchiveResult>], language: Language, json: bool) -> Self {
         let mut summary = Self {
             processed: groups.len(),
             ..Self::default()
         };
-        for entries in groups {
+        for group in groups {
+            let entries = group.as_slice();
             let depth = entries[0].depth;
             summary.depth = summary.depth.max(depth);
             summary.nested += usize::from(depth > 1);
@@ -1240,7 +1236,7 @@ impl ArchiveSummary {
                     (None, failures::has_recovery_warning(entries))
                 };
                 summary.recovered.push(RecoveredOutput {
-                    archive: entries[0].path.clone(), out_dir: output,
+                    archive: &entries[0].path, out_dir: output,
                     complete_files: complete, warning, has_warning,
                 });
             } else {
@@ -1763,7 +1759,7 @@ async fn archives(
             if let Some(path) = &output {
                 overrides.insert("output_dir".into(), json!(path));
             }
-            let groups = failures::archive_groups(&current.archives);
+            let groups = crate::pipeline::group_archives(&current.archives, crate::watch_store::watch_path_key);
             let counts = ArchiveSummary::from_groups(&groups, language, true);
             let filesystem_errors = current.errors.iter().filter(|error| error.kind == InputErrorKind::FilesystemScan);
             let scan_errors = filesystem_errors.clone().count();
@@ -1776,7 +1772,7 @@ async fn archives(
             let failed = counts.failed + embedded_failures.clone().count();
             let mut failures: Vec<_> = embedded_failures
                 .map(|error| failures::Report::input_error(error, language)).collect();
-            failures.extend(groups.iter().filter_map(|entries| failures::archive_report(entries, language)));
+            failures.extend(groups.iter().filter_map(|group| failures::archive_report(group.as_slice(), language)));
             failures.extend(invalid_inputs.clone().map(|error| failures::Report::input_error(error, language)));
             result.errors.extend(current.errors.iter()
                 .filter(|error| matches!(error.kind, InputErrorKind::FilesystemScan | InputErrorKind::EmbeddedDiscovery))
@@ -1852,7 +1848,7 @@ async fn archives(
             break;
         }
         user.extend(additional);
-        dedupe(&mut user);
+        crate::password::lists::dedupe(&mut user);
         builtin = store.observed_snapshot();
     }
     // Each round has already written its report. Only the latest status per

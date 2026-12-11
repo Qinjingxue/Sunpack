@@ -582,8 +582,13 @@ WatchRoots parse_roots(std::string_view text, const fs::path& base, std::string*
     return result;
 }
 WatchRoots read_roots(const fs::path& p, std::string* comments,const fs::path& base) {
-    if (!fs::exists(p)) return {};
-    return parse_roots(read_file(p),base.empty()?p.parent_path():base,comments);
+    std::string text;
+    try { text=read_file(p); }
+    catch(const WinError& error) {
+        if(error.code==ERROR_FILE_NOT_FOUND || error.code==ERROR_PATH_NOT_FOUND) return {};
+        throw;
+    }
+    return parse_roots(text,base.empty()?p.parent_path():base,comments);
 }
 static void apply_root_changes(WatchRoots& roots,const fs::path& base,const Json& edits) {
     // Normalize each existing key once. A multi-line paste must not rescan
@@ -647,8 +652,11 @@ static void apply_root_changes(WatchRoots& roots,const fs::path& base,const Json
     }
 }
 static void append_roots(std::string& content,const WatchRoots& roots) {
-    for(const auto& r:roots) content+=utf8(r.input.wstring())+
-        " | "+r.output+" | "+(r.deep?"true":"false")+" | "+(r.initial_scanned?"true":"false")+" | "+(r.recursive?"true":"false")+" | "+(r.enabled?"true":"false")+"\n";
+    for(const auto& r:roots) {
+        content.append(utf8(r.input.wstring())).append(" | ").append(r.output)
+            .append(r.deep?" | true":" | false").append(r.initial_scanned?" | true":" | false")
+            .append(r.recursive?" | true":" | false").append(r.enabled?" | true\n":" | false\n");
+    }
 }
 Json save_changes(const fs::path& dir,const Json& field,const Json& passwords,const Json& roots,
     PasswordSaveSnapshot* password_snapshot,std::string_view password_baseline,const fs::path& root_base) {

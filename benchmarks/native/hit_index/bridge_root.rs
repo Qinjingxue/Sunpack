@@ -43,6 +43,8 @@ mod fast_hash {
     pub(crate) use crate::fast_hash_core::xxh64;
 }
 mod io {
+    #[path = "CANCELLATION"]
+    pub(crate) mod cancellation;
     // The isolated index probe does not open archive readers. Promotion can
     // therefore only evict the scratch resources registered by this process.
     mod reader {

@@ -26,7 +26,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -78,6 +77,7 @@ enum class ProgressMode : std::uint8_t {
 };
 
 enum class ActionKind : std::uint8_t {
+    none = 0,
     open_directory = 1,
     open_log = 2,
     cancel_batch = 3,
@@ -85,9 +85,8 @@ enum class ActionKind : std::uint8_t {
 
 struct Action {
     ActionKind kind{};
-    std::wstring label;
-    // Borrow the UTF-8 payload until the synchronous presenter call returns.
-    std::string_view target;
+    // The presenter adds controls to XML only when it creates a notification.
+    std::string_view label, target;
 };
 
 struct Snapshot {
@@ -100,7 +99,7 @@ struct Snapshot {
     std::wstring progress_title;
     std::wstring progress_status;
     std::wstring progress_value_text;
-    std::vector<Action> actions;
+    std::array<Action, 2> actions{};
 };
 
 void append_xml_text(std::wstring& result, std::wstring_view text) {
@@ -381,7 +380,7 @@ Snapshot parse_snapshot(std::span<const std::uint8_t> payload) {
     result.kind = static_cast<SnapshotKind>(reader.byte());
     result.progress_mode = static_cast<ProgressMode>(reader.byte());
     const std::uint8_t action_count = reader.byte();
-    if (reader.byte() != 0 || action_count > 2) {
+    if (reader.byte() != 0 || action_count > result.actions.size()) {
         throw std::runtime_error("invalid Toast snapshot header");
     }
     const double progress = reader.floating();
@@ -395,17 +394,16 @@ Snapshot parse_snapshot(std::span<const std::uint8_t> payload) {
     if (result.progress_mode < ProgressMode::none || result.progress_mode > ProgressMode::indeterminate) {
         throw std::runtime_error("invalid Toast progress mode");
     }
-    result.actions.reserve(action_count);
     for (std::uint8_t index = 0; index < action_count; ++index) {
-        Action action;
+        auto& action = result.actions[index];
         action.kind = static_cast<ActionKind>(reader.byte());
-        action.label = utf8_to_utf16(reader.text());
+        action.label = reader.text();
         action.target = reader.text();
-        utf16_size(action.target); // Validate before using the original bytes in XML.
         if (action.kind != ActionKind::open_directory && action.kind != ActionKind::open_log && action.kind != ActionKind::cancel_batch) {
             throw std::runtime_error("invalid Toast action kind");
         }
-        result.actions.push_back(std::move(action));
+        utf16_size(action.label);
+        utf16_size(action.target);
     }
     if (!reader.finished()) {
         throw std::runtime_error("trailing Toast snapshot data");
@@ -416,16 +414,17 @@ Snapshot parse_snapshot(std::span<const std::uint8_t> payload) {
     return result;
 }
 
-void append_actions_xml(std::wstring& xml, const std::vector<Action>& actions, bool progress) {
+void append_actions_xml(std::wstring& xml, std::span<const Action> actions, bool progress) {
     bool added = false;
     for (const auto& action : actions) {
+        if (action.kind == ActionKind::none) break;
         if (progress && action.kind != ActionKind::cancel_batch) continue;
         if (!added) {
             xml += L"<actions>";
             added = true;
         }
         xml += L"<action activationType=\"background\" content=\"";
-        append_xml_text(xml, action.label);
+        append_xml_text(xml, utf8_to_utf16(action.label));
         xml += L"\" arguments=\"";
         xml += action.kind == ActionKind::cancel_batch ? L"cancel|" : action.kind == ActionKind::open_directory ? L"dir|" : L"log|";
         constexpr wchar_t digits[] = L"0123456789ABCDEF";

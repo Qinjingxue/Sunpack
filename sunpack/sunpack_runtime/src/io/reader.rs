@@ -774,38 +774,53 @@ impl Drop for FileSource {
 }
 
 struct BlockLoad {
-    completed: Mutex<bool>,
+    state: Mutex<BlockLoadState>,
     ready: Condvar,
+}
+
+enum BlockLoadState {
+    Pending,
+    Complete(Option<Arc<Vec<u8>>>),
+    OsError(i32),
 }
 
 impl BlockLoad {
     fn new() -> Self {
         Self {
-            completed: Mutex::new(false),
+            state: Mutex::new(BlockLoadState::Pending),
             ready: Condvar::new(),
         }
     }
 
-    fn wait(&self) -> io::Result<()> {
-        let mut completed = self
-            .completed
+    fn wait(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
+        let state = self
+            .state
             .lock()
             .map_err(|_| io::Error::other("reader block-load state poisoned"))?;
-        while !*completed {
-            completed = self
-                .ready
-                .wait(completed)
-                .map_err(|_| io::Error::other("reader block-load state poisoned"))?;
+        let state = self.ready.wait_while(state, |state| matches!(state, BlockLoadState::Pending))
+            .map_err(|_| io::Error::other("reader block-load state poisoned"))?;
+        match &*state {
+            BlockLoadState::Complete(data) => Ok(data.clone()),
+            BlockLoadState::OsError(code) => Err(io::Error::from_raw_os_error(*code)),
+            BlockLoadState::Pending => unreachable!(),
         }
-        Ok(())
     }
 
-    fn finish(&self) {
-        let mut completed = self
-            .completed
+    fn finish(self: Arc<Self>, result: &io::Result<Arc<Vec<u8>>>) {
+        // The claim has been removed from the shard, so no new waiter can
+        // join. Only a contended miss needs to publish a second reference.
+        if Arc::strong_count(&self) == 1 { return; }
+        let mut state = self
+            .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *completed = true;
+        *state = match result {
+            Ok(data) => BlockLoadState::Complete(Some(Arc::clone(data))),
+            // All borrowers observe the same physical read failure, including
+            // its Windows error code. A local allocation failure can be retried.
+            Err(error) => error.raw_os_error().map_or(BlockLoadState::Complete(None), BlockLoadState::OsError),
+        };
+        drop(state);
         self.ready.notify_all();
     }
 }
@@ -1304,7 +1319,9 @@ impl ReaderManager {
             match claim {
                 BlockLoadClaim::Cached(block) => return Ok(block),
                 BlockLoadClaim::Waiting(load) => {
-                    load.wait()?;
+                    let block = load.wait()?;
+                    source.ensure_open()?;
+                    if let Some(block) = block { return Ok(block); }
                 }
                 BlockLoadClaim::Owned(load) => {
                     let offset = index * BLOCK_SIZE as u64;
@@ -1331,7 +1348,7 @@ impl ReaderManager {
                             cache.retire_block_load(&key);
                         }
                     }
-                    load.finish();
+                    load.finish(&result);
                     return result;
                 }
             }

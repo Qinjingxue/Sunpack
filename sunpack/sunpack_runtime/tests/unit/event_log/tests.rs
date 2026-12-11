@@ -30,7 +30,12 @@ fn history_expiration_trims_overlapping_runs_and_reopens_the_surviving_run() {
     let mut store = Store::open(path).unwrap();
     store.append(&HistoryRecord::new(&row, 4000, &row).unwrap()).unwrap();
     let rows = std::fs::read(&index).unwrap();
-    let offset_start = 3 * crate::io::display_store::ENTRY_BYTES + 8;
+    let entry_bytes = crate::io::display_store::ENTRY_BYTES;
+    let stamps: Vec<_> = rows.chunks_exact(entry_bytes)
+        .map(|entry| i64::from_le_bytes(entry[..8].try_into().unwrap()))
+        .collect();
+    assert_eq!(stamps, [0, 2000, 3000, 4000]);
+    let offset_start = 3 * entry_bytes + 8;
     assert_eq!(u64::from_le_bytes(rows[offset_start..offset_start + 8].try_into().unwrap()), committed);
     assert_eq!(store.expire(3000).unwrap(), Some(4000));
     assert_eq!(store.expire(4000).unwrap(), None);

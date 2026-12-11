@@ -414,7 +414,7 @@ fn candidate_wait_history_survives_pending_retirement_and_expires_with_a_bound()
     assert_eq!(history.deadline(), Some(at + std::time::Duration::from_secs(300)));
     for index in 0..2048 {
         let path = index.to_string();
-        history.log_wait(&journal, at, &path, &path, None);
+        assert!(history.admit(at, &path, 0));
     }
     assert_eq!(history.len(), 2048);
     assert_eq!(history.paths.len(), 2048);
@@ -1874,9 +1874,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
         members: vec![head.to_string_lossy().into_owned(), alias.to_string_lossy().into_owned()] });
     let hub = Arc::new(Hub::new());
     let observer = WatchObserver {
-        dedup_generation: None,
-        dedup: Arc::new(Mutex::new(dedup::Index::open(&directory, crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-        dedup_scope: NativeDiscoveryScope::new(directory.to_string_lossy().into_owned(), None, Vec::new()),
+        dedup: None,
         deep: false,
         catalog: Arc::new(NativeWatchCatalog::new(&crate::watch_store::NativeWatchState::new(), None)),
         journal: Arc::new(journal::Journal::open(&directory, 7).unwrap()),
@@ -2092,9 +2090,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         let checkpoints = restore_checkpoints(journal.state(), owner, &mut outputs, &mut Vec::new()).unwrap();
         assert_eq!(checkpoints.len(), 1);
         let observer = WatchObserver {
-            dedup_generation: None,
-            dedup: Arc::new(Mutex::new(dedup::Index::open(&directory, crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-            dedup_scope: NativeDiscoveryScope::new(directory.to_string_lossy().into_owned(), None, Vec::new()),
+            dedup: None,
             deep: false,
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)),
             journal: Arc::clone(&journal),

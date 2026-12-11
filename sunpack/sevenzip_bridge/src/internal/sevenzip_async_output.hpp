@@ -22,6 +22,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <forward_list>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -208,8 +210,6 @@ namespace sunpack::sevenzip
         // writer 是否已停止接收/推进工作，供 gate 的 terminal predicate 在非 atomic 上下文使用。
         bool stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
 
-        const std::string &volume_key() const noexcept { return state_->key; }
-
         struct WorkItem
         {
             enum class Kind
@@ -271,13 +271,14 @@ namespace sunpack::sevenzip
 
         private:
             friend class AsyncFileWriter;
+            friend class AsyncFileOutStream;
 
             FileSnapshot take_snapshot() noexcept
             {
                 FileSnapshot snapshot;
                 snapshot.written_bytes = written_bytes;
                 snapshot.hresult = hresult;
-                snapshot.decoder_succeeded = decoder_succeeded;
+                snapshot.decoder_succeeded = decoder_succeeded.load(std::memory_order_relaxed);
                 snapshot.has_mtime_ns = has_mtime_ns;
                 snapshot.mtime_ns = mtime_ns;
                 snapshot.magic = std::move(magic);
@@ -308,7 +309,7 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
             ArchiveMetadataErrors metadata_errors;
 #endif
-            bool decoder_succeeded = false;
+            std::atomic<bool> decoder_succeeded{false};
             bool has_mtime_ns = false;
             UInt64 mtime_ns = 0;
             std::vector<unsigned char> magic;
@@ -448,22 +449,6 @@ namespace sunpack::sevenzip
             return file;
         }
 
-        // Seal staging before a replay crosses confirmed bytes. Those bytes
-        // advance the logical cursor without accepting another disk write.
-        HRESULT skip_written(const FileStatePtr &file, UInt32 size) {
-            std::lock_guard<std::mutex> producer_lock(file->producer_mutex);
-            std::lock_guard<std::mutex> lock(mutex_);
-            const auto error = terminal_result(file->job);
-            if (error != S_OK) return error;
-            if (file->staging_buffer && file->staging_buffer->size && !enqueue_staging_locked(file, true))
-                return terminal_result(file->job);
-            file->next_write_offset += size;
-#ifdef SUP7Z_DEBUG
-            file->accepted_bytes += size;
-#endif
-            return S_OK;
-        }
-
         static void save_drained_receipt(FileState &file, ExtractionReplay &saved) {
             assert(file.closed.load(std::memory_order_relaxed));
             save_file_receipt(file, saved.files[file.item_index]);
@@ -495,11 +480,10 @@ namespace sunpack::sevenzip
             if (active_files_.capacity() > queue_limit_ && work_queue_.empty() &&
                 pending_closes_.empty() && retry_queue_.empty()) {
                 try {
-                    decltype(work_queue_) work, retries;
+                    decltype(work_queue_) work;
                     decltype(pending_closes_) closes;
                     decltype(active_files_) files;
                     work.swap(work_queue_);
-                    retries.swap(retry_queue_);
                     closes.swap(pending_closes_);
                     files.swap(active_files_);
                     lock.unlock();
@@ -513,7 +497,25 @@ namespace sunpack::sevenzip
             trim_free_payloads_locked(0);
         }
 
-        HRESULT write(
+#ifdef SUP7Z_DEBUG
+        HRESULT write(const FileStatePtr &file, const void *data, UInt32 size, UInt32 *processed_size)
+        {
+            if (!file)
+            {
+                if (processed_size) *processed_size = 0;
+                return E_POINTER;
+            }
+            std::lock_guard<std::mutex> producer_lock(file->producer_mutex);
+            return write_for_producer(file, data, size, processed_size);
+        }
+#endif
+
+    private:
+        friend class AsyncFileOutStream;
+
+        // The stream holds the file's producer mutex across prefix capture,
+        // replay cursor updates, and staging.
+        HRESULT write_for_producer(
             const FileStatePtr &file,
             const void *data,
             UInt32 size,
@@ -523,7 +525,7 @@ namespace sunpack::sevenzip
             {
                 *processed_size = 0;
             }
-            if (!file || (size != 0 && data == nullptr))
+            if (size != 0 && data == nullptr)
             {
                 return E_POINTER;
             }
@@ -534,13 +536,7 @@ namespace sunpack::sevenzip
 
             const auto *source = static_cast<const unsigned char *>(data);
             UInt32 consumed = 0;
-            const auto job = file->job;
-            if (!job)
-            {
-                return E_FAIL;
-            }
-
-            std::unique_lock<std::mutex> producer_lock(file->producer_mutex);
+            const auto &job = file->job;
 
             while (consumed < size)
             {
@@ -683,6 +679,21 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
+        // Seal staging before crossing confirmed bytes without writing them again.
+        HRESULT skip_written_for_producer(const FileStatePtr &file, UInt32 size) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto error = terminal_result(file->job);
+            if (error != S_OK) return error;
+            if (file->staging_buffer && file->staging_buffer->size && !enqueue_staging_locked(file, true))
+                return terminal_result(file->job);
+            file->next_write_offset += size;
+#ifdef SUP7Z_DEBUG
+            file->accepted_bytes += size;
+#endif
+            return S_OK;
+        }
+
+    public:
         void close_file(
             const FileStatePtr &file,
             std::vector<unsigned char> *magic = nullptr) noexcept
@@ -863,17 +874,20 @@ namespace sunpack::sevenzip
             {
                 return false;
             }
+            const bool succeeded = operation_result == 0;
+            file->decoder_succeeded.store(succeeded, std::memory_order_relaxed);
+            if (succeeded) return false;
             std::lock_guard<std::mutex> lock(mutex_);
-            file->decoder_succeeded = operation_result == 0;
             // new_writes includes staging; the cursor also covers replayed bytes.
-            return operation_result != 0 && (file->new_writes || file->next_write_offset != 0);
+            return file->new_writes || file->next_write_offset != 0;
         }
 
         FileSnapshot try_take_completed_snapshot(FileState &file) const noexcept
         {
             // Close publishes the last output state. GetStream serializes
             // harvesting with the decoder's SetOperationResult callbacks.
-            if (!file.closed.load(std::memory_order_acquire) || file.hresult != S_OK || !file.decoder_succeeded)
+            if (!file.closed.load(std::memory_order_acquire) || file.hresult != S_OK ||
+                !file.decoder_succeeded.load(std::memory_order_relaxed))
                 return {};
             if (file.replay)
             {
@@ -926,7 +940,8 @@ namespace sunpack::sevenzip
             if (receipt.path.empty()) receipt.path = std::move(file.path);
             receipt.created = receipt.created || file.output_created;
             receipt.written = std::move(file.written_ranges_);
-            receipt.complete = receipt.complete || (file.hresult == S_OK && file.decoder_succeeded);
+            receipt.complete = receipt.complete ||
+                (file.hresult == S_OK && file.decoder_succeeded.load(std::memory_order_relaxed));
             receipt.has_mtime = file.has_mtime_ns;
             receipt.mtime = file.mtime_ns;
         }
@@ -1450,11 +1465,12 @@ namespace sunpack::sevenzip
             try
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                retry_queue_.push_back(std::move(item));
+                const bool was_empty = retry_queue_.empty();
+                retry_tail_ = retry_queue_.insert_after(retry_tail_, std::move(item));
                 synchronize_cancellation_locked(file->job);
                 // Start admission for the first item in a queue and always
                 // wake for terminal cleanup.
-                wake = retry_queue_.size() == 1 || terminal_result(file->job) != S_OK;
+                wake = was_empty || terminal_result(file->job) != S_OK;
             }
             catch (...)
             {
@@ -1471,42 +1487,60 @@ namespace sunpack::sevenzip
 
         void dispatch_space_retries() noexcept
         {
-            for (;;)
-            {
-                WorkItem item;
-                ProbeLease lease;
-                bool found = false;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    bool admission_pending = false;
-                    for (auto it = retry_queue_.begin(); it != retry_queue_.end(); ++it)
-                    {
-                        const auto &file = it->kind == WorkItem::Kind::Data ? it->buffer->file : it->file;
-                        synchronize_cancellation_locked(file->job);
-                        if (!admission_pending)
-                        {
-                            auto decision = state_->space_gate->try_wait(writer_terminal_predicate(file->job));
-                            if (decision.kind == VolumeSpaceGate::WaitResult::Kind::Pending)
-                            {
-                                admission_pending = true;
-                                continue;
-                            }
-                            lease = std::move(decision.lease);
-                        }
-                        else if (terminal_result(file->job) == S_OK) continue;
-                        item = std::move(*it);
-                        retry_queue_.erase(it);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) return;
+            const auto dispatch = [this](WorkItem &item, ProbeLease lease = {}) noexcept {
                 if (item.kind == WorkItem::Kind::Data)
                 {
                     item.buffer->probe_lease = std::move(lease);
                     dispatch_data(item.buffer);
                 }
-                else dispatch_close(item.file, std::move(lease));
+                else dispatch_close(std::move(item.file), std::move(lease));
+            };
+            for (;;)
+            {
+                WorkItem item;
+                ProbeLease lease;
+                std::forward_list<WorkItem> terminal;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (retry_queue_.empty()) return;
+                    auto &front = retry_queue_.front();
+                    const auto &file = front.kind == WorkItem::Kind::Data ? front.buffer->file : front.file;
+                    synchronize_cancellation_locked(file->job);
+                    auto decision = state_->space_gate->try_wait(writer_terminal_predicate(file->job));
+                    if (decision.kind != VolumeSpaceGate::WaitResult::Kind::Pending)
+                    {
+                        lease = std::move(decision.lease);
+                        item = std::move(front);
+                        retry_queue_.pop_front();
+                        if (retry_queue_.empty()) retry_tail_ = retry_queue_.before_begin();
+                    }
+                    else
+                    {
+                        // The live prefix must retain FIFO order while the
+                        // gate is blocked. Detach terminal work in one pass.
+                        auto tail = terminal.before_begin();
+                        auto previous = retry_queue_.begin();
+                        for (auto next = std::next(previous); next != retry_queue_.end(); next = std::next(previous))
+                        {
+                            const auto &waiting = next->kind == WorkItem::Kind::Data ? next->buffer->file : next->file;
+                            synchronize_cancellation_locked(waiting->job);
+                            if (terminal_result(waiting->job) == S_OK)
+                            {
+                                previous = next;
+                                continue;
+                            }
+                            if (retry_tail_ == next) retry_tail_ = previous;
+                            terminal.splice_after(tail, retry_queue_, previous);
+                            ++tail;
+                        }
+                    }
+                }
+                if (!item.buffer && !item.file)
+                {
+                    for (auto &cancelled : terminal) dispatch(cancelled);
+                    return;
+                }
+                dispatch(item, std::move(lease));
             }
         }
 
@@ -1620,7 +1654,11 @@ namespace sunpack::sevenzip
             std::lock_guard<std::mutex> lock(mutex_);
             synchronize_cancellation_locked(file->job);
             const HRESULT error = terminal_result(file->job);
-            if (error != S_OK) return error;
+            if (error != S_OK)
+            {
+                fail_file_locked(file, error);
+                return error;
+            }
             if (file->hresult != S_OK) return file->hresult;
             handle = file->handle;
 #ifdef SUP7Z_DEBUG
@@ -1683,7 +1721,6 @@ namespace sunpack::sevenzip
             }
             if (error != S_OK)
             {
-                record_failure(file, error);
                 return {AttemptResult::Kind::Terminal, 0};
             }
             // This outstanding buffer prevents a concurrent close.
@@ -1806,10 +1843,7 @@ namespace sunpack::sevenzip
                 ready_to_flush = global_error == S_OK && file->hresult == S_OK;
                 should_open = ready_to_flush && handle == INVALID_HANDLE_VALUE &&
                     !file->open_attempted && !(file->replay && file->replay->complete && !file->new_writes);
-            }
-            if (global_error != S_OK)
-            {
-                record_failure(file, global_error);
+                if (global_error != S_OK) fail_file_locked(file, global_error);
             }
 
             AttemptResult result;
@@ -1978,7 +2012,8 @@ namespace sunpack::sevenzip
         std::condition_variable producer_cv_;
         HANDLE completion_port_ = nullptr;
         std::mutex finish_mutex_;
-        std::deque<WorkItem> retry_queue_;
+        std::forward_list<WorkItem> retry_queue_;
+        decltype(retry_queue_)::iterator retry_tail_ = retry_queue_.before_begin();
         std::shared_ptr<CompletionWake> space_wake_;
         const VolumeStatePtr state_;
         const std::size_t writer_count_;

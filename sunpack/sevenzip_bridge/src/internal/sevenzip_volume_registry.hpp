@@ -57,16 +57,10 @@ namespace sunpack::sevenzip
             AsyncFileWriter &writer() const noexcept { return *writer_; }
 #endif
             const std::shared_ptr<AsyncFileWriter> &writer_pointer() const noexcept { return writer_; }
-            const VolumeStatePtr &volume() const noexcept
-            {
-                return writer_ ? writer_->volume_state() : empty_state();
-            }
 
             void reset() noexcept;
 
         private:
-            static const VolumeStatePtr &empty_state() noexcept;
-
             VolumeWriterRegistry *registry_ = nullptr;
             std::shared_ptr<AsyncFileWriter> writer_;
         };
@@ -131,14 +125,15 @@ namespace sunpack::sevenzip
         SpaceJobRegistration(const VolumeWriterRegistry::Lease &lease,
                              std::string_view job_id) noexcept
         {
-            if (job_id.empty())
+            const auto &writer = lease.writer_pointer();
+            if (job_id.empty() || !writer)
             {
                 return;
             }
-            const VolumeStatePtr &state = lease.volume();
-            if (state && state->space_gate && state->space_gate->register_job(job_id))
+            const auto &gate = writer->volume_state()->space_gate;
+            if (gate && gate->register_job(job_id))
             {
-                gate_ = state->space_gate.get();
+                gate_ = gate.get();
                 job_id_ = job_id;
             }
         }

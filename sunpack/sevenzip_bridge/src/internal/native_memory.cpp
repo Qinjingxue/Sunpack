@@ -332,20 +332,21 @@ void NativeMemoryManager::monitor() {
         BOOL low = FALSE;
         if (low_) QueryMemoryResourceNotification(low_, &low);
         low_seen = low != FALSE;
-        bool pressure;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            sample_locked(event == WAIT_OBJECT_0 + 1 || event == WAIT_TIMEOUT);
-            pressure = !stopping_ && (reclaim_requested_ || cached_headroom_ < 0);
-            reclaim_requested_ = false;
-        }
-        if (pressure && reclaim_) reclaim_();
         std::vector<std::function<void()>> callbacks;
         bool stopped;
         {
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            auto headroom = sample_locked(event == WAIT_OBJECT_0 + 1 || event == WAIT_TIMEOUT);
+            const bool reclaim = !stopping_ && (reclaim_requested_ || cached_headroom_ < 0);
+            reclaim_requested_ = false;
+            if (reclaim && reclaim_) {
+                lock.unlock();
+                try { reclaim_(); }
+                catch (const std::bad_alloc &) { /* Reclaim is best effort under pressure. */ }
+                lock.lock();
+                headroom = sample_locked(true);
+            }
             stopped = stopping_;
-            auto headroom = sample_locked(pressure);
             // Temporary codec and writer workspace can cross the admission
             // threshold. Use one existing per-credit cushion across the
             // worker before withdrawing funded replays or live dictionaries.
@@ -409,14 +410,34 @@ void NativeMemoryManager::monitor() {
                         progressing |= job.admission != 0;
                         add_job_locked(job);
                     }
-                    callbacks.push_back([waiter = std::move(waiter), available, canceled]() mutable {
-                        if (waiter.announced && waiter.notice) waiter.notice(false, available, waiter.job->required);
+                    callbacks.push_back([waiter = std::move(waiter), canceled
+#ifdef SUP7Z_DEBUG
+                                         , available
+#endif
+                    ]() mutable {
+                        if (waiter.announced && waiter.notice) {
+                            waiter.notice(false
+#ifdef SUP7Z_DEBUG
+                                          , available, waiter.job->required
+#endif
+                            );
+                        }
                         waiter.ready(!canceled);
                     });
                 } else {
                     if (!waiter.announced && !progressing && waiter.notice) {
                         waiter.announced = true;
-                        callbacks.push_back([notice = waiter.notice, available, needed = job.required] { notice(true, available, needed); });
+                        callbacks.push_back([notice = waiter.notice
+#ifdef SUP7Z_DEBUG
+                                             , available, needed = job.required
+#endif
+                        ] {
+                            notice(true
+#ifdef SUP7Z_DEBUG
+                                   , available, needed
+#endif
+                            );
+                        });
                     }
                     if (kept != it) *kept = std::move(waiter);
                     ++kept;

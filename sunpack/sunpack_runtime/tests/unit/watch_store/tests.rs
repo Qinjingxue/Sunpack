@@ -13,8 +13,10 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     fs::create_dir_all(&base).unwrap();
 
     let state = NativeWatchState::new();
-    let pending = PendingRecord { path: owner.clone(), ..Default::default() };
-    state.apply(&NativeWatchOperations(vec![Operation::PutPending(watch_path_key(&owner), Arc::new(pending))]));
+    state.apply(&state.pending_operations(
+        [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
+        false, "", false, None,
+    ));
     let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
     state.apply(&started);
     let registered = state.pending(&owner).unwrap().output_identities[&path].clone();
@@ -52,14 +54,17 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     let first = base.join("carrier").join("first").to_string_lossy().into_owned();
     let second = base.join("carrier").join("second").to_string_lossy().into_owned();
     let moved = base.join("relocated").to_string_lossy().into_owned();
-    let mut pending = PendingRecord { path: owner.clone(), ..Default::default() };
-    pending.change_output(&OutputChange::Start {
+    let state = NativeWatchState::new();
+    let mut operations = state.pending_operations(
+        [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
+        false, "", false, None,
+    );
+    operations.0.push(Operation::Output(watch_path_key(&owner), OutputChange::Start {
         task: task.clone(),
         output: container.clone(),
         identity: "container-id".into(),
-    });
-    let state = NativeWatchState::new();
-    state.apply(&NativeWatchOperations(vec![Operation::PutPending(watch_path_key(&owner), Arc::new(pending))]));
+    }));
+    state.apply(&operations);
     assert!(state.pending(&owner).unwrap().active_outputs.contains(&task, &container));
     fs::write(&journal, wal::file_header(Kind::TaskWal)).unwrap();
     let outputs = |changes: Vec<OutputChange>| NativeWatchOperations(changes.into_iter()
@@ -227,7 +232,22 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     let resumed = NativeWatchState::new();
     resumed.load_snapshot(&snapshot).unwrap();
     assert!(resumed.has_volume_waiters());
-    assert!(resumed.volume_check_needed(&key, &resumed.entry(path).unwrap(), 1, false));
+    let before = resumed.entry(path).unwrap();
+    assert!(resumed.volume_check_needed(&key, &before, 1, false));
+    let expected_event = entry_event(&before);
+    let refresh = resumed.refresh_entry_observation(&key, &before, 2.0, 37);
+    let journal = snapshot.with_extension("wal");
+    let mut bytes = wal::file_header(Kind::TaskWal).to_vec();
+    wal::append_frame(&mut bytes, &mut Vec::new(), 2, |out| {
+        rmp_serde::encode::write(out, &refresh).map_err(wal::invalid)
+    }).unwrap();
+    std::fs::write(&journal, bytes).unwrap();
+    resumed.replay_segment(&journal, 1, 2).unwrap();
+    std::fs::remove_file(journal).unwrap();
+    let current = resumed.entry(path).unwrap();
+    assert_eq!((current.mtime, current.change_usn), (2.0, 37));
+    assert_eq!(entry_event(&current), expected_event);
+    assert!(resumed.refresh_entry_observation(&key, &before, 3.0, 40).is_empty());
     resumed.apply(&NativeWatchOperations::retire_entries([watch_path_key(path)]));
     let restored = resumed.entry(r"C:\input\multipart.bin").unwrap();
     assert!(restored.waits_for_volume());

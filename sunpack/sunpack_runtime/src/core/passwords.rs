@@ -94,7 +94,7 @@ impl Serialize for PasswordList<'_> {
     }
 }
 
-fn hash_passwords<'a>(
+pub(crate) fn hash_passwords<'a>(
     hash: &mut Hash128, len: usize, passwords: impl IntoIterator<Item = &'a Arc<str>>,
 ) {
     hash.update(&(len as u64).to_le_bytes());
@@ -135,7 +135,7 @@ impl Default for PasswordSnapshot {
             history: Arc::from([]),
             recent_success: Arc::from([]),
             recent_has_duplicates: false,
-            signature: source_signature(&manual_digest, &scoped_digest),
+            signature: password_source_signature(manual_digest, scoped_digest).into_boxed_str(),
             scoped,
             manual_digest,
             global_digest: manual_digest,
@@ -157,11 +157,11 @@ fn scoped_digest(scoped: &ScopedBuckets) -> [u8; 32] {
     hash.hex_digest()
 }
 
-fn source_signature(global_digest: &[u8; 32], scoped_digest: &[u8; 32]) -> Box<str> {
+pub(crate) fn password_source_signature(global_digest: impl AsRef<[u8]>, scoped_digest: impl AsRef<[u8]>) -> String {
     let mut hash = Hash128::new();
-    hash.update(global_digest);
-    hash.update(scoped_digest);
-    hash.hexdigest().into_boxed_str()
+    hash.update(global_digest.as_ref());
+    hash.update(scoped_digest.as_ref());
+    hash.hexdigest()
 }
 
 impl PasswordSnapshot {
@@ -230,7 +230,7 @@ impl PasswordSnapshot {
         };
         let scoped_digest = if scoped_changed { scoped_digest(&scoped) } else { self.scoped_digest };
         let signature = if scoped_digest != self.scoped_digest || global_digest != self.global_digest {
-            source_signature(&global_digest, &scoped_digest)
+            password_source_signature(global_digest, scoped_digest).into_boxed_str()
         } else {
             self.signature.clone()
         };
@@ -244,13 +244,13 @@ impl PasswordSnapshot {
         &self.signature
     }
 
-    pub fn scope_signature(&self, path: &Path) -> String {
+    pub fn scope_signature(&self, path: &Path) -> [u8; 32] {
         let mut hash = Hash128::new();
         hash.update(&self.global_digest);
         for bucket in self.scoped_buckets(path) {
             hash.update(&bucket.digest);
         }
-        hash.hexdigest()
+        hash.hex_digest()
     }
 
     pub(crate) fn global(&self) -> PasswordList<'_> {

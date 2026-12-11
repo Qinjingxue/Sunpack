@@ -4,26 +4,23 @@ use std::io::{self, BufRead, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Retain the first occurrence and return the index for additional candidates.
+pub(crate) fn dedupe(values: &mut Vec<Arc<str>>) -> HashSet<Arc<str>> {
+    let mut seen = HashSet::with_capacity(values.len());
+    values.retain(|value| seen.insert(Arc::clone(value)));
+    seen
+}
+
 /// Keep literal password lines, including whitespace and a UTF-8 BOM, just as
 /// the text-file/str.splitlines path did. Only the current line is buffered.
 pub(crate) fn read_password_file(
     path: PathBuf,
-    initial: Option<Vec<Arc<str>>>,
+    mut passwords: Vec<Arc<str>>,
 ) -> io::Result<Vec<Arc<str>>> {
     let file = TrackedFile::open_reader(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line = String::new();
-    let mut passwords = Vec::new();
-    // Supplying leading candidates enables deduplication in order of first use.
-    let mut seen: Option<HashSet<Arc<str>>> = initial.as_ref().map(|_| HashSet::new());
-    for value in initial.into_iter().flatten() {
-        if seen
-            .as_mut()
-            .is_some_and(|seen| seen.insert(Arc::clone(&value)))
-        {
-            passwords.push(value);
-        }
-    }
+    let mut seen = dedupe(&mut passwords);
     while reader.read_line(&mut line)? != 0 {
         for value in line
             .split([
@@ -32,13 +29,11 @@ pub(crate) fn read_password_file(
             ])
             .filter(|part| !part.is_empty())
         {
-            if seen.as_ref().is_some_and(|seen| seen.contains(value)) {
+            if seen.contains(value) {
                 continue;
             }
             let value: Arc<str> = Arc::from(value);
-            if let Some(seen) = seen.as_mut() {
-                seen.insert(Arc::clone(&value));
-            }
+            seen.insert(Arc::clone(&value));
             passwords.push(value);
         }
         line.clear();

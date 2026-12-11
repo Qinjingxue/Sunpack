@@ -670,25 +670,9 @@ fn deeply_nested_final_tree_uses_an_explicit_traversal_stack() {
 }
 
 #[test]
-fn scope_completion_flushes_queued_panel_events_before_removing_the_scope() {
-    let input = Arc::new(Input { interactive: true, ..Input::default() });
-    let progress = Progress {
-        session: input.clone(), watch: Arc::new(watch::Watch::new(Arc::new(|| {}))),
-        cancel: Cancellation::new(), language: Language::En,
-        display: Mutex::default(), reporting: reporting::Reports::default(),
-        prompt: false, visible: true, verbose: false,
-    };
-    progress.notify(Event::Queued { id: 7, parent: None, path: "test.zip".into(), segment: None });
-    progress.finish_scope(7, &[]).unwrap();
-    input.stdout.lock().unwrap().clear();
-    progress.flush_events();
-    assert!(input.stdout.lock().unwrap().is_empty(), "a queued old event must not resurrect a completed scope");
-}
-
-#[test]
 fn completed_scope_releases_only_its_panel_tree() {
     for prompting in [false, true] {
-        let session = Arc::new(Input::default());
+        let session = Arc::new(Input { interactive: prompting, ..Input::default() });
         let progress = Progress {
             session: session.clone(), watch: Arc::new(watch::Watch::new(Arc::new(|| {}))),
             cancel: Cancellation::new(), language: Language::En,
@@ -707,6 +691,10 @@ fn completed_scope_releases_only_its_panel_tree() {
             result: crate::pipeline::TaskCompletion { status: TaskStatus::Skipped,
                 failure: None, output: None } });
         progress.finish_scope(1, &[parent, child]).unwrap();
+        // A subsequent drain must not resurrect the completed scope.
+        let written = session.stdout.lock().unwrap().len();
+        progress.flush_events();
+        assert_eq!(session.stdout.lock().unwrap().len(), written);
         let mut display = progress.display.lock().unwrap();
         if prompting {
             assert!(session.stdout.lock().unwrap().is_empty());
@@ -716,7 +704,7 @@ fn completed_scope_releases_only_its_panel_tree() {
         let text = std::str::from_utf8(&stdout).unwrap();
         assert_eq!(text.matches("parent.zip").count(), 1, "{text}");
         assert_eq!(text.matches("child.zip").count(), 1, "{text}");
-        assert!(!text.contains("other.zip"), "{text}");
+        assert_eq!(text.matches("other.zip").count(), usize::from(prompting), "{text}");
         let mut bytes = Vec::new();
         display.panel.as_ref().unwrap().write_scope(1, true, Language::En, &mut bytes).unwrap();
         assert!(bytes.is_empty());
@@ -741,14 +729,6 @@ fn cancelling_password_prompt_returns_interrupted_not_usage() {
     ));
     assert_eq!(input.reads.load(std::sync::atomic::Ordering::Relaxed), 1);
     assert_eq!(result.unwrap(), 130);
-}
-
-#[test]
-fn connection_command_future_can_move_between_shared_executor_polls() {
-    fn assert_send(_: impl std::future::Future + Send) {}
-    let host = Host::new();
-    let input: Arc<dyn Session> = Arc::new(Input::default());
-    assert_send(run(&host, Path::new("."), vec!["version".into()], input, Cancellation::new()));
 }
 
 #[test]

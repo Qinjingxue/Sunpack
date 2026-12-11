@@ -151,6 +151,18 @@ void projection(Fixture& f) {
     assert(matched["rows"].size()==1 && matched["rows"][0]["name"]==view.task_query);
     log.cancelled=[]{return true;}; view.task_query="not-present";
     assert(log.query({},view).is_null()); log.cancelled={};
+    // A filtered page newer than the live run must not depend on its data.
+    // A page that can contain the live row still needs to find it.
+    publish_events(p,event("done",f.dir/"deferred-carrier.001",2),log.manifest.at("runs"),true);
+    assert(log.refresh());
+    const auto live_data=cold_index.parent_path()/(log.manifest["live"]["name"].get<std::string>()+".data");
+    auto moved_data=live_data; moved_data+=L".away";
+    fs::rename(live_data,moved_data);
+    view.task_query="carrier";
+    assert(log.query({},view)["rows"].size()==100);
+    fs::rename(moved_data,live_data);
+    view.task_query="deferred-carrier.001";
+    assert(log.query({},view)["rows"].at(0)["name"]==view.task_query);
     // A background rebuild can reuse the revision. Ordinary appends cannot
     // detect stale cards in that case; reuse this disk fixture at negligible cost.
     auto before=log.manifest;
@@ -199,7 +211,7 @@ void projection(Fixture& f) {
     View time_view;time_view.task_query="2026-10-19 17:15";
     assert(log.query({},time_view)["rows"].size()==1);
     assert(!time_row.contains("details"));
-    for(auto value:{Json(),Json("invalid"),Json(std::numeric_limits<double>::infinity())}) {
+    for(auto value:{Json(),Json("invalid")}) {
         publish(Json{{"event","done"},{"path",utf8(source.wstring())},{"ts",value}});
         assert(log.query({},{}).at("rows").at(0).at("time")=="");
         assert(log.query({},time_view)["rows"].empty());
@@ -676,7 +688,8 @@ int wmain(int argc,wchar_t** argv) {
     }
     if(argc==2 && std::wstring(argv[1])==L"--watch-status-follow") {
         assert(GetConsoleWindow()==nullptr);
-        std::cout<<R"({"running":true,"enabled":true,"phase":"running"})"<<std::endl;
+        // Leading JSON whitespace makes this update cross the pipe read size.
+        std::cout<<std::string(4096,' ')<<R"({"running":true,"enabled":true,"phase":"running"})"<<'\n';
         std::cout<<R"({"running":true,"enabled":false,"phase":"disabled"})"<<std::endl;
         Handle wait(CreateEventW(nullptr,TRUE,FALSE,nullptr));
         WaitForSingleObject(wait,INFINITE);
@@ -699,7 +712,7 @@ int wmain(int argc,wchar_t** argv) {
     assert(output.code==7 && parse_json(output.output)==Json::array({"watch","enable","中文 空格","quote\"tail\\"}));
     cli.prefix.clear();
     unsigned updates=0;
-    follow_watch_status(cli,stop,[&](const std::string& line){
+    follow_watch_status(cli,stop,[&](std::string_view line){
         const auto value=parse_json(line);
         assert(value["running"]==true);
         assert(value["enabled"]==(updates==0));

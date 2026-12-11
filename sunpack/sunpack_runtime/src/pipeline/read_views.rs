@@ -506,7 +506,7 @@ fn open_views(
         Some(guard) => guard.open_reader(path)?,
         None => TrackedFile::open_reader(path)?,
     };
-    let size = match scope.raw.table.sizes[row] {
+    let size = match scope.raw.table.size(row) {
         Some(size) => size,
         None => file.metadata()?.len(),
     };
@@ -707,7 +707,7 @@ pub(super) fn discover<'a>(
     if deep_filter {
         if options.plain {
             admitted_rows.extend(selected.rows().filter(|&r| {
-                !raw.table.is_dir(r) && admission.accepts(raw.table.sizes[r].unwrap_or(0))
+                !raw.table.is_dir(r) && admission.accepts(raw.table.size(r).unwrap_or(0))
             }));
         } else if let Some(inventory) = &inventory {
             admitted_rows.extend(inventory.0.iter().filter_map(|(r, file)| {
@@ -824,7 +824,7 @@ pub(super) fn discover<'a>(
         .filter(|(row, result)| result.is_err() || wanted(*row))
         .map(|(row, result)| (row, Some(Box::new(result))));
     let mut scan_history = None;
-    let results = crate::scan::dispatch::scan(fresh.chain(cached), |(row, _)| raw.table.sizes[*row].unwrap_or(0),
+    let results = crate::scan::dispatch::scan(fresh.chain(cached), |(row, _)| raw.table.size(*row).unwrap_or(0),
         &request.cancel, &mut scan_history, |(row, cached), read_ahead| {
             let opened = match cached {
                 None => open_views(read_scope, row, None, request),
@@ -882,7 +882,7 @@ pub(super) fn discover<'a>(
     let mut interrupted_seven_zip_heads = HashSet::new();
     let below_threshold = |r: usize| {
         matches!(admission, EmbeddedAdmission::MinimumBytes(_))
-            && !admission.accepts(raw.table.sizes[r].unwrap_or(0))
+            && !admission.accepts(raw.table.size(r).unwrap_or(0))
     };
     for (_, (row, result)) in results {
         let path = &raw.table.paths[row];
@@ -973,7 +973,7 @@ pub(super) fn discover<'a>(
                 facts.extend(anchors.iter().cloned());
             }
             if let Some(fact) = &raw.table.relation_anchors[row] {
-                let root = fact.materialize(path, raw.table.sizes[row].unwrap_or(0));
+                let root = fact.materialize(path, raw.table.size(row).unwrap_or(0));
                 if !saved.is_some_and(|a| {
                     a.iter().any(|a| {
                         a.format == root.format && a.structure_offset == root.structure_offset
@@ -986,7 +986,7 @@ pub(super) fn discover<'a>(
         scope.push(row);
     }
     if !peers.is_empty() {
-        let resolved = crate::scan::dispatch::scan(peers, |(_, row, _)| raw.table.sizes[*row].unwrap_or(0),
+        let resolved = crate::scan::dispatch::scan(peers, |(_, row, _)| raw.table.size(*row).unwrap_or(0),
             &request.cancel, &mut scan_history, |(stem, row, mapped), read_ahead| {
                     let path = &raw.table.paths[row];
                     let result = (|| {
@@ -1329,7 +1329,7 @@ pub(super) fn discover<'a>(
                                         );
                                         if zip_rows
                                             .get(path)
-                                            .is_some_and(|&r| raw.table.sizes[r] == tail.end)
+                                            .is_some_and(|&r| raw.table.size(r) == tail.end)
                                         {
                                             plain_zip_tails.insert((key.clone(), None));
                                         }

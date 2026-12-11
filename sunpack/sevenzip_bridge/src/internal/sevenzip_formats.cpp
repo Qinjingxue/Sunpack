@@ -29,23 +29,22 @@ namespace sunpack::sevenzip
             std::wstring_view name;
             unsigned char ids[2];
             std::wstring_view aliases[3]{};
-            bool encrypted_headers = false;
             bool auto_detect = true;
         };
 
         // Physical fallback order is significant. ENC requires an explicit hint.
         constexpr Handler handlers[] = {
-            {L"7z", {0x07}, {L"sevenzip", L"seven_zip"}, true},
+            {L"7z", {0x07}, {L"sevenzip", L"seven_zip"}},
             {L"zip", {0x01}, {L"zipx"}},
-            {L"rar5", {0xCC, 0x03}, {L"rar"}, true},
-            {L"rar4", {0x03, 0xCC}, {}, true},
+            {L"rar5", {0xCC, 0x03}, {L"rar"}},
+            {L"rar4", {0x03, 0xCC}},
             {L"tar", {0xEE}},
             {L"gzip", {0xEF}, {L"gz", L"tgz"}},
             {L"bzip2", {0x02}, {L"bz2", L"tbz2", L"tbz"}},
             {L"xz", {0x0C}, {L"txz"}},
             {L"zstd", {0x0E}, {L"zst", L"tzst"}},
             {L"lz4", {kLz4FormatId}},
-            {L"enc", {kEncFormatId}, {}, false, false},
+            {L"enc", {kEncFormatId}, {}, false},
         };
         constexpr auto fallbacks = [] {
             std::array<unsigned char, std::size(handlers)> ids{};
@@ -70,7 +69,7 @@ namespace sunpack::sevenzip
         if (!hint.empty() && hint.front() == L'.') hint.remove_prefix(1);
         if (!hint.empty()) {
             for (const auto& handler : handlers) {
-                const ExtractionFormats formats{handler.ids, handler.ids[1] ? 2u : 1u, handler.encrypted_headers};
+                const ExtractionFormats formats{handler.ids, handler.ids[1] ? 2u : 1u};
                 if (matches(hint, handler.name)) return formats;
                 for (auto alias : handler.aliases) {
                     if (alias.empty()) break;
@@ -78,7 +77,7 @@ namespace sunpack::sevenzip
                 }
             }
         }
-        return {fallbacks.first.data(), fallbacks.second, false};
+        return {fallbacks.first.data(), fallbacks.second};
     }
 
     std::wstring canonical_archive_type_for_guid(const GUID &format)

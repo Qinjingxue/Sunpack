@@ -754,15 +754,25 @@ impl Index {
         if self.ready { write(&Delta::Ready)?; }
         file.sync_all()?;
         drop(file);
-        self.file = None;
         match crate::io::atomic_file::replace_once(&temp, &self.path) {
-            Ok(()) => self.seq = seq,
-            Err(error) if crate::io::atomic_file::sharing_conflict(&error) => {
-                let _ = fs::remove_file(&temp);
+            Ok(()) => {
+                self.seq = seq;
+                self.file = None;
+                self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                // ReplaceFile can lose the original name on these two errors.
+                // Do not append to an unlinked stream or discard the replacement.
+                if matches!(error.raw_os_error(), Some(1176 | 1177)) {
+                    self.file = None;
+                    return Err(error);
+                }
+                let _ = fs::remove_file(&temp);
+                // A deferred compaction leaves the existing appender valid.
+                self.edits = 0;
+                if !crate::io::atomic_file::sharing_conflict(&error) { return Err(error); }
+            }
         }
-        self.file = Some(OpenOptions::new().append(true).open(&self.path)?);
         self.edits = 0;
         Ok(())
     }

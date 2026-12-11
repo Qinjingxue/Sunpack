@@ -95,12 +95,6 @@ bool NativeCpuBudget::can_acquire_base() const noexcept
     return reserved_credits_.load(std::memory_order_acquire) < nominal_capacity_;
 }
 
-NativeCpuJobContext::NativeCpuJobContext(
-    NativeCpuBudget &budget) noexcept
-    : NativeCpuJobContext(budget, {})
-{
-}
-
 NativeCpuJobContext::NativeCpuJobContext(NativeCpuBudget &budget, OutputDrainHandoff handoff) noexcept
     : budget_(budget), output_drain_(handoff)
 {

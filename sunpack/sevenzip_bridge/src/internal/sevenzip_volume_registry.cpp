@@ -11,19 +11,13 @@
 namespace sunpack::sevenzip
 {
 
-    const VolumeStatePtr &VolumeWriterRegistry::Lease::empty_state() noexcept
-    {
-        static const VolumeStatePtr empty;
-        return empty;
-    }
-
     void VolumeWriterRegistry::Lease::reset() noexcept
     {
         VolumeWriterRegistry *registry = registry_;
         registry_ = nullptr;
         if (registry != nullptr && writer_)
         {
-            registry->release(writer_->volume_key());
+            registry->release(writer_->volume_state()->key);
         }
         writer_.reset();
     }

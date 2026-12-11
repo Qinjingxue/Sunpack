@@ -589,8 +589,8 @@ impl Session for Connection {
     }
 
     fn write(&self, stream: Stream, data: &[u8]) -> io::Result<()> {
-        if self.output.closed() { return Ok(()); }
         if !in_control_poll() { return block_on(self.awrite(stream, data)); }
+        if self.output.closed() { return Ok(()); }
         let mut remaining = data;
         loop {
             let count = frame_chunk_len(stream as u8, remaining);
@@ -602,9 +602,10 @@ impl Session for Connection {
     }
     fn awrite<'a>(&'a self, stream: Stream, data: &'a [u8]) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            if self.output.closed() { return Ok(()); }
-            let result = self.frame(stream as u8, data).await;
-            if self.output.closed() { Ok(()) } else { result }
+            match self.frame(stream as u8, data).await {
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => Ok(()),
+                result => result,
+            }
         })
     }
     fn aread_line<'a>(&'a self, prompt: &'a str) -> Pin<Box<dyn Future<Output = io::Result<Option<String>>> + Send + 'a>> {

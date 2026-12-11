@@ -180,10 +180,7 @@ namespace sunpack::sevenzip
                     const auto variable = plan->variation[i].variable;
                     if (zip) zip_disk_starts.push_back(begin);
                     if (rar) rar_variable_prefix.push_back(rar_variable_prefix.back() + variable);
-                    if (variable) {
-                        reads->uncertain_ranges.emplace_back(begin, total_size);
-                        reads->variable_slots.push_back(i);
-                    }
+                    if (variable) reads->uncertain_ranges.push_back({begin, total_size, i});
                 }
                 if (!reads->uncertain_ranges.empty())
                     reads->observed = std::make_unique<std::atomic<bool>[]>(reads->uncertain_ranges.size());
@@ -219,8 +216,9 @@ namespace sunpack::sevenzip
                     !reads->uncertain_read.load(std::memory_order_relaxed);
                 if (!reads->observed) return;
                 auto& used = result.observed_volume_slots.emplace();
-                for (std::size_t range = 0; range < reads->variable_slots.size(); ++range) {
-                    if (reads->observed[range].load(std::memory_order_relaxed)) used.push_back(reads->variable_slots[range]);
+                for (std::size_t range = 0; range < reads->uncertain_ranges.size(); ++range) {
+                    if (reads->observed[range].load(std::memory_order_relaxed))
+                        used.push_back(reads->uncertain_ranges[range].slot);
                 }
             }
             MemberVolumeMatch member_match(IInArchive* archive, UInt32 index, const std::wstring& format) const {

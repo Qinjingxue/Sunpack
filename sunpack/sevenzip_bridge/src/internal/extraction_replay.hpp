@@ -62,24 +62,29 @@ struct ReplayFile {
 using DirectoryReservations = std::unordered_map<std::wstring, std::filesystem::path>;
 
 struct VolumeReadUncertainty {
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncertain_ranges;
+    struct Range {
+        std::uint64_t begin, end;
+        std::size_t slot;
+    };
+    // Both logical offsets and named slots are ordered by the selected layout.
+    std::vector<Range> uncertain_ranges;
     std::atomic<bool> uncertain_read{false};
     std::unique_ptr<std::atomic<bool>[]> observed;
-    std::vector<std::size_t> variable_slots;
     std::atomic<bool> untracked_named_volume{false};
     auto first_overlapping_range(std::uint64_t offset, std::uint64_t size) const {
         const auto range = std::upper_bound(uncertain_ranges.begin(), uncertain_ranges.end(), offset,
-            [](auto value, const auto& range) { return value < range.second; });
-        if (range == uncertain_ranges.end() || (range->first > offset && range->first - offset >= size))
+            [](auto value, const Range& range) { return value < range.end; });
+        if (range == uncertain_ranges.end() || (range->begin > offset && range->begin - offset >= size))
             return uncertain_ranges.end();
         return range;
     }
     void observe_named_volume(std::size_t slot) {
         if (!observed && uncertain_read.load(std::memory_order_relaxed)) return;
-        const auto it = std::lower_bound(variable_slots.begin(), variable_slots.end(), slot);
-        if (it == variable_slots.end() || *it != slot) return;
+        const auto it = std::lower_bound(uncertain_ranges.begin(), uncertain_ranges.end(), slot,
+            [](const Range& range, auto index) { return range.slot < index; });
+        if (it == uncertain_ranges.end() || it->slot != slot) return;
         uncertain_read.store(true, std::memory_order_relaxed);
-        if (observed) observed[it - variable_slots.begin()].store(true, std::memory_order_relaxed);
+        if (observed) observed[it - uncertain_ranges.begin()].store(true, std::memory_order_relaxed);
     }
     void observe_logical_read(std::uint64_t offset, std::uint32_t size) {
         if (!size || (!observed && uncertain_read.load(std::memory_order_relaxed))) return;
@@ -87,7 +92,7 @@ struct VolumeReadUncertainty {
         if (range == uncertain_ranges.end()) return;
         uncertain_read.store(true, std::memory_order_relaxed);
         if (!observed) return;
-        for (auto it = range; it != uncertain_ranges.end() && (it->first <= offset || it->first - offset < size); ++it) {
+        for (auto it = range; it != uncertain_ranges.end() && (it->begin <= offset || it->begin - offset < size); ++it) {
             auto& touched = observed[it - uncertain_ranges.begin()];
             if (!touched.load(std::memory_order_relaxed)) touched.store(true, std::memory_order_relaxed);
         }
@@ -95,6 +100,9 @@ struct VolumeReadUncertainty {
 };
 struct ExtractionReplay : VolumeReadUncertainty {
     VolumeAttemptCursor volumes;
+    // The active request owns this immutable table. Independently opened
+    // streams can use their slot directly without copying it into a range list.
+    const std::vector<VolumeSlotVariation> *named_variation = nullptr;
     std::atomic<bool> member_read_unconfirmed{false};
     std::optional<bool> failed_member_read_unconfirmed;
     bool has_unconfirmed_volumes = false;
@@ -115,8 +123,11 @@ struct ExtractionReplay : VolumeReadUncertainty {
             member_read_unconfirmed.store(true, std::memory_order_relaxed);
         }
         if (!volumes.started) return;
-        if (named_slot) observe_named_volume(*named_slot);
-        else observe_logical_read(offset, size);
+        if (named_slot) {
+            if (named_variation && *named_slot < named_variation->size() &&
+                (*named_variation)[*named_slot].variable && !uncertain_read.load(std::memory_order_relaxed))
+                uncertain_read.store(true, std::memory_order_relaxed);
+        } else observe_logical_read(offset, size);
     }
     // Only output identity and confirmed byte intervals survive an attempt.
     // No archive handler, dictionary, output buffer or CPU credit is retained.
@@ -124,6 +135,7 @@ struct ExtractionReplay : VolumeReadUncertainty {
     std::unique_ptr<DirectoryReservations> directories;
     std::array<std::uint8_t, 16> handler{};
     bool root_was_empty = false, initialized = false;
+    bool receipt_allocation_failed = false;
     // Candidate confirmation is an extraction transaction, including across
     // memory withdrawals. Never replay one password's bytes under another.
     std::size_t candidate_index = 0;

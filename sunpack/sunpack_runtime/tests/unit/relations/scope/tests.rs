@@ -15,9 +15,9 @@ fn row(path: &str, seed: bool, eligible: bool) -> RelationInput {
     }
 }
 
-fn scope(rows: &[RelationInput], selected: &[usize]) -> RelationScopeIndex {
+fn scope(rows: &[RelationInput], selected: &[usize]) -> Vec<usize> {
     let keys = selected.iter().map(|&i| rows[i].path_key.clone()).collect();
-    RelationScopeIndex::build(&RelationSource::Physical(rows), &keys, None)
+    related_rows(&RelationSource::Physical(rows), &keys, None)
 }
 
 #[test]
@@ -29,8 +29,7 @@ fn active_bucket_keeps_unselected_competitors_and_excluded_members() {
         row(r"C:\game\payload.part3.hard_excluded", false, false),
         row(r"C:\game\other.part1.fake", true, true),
     ];
-    let index = scope(&rows, &[0]);
-    assert_eq!(index.rows, vec![0, 1, 2, 3]);
+    assert_eq!(scope(&rows, &[0]), vec![0, 1, 2, 3]);
     let member = RelationSource::Physical(&rows).materialize(3);
     assert!(!member.relation_member_eligible);
     assert_eq!(member.size, Some(17));
@@ -44,7 +43,7 @@ fn selecting_a_member_or_launcher_can_activate_an_unselected_head() {
         row(r"C:\game\payload.exe", false, true),
     ];
     for selected in [1, 2] {
-        assert_eq!(scope(&rows, &[selected]).rows, vec![0, 1, 2]);
+        assert_eq!(scope(&rows, &[selected]), vec![0, 1, 2]);
     }
 }
 
@@ -56,7 +55,7 @@ fn selected_rows_preserve_source_order_across_directories() {
         row(r"C:\first\selected.zip", false, true),
         row(r"C:\unselected\payload.part1.rar", true, true),
     ];
-    assert_eq!(scope(&rows, &[1, 2]).rows, vec![1, 2]);
+    assert_eq!(scope(&rows, &[1, 2]), vec![1, 2]);
 }
 
 #[test]
@@ -66,8 +65,8 @@ fn standalone_anchor_does_not_activate_siblings() {
         row(r"C:\game\payload.001", false, true),
     ];
     rows[0].anchor_mut().unwrap().standalone = true;
-    assert_eq!(scope(&rows, &[0]).rows, vec![0]);
-    assert!(scope(&rows, &[]).rows.is_empty());
+    assert_eq!(scope(&rows, &[0]), vec![0]);
+    assert!(scope(&rows, &[]).is_empty());
 }
 
 #[test]

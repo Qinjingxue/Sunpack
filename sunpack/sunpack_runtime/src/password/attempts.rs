@@ -107,13 +107,6 @@ impl AttemptCache {
         self.0.lock().unwrap().successes.get(key).cloned()
     }
 
-    #[cfg(test)]
-    pub(crate) fn remove_rejected(&self, key: &Key, candidates: &mut Vec<Arc<str>>) -> bool {
-        let before = candidates.len();
-        candidates.retain(|password| !self.rejected(key, password));
-        candidates.len() != before
-    }
-
     pub(crate) fn rejected(&self, key: &Key, password: &Arc<str>) -> bool {
         self.0.lock().unwrap().negative.get(&(key.clone(), Arc::clone(password))).is_some()
     }
@@ -126,30 +119,40 @@ impl AttemptCache {
         limit: usize,
         cancellation: &Cancellation,
     ) -> io::Result<()> {
-        while batch.len() < limit {
-            cancellation.check_io()?;
-            let mut state = self.0.lock().unwrap();
-            if state.negative.is_empty() {
-                // Cold sources have nothing to filter. Release the lock
-                // before dictionary filtering or candidate copies.
-                drop(state);
-                batch.extend(candidates.by_ref().take(limit - batch.len()).cloned());
-                return Ok(());
+        if batch.len() >= limit {
+            return Ok(());
+        }
+        cancellation.check_io()?;
+        let cold = self.0.lock().unwrap().negative.is_empty();
+        if cold {
+            batch.extend(candidates.by_ref().take(limit - batch.len()).cloned());
+            return Ok(());
+        }
+
+        let mut window = [None; BATCH_SIZE];
+        loop {
+            // The scoped iterator may filter many entries between candidates.
+            // Advance it before locking and never consume past the batch limit.
+            let size = (limit - batch.len()).min(window.len());
+            let mut count = 0;
+            for (slot, candidate) in window[..size].iter_mut().zip(candidates.by_ref()) {
+                *slot = Some(candidate);
+                count += 1;
             }
-            // Bound the work under the cache lock even if every candidate
-            // in this window was rejected on a previous request.
-            for _ in 0..BATCH_SIZE {
-                let Some(candidate) = candidates.next() else { return Ok(()); };
-                let entry = (key.clone(), Arc::clone(candidate));
-                if state.negative.get(&entry).is_none() {
-                    batch.push(entry.1);
-                    if batch.len() == limit {
-                        return Ok(());
+            if count != 0 {
+                let mut state = self.0.lock().unwrap();
+                for candidate in window[..count].iter().flatten() {
+                    let entry = (key.clone(), Arc::clone(candidate));
+                    if state.negative.get(&entry).is_none() {
+                        batch.push(entry.1);
                     }
                 }
             }
+            if count < size || batch.len() == limit {
+                return Ok(());
+            }
+            cancellation.check_io()?;
         }
-        Ok(())
     }
 
     pub(crate) fn remember_proof(&self, key: Key, proof: Option<Arc<str>>) {
@@ -171,17 +174,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cold_candidate_filter_runs_outside_cache_lock() {
+    fn candidate_filter_runs_outside_cache_lock_with_or_without_rejections() {
         let cache = AttemptCache::default();
         let key = Key::synthetic(0, None);
-        let passwords = [Arc::from("first"), Arc::from("second"), Arc::from("buffered")];
-        let mut candidates = passwords.iter().inspect(|_| {
-            assert!(cache.0.try_lock().is_ok());
-        });
-        let mut batch = Vec::new();
-        cache.fill_available(&key, &mut batch, &mut candidates, 2, &Cancellation::current()).unwrap();
-        assert_eq!(batch, passwords[..2]);
-        assert_eq!(candidates.next(), Some(&passwords[2]));
+        let passwords = [Arc::from("first"), Arc::from("second"), Arc::from("third"), Arc::from("buffered")];
+        for skipped in 0..=1 {
+            cache.reject(key.clone(), &passwords[..skipped]);
+            let mut candidates = passwords.iter().inspect(|_| {
+                assert!(cache.0.try_lock().is_ok());
+            });
+            let mut batch = Vec::new();
+            cache.fill_available(&key, &mut batch, &mut candidates, 2, &Cancellation::current()).unwrap();
+            assert_eq!(batch, passwords[skipped..skipped + 2]);
+            assert_eq!(candidates.next(), Some(&passwords[skipped + 2]));
+        }
     }
 }
 

@@ -81,13 +81,21 @@ def bridge(*, source_root: Path = ROOT, meter: bool = False, destination: Path |
     begin = embedded.index("#[derive(Debug, Clone, PartialEq, Eq)]\n#[repr(C)]\nstruct RawHit")
     end = embedded.index("pub(crate) struct NativeScanResult", begin)
     original_types = embedded[begin:end].removesuffix("#[derive(Default)]\n")
-    patterns = embedded[embedded.index("const PATTERNS:"):embedded.index("#[cfg(target_arch", embedded.index("const PATTERNS:"))]
-    names = re.findall(r'\([^,\n]+,\s*"([^"]+)",\s*"([^"]+)"\)', patterns)
-    if len(names) not in (13, 14):
+    catalog = native / "formats/signatures.rs"
+    if catalog.is_file():
+        patterns = catalog.read_text(encoding="utf-8")
+        names = re.findall(r'^\s*\w+\s*=>\s*\([^,\n]+,\s*"([^"]+)",\s*"([^"]+)"', patterns, re.MULTILINE)
+        original_types = original_types.replace(
+            "crate::formats::signatures::PatternSpec", "(&'static [u8], &'static str, &'static str)",
+        )
+    else:
+        patterns = embedded[embedded.index("const PATTERNS:"):embedded.index("#[cfg(target_arch", embedded.index("const PATTERNS:"))]
+        names = re.findall(r'\([^,\n]+,\s*"([^"]+)",\s*"([^"]+)"\)', patterns)
+    if not 13 <= len(names) <= 16:
         raise RuntimeError("Signature schema changed; update protocol/adapter explicitly")
     declarations = f'const PATTERNS:[(&[u8],&str,&str);{len(names)}]=[' + ','.join('(b"",'+json.dumps(name)+','+json.dumps(kind)+')' for name,kind in names) + '];\n'
     root = root.replace("// BENCHMARK_PRODUCTION_TYPES", declarations + original_types)
-    for key, path in [("COLLECTIONS", native / "collections.rs"), ("PATH_KEYS", native / "path_keys.rs"), ("FAST_HASH_CORE", native / "fast_hash_core.rs"), ("RESOURCE_LIFECYCLE", native / "io/resource_lifecycle.rs"), ("SCRATCH", native / "io/scratch.rs")]:
+    for key, path in [("COLLECTIONS", native / "collections.rs"), ("PATH_KEYS", native / "path_keys.rs"), ("FAST_HASH_CORE", native / "fast_hash_core.rs"), ("RESOURCE_LIFECYCLE", native / "io/resource_lifecycle.rs"), ("CANCELLATION", native / "io/cancellation.rs"), ("SCRATCH", native / "io/scratch.rs")]:
         root = root.replace(key, path.as_posix())
     write_generated(dest / "src/lib.rs", root)
     source = (native / "scan/hit_storage.rs").read_text(encoding="utf-8")
@@ -100,6 +108,7 @@ crate-type = ["cdylib"]
 [features]
 allocation-meter = []
 [dependencies]
+memchr = "2"
 rayon = "1.10"
 serde = { version = "1", features = ["derive", "rc"] }
 rmp-serde = "1"

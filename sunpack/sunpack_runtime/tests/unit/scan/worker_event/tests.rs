@@ -39,7 +39,7 @@ fn result_frame(job: &str, files: u64) -> WorkerFrame {
 fn worker_manifest_preserves_binary_rows_and_validates_counts() {
     let mut chunks = NativeWorkerManifestChunks::default();
     chunks.append(manifest_frame("job")).unwrap();
-    let manifest = chunks.finish(result_frame("job", 1)).unwrap().manifest.unwrap();
+    let manifest = chunks.finish(result_frame("job", 1)).unwrap().take_manifest().unwrap();
     assert!(manifest.complete());
     let row = &manifest.records().unwrap()[0];
     assert_eq!(row.path, "job-renamed.txt");

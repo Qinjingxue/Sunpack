@@ -378,59 +378,46 @@ impl ToastLibrary {
         unsafe { GetProcAddress(self.0, name.as_ptr()) }.ok_or_else(io::Error::last_os_error)
     }
 
-    pub(super) fn self_test(&self) -> io::Result<()> {
-        let self_test: unsafe extern "C" fn() -> i32 =
-            unsafe { std::mem::transmute(self.procedure(b"sunpack_toast_self_test\0")?) };
-        hresult(unsafe { self_test() })
-    }
-
-    pub(super) fn presenter(&self) -> io::Result<ToastPresenter<'_>> {
+    pub(super) fn presenter(&self) -> io::Result<ToastPresenter> {
         type Create = unsafe extern "C" fn(*mut *mut c_void) -> i32;
         let create: Create =
             unsafe { std::mem::transmute(self.procedure(b"sunpack_toast_create\0")?) };
+        let show: ToastShow =
+            unsafe { std::mem::transmute(self.procedure(b"sunpack_toast_show\0")?) };
+        let clear: ToastAction =
+            unsafe { std::mem::transmute(self.procedure(b"sunpack_toast_clear\0")?) };
+        let destroy: ToastAction =
+            unsafe { std::mem::transmute(self.procedure(b"sunpack_toast_destroy\0")?) };
         let mut context = null_mut();
         hresult(unsafe { create(&mut context) })?;
-        Ok(ToastPresenter {
-            library: self,
-            context,
-        })
+        Ok(ToastPresenter { context, show, clear, destroy })
     }
 }
 
-pub(super) struct ToastPresenter<'a> {
-    library: &'a ToastLibrary,
+type ToastShow = unsafe extern "C" fn(*mut c_void, *const u8, u32, u64) -> i32;
+type ToastAction = unsafe extern "C" fn(*mut c_void) -> i32;
+
+pub(super) struct ToastPresenter {
     context: *mut c_void,
+    show: ToastShow,
+    clear: ToastAction,
+    destroy: ToastAction,
 }
 
-impl ToastPresenter<'_> {
+impl ToastPresenter {
     pub(super) fn show(&self, payload: &[u8], sequence: u64) -> io::Result<()> {
-        let show: unsafe extern "C" fn(*mut c_void, *const u8, u32, u64) -> i32 =
-            unsafe { std::mem::transmute(self.library.procedure(b"sunpack_toast_show\0")?) };
         let size = u32::try_from(payload.len()).map_err(io::Error::other)?;
-        hresult(unsafe {
-            show(
-                self.context,
-                payload.as_ptr(),
-                size,
-                sequence,
-            )
-        })
+        hresult(unsafe { (self.show)(self.context, payload.as_ptr(), size, sequence) })
     }
 
     pub(super) fn clear(&self) -> io::Result<()> {
-        let clear: unsafe extern "C" fn(*mut c_void) -> i32 =
-            unsafe { std::mem::transmute(self.library.procedure(b"sunpack_toast_clear\0")?) };
-        hresult(unsafe { clear(self.context) })
+        hresult(unsafe { (self.clear)(self.context) })
     }
 }
 
-impl Drop for ToastPresenter<'_> {
+impl Drop for ToastPresenter {
     fn drop(&mut self) {
-        if let Ok(address) = self.library.procedure(b"sunpack_toast_destroy\0") {
-            let destroy: unsafe extern "C" fn(*mut c_void) -> i32 =
-                unsafe { std::mem::transmute(address) };
-            unsafe { destroy(self.context) };
-        }
+        unsafe { (self.destroy)(self.context) };
     }
 }
 

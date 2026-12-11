@@ -22,6 +22,7 @@ extern "C" __declspec(dllimport) void __cdecl SetOaNoCache();
 #include <mutex>
 #include <deque>
 #include <limits>
+#include <list>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -489,6 +490,17 @@ public:
         if (failed()) throw std::runtime_error("worker stdout write or flush failed");
     }
 
+    void fail() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (failed_.exchange(true, std::memory_order_acq_rel)) return;
+            decltype(pending_){}.swap(pending_);
+            queued_bytes_ = 0;
+            changed_.notify_all();
+        }
+        if (on_failure_) on_failure_();
+    }
+
     void send(std::string payload, bool manifest = false) {
         const auto bytes = payload.size() + 8;
         std::unique_lock<std::mutex> lock(mutex_);
@@ -573,14 +585,7 @@ private:
         } catch (...) {
             // The stream is terminal. Never throw through a worker, monitor
             // or Win32 callback. Stop retaining frames and wake their producers.
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                failed_.store(true, std::memory_order_release);
-                decltype(pending_){}.swap(pending_);
-                queued_bytes_ = 0;
-                changed_.notify_all();
-            }
-            if (on_failure_) on_failure_();
+            fail();
             std::lock_guard<std::mutex> lock(mutex_);
             running_ = false;
             changed_.notify_all();
@@ -1379,7 +1384,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
     NativeMemoryScope response_memory(nullptr);
     return {ok ? 0 : 1, wire::object() + wire::key("type") + wire::text("result") +
         wire::key("job_id") + wire::text(request.job_id) + wire::key("status") + wire::text(ok ? "ok" : "failed") +
-        wire::key("operation") + wire::text("scan") + wire::key("password_verified") + wire::boolean(verified) +
+        wire::key("password_verified") + wire::boolean(verified) +
         wire::key("archive_type") + wire::text(wide_to_utf8(probe.archive_type.empty() ? input.format_hint : probe.archive_type)) +
         fields + wire::end()};
 }
@@ -1466,6 +1471,7 @@ RequestExecution execute_request(
     }
 
     const bool volume_trials = !request.archive_input.volume_attempts.layouts.empty();
+    const bool named_volumes = uses_named_volume_streams(request.archive_input.mode);
     auto progress = [&job_id, last_progress_emit = std::chrono::steady_clock::time_point{},
                      reported_bytes = false, volume_trials](const ExtractProgressEvent& event) mutable {
             if (volume_trials && event.event == "item_failed") return;
@@ -1513,6 +1519,7 @@ RequestExecution execute_request(
             cursor.reserve(plan);
             cursor.started = true;
         }
+        if (named_volumes) volume_replay->named_variation = &request.archive_input.volume_attempts.variation;
     }
     const auto& archive_input = volume_trials ? selected_input : request.archive_input;
     std::vector<PreparedAttempt> prepared_attempts;
@@ -1541,7 +1548,7 @@ RequestExecution execute_request(
             // own membership flag directly from the selected range.
             const auto& parts = archive_input.ranges;
             volume_replay->has_unconfirmed_volumes = format_hint == L"zip" &&
-                uses_named_volume_streams(request.archive_input.mode) && parts.size() > 1 &&
+                named_volumes && parts.size() > 1 &&
                 std::any_of(parts.begin() + 1, parts.end(), [](const auto& part) { return part.unconfirmed_volume; });
         }
         // The callback is synchronous and its emit() serializes calls. Each
@@ -1693,21 +1700,19 @@ RequestExecution execute_request(
             select_volume_attempt(request.archive_input, cursor.layout, cursor.selected, selected_input);
             auto& uncertainty = volume_replay->uncertain_ranges;
             uncertainty.clear();
-            auto& variable_slots = volume_replay->variable_slots;
-            variable_slots.clear();
-            const bool named_volumes = uses_named_volume_streams(request.archive_input.mode);
+            const auto logical_count = named_volumes
+                ? (std::min)(std::size_t{1}, selected_input.ranges.size()) : selected_input.ranges.size();
             unsigned long long offset = 0;
             bool variable_offset = false;
-            for (std::size_t i = 0; !selected_input.missing_volume_number && i < selected_input.ranges.size(); ++i) {
+            for (std::size_t i = 0; !selected_input.missing_volume_number && i < logical_count; ++i) {
                 const auto& range = selected_input.ranges[i];
                 const auto length = range.has_end ? (std::min)(range.end - range.start, UINT64_MAX - offset) : UINT64_MAX - offset;
                 const auto& variation = plan.variation[i];
                 if (variation.variable || variable_offset) {
-                    if (!uncertainty.empty() && uncertainty.back().second == offset)
-                        uncertainty.back().second += length;
-                    else uncertainty.emplace_back(offset, offset + length);
+                    if (!uncertainty.empty() && uncertainty.back().end == offset)
+                        uncertainty.back().end += length;
+                    else uncertainty.push_back({offset, offset + length, i});
                 }
-                if (named_volumes && variation.variable) variable_slots.push_back(i);
                 variable_offset |= variation.variable_length || variation.length != length;
                 offset += length;
             }
@@ -1862,6 +1867,8 @@ RequestExecution execute_request(
             }
         }
 
+        if (volume_replay && volume_replay->receipt_allocation_failed)
+            return RequestExecution{std::move(result)};
         if (auto *memory = current_native_memory_job()) {
             if ((result.failure_kind == "resource_unavailable" ||
                  (memory->denied.load(std::memory_order_acquire) && result.status != PasswordTestStatus::Ok)) &&
@@ -2167,21 +2174,16 @@ public:
                 any_job_failed_ = true;
                 rejected_for_capacity = true;
             } else {
-                auto cancel_token = std::make_shared<std::atomic<bool>>(false);
+                auto control = std::make_shared<JobControl>();
+                enqueue_locked({std::move(request), control}, false);
                 if (!job_id.empty()) {
-                    std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
-                    cancel_tokens_.insert_or_assign(
-                        job_id,
-                        JobControl{cancel_token});
-                }
-                Job job{
-                    std::move(request),
-                    std::move(cancel_token),
-                };
-                if (!job.request.from_watch) {
-                    foreground_queue_.push_back(std::move(job), warm_queue_capacity());
-                } else {
-                    background_queue_.push_back(std::move(job), warm_queue_capacity());
+                    try {
+                        std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
+                        cancel_tokens_.insert_or_assign(job_id, control);
+                    } catch (...) {
+                        withdraw_locked(*control);
+                        throw;
+                    }
                 }
                 refresh_output_drain_backlog_locked();
                 if (drain_loans_ != 0) spare_condition_.notify_one();
@@ -2204,7 +2206,7 @@ public:
     }
 
     void cancel(const std::string& job_id) noexcept {
-        std::shared_ptr<std::atomic<bool>> token;
+        std::shared_ptr<JobControl> control;
         std::shared_ptr<sunpack::sevenzip::AsyncFileWriter> writer_to_wake;
         {
             std::lock_guard<std::mutex> lock(cancel_mutex_);
@@ -2212,39 +2214,25 @@ public:
             if (found == cancel_tokens_.end()) {
                 return;
             }
-            token = found->second.cancel_token;
-            token->store(true, std::memory_order_release);
-            if (auto attempt = found->second.attempt_cancel.lock()) attempt->store(true, std::memory_order_release);
-            // Locked only for this call: the token carries the cancel, the writer is just the thing to wake.
-            writer_to_wake = found->second.writer.lock();
+            control = found->second;
+            control->request_cancel();
+            writer_to_wake = control->writer.lock();
         }
-        memory_.changed();
-        // Cancellation is rare: withdraw queued jobs here rather than making
-        // them wait for a CPU credit just to acknowledge their terminal state.
+        // Withdraw a queued job immediately, even while all CPU credits are in use.
         std::optional<Job> withdrawn;
-        std::optional<std::deque<Job>> retired_queue;
         bool drained = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (auto* queue : {&foreground_queue_, &background_queue_}) {
-                auto& jobs = queue->jobs;
-                const auto found = std::find_if(jobs.begin(), jobs.end(), [&](const Job& job) {
-                    return job.cancel_token == token;
-                });
-                if (found == jobs.end()) continue;
-                withdrawn.emplace(std::move(*found));
-                jobs.erase(found);
-                queue->retire_if_drained(retired_queue);
+            if (control->queued) {
+                withdrawn.emplace(withdraw_locked(*control));
                 refresh_output_drain_backlog_locked();
                 drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
                 if (drain_loans_ != 0) spare_condition_.notify_one();
-                break;
             }
         }
-        retired_queue.reset();
         if (withdrawn) {
             if (withdrawn->execution) memory_.end(withdrawn->execution->memory);
-            erase_cancel_token(job_id);
+            erase_cancel_token(job_id, *control);
             withdrawn.reset();
             writer_to_wake.reset();
             print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(job_id) +
@@ -2253,6 +2241,7 @@ public:
             if (drained) drain_condition_.notify_all();
             return;
         }
+        memory_.changed();
 #ifdef _WIN32
         // Wake only the facility this job writes to, whose producer may be parked in that backpressure wait; a reclaimed facility leaves an expired weak_ptr.
         if (writer_to_wake) {
@@ -2291,11 +2280,8 @@ public:
             {
                 std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
                 for (auto& entry : cancel_tokens_) {
-                    if (entry.second.cancel_token) {
-                        entry.second.cancel_token->store(true, std::memory_order_release);
-                        if (auto attempt = entry.second.attempt_cancel.lock()) attempt->store(true, std::memory_order_release);
-                        if (auto writer = entry.second.writer.lock()) writers.push_back(std::move(writer));
-                    }
+                    entry.second->request_cancel();
+                    if (auto writer = entry.second->writer.lock()) writers.push_back(std::move(writer));
                 }
             }
             for (const auto &writer : writers) writer->wake_waiters();
@@ -2372,56 +2358,56 @@ private:
         std::uint64_t memory_episode = 0;
     };
 
+    struct JobControl;
+
     struct Job {
         WorkerRequest request;
-        std::shared_ptr<std::atomic<bool>> cancel_token;
+        std::shared_ptr<JobControl> control;
         std::unique_ptr<JobExecution> execution;
     };
 
-    struct JobQueue {
-        std::deque<Job> jobs;
-        bool oversized = false;
+    using JobQueue = std::list<Job>;
 
-        void push_back(Job&& job, std::size_t warm_capacity) {
-            jobs.push_back(std::move(job));
-            oversized |= jobs.size() > warm_capacity;
-        }
-
-        void push_front(Job&& job, std::size_t warm_capacity) {
-            jobs.push_front(std::move(job));
-            oversized |= jobs.size() > warm_capacity;
-        }
-
-        void retire_if_drained(std::optional<std::deque<Job>>& retired) noexcept {
-            // MSVC retains the deque's raw blocks after pop/erase. Keep one
-            // worker wave warm; detach larger drained piles before freeing.
-            if (oversized && jobs.empty()) {
-                try {
-                    retired.emplace();
-                    jobs.swap(*retired);
-                    oversized = false;
-                } catch (const std::bad_alloc&) {
-                    // The empty deque remains usable under memory pressure.
-                }
-            }
-        }
-    };
-
-    // The writer reference is deliberately weak: a strong one would keep a facility alive past its lease and could run ~AsyncFileWriter under the executor mutex.
     struct JobControl {
-        explicit JobControl(std::shared_ptr<std::atomic<bool>> token)
-            : cancel_token(std::move(token)) {}
-
-        std::shared_ptr<std::atomic<bool>> cancel_token;
+        // The queue mutex protects the iterator. The cancel mutex protects
+        // the weak references used only to signal the current attempt.
+        std::optional<JobQueue::iterator> queued;
+        std::atomic<bool> cancelled{false};
         std::weak_ptr<std::atomic<bool>> attempt_cancel;
         std::weak_ptr<sunpack::sevenzip::AsyncFileWriter> writer;
+
+        void request_cancel() noexcept {
+            cancelled.store(true, std::memory_order_release);
+            if (auto attempt = attempt_cancel.lock()) attempt->store(true, std::memory_order_release);
+        }
     };
 
-    void erase_cancel_token(const std::string& job_id) noexcept {
+    JobQueue& queue_for(const Job& job) noexcept {
+        return job.request.from_watch ? background_queue_ : foreground_queue_;
+    }
+
+    void enqueue_locked(Job&& job, bool replay) {
+        auto& queue = queue_for(job);
+        const auto entry = queue.insert(replay ? queue.begin() : queue.end(), std::move(job));
+        entry->control->queued = entry;
+    }
+
+    Job withdraw_locked(JobControl& control) noexcept {
+        const auto entry = *control.queued;
+        auto& queue = queue_for(*entry);
+        control.queued.reset();
+        Job job = std::move(*entry);
+        queue.erase(entry);
+        return job;
+    }
+
+    void erase_cancel_token(const std::string& job_id, const JobControl& control) noexcept {
         std::optional<decltype(cancel_tokens_)> retired;
         {
             std::lock_guard<std::mutex> lock(cancel_mutex_);
-            cancel_tokens_.erase(job_id);
+            const auto found = cancel_tokens_.find(job_id);
+            if (found == cancel_tokens_.end() || found->second.get() != &control) return;
+            cancel_tokens_.erase(found);
             if (cancel_tokens_.empty() && cancel_tokens_.bucket_count() > (std::max)(std::size_t{16}, worker_count_ * 4)) {
                 try {
                     // A default map owns a small bucket array on MSVC.
@@ -2435,25 +2421,21 @@ private:
     }
 
     bool queues_empty_locked() const noexcept {
-        return foreground_queue_.jobs.empty() && background_queue_.jobs.empty();
-    }
-
-    std::size_t warm_queue_capacity() const noexcept {
-        return (std::max)(std::size_t{8}, worker_count_);
+        return foreground_queue_.empty() && background_queue_.empty();
     }
 
     std::size_t queued_job_count_locked() const noexcept {
-        return foreground_queue_.jobs.size() + background_queue_.jobs.size() + parked_jobs_;
+        return foreground_queue_.size() + background_queue_.size() + parked_jobs_;
     }
 
     void refresh_output_drain_backlog_locked() noexcept {
-        const bool backlog = foreground_queue_.jobs.size() + background_queue_.jobs.size() >= 2;
+        const bool backlog = foreground_queue_.size() + background_queue_.size() >= 2;
         if (output_drain_backlog_.load(std::memory_order_relaxed) != backlog)
             output_drain_backlog_.store(backlog, std::memory_order_relaxed);
     }
 
     const Job& next_job_locked() const noexcept {
-        return (foreground_queue_.jobs.empty() ? background_queue_ : foreground_queue_).jobs.front();
+        return (foreground_queue_.empty() ? background_queue_ : foreground_queue_).front();
     }
 
     // The adaptive lane never reorders the queue or overlaps the same writer.
@@ -2463,7 +2445,7 @@ private:
         const auto& next = next_job_locked();
         return !next.request.scan_only && !next.request.output_volume_key.empty() &&
             next.request.output_volume_key.compare(0, 4, "job:") != 0 && next.request.output_volume_key != draining_volume &&
-            !next.cancel_token->load(std::memory_order_relaxed);
+            !next.control->cancelled.load(std::memory_order_relaxed);
     }
 
     void notify_cpu_waiter_locked() noexcept {
@@ -2509,11 +2491,8 @@ private:
         if (cpu_budget_.can_acquire_base()) notify_cpu_waiter_locked();
     }
 
-    Job pop_next_job_locked(std::optional<std::deque<Job>>& retired) {
-        auto& selected = foreground_queue_.jobs.empty() ? background_queue_ : foreground_queue_;
-        Job job = std::move(selected.jobs.front());
-        selected.jobs.pop_front();
-        selected.retire_if_drained(retired);
+    Job pop_next_job_locked() {
+        Job job = withdraw_locked(*next_job_locked().control);
         refresh_output_drain_backlog_locked();
         return job;
     }
@@ -2632,18 +2611,33 @@ private:
         return job_id.empty() ? std::string("job:unidentified") : "job:" + job_id;
     }
 
-    // Binds the facility so a cancel wakes only that volume's writer; the lease held by worker_loop stays the only owner.
-    void register_cancel_writer(
-        const std::string& job_id,
-        const std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>& writer
-    ) noexcept {
-        if (!writer || job_id.empty()) {
-            return;
+    void finish_job(Job& job, RequestOutcome outcome) noexcept {
+        bool drained;
+        bool idle_cleanup_armed;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            idle_cleanup_armed = finish_attempt_locked();
+            drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
+            any_job_failed_ = any_job_failed_ || outcome.code != 0;
         }
-        std::lock_guard<std::mutex> lock(cancel_mutex_);
-        const auto found = cancel_tokens_.find(job_id);
-        if (found != cancel_tokens_.end()) {
-            found->second.writer = writer;
+        const auto finished_job_id = std::move(job.request.job_id);
+        if (!finished_job_id.empty()) erase_cancel_token(finished_job_id, *job.control);
+        job = {};
+        if (idle_cleanup_armed) space_monitor_.wake();
+        if (drained) drain_condition_.notify_all();
+
+        try {
+            if (outcome.code == -100) {
+                print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(finished_job_id) +
+                    (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("native_exception") + wire::key("failure_stage") + wire::text("native_execution") + wire::key("message") + wire::text("unexpected native execution exception") + wire::end()));
+            } else {
+                print_frame(std::move(outcome.response));
+            }
+            print_job_event(finished_job_id, "job_finished");
+        } catch (...) {
+            // Even the terminal frame can exhaust memory. Let the command
+            // loop retire the failed connection and notify pending clients.
+            g_output.fail();
         }
     }
 
@@ -2651,7 +2645,6 @@ private:
         const bool spare = spare_generation.has_value();
         for (;;) {
             Job job;
-            std::optional<std::deque<Job>> retired_queue;
             bool wake_next_job = false;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -2684,7 +2677,7 @@ private:
                     continue;
                 }
 
-                job = pop_next_job_locked(retired_queue);
+                job = pop_next_job_locked();
                 if (active_jobs_++ == 0) idle_cleanup_deadline_.reset();
                 if (queues_empty_locked()) {
                     // On canceling shutdown the first broadcast can reach
@@ -2701,17 +2694,25 @@ private:
             if (wake_next_job) {
                 condition_.notify_one();
             }
-            retired_queue.reset();
-
             const bool replaying = job.execution != nullptr;
-            if (!job.execution) {
-                if (job.request.report_progress) print_job_event(job.request.job_id, "job_started");
-                job.execution = std::make_unique<JobExecution>(memory_, job.request);
-            }
             RequestOutcome outcome{-100, {}};
+            try {
+                if (!job.execution) {
+                    if (job.request.report_progress) print_job_event(job.request.job_id, "job_started");
+                    job.execution = std::make_unique<JobExecution>(memory_, job.request);
+                }
+                memory_.begin(job.execution->memory);
+            } catch (...) {
+                // Initial metadata or registration allocation can fail before
+                // a replay is possible. Release this job's admission normally.
+                if (job.execution) memory_.end(job.execution->memory);
+                cpu_budget_.release(1);
+                finish_job(job, std::move(outcome));
+                continue;
+            }
             const std::string& job_id = job.request.job_id;
+            auto& control = *job.control;
             auto &memory_job = job.execution->memory;
-            memory_.begin(memory_job);
             bool executing = true;
             const auto retire_execution = [&] {
                 if (executing) {
@@ -2722,9 +2723,8 @@ private:
             };
             {
                 std::lock_guard<std::mutex> lock(cancel_mutex_);
-                const auto found = cancel_tokens_.find(job_id);
-                if (found != cancel_tokens_.end()) found->second.attempt_cancel = memory_job.cancel;
-                if (job.cancel_token->load(std::memory_order_acquire)) memory_job.cancel->store(true, std::memory_order_release);
+                control.attempt_cancel = memory_job.cancel;
+                if (control.cancelled.load(std::memory_order_acquire)) memory_job.cancel->store(true, std::memory_order_release);
             }
             {
                 struct OutputDrain {
@@ -2761,10 +2761,12 @@ private:
                         auto lease = job.request.output_volume_key.empty()
                             ? writer_registry_.acquire(synthetic_volume_key(job_id))
                             : writer_registry_.acquire(job.request.output_volume_key);
-                        register_cancel_writer(job_id, lease.writer_pointer());
                         const auto weak = std::weak_ptr<sunpack::sevenzip::AsyncFileWriter>(lease.writer_pointer());
+                        {
+                            std::lock_guard<std::mutex> lock(cancel_mutex_);
+                            control.writer = weak;
+                        }
                         memory_.set_wake(memory_job, [weak] { if (auto writer = weak.lock()) writer->wake_waiters(); });
-                        if (job.cancel_token->load(std::memory_order_acquire)) memory_job.cancel->store(true, std::memory_order_release);
                         std::optional<sunpack::sevenzip::SpaceJobRegistration> registration(std::in_place, lease, job_id);
                         outcome = run_request(job.request, lease.writer_pointer(), memory_job.cancel, [&] {
                             registration.reset();
@@ -2783,7 +2785,7 @@ private:
                     }
                 } catch (const std::bad_alloc&) {
                     // A terminal manifest may already have reached the client.
-                    if (job.request.scan_only || replay) {
+                    if (job.request.scan_only || (replay && !replay->receipt_allocation_failed)) {
                         memory_.retry(memory_job);
                         outcome.code = kMemoryRetry;
                     }
@@ -2791,7 +2793,8 @@ private:
                     // MSVC std::thread reports _beginthreadex exhaustion as
                     // EAGAIN, including a failed small stack/CRT allocation.
                     // Writer-facility threads do not use the SDK allocator.
-                    if ((job.request.scan_only || replay) && error.code() == std::errc::resource_unavailable_try_again) {
+                    if ((job.request.scan_only || (replay && !replay->receipt_allocation_failed)) &&
+                        error.code() == std::errc::resource_unavailable_try_again) {
                         memory_.retry(memory_job);
                         outcome.code = kMemoryRetry;
 #ifdef SUP7Z_DEBUG
@@ -2814,8 +2817,19 @@ private:
             // Pending output and decoder threads have drained. Parked tasks
             // retain neither dictionaries, writer leases nor execution threads.
             retire_execution();
-            bool idle_cleanup_armed;
             if (outcome.code == kMemoryRetry) {
+                if (auto& replay = job.execution->replay) {
+                    // The next composition setup rebuilds these read ranges.
+                    // Park only the cursor and the receipts used by replay.
+                    decltype(replay->uncertain_ranges){}.swap(replay->uncertain_ranges);
+                    replay->named_variation = nullptr;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(cancel_mutex_);
+                    control.attempt_cancel.reset();
+                    control.writer.reset();
+                }
+                bool idle_cleanup_armed;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     idle_cleanup_armed = finish_attempt_locked();
@@ -2827,7 +2841,11 @@ private:
                     (wire::key("event") + wire::text("memory_reclaimed") + wire::key("required_bytes")) + wire::number(memory_job.required) + wire::end());
 #endif
                 auto parked = std::make_shared<Job>(std::move(job));
-                const auto notice = [parked](bool blocked, [[maybe_unused]] std::int64_t headroom, [[maybe_unused]] std::uint64_t needed) {
+                const auto notice = [parked](bool blocked
+#ifdef SUP7Z_DEBUG
+                                             , std::int64_t headroom, std::uint64_t needed
+#endif
+                ) {
                     auto &episode = parked->execution->memory_episode;
                     if (blocked) ++episode;
                     print_frame((wire::object() + wire::key("type") + wire::text("native_memory") + wire::key("job_id")) + wire::text(parked->request.job_id) +
@@ -2839,13 +2857,12 @@ private:
 #endif
                         + wire::end());
                 };
-                memory_.park(memory_job, *parked->cancel_token, [this, parked](bool ready) {
-                    if (!ready) parked->cancel_token->store(true, std::memory_order_release);
+                memory_.park(memory_job, control.cancelled, [this, parked](bool ready) {
+                    if (!ready) parked->control->cancelled.store(true, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         --parked_jobs_;
-                        auto &queue = !parked->request.from_watch ? foreground_queue_ : background_queue_;
-                        queue.push_front(std::move(*parked), warm_queue_capacity());
+                        enqueue_locked(std::move(*parked), true);
                         refresh_output_drain_backlog_locked();
                         if (drain_loans_ != 0) spare_condition_.notify_one();
                     }
@@ -2854,31 +2871,7 @@ private:
                 continue;
             }
 
-            bool drained = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                idle_cleanup_armed = finish_attempt_locked();
-                drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
-                any_job_failed_ = any_job_failed_ || outcome.code != 0;
-            }
-            if (!job_id.empty()) erase_cancel_token(job_id);
-            const auto finished_job_id = std::move(job.request.job_id);
-            job = {};
-            if (idle_cleanup_armed) space_monitor_.wake();
-
-            // cpu_budget_.release(1) wakes at most one queued admission waiter.
-            // Drain waiters use a separate condition variable, while the
-            // low-frequency monitor is touched only on active/idle edges.
-            if (drained) {
-                drain_condition_.notify_all();
-            }
-            if (outcome.code == -100) {
-                print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(finished_job_id) +
-                    (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("native_exception") + wire::key("failure_stage") + wire::text("native_execution") + wire::key("message") + wire::text("unexpected native execution exception") + wire::end()));
-            } else {
-                print_frame(std::move(outcome.response));
-            }
-            print_job_event(finished_job_id, "job_finished");
+            finish_job(job, std::move(outcome));
         }
     }
 
@@ -2911,7 +2904,7 @@ private:
 
     // Cancellation bookkeeping is not scheduler state and must not contend
     // with admission or queue selection.
-    std::unordered_map<std::string, JobControl> cancel_tokens_;
+    std::unordered_map<std::string, std::shared_ptr<JobControl>> cancel_tokens_;
     std::mutex cancel_mutex_;
 
     // The controller has its own wait domain. Worker admission never takes

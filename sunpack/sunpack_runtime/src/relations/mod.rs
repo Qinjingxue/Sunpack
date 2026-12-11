@@ -28,7 +28,7 @@ mod structural;
 mod validate;
 use assignment::RelationFailureReason;
 use bucket::BucketIndex;
-use scope::{CaseKey, RelationScopeIndex, RelationSource};
+use scope::{related_rows, CaseKey, RelationSource};
 
 #[derive(Debug, Clone)]
 pub(crate) struct RelationInput {
@@ -519,6 +519,7 @@ pub(crate) fn build_native_candidate_groups_from_snapshot(
 
 pub(crate) fn collect_relation_cache<'a>(
     groups: impl DoubleEndedIterator<Item = &'a NativeRelationGroup>,
+    include_names: bool,
 ) -> RelationCache {
     let mut cache = RelationCache::default();
     let mut seen = HashSet::new();
@@ -547,11 +548,13 @@ pub(crate) fn collect_relation_cache<'a>(
                         .entry(path.clone())
                         .or_insert_with(|| anchor.clone());
                 }
-                for (path, features) in &validation.facts.names {
-                    cache
-                        .names
-                        .entry(path.clone())
-                        .or_insert_with(|| features.clone());
+                if include_names {
+                    for (path, features) in &validation.facts.names {
+                        cache
+                            .names
+                            .entry(path.clone())
+                            .or_insert_with(|| features.clone());
+                    }
                 }
             }
         }
@@ -599,30 +602,32 @@ pub(crate) fn resolve_embedded_volumes(
         .map(|g| (crate::scan::catalog::catalog_stem(g.entry_path()), HashSet::new()))
         .collect();
     if !peers.is_empty() {
+        let mut stem = String::new();
+        let mut key = String::new();
         for snapshot in snapshots {
             for row in snapshot.rows() {
                 if !snapshot.table.relation_member_eligible(row) {
                     continue;
                 }
                 let path = &snapshot.table.paths[row];
-                if let Some(paths) = peers.get_mut(&crate::scan::catalog::catalog_stem(path)) {
+                crate::scan::catalog::catalog_stem_into(path, &mut stem);
+                if let Some(paths) = peers.get_mut(stem.as_str()) {
                     // Only two distinct witnesses are needed. Retaining
                     // every peer would duplicate a large bucket's paths.
                     if paths.len() >= 2 {
                         continue;
                     }
-                    let key = path_key(path);
-                    if !excluded.contains(&key) {
-                        paths.insert(key);
+                    crate::path_keys::path_key_into(path, &mut key);
+                    if !excluded.contains(key.as_str()) && !paths.contains(key.as_str()) {
+                        paths.insert(key.clone());
                     }
                 }
             }
         }
         groups.retain(|g| {
-            !speculative(g)
-                || peers
-                    .get(&crate::scan::catalog::catalog_stem(g.entry_path()))
-                    .is_some_and(|p| p.len() > 1)
+            if !speculative(g) { return true; }
+            crate::scan::catalog::catalog_stem_into(g.entry_path(), &mut stem);
+            peers.get(stem.as_str()).is_some_and(|p| p.len() > 1)
         });
     }
     groups
@@ -711,7 +716,7 @@ fn resolve_shared_carrier_volumes(
     for snapshot in snapshots {
         let source = RelationSource::Snapshot(snapshot, Some(&cache));
         let mut buckets: HashMap<String, Vec<RelationInput>> = HashMap::new();
-        for index in RelationScopeIndex::build(&source, &selected, Some(excluded)).rows {
+        for index in related_rows(&source, &selected, Some(excluded)) {
             let row = source.materialize(index);
             buckets.entry(case_key(first_dot_stem(row.name()))).or_default().push(row);
         }
@@ -907,15 +912,23 @@ fn build_candidate_groups(
     prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
 ) -> Vec<NativeRelationGroup> {
     let source = RelationSource::Snapshot(snapshot, cached);
-    let scope = RelationScopeIndex::build(&source, filtered_keys, excluded);
     let mut output = Vec::new();
-    let mut directory_rows: Vec<_> = scope
-        .rows
+    let mut directory_rows: Vec<_> = related_rows(&source, filtered_keys, excluded)
         .into_iter()
         .map(|row| source.materialize(row))
         .collect();
     let name_index = BucketIndex::build(&directory_rows, Some(filtered_keys));
-    let validations = resolve_candidate_validations(&mut directory_rows, &name_index, cached, prepared_zip_scan);
+    let mut validations = resolve_candidate_validations(&mut directory_rows, &name_index, cached, prepared_zip_scan);
+    validations.retain(|validation| match validation.status {
+        ProposalStatus::Valid | ProposalStatus::NeedsPassword => true,
+        ProposalStatus::Inconclusive => matches!(
+            validation.reason,
+            Some(RelationFailureReason::MissingVolume
+                | RelationFailureReason::AmbiguousVolumeMapping
+                | RelationFailureReason::StructuralConflict)
+        ),
+        ProposalStatus::Reject | ProposalStatus::Unsupported => false,
+    });
     // Arbitration considers every candidate in the active stem bucket,
     // including competitors whose head was not selected by the caller.
     let validation_owned_paths: Vec<HashSet<String>> =
@@ -969,18 +982,7 @@ fn build_candidate_groups(
     let incomplete_indexes: Vec<usize> = validations
         .iter()
         .enumerate()
-        .filter(|(_, validation)| {
-            validation.status == ProposalStatus::Inconclusive
-                && validation.reason.is_some_and(|reason| {
-                    matches!(
-                        reason,
-                        RelationFailureReason::MissingVolume
-                            | RelationFailureReason::AmbiguousVolumeMapping
-                            | RelationFailureReason::StructuralConflict
-                    )
-                })
-        })
-        .map(|(index, _)| index)
+        .filter_map(|(index, validation)| (validation.status == ProposalStatus::Inconclusive).then_some(index))
         .collect();
     let incomplete_conflicted =
         conflicting_indexes_among(&validation_owned_paths, incomplete_indexes.iter().copied());
@@ -1382,8 +1384,7 @@ fn parse_relation_numbered_volume(path: &str) -> Option<ParsedVolume> {
 }
 
 fn primary_numbered_volume(filename: &str, regexes: &RelationRegexes) -> Option<ParsedVolume> {
-    parse_volume_candidates_with_regexes(filename, regexes)
-        .into_iter()
+    volume_candidates(filename, regexes)
         .find(|candidate| {
             // Only the marker parser emits these styles with decoration.
             !candidate.decorated
@@ -1503,139 +1504,58 @@ fn has_numbered_suffix(filename: &str) -> bool {
 /// token.  For example, `movie.part2.456` is primarily part #2 with `.456` as
 /// decoration; the naked-number interpretation remains available only as a
 /// weak fallback candidate.
-fn parse_volume_candidates_with_regexes(
-    filename: &str,
-    regexes: &RelationRegexes,
-) -> Vec<ParsedVolume> {
+fn volume_candidates<'a>(
+    filename: &'a str,
+    regexes: &'a RelationRegexes,
+) -> impl Iterator<Item = ParsedVolume> + 'a {
+    let suffixes: [(&str, fn(&RelationRegexes) -> &Regex); 5] = [
+        ("zip_zero_numbered", RelationRegexes::parse_zip_zero_numbered_re),
+        ("numeric_suffix", RelationRegexes::parse_archive_numbered_re),
+        ("rar_part", RelationRegexes::parse_rar_part_re),
+        ("rar_oldstyle", RelationRegexes::parse_old_rar_re),
+        ("plain_numeric_suffix", RelationRegexes::parse_plain_numbered_re),
+    ];
+    let suffixes = suffixes.into_iter().filter_map(move |(style, regex)| {
+        let captures = regex(regexes).captures(filename)?;
+        let raw_number = captures.name("number")?.as_str();
+        let number = raw_number.parse::<u32>().ok()?;
+        let prefix = captures.name("prefix")?.as_str();
+        let decorated = captures.name("tail").is_some_and(|tail| !tail.as_str().is_empty());
+        let (prefix, number, style, family) = match style {
+            "zip_zero_numbered" => (prefix.to_owned(), number.saturating_add(1), style, "zip"),
+            "rar_oldstyle" => (prefix.to_owned(), number.saturating_add(2), style, "rar"),
+            _ if number == 0 => return None,
+            "numeric_suffix" => {
+                let family = archive_family(captures.name("format")?.as_str())?;
+                (format!("{prefix}.{family}"), number, style, family)
+            }
+            "rar_part" => {
+                let style = if captures.name("format")?.as_str().eq_ignore_ascii_case("exe") {
+                    "rar_sfx_part"
+                } else {
+                    style
+                };
+                (prefix.to_owned(), number, style, "rar")
+            }
+            _ => (prefix.to_owned(), number, style, "generic"),
+        };
+        Some(ParsedVolume {
+            prefix, number, style, family, decorated,
+            #[cfg(test)]
+            width: raw_number.len(),
+        })
+    });
+    std::iter::once_with(move || parse_zip_split_volume(filename, regexes))
+        .chain(std::iter::once_with(move || parse_marker_numbered_volume(filename, regexes)))
+        .flatten()
+        .chain(suffixes)
+}
+
+fn parse_volume_candidates_with_regexes(filename: &str, regexes: &RelationRegexes) -> Vec<ParsedVolume> {
     let mut candidates = Vec::new();
-
-    if let Some(parsed) = parse_zip_split_volume(filename, regexes) {
-        push_unique_volume_candidate(&mut candidates, parsed);
+    for candidate in volume_candidates(filename, regexes) {
+        push_unique_volume_candidate(&mut candidates, candidate);
     }
-    if let Some(parsed) = parse_marker_numbered_volume(filename, regexes) {
-        push_unique_volume_candidate(&mut candidates, parsed);
-    }
-    let _ = (|| -> Option<()> {
-        if let Some(captures) = regexes.parse_zip_zero_numbered_re().captures(filename) {
-            if let Some(raw_number) = captures
-                .name("number")
-                .and_then(|value| value.as_str().parse::<u32>().ok())
-            {
-                push_unique_volume_candidate(
-                    &mut candidates,
-                    ParsedVolume {
-                        prefix: captures.name("prefix")?.as_str().to_string(),
-                        number: raw_number.saturating_add(1),
-                        style: "zip_zero_numbered",
-                        #[cfg(test)]
-                        width: captures.name("number")?.as_str().len(),
-                        family: "zip",
-                        decorated: captures
-                            .name("tail")
-                            .is_some_and(|tail| !tail.as_str().is_empty()),
-                    },
-                );
-            }
-        }
-        if let Some(captures) = regexes.parse_archive_numbered_re().captures(filename) {
-            if let (Some(family), Some(raw_number)) = (
-                captures
-                    .name("format")
-                    .and_then(|value| archive_family(value.as_str())),
-                captures.name("number"),
-            ) {
-                if let Some(number) = raw_number
-                    .as_str()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                {
-                    push_unique_volume_candidate(
-                        &mut candidates,
-                        ParsedVolume {
-                            prefix: format!("{}.{}", captures.name("prefix")?.as_str(), family),
-                            number,
-                            style: "numeric_suffix",
-                            #[cfg(test)]
-                            width: raw_number.as_str().len(),
-                            family,
-                            decorated: captures
-                                .name("tail")
-                                .is_some_and(|tail| !tail.as_str().is_empty()),
-                        },
-                    );
-                }
-            }
-        }
-        if let Some(captures) = regexes.parse_rar_part_re().captures(filename) {
-            let number = captures.name("number")?.as_str();
-            let format = captures.name("format")?.as_str();
-            if let Some(number) = number.parse::<u32>().ok().filter(|value| *value > 0) {
-                push_unique_volume_candidate(
-                    &mut candidates,
-                    ParsedVolume {
-                        prefix: captures.name("prefix")?.as_str().to_string(),
-                        number,
-                        style: if format.eq_ignore_ascii_case("exe") {
-                            "rar_sfx_part"
-                        } else {
-                            "rar_part"
-                        },
-                        #[cfg(test)]
-                        width: captures.name("number")?.as_str().len(),
-                        family: "rar",
-                        decorated: false,
-                    },
-                );
-            }
-        }
-        if let Some(captures) = regexes.parse_old_rar_re().captures(filename) {
-            let number = captures.name("number")?.as_str();
-            if let Some(number) = number.parse::<u32>().ok() {
-                push_unique_volume_candidate(
-                    &mut candidates,
-                    ParsedVolume {
-                        prefix: captures.name("prefix")?.as_str().to_string(),
-                        number: number.saturating_add(2),
-                        style: "rar_oldstyle",
-                        #[cfg(test)]
-                        width: captures.name("number")?.as_str().len(),
-                        family: "rar",
-                        decorated: captures
-                            .name("tail")
-                            .is_some_and(|tail| !tail.as_str().is_empty()),
-                    },
-                );
-            }
-        }
-
-        // A final all-numeric token is intentionally last.  It is a discovery
-        // hint, not stronger evidence than a marker or an embedded archive token.
-        if let Some(captures) = regexes.parse_plain_numbered_re().captures(filename) {
-            if let Some(raw_number) = captures.name("number") {
-                if let Some(number) = raw_number
-                    .as_str()
-                    .parse::<u32>()
-                    .ok()
-                    .filter(|value| *value > 0)
-                {
-                    push_unique_volume_candidate(
-                        &mut candidates,
-                        ParsedVolume {
-                            prefix: captures.name("prefix")?.as_str().to_string(),
-                            number,
-                            style: "plain_numeric_suffix",
-                            #[cfg(test)]
-                            width: raw_number.as_str().len(),
-                            family: "generic",
-                            decorated: false,
-                        },
-                    );
-                }
-            }
-        }
-        Some(())
-    })();
     candidates
 }
 

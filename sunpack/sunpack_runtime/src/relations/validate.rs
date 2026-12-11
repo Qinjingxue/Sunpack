@@ -10,7 +10,7 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
     if validation.reason.is_some() {
         let mut needs_password = false;
         for anchor in validation.facts.anchors.values() {
-            if !anchor.error.is_empty() {
+            if anchor.probe_failed() {
                 validation.status = ProposalStatus::Reject;
                 validation.reason = Some(RelationFailureReason::CorruptArchive);
                 return;
@@ -241,7 +241,7 @@ pub(super) fn assignment_status<'a>(
     let mut terminal_count = 0;
     for (number, anchor) in parts.clone() {
         if let Some(anchor) = anchor {
-            if !anchor.error.is_empty() {
+            if anchor.probe_failed() {
                 return (ProposalStatus::Reject, Some(RelationFailureReason::CorruptArchive));
             }
             needs_password |= anchor.needs_password || anchor.wrong_password;

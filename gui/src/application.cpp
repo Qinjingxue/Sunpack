@@ -515,16 +515,13 @@ void Application::apply_pending() {
         auto drafts=page_value(page_,"drafts");
         for(auto it=controls_.begin();it!=controls_.end();) {
             if(it->second->pending_removal) {
-                const auto& editor=it->second->editor;
-                auto host=(editor=="toggle"?"toggle-host-":rule_editor(editor)?"tags-host-":"choice-")+it->first;
-                ui_page_on_widget_mount(page_,host.c_str(),nullptr,nullptr);
-                ui_page_on_widget_unmount(page_,host.c_str(),nullptr,nullptr);
-                if(editor=="view_list") ui_page_on_widget_mount(page_,("view-editor-"+it->first).c_str(),nullptr,nullptr);
+                it->second->unbind(page_);
                 it=controls_.erase(it); continue;
             }
-            if(it->second->editor=="toggle") { ++it; continue; }
-            auto widget=widget_handle(window_,"select-"+it->first);
-            if(widget && !drafts.contains(it->first)) ui_combobox_set_selected(widget,it->second->choice);
+            if((it->second->editor=="choice" || it->second->editor=="recursive") && !drafts.contains(it->first)) {
+                auto widget=widget_handle(window_,"select-"+it->first);
+                if(widget) ui_combobox_set_selected(widget,it->second->choice);
+            }
             ++it;
         }
     }
@@ -607,6 +604,13 @@ void Application::sync_tags(const std::string& id) {
         sync(*found);
     }
 }
+std::string Application::ControlBinding::mount_id() const {
+    return (editor=="toggle"?"toggle-host-":rule_editor(editor)?"tags-host-":"choice-")+id;
+}
+void Application::ControlBinding::unbind(UiPage page) const {
+    ui_page_on_widget_mount(page,mount_id().c_str(),nullptr,nullptr);
+    if(editor=="view_list") ui_page_on_widget_mount(page,("view-editor-"+id).c_str(),nullptr,nullptr);
+}
 void Application::bind_controls(const Json& fields) {
     for(auto& binding:controls_) binding.second->pending_removal=true;
     for(auto& field:fields) {
@@ -618,6 +622,7 @@ void Application::bind_controls(const Json& fields) {
         auto& binding=it->second;
         const bool same_editor=binding && binding->editor==editor;
         if(!binding) binding=std::make_unique<ControlBinding>(ControlBinding{this,id});
+        else if(!same_editor) binding->unbind(page_);
         binding->pending_removal=false;
         binding->editor=editor;
         binding->type=editor=="recursive"?"string":field["type"].get<std::string>();
@@ -646,30 +651,30 @@ void Application::bind_controls(const Json& fields) {
                 depth->inputFilter=[](wchar_t ch){return ch>=L'0' && ch<=L'9';};
             },binding.get());
         }
-        auto host=(editor=="toggle"?"toggle-host-":tags?"tags-host-":"choice-")+id;
+        auto host=binding->mount_id();
         ui_page_on_widget_mount(page_,host.c_str(),[](UiPage,UiWidget parent,void* context){
+            ScopedWidget mount(parent);
             auto* binding=static_cast<ControlBinding*>(context); auto* self=binding->owner;
             const auto& id=binding->id;
-            bool toggle=binding->editor=="toggle";
+            auto* host=ui::GetContext().handles.LookupRaw(parent);
+            if(!host) return;
             if(rule_editor(binding->editor)) {
-                auto* host=ui::GetContext().handles.LookupRaw(parent);
-                if(!host || host->FindById("tags-"+id)) return;
+                if(host->FindById("tags-"+id)) return;
                 auto tags=std::make_shared<TagCollection>(); tags->id="tags-"+id;
-                tags->onRemove=[self,id](size_t index,const std::wstring& value,bool regex) {
+                tags->onAction=[self,id,collection=tags.get()](bool remove,size_t index,const std::wstring& value,bool regex) {
+                    // Input dispatch can outlive a virtual row. Only its current widget may edit the field.
+                    if(find_widget(ui::GetContext().GetWindow(self->window_),collection->id)!=collection) return;
                     auto payload=Json{{"id",id},{"index",index},{"value",utf8(value)},{"regex",regex}}.dump();
-                    if(ui_page_call_json(self->page_,"removeTag",payload.c_str())!=0) self->set_error("actionError","uiBindingFailed");
-                };
-                tags->onEdit=[self,id](size_t index,const std::wstring& value,bool regex) {
-                    auto payload=Json{{"id",id},{"index",index},{"value",utf8(value)},{"regex",regex}}.dump();
-                    if(ui_page_call_json(self->page_,"editTag",payload.c_str())!=0) self->set_error("actionError","uiBindingFailed");
+                    if(ui_page_call_json(self->page_,remove?"removeTag":"editTag",payload.c_str())!=0)
+                        self->set_error("actionError","uiBindingFailed");
                 };
                 update_tags(*tags,id,binding->original,page_value(self->page_,"drafts"));
                 host->AddChild(tags); return;
             }
             // Nested scope mounting visits descendants again when its parent
             // mounts. One native selector belongs to each host for its lifetime.
-            auto existing=ui_widget_find_by_id(parent,((toggle?"toggle-":"select-")+id).c_str());
-            if(existing) { ui_widget_destroy(existing); return; }
+            const bool toggle=binding->editor=="toggle";
+            if(host->FindById((toggle?"toggle-":"select-")+id)) return;
             if(toggle) {
                 auto widget=ui_toggle(L""); ui_widget_set_id(widget,("toggle-"+id).c_str());
                 ui_widget_set_width(widget,44); ui_widget_set_height(widget,26);
@@ -693,10 +698,10 @@ void Application::bind_controls(const Json& fields) {
                 },binding);
                 ui_widget_add_child(parent,widget); ui_widget_destroy(widget); return;
             }
-            std::vector<std::wstring> labels; std::vector<const wchar_t*> texts;
+            std::vector<std::wstring> labels;
+            labels.reserve(binding->options.size());
             for(auto& option:binding->options) labels.push_back(wide(option["label"].get_ref<const std::string&>()));
-            for(auto& label:labels) texts.push_back(label.c_str());
-            auto combo=ui_combobox(texts.data(),int(texts.size()));
+            ScopedWidget combo(ui::GetContext().handles.Insert(std::make_shared<ui::ComboBoxWidget>(std::move(labels))));
             ui_widget_set_id(combo,("select-"+id).c_str()); ui_widget_set_expand(combo,true); ui_widget_set_height(combo,32);
             auto drafts=page_value(self->page_,"drafts");
             int selected=drafts.contains(id)?drafts[id].value("choice",binding->choice):binding->choice;
@@ -717,51 +722,50 @@ void Application::bind_controls(const Json& fields) {
                     if(auto selected=drafts.find(id); selected!=drafts.end()) self->save_field(id,std::move(*selected),binding->type);
                 } catch(const std::exception& e) { self->set_error("actionError",e.what()); }
             },binding);
-            ui_widget_add_child(parent,combo); ui_widget_destroy(combo);
+            ui_widget_add_child(parent,combo);
         },binding.get());
-        ui_page_on_widget_unmount(page_,host.c_str(),[](UiPage,UiWidget widget,void*){
-            auto* host=ui::GetContext().handles.LookupRaw(widget);
-            if(host) for(auto& child:host->Children()) if(auto* tags=dynamic_cast<TagCollection*>(child.get())) { tags->onRemove={}; tags->onEdit={}; }
-            ui_widget_destroy(widget);
-        },nullptr);
     }
 }
 void Application::rebuild_theme(const std::string& language) {
-    auto host=widget_handle(window_,"themeHost");
-    if(!host) return;
-    if(theme_widget_) { ui_widget_remove_child(host,theme_widget_); ui_widget_destroy(theme_widget_); theme_widget_=0; }
-    std::wstring labels[]={wide(tr("system",language)),wide(tr("light",language)),wide(tr("dark",language))};
-    const wchar_t* texts[]={labels[0].c_str(),labels[1].c_str(),labels[2].c_str()};
-    theme_widget_=ui_combobox(texts,3); ui_widget_set_id(theme_widget_,"themeSelector"); ui_widget_set_height(theme_widget_,32);
-    ui_combobox_set_selected(theme_widget_,page_value(page_,"themeChoice").get<int>());
-    ui_combobox_on_changed(theme_widget_,[](UiWidget,int index,void* context){
+    auto* owner=ui::GetContext().GetWindow(window_);
+    if(!owner) return;
+    auto update=[&](const char* host_id,const char* id,const char* value,
+        std::vector<std::wstring> labels,std::function<void(int)> changed) {
+        auto* host=find_widget(owner,host_id);
+        if(!host) return;
+        const auto selected=page_value(page_,value).get<int>();
+        if(auto* selector=dynamic_cast<ui::ComboBoxWidget*>(host->FindById(id))) {
+            selector->Close();
+            selector->SetItems(std::move(labels));
+            selector->SetSelectedIndex(selected);
+            return;
+        }
+        auto selector=std::make_shared<ui::ComboBoxWidget>(std::move(labels));
+        selector->id=id;
+        selector->fixedH=32;
+        selector->SetSelectedIndex(selected);
+        selector->onSelectionChanged=std::move(changed);
+        host->AddChild(std::move(selector));
+    };
+    update("themeHost","themeSelector","themeChoice",{wide(tr("system",language)),wide(tr("light",language)),wide(tr("dark",language))},[this](int index){
         if(index<0 || index>2) return;
-        auto* self=static_cast<Application*>(context);
         const auto choice=static_cast<ThemeChoice>(index);
-        ui_page_set_int(self->page_,"themeChoice",index);
-        set_text(self->page_,"theme",theme_name(choice));
-        apply_theme(self->page_,selected_theme(choice),self->hwnd_);
+        ui_page_set_int(page_,"themeChoice",index);
+        set_text(page_,"theme",theme_name(choice));
+        apply_theme(page_,selected_theme(choice),hwnd_);
         // Persist the selection, not its resolved appearance. One atomic value
         // write also survives an immediate close without a shutdown save queue.
-        try { save_theme_choice(choice); self->save_error("@theme",""); }
-        catch(const std::exception& e) { self->save_error("@theme",e.what()); }
-    },this);
-    ui_widget_add_child(host,theme_widget_);
-    auto status_host=widget_handle(window_,"taskStatusHost");
-    if(!status_host) return;
-    if(status_widget_) { ui_widget_remove_child(status_host,status_widget_); ui_widget_destroy(status_widget_); }
+        try { save_theme_choice(choice); save_error("@theme",""); }
+        catch(const std::exception& e) { save_error("@theme",e.what()); }
+    });
     std::vector<std::wstring> statuses={wide(tr("allStatus",language))};
     for(auto& status:page_value(page_,"statusNames")) if(status!="") statuses.push_back(wide(tr(status.get<std::string>(),language)));
-    std::vector<const wchar_t*> status_texts; for(auto& status:statuses) status_texts.push_back(status.c_str());
-    status_widget_=ui_combobox(status_texts.data(),int(status_texts.size()));
-    ui_widget_set_id(status_widget_,"taskStatus"); ui_widget_set_height(status_widget_,32);
-    ui_combobox_set_selected(status_widget_,page_value(page_,"taskStatus").get<int>());
-    ui_combobox_on_changed(status_widget_,[](UiWidget,int index,void* context){
-        auto* self=static_cast<Application*>(context);
-        ui_page_set_int(self->page_,"taskStatus",index);
-        ui_page_call_json(self->page_,"filterTasks","{}");
-    },this);
-    ui_widget_add_child(status_host,status_widget_);
+    update("taskStatusHost","taskStatus","taskStatus",std::move(statuses),[this](int index){
+        ui_page_set_int(page_,"taskStatus",index);
+        ui_page_call_json(page_,"filterTasks","{}");
+    });
+    ui::RequestLayout();
+    owner->Invalidate();
 }
 void Application::dispatch() {
     VisualBatch visual(window_);
@@ -950,7 +954,6 @@ void Application::handle_command(Json command) {
 void Application::finish_date_popup(UINT_PTR generation) {
     if(!date_popup_ || generation!=date_generation_) return;
     if(date_popup_->closed()) { date_popup_.reset(); return; }
-    if(date_popup_->cancelled()) return;
     if(!date_popup_->confirming()) return;
     try {
         auto id=date_popup_->field, side=date_popup_->side, value=date_popup_->value();
@@ -1081,13 +1084,10 @@ void Application::open() {
     }
     find_=std::make_unique<FindController>(page_,window_);
     if(!service_refresh_.value) win_error("opServiceRefresh");
-    ui_page_on_widget_mount(page_,"dispatch",[](UiPage,UiWidget,void* context){
+    ui_page_on_widget_mount(page_,"dispatch",[](UiPage,UiWidget widget,void* context){
+        ui_widget_destroy(widget);
         auto* self=static_cast<Application*>(context); PostMessageW(self->hwnd_,Dispatch,0,0);
     },this);
-    ui_page_on_widget_unmount(page_,"dispatch",[](UiPage,UiWidget widget,void*){
-        // The lifecycle API registers an owning handle; release it on every dispatch.
-        if(widget) ui_widget_destroy(widget);
-    },nullptr);
     ui_window_on_close(window_,[](UiWindow,void* context){
         auto* self=static_cast<Application*>(context);
         self->request_stop(); ui_quit(0);
@@ -1115,7 +1115,7 @@ void Application::open() {
             bool received=false;
             DWORD exit_code=1;
             try {
-                exit_code=follow_watch_status(options_.cli,stop_,[this,&latest,&received](const std::string& line){
+                exit_code=follow_watch_status(options_.cli,stop_,[this,&latest,&received](std::string_view line){
                     auto status=parse_json(line);
                     if(!status.is_object() || !status.contains("enabled") || !status.contains("running"))
                         throw std::runtime_error("runtimeSyncError");
@@ -1152,8 +1152,6 @@ Application::~Application() {
     if(large_icon_) DestroyIcon(large_icon_);
     if(small_icon_) DestroyIcon(small_icon_);
     if(page_) ui_page_destroy(page_);
-    if(theme_widget_) ui_widget_destroy(theme_widget_);
-    if(status_widget_) ui_widget_destroy(status_widget_);
     ui_shutdown();
 }
 void Application::work() {

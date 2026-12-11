@@ -50,21 +50,24 @@ target_link_libraries(SunPackGUI PRIVATE sunpack_gui_app sunpack_gui_data core-u
 target_link_options(SunPackGUI PRIVATE /OPT:REF /OPT:ICF
   "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/../sunpack.manifest")
 enable_testing()
-add_executable(sunpack_gui_tests tests/manager.cpp)
+add_executable(sunpack_gui_tests EXCLUDE_FROM_ALL tests/manager.cpp)
 target_link_libraries(sunpack_gui_tests PRIVATE sunpack_gui_data)
 target_compile_options(sunpack_gui_tests PRIVATE /UNDEBUG)
 # sunpack_gui_data contains /GL objects: request LTCG up front rather than
 # letting LINK restart automatically after encountering the static library.
 target_link_options(sunpack_gui_tests PRIVATE "$<$<CONFIG:Release>:/LTCG>")
 add_test(NAME gui_file_contracts COMMAND sunpack_gui_tests)
-add_executable(sunpack_gui_ui_tests tests/interface.cpp tests/rendering.cpp tests/theme.cpp
+add_executable(sunpack_gui_ui_tests EXCLUDE_FROM_ALL tests/interface.cpp tests/rendering.cpp tests/theme.cpp
   tests/startup_failure.cpp resources/app.rc)
 target_include_directories(sunpack_gui_ui_tests PRIVATE "${core_ui_SOURCE_DIR}/src")
 ui_core_embed_text(sunpack_gui_ui_tests FILE ../sunpack_advanced_config.json OUT ui_defaults_json.h VAR kUiDefaultsJson)
 target_link_libraries(sunpack_gui_ui_tests PRIVATE sunpack_gui_app sunpack_gui_data core-ui comctl32)
 target_compile_options(sunpack_gui_ui_tests PRIVATE /UNDEBUG)
 target_link_options(sunpack_gui_ui_tests PRIVATE "$<$<CONFIG:Release>:/LTCG>")
-add_test(NAME gui_interface COMMAND sunpack_gui_ui_tests --acceptance)
+add_test(NAME gui_interface COMMAND sunpack_gui_ui_tests --acceptance-interface)
+add_test(NAME gui_configuration COMMAND sunpack_gui_ui_tests --acceptance-configuration)
+add_test(NAME gui_ranges COMMAND sunpack_gui_ui_tests --acceptance-ranges)
+add_test(NAME gui_rendering_presentation COMMAND sunpack_gui_ui_tests --rendering-presentation)
 add_test(NAME gui_history_window COMMAND sunpack_gui_ui_tests --history)
 add_test(NAME gui_password_history COMMAND sunpack_gui_ui_tests --password-history)
 add_test(NAME gui_theme_preferences COMMAND sunpack_gui_ui_tests --theme)
@@ -75,7 +78,8 @@ if(SUNPACK_GUI_ASAN)
   target_sources(sunpack_gui_tests PRIVATE tests/asan_options.cpp)
   target_sources(sunpack_gui_ui_tests PRIVATE tests/asan_options.cpp)
 endif()
-set_tests_properties(gui_file_contracts gui_interface gui_history_window gui_theme_preferences gui_startup_failure gui_script_errors gui_settings_actions PROPERTIES TIMEOUT 60)
+set_tests_properties(gui_file_contracts gui_interface gui_configuration gui_ranges gui_rendering_presentation gui_history_window gui_theme_preferences gui_startup_failure gui_script_errors gui_settings_actions PROPERTIES TIMEOUT 60)
+set_tests_properties(gui_rendering_presentation PROPERTIES SKIP_RETURN_CODE 77)
 
 # One MSBuild invocation can schedule all independent targets in parallel.
 add_custom_target(sunpack_gui_checks DEPENDS SunPackGUI sunpack_gui_tests sunpack_gui_ui_tests)

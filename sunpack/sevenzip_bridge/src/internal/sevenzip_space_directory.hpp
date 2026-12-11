@@ -88,12 +88,11 @@ namespace sunpack::sevenzip
             return false;
         }
 
-        unsigned long failure_code = 0;
         const AttemptResult result = retry_with_space_gate(
             gate,
             [&terminal]() -> const TerminalPredicate & { return terminal; },
             directory.native(),
-            [&directory, &failure_code]() noexcept -> AttemptResult
+            [&directory]() noexcept -> AttemptResult
             {
                 std::error_code ec;
                 std::filesystem::create_directories(directory, ec);
@@ -102,10 +101,9 @@ namespace sunpack::sevenzip
                     return {AttemptResult::Kind::Succeeded, 0};
                 }
                 // system_category() 的 value() 就是 Win32 码。
-                failure_code = static_cast<unsigned long>(ec.value());
                 return {is_directory_space_failure(ec) ? AttemptResult::Kind::SpaceFailure
                                                        : AttemptResult::Kind::PermanentFailure,
-                        failure_code};
+                        static_cast<unsigned long>(ec.value())};
             });
 
         if (result.kind == AttemptResult::Kind::Succeeded)
@@ -116,13 +114,12 @@ namespace sunpack::sevenzip
         {
             if (result.kind == AttemptResult::Kind::Terminal)
             {
-                // attempt 未被调用，failure_code 仍是 0 —— 不能把它当成"成功"的 ec。
                 *out_error = std::make_error_code(std::errc::operation_canceled);
             }
             else
             {
                 *out_error =
-                    std::error_code(static_cast<int>(failure_code), std::system_category());
+                    std::error_code(static_cast<int>(result.win32_error), std::system_category());
             }
         }
         return false;

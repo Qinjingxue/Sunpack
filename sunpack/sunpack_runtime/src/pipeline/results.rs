@@ -2,10 +2,53 @@
 //! copying every descendant through every ancestor. Public results remain Vecs.
 use super::{ArchiveResult, CleanupResult, FailureKind, InputError,
     InputErrorKind, InputCheckpoint, Outcome, GeneratedSource, ScanTaskFailure};
+use std::borrow::Borrow;
 use std::collections::{hash_map::Entry, HashMap, LinkedList};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::ops::Index;
+
+pub(crate) enum ArchiveGroup<T> {
+    One(T),
+    Segments(Vec<T>),
+}
+
+impl<T> ArchiveGroup<T> {
+    pub(crate) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(entry) => std::slice::from_ref(entry),
+            Self::Segments(entries) => entries,
+        }
+    }
+}
+
+pub(crate) fn group_archives<T: Borrow<ArchiveResult>>(
+    archives: impl IntoIterator<Item = T>,
+    path_key: impl Fn(&str) -> String,
+) -> Vec<ArchiveGroup<T>> {
+    let mut positions = HashMap::new();
+    let mut groups = Vec::new();
+    for archive in archives {
+        let entry = archive.borrow();
+        let key = (path_key(&entry.path.to_string_lossy()), entry.depth);
+        match positions.entry(key) {
+            Entry::Vacant(position) => {
+                position.insert(groups.len());
+                groups.push(ArchiveGroup::One(archive));
+            }
+            Entry::Occupied(position) => {
+                let group = &mut groups[*position.get()];
+                if let ArchiveGroup::Segments(entries) = group {
+                    entries.push(archive);
+                } else {
+                    let ArchiveGroup::One(first) = std::mem::replace(group, ArchiveGroup::Segments(Vec::new())) else { unreachable!() };
+                    *group = ArchiveGroup::Segments(vec![first, archive]);
+                }
+            }
+        }
+    }
+    groups
+}
 
 pub(super) trait ResultFacts {
     fn incomplete(&self) -> bool { false }
@@ -171,34 +214,36 @@ impl RunOutcome {
             }
             return;
         }
-        let mut positions = HashMap::new();
-        let mut groups: Vec<(ArchiveResult, Vec<ArchiveResult>)> = Vec::new();
         let Results { blocks, tail, incomplete, cancelled, .. } = std::mem::take(&mut self.archives);
-        for mut archive in blocks.into_iter().flatten().chain(tail) {
-            let key = (crate::path_keys::path_key(&archive.path.to_string_lossy()), archive.depth);
+        let entries = blocks.into_iter().flatten().chain(tail).map(|mut archive| {
             archive.release_extract_provenance();
-            match positions.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(groups.len());
-                    groups.push((archive, Vec::new()));
-                }
-                Entry::Occupied(entry) => groups[*entry.get()].1.push(archive),
-            }
-        }
-        drop(positions);
+            archive
+        });
+        let groups = group_archives(entries, crate::path_keys::path_key);
         let mut archives = Vec::with_capacity(groups.len());
-        for (mut first, siblings) in groups {
-            let entries = std::iter::once(&first).chain(&siblings);
-            if entries.clone().all(|entry| entry.failure.is_none() && !entry.partial) {
-                first.output = super::common_ancestor(entries.filter_map(|entry| entry.output.as_deref()));
-                for entry in siblings {
-                    first.files += entry.files;
-                    first.bytes += entry.bytes;
+        for group in groups {
+            match group {
+                ArchiveGroup::One(mut entry) => {
+                    if entry.failure.is_none() && !entry.partial {
+                        entry.output = entry.output.as_deref().and_then(|path| std::path::absolute(path).ok());
+                    }
+                    archives.push(entry);
                 }
-                archives.push(first);
-            } else {
-                archives.push(first);
-                archives.extend(siblings);
+                ArchiveGroup::Segments(entries) => {
+                    if entries.iter().all(|entry| entry.failure.is_none() && !entry.partial) {
+                        let output = super::common_ancestor(entries.iter().filter_map(|entry| entry.output.as_deref()));
+                        let mut entries = entries.into_iter();
+                        let mut first = entries.next().unwrap();
+                        first.output = output;
+                        for entry in entries {
+                            first.files += entry.files;
+                            first.bytes += entry.bytes;
+                        }
+                        archives.push(first);
+                    } else {
+                        archives.extend(entries);
+                    }
+                }
             }
         }
         // Only complete successes are merged, so the failure counts are unchanged.

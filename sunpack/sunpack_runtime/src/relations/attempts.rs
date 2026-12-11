@@ -7,7 +7,7 @@ use crate::collections::SmallOrderedSet;
 use crate::io::archive_state::{
     PhysicalRanges, TailTotal, VolumeAttemptPlan, VolumeDomain, VolumeLayout, VolumeSlot,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hash, Hasher};
 
 #[cfg(test)]
@@ -360,7 +360,7 @@ fn head_geometry(head: &VolumeAnchor, format: &str) -> (Option<u64>, Option<u64>
 }
 
 fn group_head_views(view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>, raw_zip: bool,
-    locals_cache: Option<&super::structural::ZipLocalKeys<'_>>) -> HashMap<usize, Vec<usize>> {
+    locals_cache: Option<&super::structural::ZipLocalKeys<'_>>) -> HashMap<usize, VecDeque<usize>> {
     let mut equivalent = HashMap::new();
     let mut aliases = group_physical_head_views(view, heads);
     if heads.len() > 1 {
@@ -418,7 +418,7 @@ fn group_head_views(view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>, raw_
                 std::collections::hash_map::Entry::Occupied(entry) => {
                     let others = aliases.remove(&i);
                     let merged = aliases.entry(*entry.get()).or_default();
-                    merged.push(i);
+                    merged.push_back(i);
                     merged.extend(others.into_iter().flatten());
                     false
                 }
@@ -434,8 +434,8 @@ fn group_head_views(view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>, raw_
 // in one slot domain. RAR already has a disk boundary and requires equality.
 fn group_physical_head_views(
     view: &BucketView<'_>, heads: &mut Vec<(usize, usize)>,
-) -> HashMap<usize, Vec<usize>> {
-    let mut aliases = HashMap::<usize, Vec<usize>>::new();
+) -> HashMap<usize, VecDeque<usize>> {
+    let mut aliases = HashMap::<usize, VecDeque<usize>>::new();
     if heads.len() < 2 || !heads.iter().any(|&(i, _)| view.rows[i].anchor.as_ref().unwrap().view.is_some()) {
         return aliases;
     }
@@ -462,14 +462,18 @@ fn group_physical_head_views(
         if *representative == i || (*bound != end && !(*trim || unresolved)) {
             continue;
         }
-        let prefer = (unresolved, end, a.view.is_none()) > (*trim, *bound, *plain);
-        let (keep, omit) = if prefer { (i, *representative) } else { (*representative, i) };
-        let previous = aliases.remove(&omit);
-        let group = aliases.entry(keep).or_default();
-        group.push(omit);
-        group.extend(previous.into_iter().flatten());
-        superseded.insert(omit);
-        if prefer { (*representative, *bound, *trim, *plain) = (i, end, unresolved, a.view.is_none()); }
+        if (unresolved, end, a.view.is_none()) > (*trim, *bound, *plain) {
+            // Preserve attempt order by moving the existing queue to the new
+            // head. Each promotion only adds the previous head at the front.
+            let mut group = aliases.remove(representative).unwrap_or_default();
+            group.push_front(*representative);
+            aliases.insert(i, group);
+            superseded.insert(*representative);
+            (*representative, *bound, *trim, *plain) = (i, end, unresolved, a.view.is_none());
+        } else {
+            aliases.entry(*representative).or_default().push_back(i);
+            superseded.insert(i);
+        }
     }
     heads.retain(|(i, _)| !superseded.contains(i));
     aliases
@@ -515,6 +519,11 @@ fn raw_zip_disk_bound<'a>(view: &BucketView<'_>, indexes: &[usize], heads: impl 
 fn prune_raw_zip_lengths(
     view: &BucketView<'_>, slots: &mut BTreeMap<u32, Arc<Vec<usize>>>, domains: &mut Domains,
 ) -> bool {
+    struct DomainBounds {
+        min: i128,
+        max: i128,
+        filtered: Option<Arc<Vec<usize>>>,
+    }
     let last = *slots.last_key_value().unwrap().0;
     let lengths = |number, index: usize| -> Option<(i128, i128)> {
         let a = view.rows[index].anchor.as_ref()?;
@@ -529,28 +538,30 @@ fn prune_raw_zip_lengths(
     let mut total = (0i128, 0i128);
     for (&number, choices) in slots.iter() {
         let key = (Arc::as_ptr(choices), number == 1, number == last);
-        let (lo, hi) = *bounds.entry(key).or_insert_with(|| {
-            choices.iter().filter_map(|&i| lengths(number, i)).fold(
-                (i128::MAX, i128::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        let domain = bounds.entry(key).or_insert_with(|| {
+            let (min, max) = choices.iter().filter_map(|&i| lengths(number, i)).fold(
+                (i128::MAX, i128::MIN), |(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+            DomainBounds { min, max, filtered: None }
         });
-        if lo > hi { return false; }
-        total.0 += lo;
-        total.1 += hi;
+        if domain.min > domain.max { return false; }
+        total.0 += domain.min;
+        total.1 += domain.max;
     }
     if total.0 > 0 || total.1 < 0 { return false; }
-    let mut pruned = HashMap::new();
     for (&number, choices) in slots.iter_mut() {
         let key = (Arc::as_ptr(choices), number == 1, number == last);
-        let filtered = pruned.entry(key).or_insert_with(|| {
-            let (lo, hi) = bounds[&key];
-            let allowed = |i| lengths(number, i).is_some_and(|(a,b)| {
+        let domain = bounds.get_mut(&key).unwrap();
+        let (lo, hi) = (domain.min, domain.max);
+        let filtered = domain.filtered.get_or_insert_with(|| {
+            let allowed = |&i| lengths(number, i).is_some_and(|(a, b)| {
                 total.0 - lo + a <= 0 && total.1 - hi + b >= 0
             });
-            if choices.iter().all(|&i| allowed(i)) { Arc::clone(choices) }
-            else { domains.intern(choices.iter().copied().filter(|&i| allowed(i)).collect()) }
+            let mut rest = choices.iter();
+            let Some(rejected) = rest.position(|i| !allowed(i)) else { return Arc::clone(choices); };
+            domains.intern(choices[..rejected].iter().chain(rest.filter(|i| allowed(i))).copied().collect())
         });
         if filtered.is_empty() { return false; }
-        *choices = Arc::clone(filtered);
+        if !Arc::ptr_eq(choices, filtered) { *choices = Arc::clone(filtered); }
     }
     true
 }
@@ -604,7 +615,7 @@ pub(super) fn build(
             }
         }
         let Some(first_choices) = fixed.get_mut(&1) else { continue };
-        if let Some(views) = aliases.get(&head) { first_choices.extend_from_slice(views); }
+        if let Some(views) = aliases.get(&head) { first_choices.extend(views.iter().copied()); }
         let structural = VolumeAssignment {
             slots: fixed.iter().map(|(&n, choices)| (n, choices[0])).collect(),
             unresolved: indexes
@@ -940,30 +951,26 @@ pub(super) fn build(
                 }
                 let layout: Vec<_> = slots.into_iter().collect();
                 if minimum != 0 {
-                    let mut family = layout.clone();
-                    let tails = &mut family.last_mut().unwrap().1;
-                    *tails = domains.intern(
-                        tails
-                            .iter()
-                            .copied()
-                            .filter(|i| numbers[i].is_empty())
-                            .collect(),
-                    );
-                    let all_unnamed = tails.as_ref() == layout.last().unwrap().1.as_ref();
-                    let has_tails = !tails.is_empty();
-                    // Preserve the full-length domain's priority before trying
-                    // shorter prefixes with only movable, unnumbered tails.
-                    if !all_unnamed {
-                        layouts.push(layout, 0);
-                    }
-                    if has_tails {
-                        layouts.push(family, minimum);
-                    }
                     // A numbered tail only belongs at its stated position;
-                    // keep its ordinary layout instead of moving it with the family.
-                    continue;
+                    // keep its ordinary layout ahead of any shorter layouts.
+                    let tails = &layout.last().unwrap().1;
+                    let mut rest = tails.iter();
+                    if let Some(numbered) = rest.position(|i| !numbers[i].is_empty()) {
+                        let movable: Vec<_> = tails[..numbered].iter()
+                            .chain(rest.filter(|i| numbers[i].is_empty())).copied().collect();
+                        let family = (!movable.is_empty()).then(|| {
+                            let mut family = layout.clone();
+                            family.last_mut().unwrap().1 = domains.intern(movable);
+                            family
+                        });
+                        layouts.push(layout, 0);
+                        if let Some(family) = family { layouts.push(family, minimum); }
+                    } else {
+                        layouts.push(layout, minimum);
+                    }
+                } else {
+                    layouts.push(layout, 0);
                 }
-                layouts.push(layout, 0);
             }
         }
         let Layouts { rows: mut layouts, by_hash } = layouts;

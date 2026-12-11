@@ -50,10 +50,10 @@ class Application {
         Json options;
         int choice=-1;
         bool boolean=false, pending_removal=false;
+        std::string mount_id() const;
+        void unbind(UiPage page) const;
     };
     std::map<std::string,std::unique_ptr<ControlBinding>> controls_;
-    UiWidget theme_widget_ = 0;
-    UiWidget status_widget_ = 0;
     void bind_controls(const Json& fields);
     void sync_toggles();
     void sync_tags(const std::string& id = {});

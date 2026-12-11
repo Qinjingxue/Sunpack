@@ -99,7 +99,7 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
         Ok((_, settings)) if settings.watch.toast_enabled => checked(
             "toast",
             windows::ToastLibrary::load(cwd)
-                .and_then(|library| library.self_test())
+                .and_then(|library| library.presenter().map(drop))
                 .map(|_| String::new()),
         ),
         Ok(_) => check("toast", "skip", language.text("cli.doctor.detail.disabled")),

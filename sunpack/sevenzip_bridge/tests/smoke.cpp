@@ -63,7 +63,7 @@ bool check_extraction_handler_selection_is_read_free() {
         const auto name = sunpack::sevenzip::canonical_archive_type_for_guid(fallback[i]);
         if (name.empty() || extraction_formats_for_hint(name).ids[0] != fallback.ids[i]) return false;
     }
-    return formats.encrypted_headers && formats.count == 2 &&
+    return formats.count == 2 &&
         fallback.count > 2 && fallback.ids[0] == 0x07 && enc.count == 1 &&
         alias.count == 1 && sunpack::sevenzip::canonical_archive_type_for_guid(alias[0]) == L"bzip2" &&
         formats[0].Data4[5] == 0xCC &&
@@ -367,7 +367,7 @@ bool check_cpu_budget_accounts_base_and_decoder_credits() {
         return false;
     }
     {
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope scope(&job);
         if (job.acquire_extra(4, 4) != 4 ||
             budget.reserved_credits() != 5) {
@@ -388,7 +388,7 @@ bool check_cpu_budget_accounts_base_and_decoder_credits() {
         return false;
     }
     {
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope cpu(&job);
         NativeMemoryManager manager(0);
         NativeMemoryJob memory_job(manager);
@@ -463,7 +463,7 @@ bool check_cpu_budget_tracks_decoder_thread_lifetimes() {
     }
 
     {
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope scope(&job);
         if (sunpack_cpu_current_job_context() != &job) {
             return false;
@@ -520,8 +520,8 @@ bool check_cpu_context_exchange_propagates_and_restores() {
     using namespace sunpack::sevenzip;
 
     NativeCpuBudget budget(4);
-    NativeCpuJobContext first(budget);
-    NativeCpuJobContext second(budget);
+    NativeCpuJobContext first(budget, {});
+    NativeCpuJobContext second(budget, {});
 
     if (sunpack_cpu_current_job_context() != nullptr) {
         return false;

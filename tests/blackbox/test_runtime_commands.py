@@ -2,6 +2,7 @@ import io
 import json
 import msvcrt
 import os
+import shutil
 import subprocess
 import time
 import zipfile
@@ -12,6 +13,7 @@ from threading import Barrier
 import psutil
 import pytest
 
+from tests.helpers.native_build import native_build_dir, selected_build
 from tests.helpers.package import wait_for
 
 
@@ -33,6 +35,16 @@ def test_config_reload_and_literal_password_sources(package, tmp_path):
     after = package.json("config", "show")
     assert after["items"][0]["cli"]["language"] == "zh"
     assert not after["summary"]["changed"]
+
+
+def test_doctor_uses_the_packaged_toast_presenter(package, repo_root):
+    toast = native_build_dir(repo_root, *selected_build(), "toast_host") / "sunpack_toast.dll"
+    shutil.copyfile(toast, package.launcher.parents[1] / "tools" / toast.name)
+    package.configure(live=False, watch={"toast_enabled": True})
+
+    result = package.run("doctor", "-j")
+    check = next(row for row in json.loads(result.stdout)["items"] if row["name"] == "toast")
+    assert check["status"] == "ok", check
 
 
 def test_cli_and_watch_localization_after_config_reload(package):

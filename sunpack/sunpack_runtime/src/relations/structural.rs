@@ -1,5 +1,6 @@
 use super::*;
 use crate::analysis_native::volume_anchor::{upgrade_relation_rar_end, upgrade_relation_zip_tail};
+use crate::io::cancellation::Cancellation;
 use rayon::prelude::*;
 use std::borrow::Cow;
 
@@ -123,39 +124,37 @@ pub(super) fn collect(
                     pending.remove(&(row.path_key.as_str(), row.anchor.as_ref().and_then(|a|a.view.as_deref())));
                 }
             }
-            pe_rows.extend(pending.drain().map(|(_, i)| i));
+            if !pending.is_empty() {
+                if pe_rows.is_empty() { pe_rows.resize(rows.len(), false); }
+                for (_, i) in pending.drain() {
+                    pe_rows[i] = true;
+                }
+            }
         }
         pe_rows
     };
-    for i in pe_rows {
-        // One managed context supplies PE headers, overlay, stub and archive
-        // confirmation. Its existing caches/guard live only through this row.
-        let Ok(reader) = rows[i].anchor.as_ref().unwrap().open() else {
-            continue;
-        };
-        if rows[i]
-            .anchor
-            .as_ref()
-            .is_some_and(|a| a.pe_state == PeState::Candidate)
-        {
-            // Refine only structure facts. Stage ownership and filesystem routes
-            // stay unchanged; the native residual retains this refined anchor.
-            let probe = inspect_pe_image_reader(&reader);
-            let Ok(probe) = probe else {
-                // A transient read error is not evidence against PE identity.
-                continue;
-            };
-            let anchor = rows[i].anchor_mut().unwrap();
-            anchor.pe_state = probe.state();
-            anchor.pe_image_end = probe.image_end();
-        }
-        if let Some(anchor) = rows[i].anchor.as_deref().and_then(|a| promote_sfx_archive_anchor(a, &reader)) {
-            rows[i].anchor = Some(Arc::new(anchor));
-        }
-        if let Some(anchor) = rows[i].anchor_mut() {
-            anchor.flags |= SFX_CHECKED;
-        }
-        remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
+    let cancellation = Cancellation::current();
+    if !pe_rows.is_empty() {
+        // Each selected physical view probes independently, like the RAR and
+        // ZIP tails below. A single reader supplies PE, stub and overlay facts.
+        rows.par_iter_mut().zip(pe_rows).filter_map(|(row, pending)| pending.then_some(row))
+            .for_each(|row| cancellation.run(|| {
+                if cancellation.cancelled() { return; }
+                let before = row.anchor.as_deref().unwrap();
+                let Ok(reader) = before.open() else { return; };
+                if before.pe_state == PeState::Candidate {
+                    // A transient read error is not evidence against PE identity.
+                    let Ok(probe) = inspect_pe_image_reader(&reader) else { return; };
+                    let anchor = row.anchor_mut().unwrap();
+                    anchor.pe_state = probe.state();
+                    anchor.pe_image_end = probe.image_end();
+                }
+                if let Some(anchor) = promote_sfx_archive_anchor(row.anchor.as_deref().unwrap(), &reader) {
+                    row.anchor = Some(Arc::new(anchor));
+                }
+                row.anchor_mut().unwrap().flags |= SFX_CHECKED;
+                remember_tail_facts(row, row.anchor.as_ref().unwrap());
+            }));
     }
     let mut rar = Vec::new();
     let mut zip = Vec::new();
@@ -222,7 +221,7 @@ pub(super) fn collect(
                 rows[i].relation_member_eligible
                     && rows[i].anchor.as_ref().is_some_and(|a| {
                         !a.standalone
-                            && a.error.is_empty()
+                            && !a.probe_failed()
                             && a.carrier_limit.is_none()
                             && !a.has_any(TERMINAL | ZIP_CARRIER_CHECKED)
                             && (a.format.is_empty() || a.format == "zip")
@@ -344,7 +343,7 @@ fn zip_heads_have_directory_proof(rows: &[RelationInput], indexes: &[usize]) -> 
     let eligible = || indexes.iter().map(|&i| &rows[i]).filter(|row| row.relation_member_eligible);
     let mut heads = eligible().filter_map(|row| {
         let anchor = row.anchor.as_deref()?;
-        (anchor.error.is_empty() && !anchor.continuation_from_previous).then_some(())?;
+        (!anchor.probe_failed() && !anchor.continuation_from_previous).then_some(())?;
         zip_head_kind(anchor).map(|kind| (anchor, if kind == 1 { 4u64 } else { 0 }))
     }).peekable();
     if heads.peek().is_none() { return true; }
@@ -407,7 +406,7 @@ fn distinct_zip_heads(rows: &[RelationInput], indexes: &[usize]) -> [usize; 2] {
 /// head, and concurrent requests must never downgrade a more complete tail.
 fn remember_tail_facts(row: &RelationInput, anchor: &Arc<VolumeAnchor>) {
     let checks = SFX_CHECKED | RAR_END_CHECKED | ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED;
-    if anchor.view.is_some() || !anchor.error.is_empty()
+    if anchor.view.is_some() || anchor.probe_failed()
         || anchor.encrypted
         || anchor.needs_password
         || anchor.carrier_limit.is_some()
@@ -470,7 +469,7 @@ pub(super) fn zip_local_key<'a>(
 pub(super) fn zip_terminal_directory(row: &RelationInput) -> Option<&crate::formats::zip::RelationDirectory> {
     let anchor = row.anchor.as_ref()?;
     (row.relation_member_eligible && anchor.format == "zip" && !anchor.standalone
-        && !anchor.sfx && anchor.error.is_empty() && anchor.has_any(TERMINAL))
+        && !anchor.sfx && !anchor.probe_failed() && anchor.has_any(TERMINAL))
         .then_some(anchor.zip_directory.as_deref()).flatten()
 }
 
@@ -511,7 +510,7 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
     for &i in indexes.iter().filter(|_| unique_directory) {
         let Some(a) = rows[i].anchor.as_ref().filter(|a| {
             a.format == "zip"
-                && a.error.is_empty()
+                && !a.probe_failed()
                 && !a.standalone
                 && a.has_any(ZIP_LOCAL_HEADER)
         }) else {
@@ -593,7 +592,7 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
                 }
                 // Competing directories retain their own carrier geometry. They must
                 // not promote a conditional disk identity into a shared row fact.
-                if !unique_directory {
+                if !unique_directory || local.is_empty() {
                     return;
                 }
                 // A scanned local header may follow carrier padding or continuation
@@ -720,7 +719,7 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
 fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize]) {
     let mut heads = indexes.iter().filter_map(|&i| {
         let a = rows[i].anchor.as_ref()?;
-        (a.format == "7z" && a.multivolume && a.error.is_empty())
+        (a.format == "7z" && a.multivolume && !a.probe_failed())
             .then_some((&rows[i].path_key, a.structure_offset, **a.seven_zip_next_header.as_ref()?))
     });
     let Some((path, offset, descriptor)) = heads.next() else { return };
@@ -729,7 +728,7 @@ fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize]) {
     let mut terminals = Vec::new();
     for &i in indexes {
         let Some(a) = rows[i].anchor.as_ref().filter(|a| {
-            a.error.is_empty() && !a.standalone && a.format.is_empty() && a.size >= descriptor.size
+            !a.probe_failed() && !a.standalone && a.format.is_empty() && a.size >= descriptor.size
         }) else {
             continue;
         };

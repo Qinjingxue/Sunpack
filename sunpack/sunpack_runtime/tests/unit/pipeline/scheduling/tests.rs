@@ -38,10 +38,16 @@ fn failed_pool_retry_keeps_parallel_stage_progress() {
     let scheduler = Scheduler::with_capacity(2);
     scheduler.fail_pool.store(1, Ordering::Relaxed);
     let cancel = Cancellation::new();
+    let state = &scheduler.state;
     scheduler.run(1, Origin::Foreground, &cancel, |spawner| {
         let cancel = cancel.clone();
         Box::pin(async move {
             assert!(stage("first", &cancel).await.is_err());
+            {
+                let admission = state.lock().unwrap();
+                assert_eq!(admission.active, 0);
+                assert_eq!(admission.pending, 0);
+            }
             let barrier = Arc::new(std::sync::Barrier::new(2));
             let jobs: Vec<_> = (0..2).map(|_| {
                 let barrier = Arc::clone(&barrier);
@@ -79,14 +85,6 @@ fn initialization_failure_settles_requests_and_allows_later_retry() {
     assert!(result.is_ok());
     assert_eq!(scheduler.state.lock().unwrap().active, 0);
     assert_eq!(scheduler.state.lock().unwrap().pending, 0);
-    let fresh = Scheduler::with_capacity(1);
-    fresh.fail_pool.store(1, Ordering::Relaxed);
-    let result = fresh.run(3, Origin::Foreground, &cancel, |_| Box::pin(async {
-        stage("extract", &cancel).await
-    }));
-    assert!(result.is_err());
-    assert_eq!(fresh.state.lock().unwrap().pending, 0);
-    assert_eq!(fresh.state.lock().unwrap().active, 0);
 }
 
 #[test]
@@ -468,7 +466,7 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
         assert_eq!(state.waiting.len(), 1);
         assert_eq!(state.sequence, MAX_PENDING_JOBS as u64);
     }
-    assert!(scheduler.withdraw(1, 1));
+    assert!(scheduler.withdraw(1, Origin::Watch, 1));
     {
         let state = scheduler.state.lock().unwrap();
         assert_eq!(state.pending, MAX_PENDING_JOBS);
@@ -528,14 +526,17 @@ fn ready_batches_drain_in_order_after_foreground_work() {
         (1, Origin::Watch, 2),
         (2, Origin::Watch, 3),
         (3, Origin::Foreground, 4),
+        (4, Origin::Watch, 5),
     ] {
         assert!(scheduler.acquire_or_queue(request, origin, index, &signals, "scan").is_none());
     }
+    assert!(scheduler.withdraw(2, Origin::Watch, 3));
+    assert!(scheduler.acquire_or_queue(2, Origin::Watch, 6, &signals, "scan").is_none());
     drop(first);
     let mut order = Vec::new();
     while let Ok(Signal::Granted(id, slot)) = rx.try_recv() {
         order.push(id);
         drop(slot);
     }
-    assert_eq!(order, [4, 1, 2, 3]);
+    assert_eq!(order, [4, 1, 2, 5, 6]);
 }

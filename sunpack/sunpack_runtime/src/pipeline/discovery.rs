@@ -161,31 +161,6 @@ fn scope_view(
     }).collect())
 }
 
-fn scan_discovery_scope(
-    options: &NativeDirectoryScanOptions,
-    scope: &NativeDiscoveryScope,
-    full_directory: bool,
-    shared_roots: &HashMap<String, String>,
-    snapshots: &mut HashMap<String, (NativeDirectorySnapshot, NativeDirectorySnapshot)>,
-) -> io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
-    let Some(root) = shared_roots.get(scope.key()) else {
-        return options.scan_scope(scope, None, full_directory);
-    };
-    if !snapshots.contains_key(root) {
-        snapshots.insert(
-            root.clone(),
-            options.scan_scope(&NativeDiscoveryScope::new(root.clone(), None, Vec::new()), None, full_directory)?,
-        );
-    }
-    let (filtered, raw) = &snapshots[root];
-    if scope.key() == path_key(root).trim_end_matches('\\') {
-        return Ok((filtered.clone(), raw.clone()));
-    }
-    Ok((scope_view(filtered, scope), scope_view(raw, scope)))
-}
-
-
-
 struct ScopeDiscovery {
     table: NativeCandidateTable,
     passwords: VerifiedPasswords,
@@ -194,11 +169,42 @@ struct ScopeDiscovery {
     scan_errors: Vec<DirectoryReadError>,
 }
 
+type ScopedTargets = (usize, NativeDiscoveryScope, Option<(String, FileTargets)>);
+
+fn build_scope_group(
+    group: Vec<ScopedTargets>, shared_roots: &HashMap<String, String>,
+    options: &NativeDirectoryScanOptions, request: &Request, candidates: &CandidateSet,
+    retain_task_context: bool,
+) -> io::Result<Vec<(usize, ScopeDiscovery)>> {
+    use rayon::prelude::*;
+    request.cancel.run(|| {
+        request.cancel.check_io()?;
+        let shared = group.first().and_then(|(_, scope, selected)| {
+            let root = NativeDiscoveryScope::new(shared_roots.get(scope.key())?.clone(), None, Vec::new());
+            Some(options.scan_scope(&root, None, selected.is_none()).map(|(filtered, raw)| (root, filtered, raw)))
+        }).transpose()?;
+        let build = |(position, scope, selected)| request.cancel.run(|| {
+            build_scope(scope, selected, options, request, candidates,
+                shared.as_ref().map(|(root, filtered, raw)| (root, filtered, raw)), retain_task_context)
+                .map(|built| (position, built))
+        });
+        let mut completed: Vec<_> = if group.len() <= 1 {
+            group.into_iter().map(build).collect::<io::Result<_>>()?
+        } else {
+            // Keep the original scoped order, including which error wins.
+            group.into_par_iter().map(build).collect::<Vec<_>>().into_iter().collect::<io::Result<_>>()?
+        };
+        if let (Some((_, last)), Some((_, filtered, _))) = (completed.last_mut(), shared) {
+            last.scan_errors.extend(filtered.scan_errors());
+        }
+        Ok(completed)
+    })
+}
+
 fn build_scope(
     scope: NativeDiscoveryScope, selected: Option<(String, FileTargets)>,
     options: &NativeDirectoryScanOptions, request: &Request, candidates: &CandidateSet,
-    shared_roots: &HashMap<String, String>,
-    snapshots: &mut HashMap<String, (NativeDirectorySnapshot, NativeDirectorySnapshot)>,
+    shared: Option<(&NativeDiscoveryScope, &NativeDirectorySnapshot, &NativeDirectorySnapshot)>,
     retain_task_context: bool,
 ) -> io::Result<ScopeDiscovery> {
     request.cancel.check_io()?;
@@ -210,10 +216,13 @@ fn build_scope(
                 |key| targets.contains_key(key))?,
         (Some((_, targets)), None) if request.origin == Origin::Watch =>
             options.scan_scope(&scope, Some(&|key| targets.contains_key(key)), false)?,
-        _ => scan_discovery_scope(options, &scope, selected.is_none(), shared_roots, snapshots)?,
+        _ => match shared {
+            Some((root, filtered, raw)) if scope.key() == root.key() => (filtered.clone(), raw.clone()),
+            Some((_, filtered, raw)) => (scope_view(filtered, &scope), scope_view(raw, &scope)),
+            None => options.scan_scope(&scope, None, selected.is_none())?,
+        },
     };
-    let scan_errors = if shared_roots.contains_key(scope.key()) { Vec::new() }
-        else { filtered.scan_errors() };
+    let scan_errors = if shared.is_some() { Vec::new() } else { filtered.scan_errors() };
     let is_directory = selected.is_none();
     let (bucket, targets) = selected.map_or((String::new(), None), |(bucket, targets)| (bucket, Some(targets)));
     let mut table = configured_table(&scope.root, &raw, &filtered, targets.as_ref(), request,
@@ -470,8 +479,8 @@ pub(super) fn discover_ready(
             }
         }
     }
-    // Independent roots and Watch buckets can build relation evidence together.
-    // Scopes sharing one physical enumeration stay with the same producer.
+    // Independent roots and Watch buckets build relation evidence together.
+    // A group shares its physical enumeration, then discovers each scope.
     use rayon::prelude::*;
     let work = scopes.into_iter().map(|scope| (scope, None)).chain(
         by_parent.into_iter().map(|((_, bucket), (parent, targets))| {
@@ -488,19 +497,7 @@ pub(super) fn discover_ready(
         if index == groups.len() { groups.push(Vec::new()); }
         groups[index].push((position, scope, targets));
     }
-    let build_group = |group: Vec<_>| request.cancel.run(|| -> io::Result<_> {
-        let mut snapshots = HashMap::new();
-        let mut completed = Vec::with_capacity(group.len());
-        for (position, scope, selected) in group {
-            let built = build_scope(scope, selected, options, request, candidates,
-                &shared_roots, &mut snapshots, retain_task_context)?;
-            completed.push((position, built));
-        }
-        if let Some((_, last)) = completed.last_mut() {
-            for (filtered, _) in snapshots.values() { last.scan_errors.extend(filtered.scan_errors()); }
-        }
-        Ok(completed)
-    });
+    let build_group = |group| build_scope_group(group, &shared_roots, options, request, candidates, retain_task_context);
     let completed = if groups.len() <= 1 {
         build_group(groups.pop().unwrap_or_default())?
     } else {

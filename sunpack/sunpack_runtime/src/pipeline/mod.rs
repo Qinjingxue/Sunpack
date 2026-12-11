@@ -29,6 +29,7 @@ pub(crate) use checkpoint::{InputRecovery, GeneratedSource};
 pub use coordinator::Engine;
 pub(crate) use coordinator::{CommonAncestor, common_ancestor, common_output_base};
 pub(crate) use discovery::scan_options;
+pub(crate) use results::{group_archives, ArchiveGroup};
 pub(crate) use scheduling::{AsyncGate, block_on, in_control_poll, resume_stage, stage, Join as RequestHandle, Scheduler, MAX_PENDING_JOBS};
 
 // Initialization failures have a distinct CLI boundary in main: closing the

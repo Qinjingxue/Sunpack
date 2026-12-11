@@ -412,7 +412,9 @@ impl Decoder {
         let code = self.header.bytes[6];
         let grain = cipher::payload_parallel_grain(code);
         let capacity = (self.packed - MAC - PREFIX).min(BUFFER as u64) as usize;
-        let mut buffer = Zeroizing::new(vec![0u8; capacity]);
+        let mut buffer = Zeroizing::new(Vec::new());
+        buffer.try_reserve_exact(capacity).map_err(|_| Error::Memory)?;
+        buffer.resize(capacity, 0);
         let mut position = PREFIX;
         while position < self.packed - MAC {
             let n = ((self.packed - MAC - position).min(buffer.len() as u64)) as usize;

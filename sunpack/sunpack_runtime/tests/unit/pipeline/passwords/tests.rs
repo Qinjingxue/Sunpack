@@ -122,9 +122,7 @@ fn attempt_cache_keeps_batch_proofs_and_individual_negative_lru() {
         cache.remember_proof(key(n), Some(Arc::from("good")));
     }
     for n in 0..129 {
-        let mut candidates = passwords.clone();
-        assert!(cache.remove_rejected(&key(n), &mut candidates));
-        assert!(candidates.is_empty());
+        assert!(passwords.iter().all(|password| cache.rejected(&key(n), password)));
         assert_eq!(cache.proof(&key(n)).unwrap().as_deref(), Some("good"));
     }
     let sparse: Vec<Arc<str>> = (0..BATCH_SIZE * 2).map(|n| Arc::from(n.to_string())).collect();
@@ -142,16 +140,17 @@ fn attempt_cache_keeps_batch_proofs_and_individual_negative_lru() {
     // Touch one entry and exceed the negative limit: only the oldest pair
     // is removed, not the rest of a context or the independent proof.
     cache.remember_proof(key(1), Some(Arc::from("good")));
-    assert!(cache.remove_rejected(&key(0), &mut vec![Arc::from("bad")]));
+    let bad = Arc::from("bad");
+    assert!(cache.rejected(&key(0), &bad));
     cache.reject(key(0), &[Arc::from("another")]);
-    assert!(!cache.remove_rejected(&key(1), &mut vec![Arc::from("bad")]));
-    assert!(cache.remove_rejected(&key(0), &mut vec![Arc::from("bad")]));
+    assert!(!cache.rejected(&key(1), &bad));
+    assert!(cache.rejected(&key(0), &bad));
     assert!(cache.proof(&key(1)).is_some());
     for n in 2..=MAX_SUCCESSES as u64 + 1 {
         cache.remember_proof(key(n), Some(Arc::from("good")));
     }
     assert!(cache.proof(&key(1)).is_none());
-    assert!(cache.remove_rejected(&key(0), &mut vec![Arc::from("another")]));
+    assert!(cache.rejected(&key(0), &Arc::from("another")));
 
     // Force equal hash summaries for different exact layouts. Neither
     // successful nor negative results may leak across the collision.
@@ -167,7 +166,7 @@ fn attempt_cache_keeps_batch_proofs_and_individual_negative_lru() {
     cache.remember_proof(left.clone(), Some(Arc::from("left")));
     cache.reject(left, &[Arc::from("wrong")]);
     assert!(cache.proof(&right).is_none());
-    assert!(!cache.remove_rejected(&right, &mut vec![Arc::from("wrong")]));
+    assert!(!cache.rejected(&right, &Arc::from("wrong")));
 }
 
 #[test]
@@ -356,9 +355,11 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
         let sessions = member_sessions(&input, NativeArchiveSession::new(input.entry_path.clone()).unwrap());
         let (key, attempts) = Key::for_input(&input, &sessions).unwrap();
         attempts.reject(key.clone(), &[Arc::from("old-wrong")]);
-        let mut candidates = vec![Arc::from("old-wrong"), Arc::from("new")];
-        assert!(attempts.remove_rejected(&Key::for_input(&input, &sessions).unwrap().0, &mut candidates));
-        assert_eq!(candidates, [Arc::<str>::from("new")]);
+        let candidates = [Arc::from("old-wrong"), Arc::from("new")];
+        let mut batch = Vec::new();
+        attempts.fill_available(&Key::for_input(&input, &sessions).unwrap().0, &mut batch,
+            &mut candidates.iter(), candidates.len(), &Cancellation::default()).unwrap();
+        assert_eq!(batch, [Arc::<str>::from("new")]);
         attempts.remember_proof(key.clone(), Some(Arc::from("right")));
         assert_eq!(attempts.proof(&key).unwrap().as_deref(), Some("right"));
         // The invalid header would fail a fresh verifier call; a stored
@@ -397,9 +398,7 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
     let minimum_key = Key::for_input(&minimum_constraint, &sessions).unwrap().0;
     assert!(head_key != minimum_key);
     attempts.reject(head_key, &[Arc::from("wrong-for-head")]);
-    let mut candidates = vec![Arc::from("wrong-for-head")];
-    attempts.remove_rejected(&minimum_key, &mut candidates);
-    assert_eq!(candidates.len(), 1);
+    assert!(!attempts.rejected(&minimum_key, &Arc::from("wrong-for-head")));
     // This flag chooses ZIP volume verification rather than range verification.
     let mut zip = input.clone();
     zip.format_hint = "zip".into();
@@ -416,8 +415,7 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
     assert!(Key::for_input(&input, &sessions).unwrap().0 != planned);
     let (fresh_key, fresh_attempts) = Key::for_input(&input, &sessions).unwrap();
     assert!(fresh_attempts.proof(&fresh_key).is_none());
-    let mut fresh_candidates = vec![Arc::from("old-wrong")];
-    assert!(!fresh_attempts.remove_rejected(&fresh_key, &mut fresh_candidates));
+    assert!(!fresh_attempts.rejected(&fresh_key, &Arc::from("old-wrong")));
     drop(sessions);
     let _ = std::fs::remove_file(head);
     let _ = std::fs::remove_file(tail);

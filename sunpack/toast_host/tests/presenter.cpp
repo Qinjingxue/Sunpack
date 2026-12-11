@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace toast_test {
 using namespace winrt::Windows::UI::Notifications;
@@ -113,13 +114,13 @@ void check_snapshot_and_actions() {
     require(wrong_thread == RPC_E_WRONG_THREAD);
 
     Snapshot snapshot;
-    snapshot.actions.push_back({ActionKind::cancel_batch, L"<Stop & clean> \"'", "0123456789abcdef0123456789abcdef"});
+    snapshot.actions[0] = {ActionKind::cancel_batch, "<Stop & clean> \"'", "0123456789abcdef0123456789abcdef"};
     XmlDocument document;
     document.LoadXml(progress_xml(snapshot));
     const auto actions = document.GetElementsByTagName(L"action");
     require(actions.Length() == 1);
     const auto action = actions.Item(0).as<winrt::Windows::Data::Xml::Dom::XmlElement>();
-    require(action.GetAttribute(L"placement").empty() && action.GetAttribute(L"content") == snapshot.actions.front().label);
+    require(action.GetAttribute(L"placement").empty() && action.GetAttribute(L"content") == L"<Stop & clean> \"'");
     const auto arguments = action.GetAttribute(L"arguments");
     ActivationCallback callback;
     winrt::check_hresult(callback.Activate(kAppId, arguments.c_str(), nullptr, 0));
@@ -128,7 +129,7 @@ void check_snapshot_and_actions() {
     require(std::wstring_view(batch) == L"0123456789abcdef0123456789abcdef");
     winrt::check_hresult(sunpack_toast_cancel_batch(batch, 33));
     require(batch[0] == L'\0');
-    snapshot.actions.clear();
+    snapshot.actions = {};
     document.LoadXml(progress_xml(snapshot));
     require(document.GetElementsByTagName(L"action").Length() == 0);
 }
@@ -144,7 +145,7 @@ int main() {
         snapshot.batch_id = L"first";
         snapshot.title = L"Extracting";
         snapshot.progress_mode = ProgressMode::determinate;
-        snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", "first"});
+        snapshot.actions[0] = {ActionKind::cancel_batch, "Stop", "first"};
         {
             ToastPresenter presenter;
             presenter.show(snapshot, 1);
@@ -154,16 +155,16 @@ int main() {
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);
 
             // Even action changes must update in place, without another popup.
-            snapshot.actions.clear();
+            snapshot.actions = {};
             presenter.show(snapshot, 3);
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);
             toast_test::require(toast_test::banner.Content().GetElementsByTagName(L"action").Length() == 1);
-            snapshot.actions.push_back({ActionKind::cancel_batch, L"Stop", "first"});
+            snapshot.actions[0] = {ActionKind::cancel_batch, "Stop", "first"};
             presenter.show(snapshot, 4);
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);
 
             // Draining keeps the banner until the real completion notification.
-            snapshot.actions.clear();
+            snapshot.actions = {};
             snapshot.progress_value = 1;
             presenter.show(snapshot, 5);
             toast_test::require(toast_test::banner == original && toast_test::shows == 1 && toast_test::hides == 0);

@@ -349,7 +349,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     NativeCpuBudget cpu(2);
     require(cpu.try_acquire_base(), "base credit unavailable");
     auto decode = std::async(std::launch::async, [&] {
-        NativeCpuJobContext credits(cpu);
+        NativeCpuJobContext credits(cpu, {});
         credits.acquire_extra(1);
         const auto job = writer->make_job(2 * MiB, memory.cancel);
         auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
@@ -433,7 +433,7 @@ void bzip2_optional_workspace() {
     active = &memory;
     NativeCpuBudget budget(4);
     require(budget.try_acquire_base(), "BZip2 base CPU credit unavailable");
-    NativeCpuJobContext cpu(budget);
+    NativeCpuJobContext cpu(budget, {});
     manager.begin(memory);
     {
         NativeMemoryScope memory_scope(&memory);

@@ -1337,7 +1337,7 @@ struct RootFailures<'a> {
 }
 
 struct RootFailureReport<'a> {
-    archives: Vec<Vec<&'a ArchiveResult>>,
+    archives: Vec<crate::pipeline::ArchiveGroup<&'a crate::pipeline::ArchiveResult>>,
     input_errors: Vec<&'a InputError>,
     language: Language,
 }
@@ -1348,8 +1348,8 @@ impl Serialize for RootFailureReport<'_> {
         for error in self.input_errors.iter().filter(|error| error.kind == InputErrorKind::EmbeddedDiscovery) {
             array.serialize_element(&Report::input_error(error, self.language))?;
         }
-        for entries in &self.archives {
-            if let Some(report) = report::archive_report(entries, self.language) {
+        for group in &self.archives {
+            if let Some(report) = report::archive_report(group.as_slice(), self.language) {
                 array.serialize_element(&report)?;
             }
         }
@@ -1362,15 +1362,16 @@ impl Serialize for RootFailureReport<'_> {
 
 impl RootFailureReport<'_> {
     fn errors(&self) -> Vec<String> {
-        let mut messages: Vec<_> = self.archives.iter().filter_map(|entries| {
-            let path = &entries.first()?.path;
+        let mut messages: Vec<_> = self.archives.iter().map(|group| {
+            let entries = group.as_slice();
+            let path = &entries[0].path;
             let name = if entries.iter().any(|entry| entry.depth > 1) {
                 path.as_os_str()
             } else {
                 path.file_name().unwrap_or(path.as_os_str())
             };
             let message = report::carrier_message(entries, self.language);
-            Some(format!("{} [{message}]", name.to_string_lossy()))
+            format!("{} [{message}]", name.to_string_lossy())
         }).collect();
         messages.extend(self.input_errors.iter()
             .filter(|error| error.kind == InputErrorKind::InvalidInput)
@@ -1463,7 +1464,7 @@ impl Reports {
             Ok(_) => roots.into_iter().try_for_each(|(key, root)| {
                 let source = started.and_then(|paths| paths.get(&key)).map_or(path, PathBuf::as_path);
                 let report = RootFailureReport {
-                    archives: report::archive_groups(root.archives),
+                    archives: crate::pipeline::group_archives(root.archives, crate::watch_store::watch_path_key),
                     input_errors: root.input_errors,
                     language,
                 };
@@ -1605,9 +1606,8 @@ impl Toast {
             .name("sunpack-toast".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                // Main initializes the DLL/presenter only for the first snapshot.
-                let library = std::cell::OnceCell::new();
-                let mut presenter: Option<super::windows::ToastPresenter<'_>> = None;
+                // Load the DLL and create a presenter only when a snapshot needs it.
+                let mut presenter: Option<super::windows::ToastPresenter> = None;
                 let mut sequence = 0u64;
                 let mut last_update: Option<Instant> = None;
                 let minimum_interval = Duration::from_millis(50);
@@ -1697,10 +1697,7 @@ impl Toast {
                         sequence = sequence.wrapping_add(1);
                         available = show_snapshot(
                             &mut presenter,
-                            || match library.get_or_init(|| ToastLibrary::load(&cwd)) {
-                                Ok(library) => library.presenter(),
-                                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-                            },
+                            || ToastLibrary::load(&cwd)?.presenter(),
                             |presenter| presenter.show(&payload, sequence),
                             &mut |event, error| failure = Some((event, error)),
                         );

@@ -2,8 +2,8 @@ use super::*;
 use crate::pipeline::FailureEvidence;
 
 fn collect(archives: &[ArchiveResult], language: Language) -> Vec<Report<'_>> {
-    archive_groups(archives).into_iter()
-        .filter_map(|entries| archive_report(&entries, language)).collect()
+    crate::pipeline::group_archives(archives, crate::watch_store::watch_path_key).into_iter()
+        .filter_map(|group| archive_report(group.as_slice(), language)).collect()
 }
 
 #[test]

@@ -1,4 +1,5 @@
 #include "internal/sevenzip_async_output.hpp"
+#include "internal/sevenzip_callbacks.hpp"
 #include "internal/sevenzip_volume_registry.hpp"
 #include "internal/sevenzip_volume_state.hpp"
 
@@ -42,6 +43,7 @@ void operator delete[](void* address, std::size_t) noexcept { std::free(address)
 namespace {
 
 using sunpack::sevenzip::AsyncFileWriter;
+using sunpack::sevenzip::AsyncFileOutStream;
 using sunpack::sevenzip::ArchiveItemMetadata;
 using sunpack::sevenzip::AsyncWriterConfig;
 using sunpack::sevenzip::VolumeState;
@@ -86,37 +88,39 @@ bool write_same_file_concurrently(const std::filesystem::path& directory) {
     config.buffer_count = 8;
     std::atomic<int> open_calls{0};
     const std::string volume = "test:parallel";
-    AsyncFileWriter writer(
+    auto writer = std::make_shared<AsyncFileWriter>(
         std::make_shared<VolumeState>(volume, false,
             std::make_shared<sunpack::sevenzip::VolumeSpaceGate>(volume, nullptr)), config);
-    writer.set_open_probe_for_test([&open_calls](const std::wstring &) { open_calls.fetch_add(1); });
-    const auto job = writer.make_job();
+    writer->set_open_probe_for_test([&open_calls](const std::wstring &) { open_calls.fetch_add(1); });
+    const auto job = writer->make_job();
     auto times = historical_times();
     times.defined |= ArchiveItemMetadata::Attributes;
     times.attributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
-    const auto file = writer.make_file(
+    const auto file = writer->make_file(
         job, (directory / L"parallel.bin").wstring(), 0, 0, times);
+    CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
     // Start with a partial buffer and then grow it before submission. The
     // content check below also verifies the staged prefix survives growth.
     constexpr std::uint32_t prefix = 113;
     std::uint32_t processed = 0;
-    if (writer.write(file, expected.data(), prefix, &processed) != S_OK || processed != prefix ||
-        writer.write(file, expected.data() + prefix, static_cast<std::uint32_t>(expected.size() - prefix), &processed) != S_OK ||
+    if (stream->Write(expected.data(), prefix, &processed) != S_OK || processed != prefix ||
+        stream->Write(expected.data() + prefix, static_cast<std::uint32_t>(expected.size() - prefix), &processed) != S_OK ||
         processed != expected.size() - prefix) {
         return false;
     }
-    writer.record_operation_result(file, 0);
-    writer.close_file(file, {});
-    if (writer.finish_job(job) != S_OK) {
+    writer->record_operation_result(file, 0);
+    stream.Release();
+    if (writer->finish_job(job) != S_OK) {
         return false;
     }
 
-    const auto snapshot = writer.take_file_snapshot(file);
-    const auto metrics = writer.snapshot_meters();
+    const auto snapshot = writer->take_file_snapshot(file);
+    const auto metrics = writer->snapshot_meters();
     const DWORD attributes = GetFileAttributesW((directory / L"parallel.bin").c_str());
     SetFileAttributesW((directory / L"parallel.bin").c_str(), FILE_ATTRIBUTE_NORMAL);
     if (snapshot.hresult != S_OK || !snapshot.closed || snapshot.accepted_bytes != expected.size() ||
         snapshot.written_bytes != expected.size() || snapshot.peak_active_data_writes < 2 ||
+        snapshot.magic.size() != 512 || !std::equal(snapshot.magic.begin(), snapshot.magic.end(), expected.begin()) ||
         metrics.accepted_bytes != expected.size() || metrics.written_bytes != expected.size() ||
         metrics.pending_bytes != 0 || metrics.discarded_bytes != 0 ||
         metrics.completed_files != 1 || metrics.completed_jobs != 1 || open_calls.load() != 1) {
@@ -558,7 +562,7 @@ bool registry_routes_by_volume_and_releases_leases() {
         VolumeWriterRegistry::Lease lease;
         lease = std::move(moved);
         if (!lease.valid() || original.valid() || moved.valid() ||
-            lease.writer().volume_key() != "volume-a") {
+            lease.writer().volume_state()->key != "volume-a") {
             std::cerr << "registry did not route volume-a\n";
             return false;
         }
@@ -573,7 +577,7 @@ bool registry_routes_by_volume_and_releases_leases() {
     }
     {
         auto other = registry.acquire("volume-b");
-        if (&other.writer() == first || other.writer().volume_key() != "volume-b") {
+        if (&other.writer() == first || other.writer().volume_state()->key != "volume-b") {
             std::cerr << "distinct keys shared a facility\n";
             return false;
         }

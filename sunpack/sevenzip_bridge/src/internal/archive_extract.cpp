@@ -589,6 +589,12 @@ namespace sunpack::sevenzip
             last_encryption_evidence = last_encryption_evidence || result.encrypted;
             result.hresult = static_cast<int>(hr);
 
+            if (job_replay && job_replay->receipt_allocation_failed)
+            {
+                set_memory_failure(result, "native_replay", E_OUTOFMEMORY);
+                result.message = "insufficient memory to retain completed output for replay";
+                return result;
+            }
             if (set_memory_failure(result, "item_extract", hr)) return result;
             const bool read_failed = volume_read_failed();
             if (!read_failed && raw_extract_callback->output_error() &&

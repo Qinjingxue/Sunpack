@@ -17,7 +17,7 @@ struct State {
     closed: bool,
     reader: Option<Waker>,
     space_waiters: Vec<Waker>,
-    drain_waiters: Vec<Waker>,
+    drain_waiter: Option<Waker>,
 }
 fn closed() -> io::Error { io::ErrorKind::ConnectionAborted.into() }
 fn wait(waiters: &mut Vec<Waker>, waker: &Waker) {
@@ -79,20 +79,21 @@ impl Output {
         }).await
     }
     pub(super) fn acknowledge(&self) {
-        let waiters = {
+        let waiter = {
             let mut state = self.0.lock().unwrap();
             debug_assert!(state.writing);
             state.writing = false;
             if !state.frames.is_empty() { return; }
-            std::mem::take(&mut state.drain_waiters)
+            state.drain_waiter.take()
         };
-        wake(waiters);
+        wake(waiter);
     }
+    // The connection's finish request is the sole drain consumer.
     pub(super) async fn drain(&self) {
         poll_fn(|cx| {
             let mut state = self.0.lock().unwrap();
             if !state.writing && state.frames.is_empty() { Poll::Ready(()) }
-            else { wait(&mut state.drain_waiters, cx.waker()); Poll::Pending }
+            else { state.drain_waiter = Some(cx.waker().clone()); Poll::Pending }
         }).await
     }
     pub(super) fn close(&self) {
@@ -101,8 +102,8 @@ impl Output {
             state.closed = true;
             state.bytes = 0;
             let drained = if !state.writing {
-                std::mem::take(&mut state.drain_waiters)
-            } else { Vec::new() };
+                state.drain_waiter.take()
+            } else { None };
             (std::mem::take(&mut state.frames), state.reader.take(), std::mem::take(&mut state.space_waiters), drained)
         };
         wake(reader.into_iter().chain(space).chain(drained));

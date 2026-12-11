@@ -313,7 +313,7 @@ fn rar_terminal_walk_is_bounded_by_file_spans_not_entry_count() {
     let upgraded = upgrade_relation_rar_end(&anchor);
     assert_eq!(upgraded.relation_has_next, Some(false));
     assert!(upgraded.has_any(TERMINAL));
-    assert!(upgraded.error.is_empty());
+    assert!(!upgraded.probe_failed());
     std::fs::remove_file(path).unwrap();
 }
 

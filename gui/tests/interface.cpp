@@ -21,6 +21,8 @@
 using namespace spg;
 
 void rendering_contracts();
+int rendering_presentation_contracts();
+bool on_input_desktop();
 int theme_contracts(int argc,wchar_t** argv);
 int startup_failure_contract();
 
@@ -491,6 +493,11 @@ void range_config(Application& app,const fs::path& config_path) {
     edit_text(app,"range-lower-"+date,L"2024-01-31 12:34");
     finish_input(app);
 
+    // Opening and dismissing this popup are paced by successful presentations.
+    if(!on_input_desktop()) {
+        std::cout<<"Date picker animation and interaction require the input desktop.\n";
+        return;
+    }
     DateTestActivation activation;
     auto* popup=open_date(app,date,"lower");
     auto popup_hwnd=popup->Handle();
@@ -1370,7 +1377,7 @@ void root_heading_layout(Application& app) {
     navigate(app,"tabConfig","config");
 }
 
-void acceptance_contracts(Application& app,const fs::path& dir) {
+void interface_contracts(Application& app,const fs::path& dir) {
     assert(state(app.page(),"tasks")["rows"][0]["name"]=="carrier.001");
     screenshot(app.window(),L"startup.png");
     task_card(app);
@@ -1381,11 +1388,13 @@ void acceptance_contracts(Application& app,const fs::path& dir) {
     recover_task_log(app,dir);
     watch_commands(app,dir);
     roots_and_passwords(app,dir);
+}
+
+void configuration_contracts(Application& app,const fs::path& dir) {
     config_edits(app,dir);
     tag_config(app,dir);
     read_view_config(app,dir);
     root_heading_layout(app);
-    range_config(app,dir/"sunpack_config.json");
 }
 
 int fake_cli(int argc,wchar_t** argv) {
@@ -1423,16 +1432,21 @@ int wmain(int argc,wchar_t** argv) {
     if(mode==L"--settings-actions" && argc==3) { settings_action_contract(argv[2]); return 0; }
     if(mode==L"--script-errors") { script_error_contracts(); return 0; }
     if(mode==L"--startup-failure") return startup_failure_contract();
+    if(mode==L"--rendering-presentation") return rendering_presentation_contracts();
     if(mode==L"--theme" || mode==L"--theme-session") return theme_contracts(argc,argv);
     if(mode==L"--fake-cli") return fake_cli(argc,argv);
     if(mode==L"--runtime-status" && argc==4) return runtime_status_contract(argv[2],argv[3]);
 
+    const bool acceptance=mode==L"--acceptance";
+    const bool checkInterface=acceptance || mode==L"--acceptance-interface";
+    const bool checkConfiguration=acceptance || mode==L"--acceptance-configuration";
+    const bool checkRanges=acceptance || mode==L"--acceptance-ranges";
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     RegistryFixture registry;
     auto dir=fs::temp_directory_path()/(L"sunpack-gui-ui-"+std::to_wstring(GetCurrentProcessId()));
     int result=0;
     try {
-        if(mode==L"--acceptance") {
+        if(checkInterface) {
             const auto source_root=fs::temp_directory_path()/L"SunPack source root";
             const auto native_cli=source_root/L"sunpack"/L"sunpack_launcher.exe";
             const auto native_options=parse_options({L"--data-dir",source_root.wstring(),
@@ -1449,12 +1463,15 @@ int wmain(int argc,wchar_t** argv) {
             atomic_write(installed_cli,"");
             assert(parse_options(package_args).cli.executable==installed_cli);
             wheel_chain_contracts();
+            if(acceptance && rendering_presentation_contracts()==1)
+                throw std::runtime_error("Rendering presentation checks failed");
             rendering_contracts();
         }
         fs::create_directory(dir);
         auto config=parse_json(kUiDefaultsJson);
         config["cli"]["language"]="zh";
-        if(mode==L"--acceptance") config["recursive_extract"]="2";
+        if(checkInterface || checkConfiguration || checkRanges) config["recursive_extract"]="2";
+        if(checkRanges && !checkConfiguration) config["cli"]["language"]="en";
         atomic_write(dir/"sunpack_config.json",config.dump());
         atomic_write(dir/"builtin_passwords.json",R"({"passwords":[{"value":"  #中文  ","enabled":true}],"clipboard_history":["history"],"recent_success_history":["recent-key"]})");
         atomic_write(dir/"sunpack_watch_roots.txt",utf8(dir.wstring())+" | | false | false | false | true\n");
@@ -1465,7 +1482,7 @@ int wmain(int argc,wchar_t** argv) {
         options.data_dir=dir;
         options.allow_cli=true;
         options.cli={executable_path(),dir,{L"--fake-cli"}};
-        if(mode==L"--acceptance") options.cli.app_root=dir/"package";
+        if(checkInterface) options.cli.app_root=dir/"package";
         Application app(options);
         app.open();
         auto hwnd=window(app).Handle();
@@ -1476,11 +1493,13 @@ int wmain(int argc,wchar_t** argv) {
             task_history(app,dir);
         } else if(mode==L"--password-history") {
             password_history(app,dir);
-        } else if(mode==L"--read-views") {
-            navigate(app,"tabConfig","config");
-            read_view_config(app,dir);
         } else {
-            acceptance_contracts(app,dir);
+            if(checkInterface) interface_contracts(app,dir);
+            if(checkConfiguration) configuration_contracts(app,dir);
+            if(checkRanges) {
+                if(!checkConfiguration) navigate(app,"tabConfig","config");
+                range_config(app,dir/"sunpack_config.json");
+            }
         }
     } catch(const std::exception& error) {
         std::cerr<<error.what()<<'\n';

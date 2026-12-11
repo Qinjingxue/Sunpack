@@ -11,12 +11,29 @@
 #include "../7z2604-src/C/7zCrc.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <new>
 #include <string>
 #include <vector>
 
 using namespace sunpack::sevenzip;
+
+#ifdef SUP7Z_DEBUG
+namespace {
+thread_local bool reject_receipt_allocations = false;
+}
+
+void* operator new(std::size_t size)
+{
+    if (!reject_receipt_allocations)
+        if (auto* memory = std::malloc(size ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+#endif
 
 namespace {
 
@@ -303,7 +320,8 @@ void check_open_callback_canonical_range()
 
     ExtractionReplay replay;
     replay.volumes.started = true;
-    replay.variable_slots = {1};
+    const std::vector<VolumeSlotVariation> variation{{}, {0, true}};
+    replay.named_variation = &variation;
     ExtractionReplayScope replay_scope(&replay);
     const std::wstring head_name = L"archive.part1.rar";
     auto *raw = new OpenCallback(
@@ -391,7 +409,7 @@ void check_open_archive_stream_ownership()
         ranges.front().view = view;
         for (const auto mode : {ArchiveOpenMode::NamedVolumes, ArchiveOpenMode::SfxWithVolumes}) {
             VolumeReadUncertainty observed;
-            observed.uncertain_ranges = {{0, 1}, {1, 2}};
+            observed.uncertain_ranges = {{0, 1, 0}, {1, 2, 1}};
             observed.observed = std::make_unique<std::atomic<bool>[]>(2);
             auto mapped = open_archive_stream(head, {}, nullptr, InputPrefetchConfig{false},
                                               ranges, &observed, mode);
@@ -695,9 +713,14 @@ void check_prefetch_virtual_inputs()
         ExtractInputRange a, b;
         a.path = first.wstring(); a.start = 3; a.has_end = true; a.end = 251;
         b.path = second.wstring(); b.start = 7; b.has_end = true; b.end = 250;
-        auto *raw = new MultiRangeInStream({a, b}, nullptr, {true, 64});
+        auto c = a;
+        c.start = 251;
+        c.end = 257;
+        observed_range_size_queries = 0;
+        auto *raw = new MultiRangeInStream({a, b, c}, nullptr, {true, 64});
         CMyComPtr<IInStream> stream(raw);
-        unsigned char bytes[491]{};
+        check(observed_range_size_queries == 2, "interleaved slices stat each physical file once");
+        unsigned char bytes[497]{};
         bool correct = true;
         UInt32 read = 0;
         for (unsigned offset = 0; offset < sizeof(bytes); offset += 17)
@@ -705,13 +728,14 @@ void check_prefetch_virtual_inputs()
             const UInt32 size = (std::min)(17u, static_cast<unsigned>(sizeof(bytes) - offset));
             correct &= stream->Read(bytes + offset, size, &read) == S_OK && read == size;
         }
-        check(correct && !std::memcmp(bytes, payload + 3, 248) && !std::memcmp(bytes + 248, payload + 264, 243),
+        check(correct && !std::memcmp(bytes, payload + 3, 248) && !std::memcmp(bytes + 248, payload + 264, 243) &&
+              !std::memcmp(bytes + 491, payload + 251, 6),
               "range prefetch respects embedded payload offsets and clipped range ends");
         auto view = std::make_shared<ReadView>();
         view->physical_size = 257;
         view->spans = {{182, 257, true}, {107, 182, false}, {0, 107, false}};
         a.view = view;
-        CMyComPtr<IInStream> mapped(new MultiRangeInStream({a, b}, nullptr, {true, 64}));
+        CMyComPtr<IInStream> mapped(new MultiRangeInStream({a, b, c}, nullptr, {true, 64}));
         for (unsigned offset = 0; offset < sizeof(bytes); offset += 17) {
             const UInt32 size = (std::min)(17u, static_cast<unsigned>(sizeof(bytes) - offset));
             correct &= mapped->Read(bytes + offset, size, &read) == S_OK && read == size;
@@ -719,7 +743,8 @@ void check_prefetch_virtual_inputs()
         check(correct && std::equal(bytes, bytes + 72, std::make_reverse_iterator(payload + 254))
               && !std::memcmp(bytes + 72, payload + 107, 75)
               && !std::memcmp(bytes + 147, payload, 101)
-              && !std::memcmp(bytes + 248, payload + 264, 243),
+              && !std::memcmp(bytes + 248, payload + 264, 243)
+              && !std::memcmp(bytes + 491, payload + 251, 6),
               "reordered spans preserve logical order across partial reads and the next volume");
     }
     {
@@ -836,6 +861,38 @@ void check_output_path_reservations()
 }
 
 #ifdef SUP7Z_DEBUG
+void check_replay_receipt_allocation_failure()
+{
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"sunpack-replay-receipt-" + std::to_wstring(GetCurrentProcessId()));
+    NativeMemoryManager manager(0);
+    NativeMemoryJob job(manager);
+    NativeMemoryScope memory(&job);
+    ExtractionReplay replay;
+    ExtractionReplayScope replay_scope(&replay);
+    CMyComPtr<IInArchive> archive(new EntryArchive(L"entry", false));
+    ExtractOutputTrace trace;
+    auto *raw = new ExtractToDiskCallback(archive, L"", win32_extended_path(root.wstring()),
+        {}, trace, 1, std::make_shared<AsyncFileWriter>());
+    CMyComPtr<IArchiveExtractCallback> callback(raw);
+    CMyComPtr<ISequentialOutStream> stream;
+    UInt32 written = 0;
+    const bool accepted = callback->GetStream(0, &stream, kExtractMode) == S_OK && stream &&
+        stream->Write("x", 1, &written) == S_OK && written == 1;
+    stream.Release();
+    check(accepted && callback->SetOperationResult(kOpOk) == S_OK, "receipt fixture wrote a file");
+    job.revoked.store(true);
+    reject_receipt_allocations = true;
+    raw->finalize_output();
+    reject_receipt_allocations = false;
+    {
+        std::ifstream file(root / L"entry", std::ios::binary);
+        check(file.get() == 'x' && replay.receipt_allocation_failed,
+              "receipt allocation failure leaves written output and prohibits automatic replay");
+    }
+    std::filesystem::remove_all(root);
+}
+
 void check_tentative_output_reservations()
 {
     constexpr UInt32 items = 65'536;
@@ -881,6 +938,7 @@ int main()
     check_open_archive_stream_ownership();
     check_output_path_reservations();
 #ifdef SUP7Z_DEBUG
+    check_replay_receipt_allocation_failure();
     check_tentative_output_reservations();
 #endif
 

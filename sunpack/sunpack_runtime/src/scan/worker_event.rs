@@ -8,9 +8,13 @@ use std::{fmt, io};
 
 pub(crate) struct WorkerFrame {
     pub(crate) summary: Value,
-    pub(crate) manifest: Option<NativeWorkerManifest>,
-    chunk: Option<Vec<OutputFileRecord>>,
-    manifest_summary: Option<ManifestSummary>,
+    manifest: Option<ManifestPayload>,
+}
+
+enum ManifestPayload {
+    Rows(Vec<OutputFileRecord>),
+    Summary(ManifestSummary),
+    Verified(NativeWorkerManifest),
 }
 
 #[derive(Deserialize)]
@@ -24,11 +28,13 @@ struct ManifestSummary {
 
 impl WorkerFrame {
     fn envelope(summary: Value) -> Self {
-        Self {
-            summary,
-            manifest: None,
-            chunk: None,
-            manifest_summary: None,
+        Self { summary, manifest: None }
+    }
+
+    pub(crate) fn take_manifest(&mut self) -> Option<NativeWorkerManifest> {
+        match self.manifest.take()? {
+            ManifestPayload::Verified(manifest) => Some(manifest),
+            _ => None,
         }
     }
 }
@@ -45,32 +51,22 @@ impl<'de> Deserialize<'de> for WorkerFrame {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<WorkerFrame, A::Error> {
                 let mut fields = Map::new();
-                let mut chunk = None;
-                let mut manifest_summary = None;
+                let mut manifest = None;
                 while let Some(key) = map.next_key::<&str>()? {
-                    match key {
-                        "rows" => {
-                            if chunk.is_some() {
-                                return Err(de::Error::duplicate_field("rows"));
-                            }
-                            chunk = Some(map.next_value::<WorkerRows>()?.0);
-                        }
-                        "verified_manifest" => {
-                            if manifest_summary.is_some() {
-                                return Err(de::Error::duplicate_field("verified_manifest"));
-                            }
-                            manifest_summary = Some(map.next_value()?);
-                        }
+                    let payload = match key {
+                        "rows" => ManifestPayload::Rows(map.next_value::<WorkerRows>()?.0),
+                        "verified_manifest" => ManifestPayload::Summary(map.next_value()?),
                         _ => {
                             fields.insert(key.to_owned(), map.next_value::<Value>()?);
+                            continue;
                         }
+                    };
+                    if manifest.replace(payload).is_some() {
+                        return Err(de::Error::custom("multiple manifest payloads in worker event"));
                     }
                 }
 
-                let mut frame = WorkerFrame::envelope(Value::Object(fields));
-                frame.chunk = chunk;
-                frame.manifest_summary = manifest_summary;
-                Ok(frame)
+                Ok(WorkerFrame { summary: Value::Object(fields), manifest })
             }
         }
 
@@ -123,7 +119,9 @@ impl NativeWorkerManifestChunks {
                 "manifest chunk sequence {seq}, expected {}", self.manifest_seq
             )));
         }
-        let mut files = frame.chunk.ok_or_else(|| protocol_error("worker manifest rows missing"))?;
+        let Some(ManifestPayload::Rows(mut files)) = frame.manifest else {
+            return Err(protocol_error("worker manifest rows missing"));
+        };
         if self.files.is_empty() {
             self.files = files;
         } else {
@@ -134,21 +132,22 @@ impl NativeWorkerManifestChunks {
     }
 
     pub(crate) fn finish(self, mut frame: WorkerFrame) -> io::Result<WorkerFrame> {
-        match frame.manifest_summary.take() {
-            Some(summary) if summary.chunk_count == Some(self.manifest_seq)
+        let manifest = match frame.manifest.take() {
+            Some(ManifestPayload::Summary(summary)) if summary.chunk_count == Some(self.manifest_seq)
                 && summary.file_count == self.files.len() => {
-                frame.manifest = Some(NativeWorkerManifest::from_parts(
+                NativeWorkerManifest::from_parts(
                     self.files, summary.complete, summary.total_size,
-                ));
+                )
             }
-            Some(summary) if summary.chunk_count.is_none() && self.manifest_seq == 0 => {
-                frame.manifest = Some(NativeWorkerManifest::summary(
+            Some(ManifestPayload::Summary(summary)) if summary.chunk_count.is_none() && self.manifest_seq == 0 => {
+                NativeWorkerManifest::summary(
                     summary.file_count, summary.complete, summary.total_size,
-                ));
+                )
             }
-            None if self.manifest_seq == 0 => {}
+            None if self.manifest_seq == 0 => return Ok(frame),
             _ => return Err(protocol_error("worker manifest chunk summary count mismatch")),
-        }
+        };
+        frame.manifest = Some(ManifestPayload::Verified(manifest));
         Ok(frame)
     }
 }

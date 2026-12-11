@@ -46,6 +46,29 @@ void check_final_results(const std::ostringstream& output, unsigned expected_cou
     require(count == expected_count, "request emitted an unexpected number of final results");
 }
 
+void cancel_queued_jobs_in_both_lanes() {
+    std::ostringstream frames;
+    auto* previous = std::cout.rdbuf(frames.rdbuf());
+    {
+        // Keep requests queued without a decoder, filesystem fixture, or
+        // timing window. Remove middle, tail, and head entries in both lanes.
+        NativeJobExecutor executor(0, 0);
+        for (unsigned i = 0; i < 8; ++i) {
+            WorkerRequest request;
+            request.job_id = std::to_string(i);
+            request.from_watch = (i % 2) != 0;
+            executor.submit(std::move(request));
+        }
+        for (unsigned i : {2, 3, 6, 7, 0, 1, 4, 5}) {
+            executor.cancel(std::to_string(i));
+            executor.cancel(std::to_string(i));
+        }
+        check_final_results(frames, 8, "cancelled");
+        executor.stop(false);
+    }
+    std::cout.rdbuf(previous);
+}
+
 void watch_failure_keeps_partial_manifest(const std::filesystem::path& archive,
                                           const std::filesystem::path& destination) {
     // The fixture's stored member begins at byte 36. Keep the ZIP headers
@@ -223,8 +246,8 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     } else {
         require(outcome.code == 0 && replay.volumes.selected == std::vector<std::size_t>{0, 1}, "replay lost the valid composition");
         require(replay.volumes.attempts == (after_failure ? 2 : 1), "replay repeated a rejected composition");
-        require(replay.uncertain_ranges.size() == 1 && replay.uncertain_ranges.front().first == 0 &&
-            replay.uncertain_ranges.front().second == std::filesystem::file_size(archive),
+        require(replay.uncertain_ranges.size() == 1 && replay.uncertain_ranges.front().begin == 0 &&
+            replay.uncertain_ranges.front().end == std::filesystem::file_size(archive),
             "adjacent uncertain ranges were not coalesced over the selected input");
         std::ifstream member(destination / L"ok.txt", std::ios::binary);
         std::string contents((std::istreambuf_iterator<char>(member)), {});
@@ -297,7 +320,7 @@ void sole_injective_composition_skips_member_probe(const std::filesystem::path& 
 void sparse_layout_skips_password_probe(const std::filesystem::path& archive,
                                         const std::filesystem::path& destination) {
     NativeCpuBudget budget(2);
-    NativeCpuJobContext job(budget);
+    NativeCpuJobContext job(budget, {});
     NativeCpuContextScope cpu(&job);
     ExtractionReplay replay;
     ExtractionReplayScope scope(&replay);
@@ -355,7 +378,7 @@ void last_password_extracts_into_existing_destination(const std::filesystem::pat
 
 void scan_confirms_only_unproven_password(const std::filesystem::path& archive) {
     NativeCpuBudget budget(1);
-    NativeCpuJobContext job(budget);
+    NativeCpuJobContext job(budget, {});
     NativeCpuContextScope cpu(&job);
     WorkerRequest request;
     request.job_id = "scan-sole-composition";
@@ -436,7 +459,7 @@ void warm_volume_waves_reuse_proofs(const std::filesystem::path& archive) {
     for (std::size_t tail : {4, 5, 6}) cache.remember(plan, attempt(tail), 4);
 
     NativeCpuBudget budget(8);
-    NativeCpuJobContext job(budget);
+    NativeCpuJobContext job(budget, {});
     NativeCpuContextScope cpu(&job);
     VolumeAttemptCursor cursor, expected;
     cursor.reserve(plan);
@@ -561,7 +584,7 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
         NativeMemoryManager manager(0, {}, [] { return -1; });
         NativeMemoryJob memory(manager);
         NativeCpuBudget budget(2);
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope cpu_scope(&job);
         NativeMemoryScope memory_scope(&memory);
         cold = probe_volume_wave(request, lookahead, nullptr, cache);
@@ -596,7 +619,7 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
         request.verified_password = std::move(request.password_candidates.front());
         request.password_candidates.clear();
         NativeCpuBudget budget(2);
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope cpu(&job);
         VolumeAttemptCursor verified;
         verified.reserve(plan);
@@ -699,7 +722,7 @@ void member_crc_rejects_a_bad_volume(const std::filesystem::path& carrier) {
     verified_plan.prepare();
     for (const std::size_t credits : {1, 2}) {
         NativeCpuBudget budget(credits);
-        NativeCpuJobContext job(budget);
+        NativeCpuJobContext job(budget, {});
         NativeCpuContextScope cpu(&job);
         VolumeProbeCache cache(verified_plan);
         VolumeAttemptCursor cursor;
@@ -934,6 +957,7 @@ int main() {
     const auto archive = root / L"input.zip";
     { std::ofstream file(archive, std::ios::binary); file.write(zip, sizeof(zip) - 1); }
     check_chunked_request(archive);
+    cancel_queued_jobs_in_both_lanes();
     watch_failure_keeps_partial_manifest(archive, root / L"watch-partial");
     rollback_keeps_registered_root(root / L"rollback");
     competing_volume_keeps_registered_root(archive, root / L"competing");

@@ -266,16 +266,15 @@ impl CatalogStore {
         if let Some(handle) = &self.handle { handle.request_flush(self.seq)?.wait()?; }
         Ok(())
     }
-    pub fn checkpoint(&mut self, catalogs: &HashMap<String, ScopeCatalog>) -> io::Result<()> {
+    pub fn checkpoint(&mut self, catalogs: &HashMap<String, ScopeCatalog>, reopen: bool) -> io::Result<()> {
         if self.edits == 0 {
             return Ok(());
         }
         self.commit()?;
-        self.handle
+        let flushed = self.handle
             .as_ref()
             .ok_or_else(|| io::Error::other("catalog stream is closed"))?
-            .request_flush(self.seq)?
-            .wait()?;
+            .request_flush(self.seq)?;
         #[derive(Serialize)]
         struct View<'a> {
             stamps: &'a HashMap<String, Stamp>,
@@ -286,23 +285,32 @@ impl CatalogStore {
             rows: CatalogRows(catalogs),
         };
         let temp = self.folder.join("catalog.snapshot.bin.tmp");
-        let mut file = File::create(&temp)?;
-        let snapshot_bytes =
-            wal::write_snapshot(&mut file, Kind::CatalogSnapshot, self.seq, &view)?;
-        file.sync_all()?;
-        drop(file);
-        replace(&temp, &self.folder.join("catalog.snapshot.bin"))?;
+        let snapshot = (|| {
+            let mut file = File::create(&temp)?;
+            let bytes = wal::write_snapshot(&mut file, Kind::CatalogSnapshot, self.seq, &view)?;
+            file.sync_all()?;
+            drop(file);
+            // Publish only after the older WAL is durable. Serialization and
+            // the file flush can run alongside the journal writer's flush.
+            flushed.wait()?;
+            crate::io::atomic_file::move_replace(&temp, &self.folder.join("catalog.snapshot.bin"))?;
+            Ok::<_, io::Error>(bytes)
+        })();
+        if snapshot.is_err() { let _ = fs::remove_file(&temp); }
+        let snapshot_bytes = snapshot?;
         if let Some(handle) = self.handle.take() {
             handle.close().map_err(io::Error::other)?;
         }
         let wal = &self.segment.path;
-        if wal.exists() {
-            fs::remove_file(wal)?;
+        if let Err(error) = fs::remove_file(wal) {
+            if error.kind() != io::ErrorKind::NotFound { return Err(error); }
         }
-        self.handle = Some(
-            NativeJournalStream::open_seeded(wal.to_string_lossy().into_owned(), self.seq)
-                .map_err(io::Error::other)?,
-        );
+        if reopen {
+            self.handle = Some(
+                NativeJournalStream::open_seeded(wal.to_string_lossy().into_owned(), self.seq)
+                    .map_err(io::Error::other)?,
+            );
+        }
         self.edits = 0;
         self.wal_bytes = 0;
         self.snapshot_bytes = snapshot_bytes;
@@ -356,29 +364,6 @@ impl Serialize for ScopeRows<'_> {
         rows.end()
     }
 }
-#[cfg(windows)]
-fn replace(source: &Path, destination: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn MoveFileExW(source: *const u16, destination: *const u16, flags: u32) -> i32;
-    }
-    let source: Vec<u16> = source.as_os_str().encode_wide().chain(Some(0)).collect();
-    let destination: Vec<u16> = destination
-        .as_os_str()
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    if unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), 1 | 8) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-#[cfg(not(windows))]
-fn replace(source: &Path, destination: &Path) -> io::Result<()> {
-    fs::rename(source, destination)
-}
-
 #[cfg(test)]
 #[path = "../../tests/unit/scan/catalog_store/tests.rs"]
 mod tests;

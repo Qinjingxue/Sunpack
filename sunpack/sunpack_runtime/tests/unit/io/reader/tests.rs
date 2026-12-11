@@ -205,7 +205,7 @@ fn rar_header_walk_releases_windows_without_retaining_shared_blocks() {
             let reads = THREAD_PHYSICAL_READS.with(std::cell::Cell::get) - before;
             assert_eq!(resolved.expected_logical_size, Some(end));
             assert_eq!(resolved.relation_has_next, Some(false));
-            assert!(resolved.error.is_empty());
+            assert!(!resolved.probe_failed());
             let identity = reader.file_identity().unwrap();
             assert!(!cached_source_has_blocks(identity.source_id), "rar5={rar5}, direct={direct}");
             manager()
@@ -536,42 +536,44 @@ fn read_block_shares_an_existing_load() {
     let key = BlockKey::new(&source, 0);
     let shard = &manager().cache_shards[cache_shard_index(&key)];
 
-    let load = match shard.lock().unwrap().claim_block_load(key) {
-        BlockLoadClaim::Owned(load) => load,
-        _ => panic!("test block should be newly claimed"),
-    };
+    for os_error in [None, Some(5)] {
+        let load = match shard.lock().unwrap().claim_block_load(key) {
+            BlockLoadClaim::Owned(load) => load,
+            _ => panic!("test block should be newly claimed"),
+        };
 
-    let worker_source = Arc::clone(&source);
-    let handle = std::thread::spawn(move || {
-        let before = THREAD_PHYSICAL_READS.with(std::cell::Cell::get);
-        let block = manager().read_block(&worker_source, 0).unwrap();
-        let after = THREAD_PHYSICAL_READS.with(std::cell::Cell::get);
-        (block, after - before)
-    });
+        let worker_source = Arc::clone(&source);
+        let handle = std::thread::spawn(move || {
+            let before = THREAD_PHYSICAL_READS.with(std::cell::Cell::get);
+            let result = manager().read_block(&worker_source, 0);
+            let after = THREAD_PHYSICAL_READS.with(std::cell::Cell::get);
+            (result, after - before)
+        });
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while Arc::strong_count(&load) < 3 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "reader did not join the existing block load"
-        );
-        std::thread::yield_now();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&load) < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader did not join the existing block load"
+            );
+            std::thread::yield_now();
+        }
+
+        // A waiter can consume a completed load even after cache eviction.
+        let expected = os_error.map_or_else(|| Ok(Arc::new(data.clone())), |code| Err(io::Error::from_raw_os_error(code)));
+        shard.lock().unwrap().retire_block_load(&key);
+        load.finish(&expected);
+
+        let (result, worker_reads) = handle.join().unwrap();
+        assert_eq!(worker_reads, 0);
+        match expected {
+            Ok(block) => assert!(Arc::ptr_eq(&result.unwrap(), &block)),
+            Err(error) => assert_eq!(result.unwrap_err().raw_os_error(), error.raw_os_error()),
+        }
+        assert!(!shard.lock().unwrap().loads.contains_key(&key));
     }
-
-    let block = source
-        .with_file(|file| read_file_at(file, 0, BLOCK_SIZE))
-        .unwrap();
-    manager()
-        .insert_block(&source, key, Arc::new(block), cache_tier(&source, 0))
-        .unwrap();
-    shard.lock().unwrap().retire_block_load(&key);
-    load.finish();
-
-    let (block, worker_reads) = handle.join().unwrap();
-    assert_eq!(worker_reads, 0);
-    assert_eq!(block.len(), BLOCK_SIZE);
-    assert!(block.iter().all(|byte| *byte == 0x4d));
-    assert!(!shard.lock().unwrap().loads.contains_key(&key));
+    // The error is scoped to the in-flight read. A later reader can try again.
+    assert_eq!(*manager().read_block(&source, 0).unwrap(), data);
     let _ = std::fs::remove_file(path);
 }
 

@@ -29,27 +29,38 @@ pub(crate) struct DirectoryEntryRecord {
 pub(crate) struct DirectorySnapshotTable {
     scan_errors: Vec<DirectoryReadError>,
     pub(crate) paths: Vec<String>,
-    pub(crate) sizes: Vec<Option<u64>>,
-    mtimes_ns: Vec<Option<u64>>,
+    sizes: Vec<u64>,
+    mtimes_ns: Vec<u64>,
     pub(crate) relation_anchors: Vec<Option<CheapAnchor>>,
     pub(crate) relation_anchor_cells: Vec<Option<CheapAnchorCell>>,
-    routes: Vec<u8>,
+    row_flags: Vec<u8>,
 }
 
 const DIRECTORY_ROUTE: u8 = 0;
 pub(crate) const FILE_ROUTE_RELATIONS: u8 = 1;
 pub(crate) const FILE_ROUTE_DETECTION: u8 = 2;
 pub(crate) const FILE_ROUTE_RESIDUAL: u8 = 3;
+const ROUTE_MASK: u8 = 0b11;
 const RELATION_ELIGIBLE: u8 = 1 << 2;
+const HAS_SIZE: u8 = 1 << 3;
+const HAS_MTIME: u8 = 1 << 4;
 
 impl DirectorySnapshotTable {
     pub(crate) fn could_derive_view(&self, row: usize, probes: crate::io::view::ViewProbes) -> bool {
-        !self.is_dir(row) && probes.could_derive(self.sizes[row],
+        !self.is_dir(row) && probes.could_derive(self.size(row),
             self.relation_anchors[row].as_ref().map_or(0, CheapAnchor::probe_evidence))
     }
 
+    pub(crate) fn size(&self, row: usize) -> Option<u64> {
+        (self.row_flags[row] & HAS_SIZE != 0).then_some(self.sizes[row])
+    }
+
+    fn mtime_ns(&self, row: usize) -> Option<u64> {
+        (self.row_flags[row] & HAS_MTIME != 0).then_some(self.mtimes_ns[row])
+    }
+
     pub(crate) fn file_route(&self, row: usize) -> u8 {
-        self.routes[row] & !RELATION_ELIGIBLE
+        self.row_flags[row] & ROUTE_MASK
     }
 
     pub(crate) fn is_dir(&self, row: usize) -> bool {
@@ -57,7 +68,7 @@ impl DirectorySnapshotTable {
     }
 
     pub(crate) fn relation_member_eligible(&self, row: usize) -> bool {
-        self.routes[row] & RELATION_ELIGIBLE != 0
+        self.row_flags[row] & RELATION_ELIGIBLE != 0
     }
 }
 
@@ -156,17 +167,18 @@ impl NativeDirectorySnapshot {
             mtimes_ns: Vec::with_capacity(capacity),
             relation_anchors: Vec::with_capacity(capacity),
             relation_anchor_cells: Vec::new(),
-            routes: Vec::with_capacity(capacity),
+            row_flags: Vec::with_capacity(capacity),
         };
         for record in records {
             let route = filesystem_file_route(record.is_dir, record.relation_anchor.as_ref());
             table.paths.push(record.path);
-            table.sizes.push(record.size);
-            table.mtimes_ns.push(record.mtime_ns);
+            table.sizes.push(record.size.unwrap_or_default());
+            table.mtimes_ns.push(record.mtime_ns.unwrap_or_default());
             table.relation_anchors.push(record.relation_anchor);
-            table
-                .routes
-                .push(route | u8::from(record.relation_member_eligible) * RELATION_ELIGIBLE);
+            table.row_flags.push(route
+                | u8::from(record.relation_member_eligible) * RELATION_ELIGIBLE
+                | u8::from(record.size.is_some()) * HAS_SIZE
+                | u8::from(record.mtime_ns.is_some()) * HAS_MTIME);
         }
         table
     }
@@ -176,8 +188,8 @@ impl NativeDirectorySnapshot {
             (
                 self.table.paths[row].as_str(),
                 self.table.is_dir(row),
-                self.table.sizes[row],
-                self.table.mtimes_ns[row],
+                self.table.size(row),
+                self.table.mtime_ns(row),
             )
         })
     }
@@ -227,7 +239,7 @@ struct DirectoryScanRecords {
     errors: DirectoryReadErrors,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct OutputFileRecord {
     pub(crate) path: String,
     pub(crate) size: u64,
@@ -244,7 +256,7 @@ pub(crate) struct NativeWorkerManifest {
 
 enum ManifestFiles {
     Summary(usize),
-    Rows(Arc<Vec<OutputFileRecord>>),
+    Rows(Vec<OutputFileRecord>),
 }
 
 impl NativeWorkerManifest {
@@ -257,7 +269,7 @@ impl NativeWorkerManifest {
         // walk every row, or trust a complete summary with incomplete rows.
         let complete = complete && files.iter().all(|item| item.status == 1);
         Self {
-            files: ManifestFiles::Rows(Arc::new(files)),
+            files: ManifestFiles::Rows(files),
             complete,
             total_size,
         }
@@ -268,7 +280,7 @@ impl NativeWorkerManifest {
     }
 
     #[cfg(test)]
-    pub(crate) fn records(&self) -> Option<&Arc<Vec<OutputFileRecord>>> {
+    pub(crate) fn records(&self) -> Option<&[OutputFileRecord]> {
         match &self.files {
             ManifestFiles::Summary(_) => None,
             ManifestFiles::Rows(rows) => Some(rows),
@@ -286,8 +298,7 @@ impl NativeWorkerManifest {
         let ManifestFiles::Rows(mut files) = self.files else { return (None, Vec::new()); };
         if !collect_rows && !watch { return (None, Vec::new()); }
         let mut excluded = Vec::new();
-        let rows = Arc::make_mut(&mut files);
-        rows.retain(|row| {
+        files.retain(|row| {
             if row.status == 1 { return true; }
             if watch {
                 if let Some(path) = inventory_file_path(Path::new(root), row) {
@@ -296,8 +307,8 @@ impl NativeWorkerManifest {
             }
             false
         });
-        if collect_rows && rows.capacity() > 256.max(rows.len().saturating_mul(4)) {
-            rows.shrink_to_fit();
+        if collect_rows && files.capacity() > 256.max(files.len().saturating_mul(4)) {
+            files.shrink_to_fit();
         }
         let inventory = (collect_rows && !files.is_empty()).then(|| NativeOutputInventory {
             root: root.to_owned(), files: OutputInventoryFiles::Manifest(files),
@@ -335,7 +346,7 @@ pub(crate) struct NativeOutputInventory {
 
 enum OutputInventoryFiles {
     Disk(OutputTreeInventory),
-    Manifest(Arc<Vec<OutputFileRecord>>),
+    Manifest(Vec<OutputFileRecord>),
 }
 
 impl NativeOutputInventory {
@@ -352,7 +363,6 @@ impl NativeOutputInventory {
                 (inventory.files, Some(inventory.directory_ends), None, inventory.lossy_paths, inventory.errors)
             }
             OutputInventoryFiles::Manifest(manifest) => {
-                let manifest = Arc::unwrap_or_clone(manifest);
                 let mut records = Vec::with_capacity(manifest.len());
                 let mut prefixes = Vec::with_capacity(manifest.len());
                 for item in manifest {
@@ -714,7 +724,7 @@ fn reuse_retry_anchors(records: &mut [DirectoryEntryRecord], previous: &NativeDi
     let matching: Vec<_> = records.iter().enumerate().filter_map(|(index, record)| {
         let row = live.get(record.path.as_str()).copied().flatten()?;
         (record.relation_member_eligible && record.size.is_some() && record.mtime_ns.is_some()
-            && record.size == table.sizes[row] && record.mtime_ns == table.mtimes_ns[row])
+            && record.size == table.size(row) && record.mtime_ns == table.mtime_ns(row))
             .then_some((index, row))
     }).collect();
     drop(live);
@@ -2182,28 +2192,26 @@ impl NativeWatchCatalog {
     }
 
     pub(crate) fn commit(&self, idle: bool) {
-        (|| {
-            let mut tables = self.catalogs.lock().unwrap();
-            // Commit is already event-driven. Reclaim deletion high water even
-            // when no pipeline completion has armed Watch's idle-maintenance timer.
-            for table in tables.scopes.values_mut() {
-                table.trim_capacity();
-            }
-            tables.committed = Some(tables.revision);
-            let mut slot = self.store.lock().unwrap();
-            if let Some(store) = slot.as_mut() {
-                if let Err(error) = store.commit().and_then(|_| {
-                    if store.checkpoint_due(idle) {
-                        store.checkpoint(&tables.scopes)
-                    } else {
-                        Ok(())
-                    }
-                }) {
-                    *self.error.lock().unwrap() = Some(error.to_string());
-                    *slot = None;
+        let mut tables = self.catalogs.lock().unwrap();
+        // Commit is already event-driven. Reclaim deletion high water even
+        // when no pipeline completion has armed Watch's idle-maintenance timer.
+        for table in tables.scopes.values_mut() {
+            table.trim_capacity();
+        }
+        tables.committed = Some(tables.revision);
+        let mut slot = self.store.lock().unwrap();
+        if let Some(store) = slot.as_mut() {
+            if let Err(error) = store.commit().and_then(|_| {
+                if store.checkpoint_due(idle) {
+                    store.checkpoint(&tables.scopes, true)
+                } else {
+                    Ok(())
                 }
+            }) {
+                *self.error.lock().unwrap() = Some(error.to_string());
+                *slot = None;
             }
-        })();
+        }
     }
     pub(crate) fn flush(&self) -> std::io::Result<()> {
         self.commit(false);
@@ -2212,15 +2220,13 @@ impl NativeWatchCatalog {
         Ok(())
     }
     pub(crate) fn close(&self) {
-        (|| {
-            let tables = self.catalogs.lock().unwrap();
-            let mut slot = self.store.lock().unwrap();
-            if let Some(mut store) = slot.take() {
-                if let Err(error) = store.checkpoint(&tables.scopes) {
-                    *self.error.lock().unwrap() = Some(error.to_string());
-                }
+        let tables = self.catalogs.lock().unwrap();
+        let store = self.store.lock().unwrap().take();
+        if let Some(mut store) = store {
+            if let Err(error) = store.checkpoint(&tables.scopes, false) {
+                *self.error.lock().unwrap() = Some(error.to_string());
             }
-        })();
+        }
     }
 }
 
@@ -2276,11 +2282,11 @@ impl NativeWatchCatalog {
         };
         let result = if rebuilt {
             store.mark_rebuilt();
-            store.checkpoint(tables)
+            store.checkpoint(tables, true)
         } else {
             store.append(delta).and_then(|_| {
                 if store.checkpoint_due(false) {
-                    store.checkpoint(tables)
+                    store.checkpoint(tables, true)
                 } else {
                     Ok(())
                 }

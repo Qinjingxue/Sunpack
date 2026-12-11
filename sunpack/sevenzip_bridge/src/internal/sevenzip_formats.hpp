@@ -17,12 +17,11 @@ namespace sunpack::sevenzip
     {
         const unsigned char *ids;
         std::size_t count;
-        bool encrypted_headers;
 
         GUID operator[](std::size_t index) const noexcept { return format_guid(ids[index]); }
     };
 
-    // Map the analyzed Rust hint to a handler order and header probe policy.
+    // Map the analyzed Rust hint to a handler order.
     ExtractionFormats extraction_formats_for_hint(
         std::wstring_view format_hint) noexcept;
 

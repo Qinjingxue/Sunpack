@@ -51,10 +51,10 @@ DatePopup::DatePopup(UiWindow owner,UINT message,UINT_PTR generation,RECT anchor
         if(!SetWindowSubclass(hwnd_,subclass,1,reinterpret_cast<DWORD_PTR>(this))) win_error("opWindowEvents");
         auto corners=DWMWCP_ROUND;
         DwmSetWindowAttribute(hwnd_,DWMWA_WINDOW_CORNER_PREFERENCE,&corners,sizeof(corners));
-        ui_page_on_widget_mount(page_,"dateDispatch",[](UiPage,UiWidget,void* data) {
+        ui_page_on_widget_mount(page_,"dateDispatch",[](UiPage,UiWidget widget,void* data) {
+            ui_widget_destroy(widget);
             PostMessageW(static_cast<DatePopup*>(data)->hwnd_,DispatchDate,0,0);
         },this);
-        ui_page_on_widget_unmount(page_,"dateDispatch",[](UiPage,UiWidget widget,void*) { ui_widget_destroy(widget); },nullptr);
         position();
     } catch(...) {
         if(hwnd_) RemoveWindowSubclass(hwnd_,subclass,1);
@@ -75,13 +75,12 @@ void DatePopup::show() {
     SetActiveWindow(hwnd_); SetFocus(hwnd_); focus_day();
 }
 void DatePopup::close() {
-    if(closing_) return;
-    closing_=true;
-    confirming_=false; // Ignore duplicate queued confirmations during exit.
+    if(state_>=State::closing) return;
+    state_=State::closing;
     // Cancellation has no value to validate; a successful confirmation has
     // already been handed to the owner's existing atomic save path.
     motion::popup(window_,false,[this] {
-        closed_=true;
+        state_=State::closed;
         PostMessageW(owner_,message_,generation_,0);
     });
 }
@@ -150,15 +149,16 @@ void DatePopup::move_months(int months) {
     date_=value; render(); focus_day();
 }
 void DatePopup::notify(bool cancel) {
-    if(cancelled_ || closing_) return;
-    cancelled_=cancel; confirming_=!cancel;
     if(cancel) close();
-    else PostMessageW(owner_,message_,generation_,0);
+    else if(state_==State::editing) {
+        state_=State::confirming;
+        PostMessageW(owner_,message_,generation_,0);
+    }
 }
 void DatePopup::dispatch() {
     motion::VisualBatch visual(window_);
     auto requests=page_value(page_,"requests",true); set(page_,"requests",Json::array()); ui_page_set_bool(page_,"dispatch",false);
-    if(cancelled_ || closing_) return;
+    if(state_>=State::closing) return;
     for(auto& request:requests) {
         auto op=request.at("op").get<std::string>();
         if(op=="cancel") { notify(true); return; }
@@ -179,11 +179,14 @@ std::string DatePopup::value() const {
     if(!range_datetime(text,parsed)) throw std::runtime_error("rangeDate");
     return text;
 }
-void DatePopup::error(const std::string& key) { confirming_=false; set(page_,"error",tr(key,language_)); }
+void DatePopup::error(const std::string& key) {
+    if(state_==State::confirming) state_=State::editing;
+    set(page_,"error",tr(key,language_));
+}
 LRESULT CALLBACK DatePopup::subclass(HWND hwnd,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
     auto* self=reinterpret_cast<DatePopup*>(data);
     try {
-        if(self->closing_ && (message==WM_KEYDOWN || message==WM_CHAR || message==WM_LBUTTONDOWN || message==WM_LBUTTONUP || message==WM_MOUSEWHEEL)) return 0;
+        if(self->state_>=State::closing && (message==WM_KEYDOWN || message==WM_CHAR || message==WM_LBUTTONDOWN || message==WM_LBUTTONUP || message==WM_MOUSEWHEEL)) return 0;
         if(message==DispatchDate) { self->dispatch(); return 0; }
         if(message==WM_CLOSE || (message==WM_ACTIVATE && LOWORD(wp)==WA_INACTIVE)) { self->notify(true); return 0; }
         if(message==WM_KEYDOWN) {

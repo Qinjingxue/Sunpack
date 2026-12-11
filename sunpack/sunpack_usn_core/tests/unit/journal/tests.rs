@@ -151,7 +151,7 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
             row.extend_from_slice(&encoded);
             let changes = record_directory_changes(&row, &parents, 100, 101, &mut scratch)
                 .unwrap().changes;
-            assert_eq!(changes, [Some(&(1, String::new())), Some(&(0, name.to_owned()))]);
+            assert_eq!(changes, [Some((1, "")), Some((0, name))]);
             let changes = record_directory_changes(&row, &parents, 99, 100, &mut scratch)
                 .unwrap().changes;
             assert_eq!(changes, [None; 2]);
@@ -271,15 +271,15 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
 #[test]
 fn directory_page_keeps_distinct_names_with_the_same_hash() {
     let mut page = DirectoryPageBuilder::default();
-    let first = (2, String::from("same-length.7z"));
-    let second = (2, String::from("same-length.01"));
-    let other_parent = (3, second.1.clone());
-    for change in [&first, &second, &other_parent] {
+    let first = (2, "same-length.7z");
+    let second = (2, "same-length.01");
+    let other_parent = (3, second.1);
+    for change in [first, second, other_parent] {
         // Force the collision path without relying on the hash seed.
         assert!(!page.contains(0, change));
         page.append(0, change);
     }
-    for change in [&first, &second, &other_parent] {
+    for change in [first, second, other_parent] {
         assert!(page.contains(0, change));
     }
     assert_eq!(page.finish(1, 2).count, 3);

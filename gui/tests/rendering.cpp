@@ -9,6 +9,7 @@
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace {
 bool transparent(HWND hwnd) {
@@ -16,17 +17,24 @@ bool transparent(HWND hwnd) {
     return GetLayeredWindowAttributes(hwnd,nullptr,&alpha,&flags) &&
         (flags&LWA_ALPHA) && alpha==0;
 }
-MSG startup_completion(HWND hwnd, WPARAM afterToken=0) {
+MSG startup_completion(HWND hwnd, const char* phase, WPARAM afterToken=0) {
     const auto deadline=GetTickCount64()+5000;
     for(;;) {
         MSG message{};
-        while(PeekMessageW(&message,hwnd,0,0,PM_REMOVE)) {
-            if(message.message==ui::kUiCoreStartupPresentedMessage && message.wParam>afterToken) return message;
+        while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)) {
+            if(message.hwnd==hwnd && message.wParam>afterToken) {
+                if(message.message==ui::kUiCoreStartupPresentedMessage) return message;
+                if(message.message==ui::kUiCoreStartupFailedMessage)
+                    throw std::runtime_error(std::string("Startup frame failed: ")+phase);
+            }
+            if(message.message==WM_QUIT)
+                throw std::runtime_error(std::string("Message loop quit before startup frame: ")+phase);
             TranslateMessage(&message); DispatchMessageW(&message);
         }
         const auto now=GetTickCount64();
-        if(now>=deadline) throw std::runtime_error("No presented startup frame");
-        MsgWaitForMultipleObjectsEx(0,nullptr,DWORD(deadline-now),QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+        if(now>=deadline) throw std::runtime_error(std::string("No presented startup frame: ")+phase);
+        if(MsgWaitForMultipleObjectsEx(0,nullptr,DWORD(deadline-now),QS_ALLINPUT,MWMO_INPUTAVAILABLE)==WAIT_FAILED)
+            throw std::runtime_error(std::string("Cannot wait for startup frame: ")+phase);
     }
 }
 void startup_present_contracts() {
@@ -34,6 +42,13 @@ void startup_present_contracts() {
     // real render completion in the UI queue and inspect HWND alpha before/after
     // dispatch, including a stale completion from an interrupted show attempt.
     assert(ui_init()==0);
+    struct Shutdown {
+        ~Shutdown() {
+            ui_shutdown();
+            MSG quit{};
+            while(PeekMessageW(&quit,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE)) {}
+        }
+    } shutdown;
     UiWindowConfig config{};
     config.title=L"SunPack startup check";
     config.width=240; config.height=180; config.tool_window=1;
@@ -47,13 +62,13 @@ void startup_present_contracts() {
     assert(IsWindowVisible(hwnd) && transparent(hwnd));
     window->ShowImmediate(false); // An explicit retry stays behind the same gate.
     assert(transparent(hwnd));
-    auto stale=startup_completion(hwnd);
+    auto stale=startup_completion(hwnd,"initial show");
     assert(transparent(hwnd));
     window->Hide();
     DispatchMessageW(&stale);
     assert(!IsWindowVisible(hwnd) && transparent(hwnd));
     window->ShowImmediate(false);
-    auto presented=startup_completion(hwnd,stale.wParam);
+    auto presented=startup_completion(hwnd,"show after discarding a stale completion",stale.wParam);
     assert(presented.wParam!=stale.wParam && transparent(hwnd));
     DispatchMessageW(&stale);
     assert(transparent(hwnd));
@@ -85,12 +100,12 @@ void startup_present_contracts() {
 
     window->Hide();
     window->Show();
-    presented=startup_completion(hwnd,presented.wParam);
+    presented=startup_completion(hwnd,"animated show",presented.wParam);
     assert(transparent(hwnd)); // Open-animation timer cannot reveal early.
     DispatchMessageW(&presented);
     window->Hide(); // Cancel the animation and its already posted timer message.
     window->ShowImmediate(false);
-    presented=startup_completion(hwnd,presented.wParam);
+    presented=startup_completion(hwnd,"show after cancelling open animation",presented.wParam);
     assert(transparent(hwnd));
     DispatchMessageW(&presented);
     assert(!(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED));
@@ -100,7 +115,7 @@ void startup_present_contracts() {
     window->PrepareRT();
     window->ShowImmediate(false);
     assert(IsZoomed(hwnd) && transparent(hwnd));
-    presented=startup_completion(hwnd,presented.wParam);
+    presented=startup_completion(hwnd,"maximized show",presented.wParam);
     DispatchMessageW(&presented);
     assert(IsZoomed(hwnd) && !(GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_LAYERED));
 
@@ -109,7 +124,7 @@ void startup_present_contracts() {
     window->ShowImmediate(false);
     window->SetWindowAlpha(128); // Same operation used by popup DrawTree.
     assert(transparent(hwnd));
-    presented=startup_completion(hwnd,presented.wParam);
+    presented=startup_completion(hwnd,"custom alpha show",presented.wParam);
     DispatchMessageW(&presented);
     BYTE alpha=0; DWORD flags=0;
     assert(GetLayeredWindowAttributes(hwnd,nullptr,&alpha,&flags) && alpha==128);
@@ -118,7 +133,7 @@ void startup_present_contracts() {
 
     window->Hide();
     window->ShowImmediate(false);
-    presented=startup_completion(hwnd,presented.wParam);
+    presented=startup_completion(hwnd,"failure message fixture",presented.wParam);
     bool closed=false,reported=false;
     window->onRenderFailure=[&] { reported=true; };
     window->onClose=[&] { closed=true; };
@@ -138,9 +153,6 @@ void startup_present_contracts() {
     // wait for reveal, resurrect the HWND, or leak its render registration.
     ui_window_destroy(handle);
     assert(!IsWindow(hwnd) && ui::RenderThread::Instance().RegisteredWindowCount()==0);
-    ui_shutdown();
-    MSG quit{};
-    while(PeekMessageW(&quit,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE)) {}
 }
 
 struct Surface {
@@ -236,11 +248,7 @@ ui::DisplayList scene(Surface& surface,int step) {
     if(step==16 || step==17) r.DrawText(std::wstring(5000,L'字'),{110,285,390,315},text);
     return r.Finish();
 }
-}
-
-// One end-to-end pixel oracle: optimized partial frames versus fresh full
-// replay, including alternating buffers, fractional motion, alpha and lifecycle.
-void rendering_contracts() {
+void present_contracts() {
     startup_present_contracts();
     // Hidden and prepared buffers must not masquerade as actual presentation.
     // This also exercises the hidden-HWND Present guard on the real driver.
@@ -283,6 +291,38 @@ void rendering_contracts() {
         thread.UnregisterWindow(id); thread.Stop();
     }
     DestroyWindow(hidden);
+}
+}
+
+bool on_input_desktop() {
+    BOOL receivingInput=FALSE;
+    if(!GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()),UOI_IO,
+        &receivingInput,sizeof(receivingInput),nullptr)) {
+        throw std::runtime_error("Cannot query the test desktop: "+std::to_string(GetLastError()));
+    }
+    return receivingInput!=FALSE;
+}
+
+int rendering_presentation_contracts() {
+    try {
+        if(!on_input_desktop()) {
+            std::cout<<"Real DXGI presentation requires the input desktop.\n";
+            return 77; // CTest SKIP_RETURN_CODE
+        }
+        if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)))
+            throw std::runtime_error("Cannot initialize COM for the rendering test");
+        struct Uninitialize { ~Uninitialize() { CoUninitialize(); } } com;
+        present_contracts();
+        return 0;
+    } catch(const std::exception& error) {
+        std::cerr<<error.what()<<'\n';
+        return 1;
+    }
+}
+
+// Compare optimized partial frames against a fresh full replay, including
+// fractional motion, alpha, and render-target recreation.
+void rendering_contracts() {
     Surface actual(20,DXGI_ALPHA_MODE_IGNORE),reference(700);
     for(auto* surface:{&actual,&reference}) surface->renderer.SetTextRenderMode(theme::TextRenderMode::System);
     // Existing frame-damage scenes have no find ranges. Check shaped UTF-16

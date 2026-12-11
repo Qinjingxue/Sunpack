@@ -372,10 +372,21 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
     };
     const bool filter_values=!query.empty() || !view.task_root.empty();
     std::optional<RunReader> live_reader;
+    std::optional<Cursor> live_upper;
     if(manifest.contains("live") && manifest["live"].is_object()) {
         const auto& run=manifest["live"];
         auto& live=live_reader.emplace(folder,run,run_name(run),before,revision,true);
         if(live.unordered && live.position>=0) {
+            auto upper=Cursor{run.at("last").get<int64_t>(),live.name,UINT64_MAX};
+            live_upper=before?std::min(upper,*before):upper;
+        }
+    }
+    while(!history.empty() || (live_reader && live_reader->position>=0)) {
+        if((++scanned&63)==0 && cancelled && cancelled()) return Json();
+        // An unordered run needs a full index scan to select its newest rows.
+        // Defer that scan until the run can contribute ahead of history.
+        if(live_upper && (history.empty() || history.front().key<=*live_upper)) {
+            auto& live=*live_reader;
             // Keep at most one page of live candidates. Only filters on record
             // contents need decoding before the merge with historical runs.
             auto newer=[](const Entry& a,const Entry& b) { return std::tie(a.time,a.offset)>std::tie(b.time,b.offset); };
@@ -399,11 +410,10 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
             std::reverse(live.selected.begin(),live.selected.end());
             live.filtered=true; live.position=int64_t(live.selected.size())-1;
             if(live.position>=0) live.current=live.selected.back();
+            live_upper.reset();
+            if(history.empty() && live.position<0) break;
         }
-    }
-    while(!history.empty() || (live_reader && live_reader->position>=0)) {
-        if((++scanned&63)==0 && cancelled && cancelled()) return Json();
-        const bool take_live=live_reader && live_reader->position>=0 &&
+        const bool take_live=!live_upper && live_reader && live_reader->position>=0 &&
             (history.empty() || history.front().key<live_reader->key());
         RunReader* selected;
         if(take_live) selected=&*live_reader;

@@ -624,8 +624,11 @@ fn write_exact(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
             null_mut(),
         )
     };
-    if ok == 0 || written as usize != bytes.len() {
+    if ok == 0 {
         return Err(pipe_error());
+    }
+    if written as usize != bytes.len() {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "short broker pipe write"));
     }
     Ok(())
 }
@@ -641,8 +644,11 @@ fn read_exact(handle: HANDLE, bytes: &mut [u8]) -> io::Result<()> {
             null_mut(),
         )
     };
-    if ok == 0 || read as usize != bytes.len() {
+    if ok == 0 {
         return Err(pipe_error());
+    }
+    if read as usize != bytes.len() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "short broker pipe message"));
     }
     Ok(())
 }

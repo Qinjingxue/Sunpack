@@ -80,10 +80,10 @@ fn native_extraction_requests_inventory_rows_only_for_recursion() {
                 report_progress: false,
                 output_inventory,
             };
-            let frame = process.submit(request, &cancellation, WorkerUpdates::None, |_| {}).await?;
+            let mut frame = process.submit(request, &cancellation, WorkerUpdates::None, |_| {}).await?;
             std::fs::remove_dir_all(output)?;
             assert_eq!(frame.summary["status"], "ok", "{}", frame.summary);
-            let manifest = frame.manifest.expect("verified output");
+            let manifest = frame.take_manifest().expect("verified output");
             assert_eq!(manifest.records().is_some(), output_inventory);
             if output_inventory {
                 let records = manifest.records().unwrap();

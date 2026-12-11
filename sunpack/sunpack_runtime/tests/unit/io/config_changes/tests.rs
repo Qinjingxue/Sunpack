@@ -9,7 +9,7 @@ fn notification_buffers_recover_after_bursts_and_release_the_directory() {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir(&root).unwrap();
-        let changes = NativeConfigChanges::observe(root.clone(), true, 0x17f, capacity).unwrap();
+        let changes = NativeConfigChanges::observe(&root, true, 0x17f, capacity).unwrap();
         assert_eq!(changes.request.lock().unwrap().as_ref().unwrap().buffer.len() * 4, capacity);
         // An armed request completes first; further events accumulate while
         // its consumer is paused. Exceed both supported buffer capacities.
