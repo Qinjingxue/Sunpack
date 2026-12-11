@@ -10,10 +10,12 @@ pub(crate) struct WatchFileObservation {
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) mod unpublished_output;
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    watch_observed_file_snapshot, watch_ready_file_snapshot, watch_ready_file_snapshot_status,
+    unlink_open, watch_observed_file_snapshot, watch_ready_file_snapshot, watch_ready_file_snapshot_status,
     WatchFileSnapshot, WatchSnapshotResult,
 };
 
@@ -136,7 +138,10 @@ pub(crate) fn directory_identity(path: &str) -> std::io::Result<String> {
 }
 
 fn format_directory_identity(identity: crate::io::reader::DirectoryIdentity) -> String {
-    let (volume, id) = identity.object_id();
+    format_object_id(identity.object_id())
+}
+
+pub(crate) fn format_object_id((volume, id): (u64, [u8; 16])) -> String {
     format!("{volume:016x}|{}", sunpack_usn_core::protocol::format_file_id(&id))
 }
 

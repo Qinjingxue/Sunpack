@@ -130,10 +130,16 @@ pub(crate) fn resolved_path_key(path: &std::path::Path) -> String {
 /// Persist both names once at output publication. Event lookup stays lexical
 /// and must never resolve a retargeted junction to guess an old alias pair.
 pub(crate) fn output_path_aliases(path: &std::path::Path) -> std::io::Result<Vec<String>> {
+    output_path_aliases_from(path, None)
+}
+
+pub(crate) fn output_path_aliases_from(path: &std::path::Path, file: Option<&std::fs::File>) -> std::io::Result<Vec<String>> {
     let absolute = normalize_windows_extended_prefix(
         std::path::absolute(path)?.to_string_lossy().into_owned(),
     );
-    let resolved = resolved_path_key(std::path::Path::new(&absolute));
+    let resolved = file.and_then(|file| crate::io::resource_lifecycle::with_handle_path(file, 0, String::from_utf16_lossy).ok())
+        .map(|name| path_key(&normalize_windows_extended_prefix(name)))
+        .unwrap_or_else(|| resolved_path_key(std::path::Path::new(&absolute)));
     if path_key(&absolute) == resolved {
         Ok(vec![absolute])
     } else {

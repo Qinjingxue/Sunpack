@@ -20,12 +20,10 @@ pub(crate) struct CleanupReceipt<'a> {
 // Open without write sharing, then validate and unlink the very same handle.
 #[cfg(windows)]
 pub(crate) fn clean_source(source: &CleanupSource, durable: bool) -> io::Result<bool> {
-    use std::os::windows::{fs::{MetadataExt, OpenOptionsExt}, io::AsRawHandle};
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_DELETE, FileDispositionInfoEx, SetFileInformationByHandle,
+        DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_DELETE,
     };
     let departed = || {
         if durable && source.recycle { repair_recycle_info(source)?; }
@@ -60,12 +58,7 @@ pub(crate) fn clean_source(source: &CleanupSource, durable: bool) -> io::Result<
         }
         return Ok(true);
     }
-    let info = FILE_DISPOSITION_INFO_EX { Flags: FILE_DISPOSITION_FLAG_DELETE
-        | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE };
-    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx,
-        (&raw const info).cast(), std::mem::size_of_val(&info) as u32) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    crate::filesystem::unlink_open(&file, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE)?;
     Ok(true)
 }
 

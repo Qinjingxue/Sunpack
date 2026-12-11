@@ -49,7 +49,7 @@
 
 ### 系統要求
 
-SunPack 僅支援 Windows 10 版本 1709 及更高版本和 Windows 11。其中Watch 模式支援 NTFS 和 ReFS 檔案系統。
+SunPack 支援 Windows 10 版本 1709 及更新版本和 Windows 11。支援的檔案系統為 NTFS 和具備目錄擴充屬性（EA）的 ReFS。實測 Windows 11 組建 26200 的 ReFS 3.14 支援此功能，Windows 10 企業版 LTSC 2021 的 ReFS 3.4 缺少此功能。可執行 `fsutil fsinfo volumeinfo X:` 查看磁碟區是否支援擴充屬性。
 
 從 [GitHub Releases](https://github.com/Qinjingxue/Sunpack/releases/latest) 下載最新的 `sunpack-windows-<arch>-<version>-setup.exe`。
 

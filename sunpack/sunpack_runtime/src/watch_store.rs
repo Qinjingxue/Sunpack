@@ -1032,6 +1032,11 @@ pub(crate) fn continuation_output_key(id: &str, path: &str) -> String {
     format!("{CONTINUATION_OUTPUT_PREFIX}{id}|{path}")
 }
 
+pub(crate) enum OutputAction<'a> {
+    Start { exclusive: bool, unpublished: &'a mut Option<std::fs::File> },
+    Finish(bool),
+}
+
 impl NativeWatchState {
     /// Preserve output ownership while updating the input observation. The same
     /// operations back in-memory queues, admissions and durable USN checkpoints.
@@ -1093,23 +1098,19 @@ impl NativeWatchState {
     /// Build a bounded WAL delta without exporting a growing pending record.
     pub(crate) fn output_operation(
         &self,
-
         owner: &str,
         task: String,
         output: String,
-        keep: Option<bool>,
-        exclusive: bool,
+        action: OutputAction<'_>,
     ) -> std::io::Result<Option<NativeWatchOperations>> {
-        if exclusive && keep.is_some() {
-            return Err(invalid("output registration requires a start"));
-        }
+        use crate::filesystem::unpublished_output;
         let key = watch_path_key(owner);
         {
             let data = self.lock();
             let Some(record) = data.pending.get(&key) else {
                 return Ok(None);
             };
-            if let Some(keep) = keep {
+            if let OutputAction::Finish(keep) = action {
                 let active = record.active_outputs.contains(&task, &output);
                 if !active {
                     if !keep {
@@ -1125,70 +1126,50 @@ impl NativeWatchState {
                 }
             }
         }
-        let mut owned_paths = Vec::new();
-        let path = Path::new(&output);
-        let creation = if keep.is_none() {
-            Some(crate::scan::scope::OutputRootCreation::create(path, exclusive)
-                .map_err(|error| {
+        let change = match action {
+            OutputAction::Finish(keep) => {
+                // Flattening can replace the directory. Bind the cleanup receipt to
+                // the object still present at the final path.
+                let identity = if keep { Some(crate::filesystem::directory_identity(&output)?) } else { None };
+                OutputChange::Finish { task, output, keep, identity }
+            }
+            OutputAction::Start { exclusive, unpublished } => {
+                let path = Path::new(&output);
+                let source = Path::new(&task);
+                let mut created = unpublished_output::open_root(source, path, exclusive).map_err(|error| {
                     if exclusive && error.kind() == std::io::ErrorKind::AlreadyExists {
                         crate::pipeline::OutputCreateError::wrap(error)
                     } else { error }
-                })?)
-        } else { None };
-        let identity = (|| -> std::io::Result<Option<String>> {
-            if keep.is_none() {
-                // Aliases are sampled after mkdir, under the publication
-                // gate. An alias retargeted since reservation cannot create an
-                // unregistered tree in another watched namespace.
-                let paths = crate::path_keys::output_path_aliases(path)?;
-                if !paths.iter().any(|path| self.owns_path(path))
-                {
-                    owned_paths = paths;
+                })?;
+                // The create handle already proves this object is a directory.
+                // Bind its identity and resolved name to that same object.
+                let identity = match &created {
+                    Some(file) => crate::io::reader::windows_file_id(file).map(crate::filesystem::format_object_id),
+                    None => crate::filesystem::directory_identity(&output),
+                };
+                let (identity, paths) = identity.and_then(|id| {
+                    crate::path_keys::output_path_aliases_from(path, created.as_ref()).map(|paths| (id, paths))
+                }).inspect_err(|_| {
+                    if created.is_some() {
+                        drop(created.take());
+                        unpublished_output::reclaim_empty(source, path);
+                    }
+                })?;
+                *unpublished = created;
+                if paths.iter().any(|path| self.owns_path(path)) {
+                    if self.lock().pending.get(&key).is_some_and(|record| {
+                        record.active_outputs.contains(&task, &output)
+                            && record.output_identities.get(&output) == Some(&identity)
+                    }) {
+                        return Ok(Some(NativeWatchOperations::empty()));
+                    }
+                } else {
+                    self.register_output_paths(&paths, &[&identity]);
                 }
-            }
-            // The registered path can acquire a different identity during
-            // extraction or flattening. Finish and its cleanup receipt must
-            // use the object still present at the final path.
-            if keep != Some(false) {
-                Ok(Some(crate::filesystem::directory_identity(&output)?))
-            } else {
-                Ok(None)
-            }
-        })()?;
-        // All fallible filesystem publication facts have now been captured.
-        creation.into_iter().for_each(crate::scan::scope::OutputRootCreation::commit);
-        let register = !owned_paths.is_empty();
-        let mut operations = Vec::with_capacity(1);
-        let change = if let Some(keep) = keep {
-            OutputChange::Finish {
-                task,
-                output,
-                keep,
-                identity,
-            }
-        } else {
-            let identity = identity.ok_or_else(|| invalid("output root has no identity"))?;
-            // Flatten finalization can already have published the new identity
-            // at the active path. A repeated start then has no state delta.
-            if !register
-                && self.lock().pending.get(&key).is_some_and(|record| {
-                    record.active_outputs.contains(&task, &output)
-                        && record.output_identities.get(&output) == Some(&identity)
-                })
-            {
-                return Ok(Some(NativeWatchOperations::empty()));
-            }
-            if register {
-                self.register_output_paths(&owned_paths, &[&identity]);
-            }
-            OutputChange::Start {
-                task,
-                output,
-                identity,
+                OutputChange::Start { task, output, identity }
             }
         };
-        operations.push(Operation::Output(key, change));
-        Ok(Some(NativeWatchOperations(operations)))
+        Ok(Some(NativeWatchOperations(vec![Operation::Output(key, change)])))
     }
 
     pub(crate) fn runtime_record(&self, key: &str) -> Option<Arc<Value>> {

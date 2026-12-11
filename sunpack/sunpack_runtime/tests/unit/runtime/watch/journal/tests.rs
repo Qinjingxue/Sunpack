@@ -507,13 +507,14 @@ fn observer_filter_waits_for_output_publication_without_advancing_the_journal() 
         finish.send(paths).unwrap();
     });
     journal.commit(true, |_| {
-        crate::scan::scope::create_output_root_exclusive(&output)?;
+        let file = crate::filesystem::unpublished_output::open_root(&marker, &output, true)?.unwrap();
         start.send(()).unwrap();
         entered.recv().unwrap();
         assert_eq!(filtered.recv_timeout(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout));
-        let identity = crate::filesystem::directory_identity(output.to_str().unwrap())?;
-        journal.state().register_output_paths(&crate::path_keys::output_path_aliases(&output)?, &[&identity]);
+        let identity = crate::filesystem::format_object_id(crate::io::reader::windows_file_id(&file)?);
+        let aliases = crate::path_keys::output_path_aliases_from(&output, Some(&file))?;
+        journal.state().register_output_paths(&aliases, &[&identity]);
         Ok(NativeWatchOperations::empty())
     }).unwrap();
     assert_eq!(filtered.recv_timeout(Duration::from_secs(5)).unwrap(), vec![directory.clone()]);

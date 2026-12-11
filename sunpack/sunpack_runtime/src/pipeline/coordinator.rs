@@ -978,7 +978,8 @@ impl OutputNames {
     ) -> io::Result<Result<PathBuf, Failure>> {
         loop {
             let (path, claim_key) = match Self::plan_checked(
-                registry, preferred.clone(), &result.path, owner, input, Path::try_exists,
+                registry, preferred.clone(), &result.path, owner, input,
+                |path| observer.output_exists(&result.path, path),
             )? {
                 Ok(plan) => plan,
                 Err(failure) => return Ok(Err(failure)),
@@ -1005,6 +1006,7 @@ impl OutputNames {
         }
     }
 
+    #[cfg(test)]
     fn plan(
         registry: &Mutex<Self>, preferred: PathBuf, source: &Path,
         owner: u64, input: Option<&Path>,
@@ -2041,10 +2043,11 @@ impl<'run, O: Observer> Run<'run, O> {
                         let slot = if let Some(slot) = slot {
                             Some(slot.to_owned())
                         } else {
-                            match OutputNames::plan(&this.output_names.registry, root.join(archive_name(&logical.input)), Path::new(&logical.input.entry_path),
-                                this.output_names.owner, Some(root))?
+                            let source = Path::new(&logical.input.entry_path);
+                            match OutputNames::plan_checked(&this.output_names.registry, root.join(archive_name(&logical.input)),
+                                source, this.output_names.owner, Some(root), |path| this.observer.output_exists(source, path))?
                             {
-                                Ok(slot) => Some(slot),
+                                Ok((slot, _)) => Some(slot),
                                 Err(failure) => {
                                     logical.failure.get_or_insert(failure);
                                     None

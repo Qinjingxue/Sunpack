@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn reclaim_only_abandoned_empty_output() {
+    use crate::filesystem::unpublished_output::{clear, open_root, reclaim_empty};
+    let fixture = crate::test_support::temp_file("unpublished_root", b"");
+    let root = fixture.with_extension("dir");
+    let task = Path::new("archive.zip");
+    std::fs::create_dir(&root).unwrap();
+    assert!(!reclaim_empty(task, &root)); // User-owned empty directory.
+    std::fs::remove_dir(&root).unwrap();
+
+    let publisher = open_root(task, &root, true).unwrap().unwrap();
+    assert!(!reclaim_empty(task, &root)); // Live publisher still owns its handle.
+    drop(publisher);
+    assert!(!reclaim_empty(Path::new("other.zip"), &root));
+    let foreign = root.join("concurrent.txt");
+    std::fs::write(&foreign, b"keep").unwrap();
+    assert!(!reclaim_empty(task, &root));
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"keep");
+    std::fs::remove_file(foreign).unwrap();
+    // An indexer can keep reading the old directory while Watch reuses its name.
+    let reader = std::fs::OpenOptions::new().read(true).share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&root).unwrap();
+    assert!(reclaim_empty(task, &root));
+    assert!(!root.exists());
+
+    let publisher = open_root(task, &root, true).unwrap().unwrap();
+    drop(reader);
+    clear(&publisher).unwrap();
+    drop(publisher);
+    assert!(!reclaim_empty(task, &root)); // An intentionally empty completed output.
+    std::fs::remove_dir(root).unwrap();
+    std::fs::remove_file(fixture).unwrap();
+}
+
+#[test]
 fn file_usn_observation_preserves_identity_without_a_journal_record() {
     for (version, length, usn_offset, expected_file_id) in [
         (2u16, 64usize, 24usize, "0000000000001234"),

@@ -37,7 +37,7 @@
 
 ## 설치
 
-SunPack은 Windows 10 버전 1709 이상과 Windows 11을 지원합니다. Watch에서 감시하는 폴더는 NTFS 또는 ReFS에 있어야 합니다.
+SunPack은 Windows 10 버전 1709 이상과 Windows 11을 지원합니다. 지원하는 파일 시스템은 NTFS와 디렉터리 확장 특성(EA)을 지원하는 ReFS입니다. Windows 11 빌드 26200의 ReFS 3.14에서 동작을 확인했습니다. Windows 10 Enterprise LTSC 2021의 ReFS 3.4는 이 기능을 지원하지 않습니다. `fsutil fsinfo volumeinfo X:`를 실행하면 볼륨의 확장 특성 지원 여부를 확인할 수 있습니다.
 
 1. [GitHub Releases](https://github.com/Qinjingxue/Sunpack/releases/latest)에서 `sunpack-windows-<arch>-<version>-setup.exe`를 받습니다. Intel/AMD 64비트 Windows에서는 `x64`, Windows on ARM에서는 `arm64`를 선택합니다.
 2. 설치 프로그램을 실행하고 UAC 요청을 승인합니다. 기본 설치 경로는 `C:\Program Files\SunPack`입니다. Watch Broker 서비스를 설치하려면 관리자 권한이 필요합니다.

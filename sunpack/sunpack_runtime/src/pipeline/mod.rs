@@ -746,6 +746,10 @@ pub(crate) trait Observer: Send + Sync {
         None
     }
 
+    fn output_exists(&self, _source: &Path, output: &Path) -> io::Result<bool> {
+        output.try_exists()
+    }
+
     fn register_output(&self, _archive: &ArchiveResult, output: &Path) -> io::Result<()> {
         crate::scan::scope::create_output_root_exclusive(output).map_err(OutputCreateError::wrap)
     }

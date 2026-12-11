@@ -112,7 +112,11 @@ fn subtree_key(path: &str) -> String {
 }
 
 pub(crate) fn create_output_root_exclusive(path: &std::path::Path) -> std::io::Result<()> {
-    match std::fs::create_dir(path) {
+    create_output_leaf(path, |p| std::fs::create_dir(p))
+}
+
+pub(crate) fn create_output_leaf<T>(path: &std::path::Path, create: impl Fn(&std::path::Path) -> std::io::Result<T>) -> std::io::Result<T> {
+    match create(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 match create_output_root_exclusive(parent) {
@@ -121,7 +125,7 @@ pub(crate) fn create_output_root_exclusive(path: &std::path::Path) -> std::io::R
                     Err(error) => return Err(error),
                 }
             }
-            std::fs::create_dir(path)
+            create(path)
         }
         result => result,
     }

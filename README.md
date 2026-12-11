@@ -49,7 +49,7 @@
 
 ### System requirements
 
-SunPack supports only Windows 10 version 1709 or later and Windows 11. Watch mode supports NTFS and ReFS.
+SunPack supports Windows 10 version 1709 or later and Windows 11. Supported file systems are NTFS and ReFS volumes with directory extended attributes (EAs). ReFS 3.14 on Windows 11 build 26200 passed testing. ReFS 3.4 on Windows 10 Enterprise LTSC 2021 lacks the required EAs. To check a volume, run `fsutil fsinfo volumeinfo X:` and look for extended attribute support.
 
 Download the latest `sunpack-windows-<arch>-<version>-setup.exe` from [GitHub Releases](https://github.com/Qinjingxue/Sunpack/releases/latest).
 

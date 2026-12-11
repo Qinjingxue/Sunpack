@@ -762,7 +762,7 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
                 let task = watched.join("missing-nested.zip");
                 scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
                     task.to_string_lossy().into_owned(), output.to_string_lossy().into_owned(),
-                    None, false)?.unwrap())).unwrap();
+                    OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())).unwrap();
                 scheduler.recover_pending(None).unwrap();
                 assert!(!output.exists());
                 assert!(scheduler.journal.state().pending(owner).is_some());
@@ -775,7 +775,7 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
                 for keep in [None, Some(true)] {
                     scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
                         output.to_string_lossy().into_owned(), output.to_string_lossy().into_owned(),
-                        keep, false)?.unwrap())).unwrap();
+                        keep.map_or(OutputAction::Start { exclusive: false, unpublished: &mut None }, OutputAction::Finish))?.unwrap())).unwrap();
                 }
             }
             let nested = surviving.join("unfinished.zip");
@@ -859,7 +859,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         let output = watched.join("interrupted-output");
         scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
             owner.to_owned(), output.to_string_lossy().into_owned(),
-            None, false)?.unwrap())).unwrap();
+            OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())).unwrap();
         let member = output.join("locked.txt");
         fs::write(&member, b"unfinished extraction").unwrap();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&member).unwrap();
@@ -892,7 +892,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         write_roots(&scheduler.root_file, std::slice::from_ref(&root)).unwrap();
         let held_output = watched.join("held-output");
         scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
-            owner.to_owned(), held_output.to_string_lossy().into_owned(), None, false)?.unwrap())).unwrap();
+            owner.to_owned(), held_output.to_string_lossy().into_owned(), OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())).unwrap();
         let held_member = held_output.join("locked.txt");
         fs::write(&held_member, b"unfinished output").unwrap();
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(&held_member).unwrap();

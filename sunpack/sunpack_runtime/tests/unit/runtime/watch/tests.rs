@@ -2064,11 +2064,11 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         }).unwrap();
         journal.commit(true, |state| {
             Ok(state.output_operation(owner, owner.to_owned(),
-                container.to_str().unwrap().to_owned(), None, false)?.unwrap())
+                container.to_str().unwrap().to_owned(), OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())
         }).unwrap();
         journal.commit(true, |state| {
             let mut operations = state.output_operation(owner, owner.to_owned(),
-                container.to_str().unwrap().to_owned(), Some(true), false)?.unwrap();
+                container.to_str().unwrap().to_owned(), OutputAction::Finish(true))?.unwrap();
             let candidate = watch_candidate_for_path(&source, None)?.unwrap();
             let mut blocker = observed_entry(&candidate, "failed_password");
             blocker.failure_payload.insert("input_checkpoints".into(), json!([{
@@ -2197,7 +2197,7 @@ fn flatten_recovery_rebases_durable_output_identities() {
                         owner,
                         owner.to_owned(),
                         root_text.to_owned(),
-                        None, false)?
+                        OutputAction::Start { exclusive: false, unpublished: &mut None })?
                     .unwrap())
             })
             .unwrap();

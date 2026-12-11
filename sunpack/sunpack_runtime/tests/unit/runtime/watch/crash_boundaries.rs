@@ -63,7 +63,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             for (task, output) in [(owner.as_path(), root.as_path()),
                 (segment.as_path(), wrapper), (nested.as_path(), nested_output.as_path())] {
                 operations.extend(state.output_operation(owner_text, task.to_string_lossy().into_owned(),
-                    output.to_string_lossy().into_owned(), None, false)?.unwrap());
+                    output.to_string_lossy().into_owned(), OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap());
             }
             store_source_cleanup(&mut operations, source_cleanup_id("crashed", 2), owner_text,
                 (nested_output.to_str().unwrap(), &fs::read_to_string(base.join("identity"))?),

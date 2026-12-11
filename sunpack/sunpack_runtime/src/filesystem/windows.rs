@@ -11,6 +11,20 @@ use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_OPENED, VOLUME_NAME_GUID
 
 type Handle = *mut c_void;
 
+/// Unlink the checked object on close, even while delete-sharing readers hold it.
+pub(crate) fn unlink_open(file: &File, extra_flags: u32) -> io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX};
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | extra_flags,
+    };
+    if unsafe { SetFileInformationByHandle(file.as_raw_handle(), FileDispositionInfoEx,
+        (&raw const info).cast(), std::mem::size_of_val(&info) as u32) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 const GENERIC_READ: u32 = 0x8000_0000;
 const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_SHARE_READ: u32 = 0x0000_0001;

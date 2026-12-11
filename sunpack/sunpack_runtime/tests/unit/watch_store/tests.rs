@@ -15,7 +15,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     let state = NativeWatchState::new();
     let pending = PendingRecord { path: owner.clone(), ..Default::default() };
     state.apply(&NativeWatchOperations(vec![Operation::PutPending(watch_path_key(&owner), Arc::new(pending))]));
-    let started = state.output_operation(&owner, owner.clone(), path.clone(), None, true).unwrap().unwrap();
+    let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
     state.apply(&started);
     let registered = state.pending(&owner).unwrap().output_identities[&path].clone();
 
@@ -25,7 +25,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     fs::create_dir(&output).unwrap();
     let current = crate::filesystem::directory_identity(&path).unwrap();
     assert_ne!(registered, current);
-    let completed = state.output_operation(&owner, owner.clone(), path.clone(), Some(true), false)
+    let completed = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Finish(true))
         .unwrap().unwrap();
     assert_eq!(completed.finished_output_identity(), Some(current.as_str()));
     state.apply(&completed);
@@ -108,7 +108,7 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
         .filter(|output| !pending.committed_roots.contains(output)).collect::<Vec<_>>(), vec![&second]);
     // Rollback may still discard the committed child after its active
     // reservation is retired. It must preserve the enclosing carrier.
-    let rollback = resumed.output_operation(&owner, task.clone(), first.clone(), Some(false), false)
+    let rollback = resumed.output_operation(&owner, task.clone(), first.clone(), OutputAction::Finish(false))
         .unwrap().unwrap();
     resumed.apply(&rollback);
     assert!(resumed.pending(&owner).unwrap().committed_roots.contains(&container));

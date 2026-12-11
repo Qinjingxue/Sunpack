@@ -18,7 +18,7 @@ use crate::pipeline::{
 use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
 use crate::scan::directory::{NativeDirectoryScanOptions, NativeWatchCatalog};
 use crate::scan::scope::NativeDiscoveryScope;
-use crate::watch_store::{is_path_under, recorded_file_is_absent, watch_path_key, SOURCE_DELETE_PREFIX};
+use crate::watch_store::{is_path_under, recorded_file_is_absent, watch_path_key, OutputAction, SOURCE_DELETE_PREFIX};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
@@ -7566,11 +7566,13 @@ impl WatchObserver {
         };
         let output = path.to_string_lossy().into_owned();
         let task = archive.path.to_string_lossy().into_owned();
+        let mut unpublished = None;
         self.journal.commit(true, |state| {
-            state
-                .output_operation(&owner, task, output, None, exclusive)?
+            let action = OutputAction::Start { exclusive, unpublished: &mut unpublished };
+            state.output_operation(&owner, task, output, action)?
                 .ok_or_else(|| io::Error::other("Watch input owner was retired before output"))
         })?;
+        if let Some(file) = unpublished { crate::filesystem::unpublished_output::clear(&file)?; }
         self.outputs.lock().unwrap().insert(key(path), owner);
         Ok(())
     }
@@ -7578,6 +7580,12 @@ impl WatchObserver {
 
 impl Observer for WatchObserver {
     const PUBLISHES_ROOTS: bool = true;
+
+    fn output_exists(&self, source: &Path, path: &Path) -> io::Result<bool> {
+        use crate::filesystem::unpublished_output;
+        if !path.try_exists()? { return Ok(false); }
+        Ok(!unpublished_output::reclaim_empty(source, path))
+    }
 
     fn input_admission_enabled(&self) -> bool { self.dedup_generation.is_some() }
 
@@ -7821,7 +7829,7 @@ impl Observer for WatchObserver {
                 let id = source_cleanup_id(&self.batch, receipt.id);
                 state.runtime_record(&id).is_none().then(|| (id, receipt))
             });
-            let mut operations = state.output_operation(&owner, task, output.clone(), Some(keep), false)?
+            let mut operations = state.output_operation(&owner, task, output.clone(), OutputAction::Finish(keep))?
                 .unwrap_or_else(NativeWatchOperations::empty);
             if let Some((id, receipt)) = intent {
                 if let Some(identity) = operations.finished_output_identity().map(str::to_owned) {
@@ -7860,7 +7868,7 @@ impl Observer for WatchObserver {
         let task = archive.to_string_lossy().into_owned();
         let output = output.to_string_lossy().into_owned();
         self.journal.commit(true, |state| {
-            Ok(state.output_operation(&owner, task, output, Some(false), false)?
+            Ok(state.output_operation(&owner, task, output, OutputAction::Finish(false))?
                 .unwrap_or_else(crate::watch_store::NativeWatchOperations::empty))
         })
     }
