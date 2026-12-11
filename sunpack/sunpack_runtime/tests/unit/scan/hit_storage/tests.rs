@@ -173,7 +173,7 @@ fn codecs_and_index_queries_preserve_the_sorted_multiset() {
 fn reordered_read_windows_reconcile_boundaries_and_spill() {
     let chunk = 64 * 1024;
     let chunks = 160;
-    let mut builder = Builder::new(chunks as u64 * chunk as u64, chunk, 6).unwrap();
+    let mut builder = Builder::new(chunks as u64 * chunk as u64, chunk).unwrap();
     let mut expected = [Vec::new(), Vec::new()];
     let mut random = 123456789u32;
     for ordinal in (0..chunks).rev() {
@@ -205,7 +205,7 @@ fn reordered_read_windows_reconcile_boundaries_and_spill() {
         for hit in source_hits {
             batch.push(hit);
         }
-        builder.push(prepare(batch, ordinal + 1 == chunks)).unwrap();
+        builder.push(prepare(batch, ordinal + 1 == chunks), 6).unwrap();
     }
     builder.arena.spill().unwrap();
     let store = builder.finish().unwrap();
@@ -237,13 +237,13 @@ fn reordered_read_windows_reconcile_boundaries_and_spill() {
 fn sparse_directory_spill_preserves_an_empty_secondary_stream() {
     let chunk = 65536;
     let chunks = 45000;
-    let mut builder = Builder::new(chunks as u64 * chunk, chunk as usize, 6).unwrap();
+    let mut builder = Builder::new(chunks as u64 * chunk, chunk as usize).unwrap();
     for ordinal in (0..chunks).rev() {
         let start = ordinal as u64 * chunk;
         let mut batch = HitBuffer::new(start, start, start + chunk, 11);
         batch.push(RawHit::new(start + 1000, 8));
         batch.push(RawHit::new(start + chunk - 1, 5));
-        builder.push(prepare(batch, ordinal + 1 == chunks)).unwrap();
+        builder.push(prepare(batch, ordinal + 1 == chunks), 6).unwrap();
     }
     let store = builder.finish().unwrap();
     assert!(matches!(store.dirs[0], Blob::Mapped(_)));

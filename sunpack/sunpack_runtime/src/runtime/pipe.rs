@@ -726,11 +726,11 @@ impl Server {
         let activity = ActiveRequest::new(Arc::clone(self));
         let handler = Arc::clone(self);
         let cancel = Cancellation::new();
-        let prepared = match self.host.scheduler.prepare_submit() {
+        let prepared = match self.host.scheduler().prepare_submit() {
             Ok(prepared) => prepared,
             Err(error) => return crate::pipeline::scheduling::Join::ready(Err(error)),
         };
-        let request = prepared.submit(self.host.scheduler.next_id(), Origin::Foreground, &cancel.clone(),
+        let request = prepared.submit(self.host.scheduler().next_id(), Origin::Foreground, &cancel.clone(),
             move |spawner| Box::pin(async move { handler.request(pipe, spawner, cancel, connected).await }));
         // Connection lifetime includes output/control and CLI cleanup, like the
         // protocol's on_closed callback after its owned work finishes.

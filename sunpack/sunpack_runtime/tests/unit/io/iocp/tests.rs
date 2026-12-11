@@ -28,7 +28,7 @@ fn panicking_callbacks_release_scan_resources_and_leave_pool_usable() {
                         discarded_results: 0,
                     }
                 },
-                |_| {
+                |_, _| {
                     if !worker_panic {
                         panic!("collect callback failed");
                     }
@@ -71,7 +71,7 @@ fn panicking_callbacks_release_scan_resources_and_leave_pool_usable() {
             results: data.len() - carry,
             discarded_results: 0,
         },
-        |count| {
+        |count, _| {
             matched += count;
             Ok(())
         },
@@ -83,7 +83,7 @@ fn panicking_callbacks_release_scan_resources_and_leave_pool_usable() {
 
 #[test]
 fn overlapped_offset_supports_files_above_four_gibabytes() {
-    let mut slot = IocpSlot::new(16);
+    let mut slot = IocpSlot::new(16).unwrap();
     configure_slot(&mut slot, (4u64 << 30) + 123, (4u64 << 30) + 1024, 512, 7).unwrap();
     assert_eq!(slot.overlapped.offset, 116);
     assert_eq!(slot.overlapped.offset_high, 1);
@@ -126,7 +126,7 @@ fn keeps_io_slots_independent_of_slow_scan_workers() {
                         discarded_results: 0,
                     }
                 },
-                |batch| {
+                |batch, _| {
                     actual.extend(batch);
                     Ok(())
                 },
@@ -176,7 +176,7 @@ fn short_job_sets_drain_with_overlap_and_no_spare_tail_buffers() {
                     discarded_results: 0,
                 }
             },
-            |piece| {
+            |piece, _| {
                 pieces.push(piece);
                 Ok(())
             },
@@ -208,7 +208,7 @@ fn reversed_completions_are_hashed_in_range_order_without_unbounded_reordering()
         for _ in 0..2 {
             if offset == bytes.len() { break; }
             let end = (offset + 131_071).min(bytes.len());
-            let mut slot = Box::new(IocpSlot::new(end - offset));
+            let mut slot = Box::new(IocpSlot::new(end - offset).unwrap());
             slot.buffer.copy_from_slice(&bytes[offset..end]);
             slot.read_start = start + offset as u64;
             slot.bytes_read = end - offset;
@@ -227,4 +227,46 @@ fn reversed_completions_are_hashed_in_range_order_without_unbounded_reordering()
     assert_eq!(ordered.next_offset, start + bytes.len() as u64);
     assert!(ordered.ready.iter().all(Option::is_none));
     assert_eq!(hash.digest128(), xxh3_128(&bytes));
+}
+
+#[test]
+fn cancelling_pending_read_leaves_another_handle_on_shared_port_live() {
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS};
+
+    // An empty pipe deterministically leaves ReadFile pending, including on a
+    // warm machine. Regular files alone cannot guarantee this interleaving.
+    fn server(which: &str) -> (std::path::PathBuf, [File; 2]) {
+        let path = std::path::PathBuf::from(format!(r"\\.\pipe\sunpack-iocp-{}-{which}", std::process::id()));
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // NativeResourceGuard canonicalizes the path before the scan opens it.
+        // Leave a second instance available for the actual overlapped handle.
+        let writers = std::array::from_fn(|_| {
+            let handle = unsafe {
+                CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_OUTBOUND, PIPE_REJECT_REMOTE_CLIENTS,
+                    2, 1024, 1024, 0, null())
+            };
+            assert_ne!(handle, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+            unsafe { File::from_raw_handle(handle) }
+        });
+        (path, writers)
+    }
+    let (first, _first_writer) = server("cancel");
+    let (second, mut second_writer) = server("finish");
+    let cancel = Cancellation::new();
+    let mut aborted = cancel.run(|| FileReads::open(&first, SHARE_ALL, true, true, |_| ())).unwrap();
+    let mut survivor = FileReads::open(&second, SHARE_ALL, true, true, |slot| slot.buffer[0]).unwrap();
+    aborted.submit(Box::new(IocpSlot::new(1).unwrap())).unwrap();
+    survivor.submit(Box::new(IocpSlot::new(1).unwrap())).unwrap();
+    assert!(aborted.immediate.is_empty() && survivor.immediate.is_empty());
+    cancel.cancel();
+    let Err(error) = aborted.next() else { panic!("cancelled read completed"); };
+    assert!(super::super::cancellation::is_cancellation(&error));
+    drop(aborted);
+    assert!(second_writer.iter_mut().any(|writer| writer.write_all(&[0x79]).is_ok()));
+    assert_eq!(survivor.next().unwrap().1, 0x79);
 }

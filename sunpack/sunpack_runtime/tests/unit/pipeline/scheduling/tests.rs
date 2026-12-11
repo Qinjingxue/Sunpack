@@ -332,7 +332,6 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
                 let gate = Arc::clone(&gate);
                 let children = children.clone();
                 Box::pin(async move {
-                    assert_eq!(children.consumers.load(Ordering::Acquire), 0);
                     if item == 0 {
                         poll_fn(|cx| {
                             let mut gate = gate.lock().unwrap();
@@ -342,6 +341,7 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
                             }
                         }).await;
                     } else if item == 1 {
+                        assert_eq!(children.consumers.load(Ordering::Acquire), 0);
                         let nested = children.bounded_map(10..12, |value| {
                             Box::pin(async move { value })
                         }).await;

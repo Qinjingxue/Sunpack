@@ -27,12 +27,12 @@ pub(crate) fn clear_password_pool() {
 
 fn seven_zip_password_pool() -> Option<Arc<rayon::ThreadPool>> {
     PASSWORD_POOL.acquire(|| {
-        let available = std::thread::available_parallelism().ok()?.get();
+        let available = crate::core::available_parallelism();
         let workers = std::env::var("SUNPACK_7Z_PASSWORD_WORKERS")
             .ok()
             .and_then(|value| value.parse::<usize>().ok())
-            .unwrap_or_else(|| available.saturating_add(available / 4))
-            .clamp(1, MAX_PASSWORD_WORKERS);
+            .unwrap_or(available)
+            .clamp(1, available.min(MAX_PASSWORD_WORKERS));
         rayon::ThreadPoolBuilder::new()
             .num_threads(workers)
             .thread_name(|index| format!("sunpack-7z-password-{index}"))

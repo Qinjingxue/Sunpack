@@ -21,7 +21,7 @@ use crate::scan::discovery::{
 use crate::scan::embedded::{NativeScanResult, RarInputResolution};
 use crate::scan::nested_authorization::authorize_nested_candidates;
 use crate::scan::scope::NativeDiscoveryScope;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -186,6 +186,65 @@ fn scan_discovery_scope(
 
 
 
+struct ScopeDiscovery {
+    table: NativeCandidateTable,
+    passwords: VerifiedPasswords,
+    retry: Option<Arc<RetryScope>>,
+    errors: Vec<InputError>,
+    scan_errors: Vec<DirectoryReadError>,
+}
+
+fn build_scope(
+    scope: NativeDiscoveryScope, selected: Option<(String, FileTargets)>,
+    options: &NativeDirectoryScanOptions, request: &Request, candidates: &CandidateSet,
+    shared_roots: &HashMap<String, String>,
+    snapshots: &mut HashMap<String, (NativeDirectorySnapshot, NativeDirectorySnapshot)>,
+    retain_task_context: bool,
+) -> io::Result<ScopeDiscovery> {
+    request.cancel.check_io()?;
+    let mut passwords = VerifiedPasswords::new();
+    let mut errors = Vec::new();
+    let (filtered, raw) = match (&selected, &request.watch_catalog) {
+        (Some((bucket, targets)), Some(catalog)) =>
+            options.catalog_snapshot(catalog, &scope, bucket,
+                |key| targets.contains_key(key))?,
+        (Some((_, targets)), None) if request.origin == Origin::Watch =>
+            options.scan_scope(&scope, Some(&|key| targets.contains_key(key)), false)?,
+        _ => scan_discovery_scope(options, &scope, selected.is_none(), shared_roots, snapshots)?,
+    };
+    let scan_errors = if shared_roots.contains_key(scope.key()) { Vec::new() }
+        else { filtered.scan_errors() };
+    let is_directory = selected.is_none();
+    let (bucket, targets) = selected.map_or((String::new(), None), |(bucket, targets)| (bucket, Some(targets)));
+    let mut table = configured_table(&scope.root, &raw, &filtered, targets.as_ref(), request,
+        !is_directory && request.config.embedded_scan.enabled);
+    let mut retain_retry = retain_task_context;
+    if let Err(error) = probe_relations(&mut table, &filtered, &raw, targets.as_ref(), candidates, &mut passwords, request) {
+        let Some(targets) = targets.filter(|_| request.watch_catalog.is_some()
+            && !crate::io::cancellation::is_cancellation(&error)) else { return Err(error); };
+        table = NativeCandidateTable::default();
+        if let Some(path) = targets.only_path() {
+            errors.push(watch_discovery_error(path.into(), error));
+            retain_retry = false;
+        } else {
+            // A real probe error must preserve the original per-target
+            // failure boundaries. Reuse the bucket and successful proofs.
+            for (path, target) in targets.into_singles() {
+                request.cancel.check_io()?;
+                match directory_table(&scope.root, &filtered, &raw, Some(target), candidates, &mut passwords, request) {
+                    Ok(mut single) => table.extend(&mut single),
+                    Err(error) if crate::io::cancellation::is_cancellation(&error) => return Err(error),
+                    Err(error) => errors.push(watch_discovery_error(path.into(), error)),
+                }
+            }
+        }
+    }
+    let retry = retain_retry.then(|| Arc::new(if is_directory {
+        RetryScope { scope: Arc::new(scope), snapshot: Some(raw), bucket }
+    } else { RetryScope::new(scope, raw, bucket, request) }));
+    Ok(ScopeDiscovery { table, passwords, retry, errors, scan_errors })
+}
+
 pub(crate) fn scan_options(config: &Config, deep: bool) -> io::Result<NativeDirectoryScanOptions> {
     let mut blacklist = Vec::new();
     let mut whitelist = Vec::new();
@@ -224,6 +283,16 @@ pub(super) fn discover(
     options: &NativeDirectoryScanOptions,
     candidates: &CandidateSet,
     retain_task_context: bool,
+) -> io::Result<Discovered> {
+    discover_ready(request, options, candidates, retain_task_context, None)
+}
+
+pub(super) fn discover_ready(
+    request: &Request,
+    options: &NativeDirectoryScanOptions,
+    candidates: &CandidateSet,
+    retain_task_context: bool,
+    ready: Option<&mut dyn FnMut(Vec<Task>)>,
 ) -> io::Result<Discovered> {
     let mut result = Discovered::default();
     let mut prepared = HashSet::new();
@@ -401,79 +470,53 @@ pub(super) fn discover(
             }
         }
     }
-    let mut shared_snapshots = HashMap::new();
-    let mut tables = Vec::new();
-    for scope in &scopes {
-        request.cancel.check_io()?;
-        let (filtered, raw) =
-            scan_discovery_scope(options, scope, true, &shared_roots, &mut shared_snapshots)?;
-        if !shared_roots.contains_key(scope.key()) {
-            result.scan_errors.extend(filtered.scan_errors());
+    // Independent roots and Watch buckets can build relation evidence together.
+    // Scopes sharing one physical enumeration stay with the same producer.
+    use rayon::prelude::*;
+    let work = scopes.into_iter().map(|scope| (scope, None)).chain(
+        by_parent.into_iter().map(|((_, bucket), (parent, targets))| {
+            let scope = requested_scope.cloned().unwrap_or_else(||
+                NativeDiscoveryScope::new(parent, max_depth, Vec::new()));
+            (scope, Some((bucket, FileTargets::new(targets))))
+        })
+    );
+    let mut groups = Vec::<Vec<_>>::new();
+    let mut owners = HashMap::new();
+    for (position, (scope, targets)) in work.enumerate() {
+        let index = shared_roots.get(scope.key()).map_or(groups.len(), |root|
+            *owners.entry(root).or_insert(groups.len()));
+        if index == groups.len() { groups.push(Vec::new()); }
+        groups[index].push((position, scope, targets));
+    }
+    let build_group = |group: Vec<_>| request.cancel.run(|| -> io::Result<_> {
+        let mut snapshots = HashMap::new();
+        let mut completed = Vec::with_capacity(group.len());
+        for (position, scope, selected) in group {
+            let built = build_scope(scope, selected, options, request, candidates,
+                &shared_roots, &mut snapshots, retain_task_context)?;
+            completed.push((position, built));
         }
-        let table = directory_table(&scope.root, &filtered, &raw, None, candidates, &mut verified, request)?;
+        if let Some((_, last)) = completed.last_mut() {
+            for (filtered, _) in snapshots.values() { last.scan_errors.extend(filtered.scan_errors()); }
+        }
+        Ok(completed)
+    });
+    let completed = if groups.len() <= 1 {
+        build_group(groups.pop().unwrap_or_default())?
+    } else {
+        let mut completed = groups.into_par_iter().map(build_group).collect::<io::Result<Vec<_>>>()?
+            .into_iter().flatten().collect::<Vec<_>>();
+        completed.sort_unstable_by_key(|row| row.0);
+        completed
+    };
+    let mut tables = Vec::with_capacity(completed.len());
+    for (_, ScopeDiscovery { table, passwords, retry, errors, scan_errors }) in completed {
+        verified.extend(passwords);
+        retry_scopes.extend(retry);
+        result.errors.extend(errors);
+        result.scan_errors.extend(scan_errors);
         tables.push(table);
-        if retain_task_context {
-            retry_scopes.push(Arc::new(RetryScope {
-                scope: Arc::new(scope.clone()),
-                snapshot: Some(raw),
-                bucket: String::new(),
-            }));
-        }
     }
-    for ((_, bucket), (parent, targets)) in by_parent {
-        request.cancel.check_io()?;
-        let scope = request.discovery_scope.clone().unwrap_or_else(|| {
-            NativeDiscoveryScope::new(
-                parent,
-                max_depth,
-                Vec::new(),
-            )
-        });
-        let targets = FileTargets::new(targets);
-        let (filtered, raw) = if let Some(catalog) = &request.watch_catalog {
-            options.catalog_snapshot(catalog, &scope, &bucket, |key| targets.contains_key(key))?
-        } else if request.origin == Origin::Watch {
-            options.scan_scope(&scope, Some(&|key| targets.contains_key(key)), false)?
-        } else {
-            scan_discovery_scope(options, &scope, false, &shared_roots, &mut shared_snapshots)?
-        };
-        if !shared_roots.contains_key(scope.key()) {
-            result.scan_errors.extend(filtered.scan_errors());
-        }
-        let mut table = configured_table(&scope.root, &raw, &filtered, Some(&targets), request, request.config.embedded_scan.enabled);
-        match probe_relations(&mut table, &filtered, &raw, Some(&targets), candidates, &mut verified, request) {
-            Ok(()) => tables.push(table),
-            Err(error) if request.watch_catalog.is_some() && !crate::io::cancellation::is_cancellation(&error) => {
-                // Main evaluates each Watch selection independently. On a
-                // real probe error, reuse the bucket snapshot to preserve
-                // those exact target/alias boundaries. Healthy buckets never
-                // rebuild a table or repeat password verification.
-                drop(table);
-                if let Some(path) = targets.only_path() {
-                    result.errors.push(watch_discovery_error(path.into(), error));
-                    continue;
-                }
-                let mut successful = NativeCandidateTable::default();
-                for (path, target) in targets.into_singles() {
-                    request.cancel.check_io()?;
-                    match directory_table(&scope.root, &filtered, &raw, Some(target), candidates, &mut verified, request) {
-                        Ok(mut single) => successful.extend(&mut single),
-                        Err(error) if crate::io::cancellation::is_cancellation(&error) => return Err(error),
-                        Err(error) => result.errors.push(watch_discovery_error(path.into(), error)),
-                    }
-                }
-                tables.push(successful);
-            }
-            Err(error) => return Err(error),
-        }
-        if retain_task_context {
-            retry_scopes.push(Arc::new(RetryScope::new(scope, raw, bucket, request)));
-        }
-    }
-    for (filtered, _) in shared_snapshots.values() {
-        result.scan_errors.extend(filtered.scan_errors());
-    }
-    drop(shared_snapshots);
     // Main resolves one combined candidate table. Watch batches already
     // partition file targets by catalog bucket, which stays the read boundary.
     if request.watch_catalog.is_none() {
@@ -484,11 +527,22 @@ pub(super) fn discover(
             tables.truncate(1);
         }
     }
-    result.project(&mut tables, candidates, &verified, request, false)?;
     if let Some(logical_scopes) = logical_scopes {
         retain_logical_retry_scopes(logical_scopes.into_values(), &mut retry_scopes);
-        assign_retry_scopes(&mut result.tasks, &retry_scopes);
     }
+    let first = if let (Some(emit), [table]) = (ready, tables.as_mut_slice()) {
+        if prepared_tasks.is_empty() && table.read_scopes.is_empty() {
+            let mut scope = Discovered::prepare(table, &verified, request, false)?;
+            let mut tasks = scope.take_settled(table);
+            if !tasks.is_empty() {
+                assign_retry_scopes(&mut tasks, &retry_scopes);
+                emit(tasks);
+            }
+            Some(scope)
+        } else { None }
+    } else { None };
+    Discovered::project_into(&mut tables, candidates, &verified, request, false, first, |scoped| result.absorb(scoped))?;
+    assign_retry_scopes(&mut result.tasks, &retry_scopes);
     let overlapping_views = tables.len()>1 && request.config.filesystem.read_views.has_mapped_views();
     let has_prepared = !prepared_tasks.is_empty();
     if has_prepared {
@@ -575,40 +629,6 @@ pub(super) struct OutputDiscovery {
 }
 
 impl OutputDiscovery {
-    pub(super) fn prepare_many<T: Send, U: Send>(
-        mut inputs: impl Iterator<Item = T>,
-        options: &NativeDirectoryScanOptions,
-        cancel: &crate::io::cancellation::Cancellation,
-        inventory: impl Fn(T) -> (U, NativeOutputInventory) + Sync,
-        mut emit: impl FnMut(U, Self),
-    ) -> io::Result<()> {
-        let prepare = |input| {
-            cancel.run(|| {
-                cancel.check_io()?;
-                let (key, inventory) = inventory(input);
-                let output = Self::prepare(inventory, options)?;
-                cancel.check_io()?;
-                Ok::<_, io::Error>((key, output))
-            })
-        };
-        while let Some(first) = inputs.next() {
-            let Some(second) = inputs.next() else {
-                let (key, output) = prepare(first)?;
-                emit(key, output);
-                break;
-            };
-            // Overlap filesystem walks and snapshot construction without
-            // creating a second pool of file-head readers.
-            let (first, second) = crate::analysis_native::volume_anchor::cheap_fast_probe_pool()
-                .install(|| rayon::join(|| prepare(first), || prepare(second)));
-            let (key, output) = first?;
-            emit(key, output);
-            let (key, output) = second?;
-            emit(key, output);
-        }
-        Ok(())
-    }
-
     pub(super) fn prepare(
         inventory: NativeOutputInventory,
         options: &NativeDirectoryScanOptions,
@@ -659,22 +679,15 @@ impl OutputDiscovery {
         );
     }
 
-    pub(super) fn discover_many(outputs: Vec<Self>, candidates: &CandidateSet, request: &Request) -> io::Result<Vec<Discovered>> {
-        let mut verified = HashMap::new();
-        let mut tables = outputs.iter().map(|output|
-            directory_table(&output.root, &output.filtered, &output.raw, None, candidates, &mut verified, request)
-        ).collect::<io::Result<Vec<_>>>()?;
-        let mut outputs = outputs.into_iter();
-        let mut results = Vec::with_capacity(outputs.len());
-        Discovered::project_into(&mut tables, candidates, &verified, request, true, |mut scoped| {
-            // Projection emits in table order, including empty scopes. Retire
-            // the snapshot here, apart from references needed for volume retry.
-            let Self { root, raw, filtered } = outputs.next().unwrap();
-            drop(filtered);
-            Self::authorize(root, raw, request, &mut scoped);
-            results.push(scoped);
-        })?;
-        Ok(results)
+    pub(super) fn discover(self, candidates: &CandidateSet, request: &Request) -> io::Result<Discovered> {
+        let Self { root, raw, filtered } = self;
+        let mut passwords = VerifiedPasswords::new();
+        let mut table = directory_table(&root, &filtered, &raw, None, candidates, &mut passwords, request)?;
+        drop(filtered);
+        let mut result = Discovered::default();
+        result.project(std::slice::from_mut(&mut table), candidates, &passwords, request, true)?;
+        Self::authorize(root, raw, request, &mut result);
+        Ok(result)
     }
 }
 
@@ -845,7 +858,7 @@ pub(super) fn retry_volume(
         }
         return Ok(None);
     }
-    for index in table.resolve()?.resolved_relations() {
+    for index in table.resolve(false)?.resolved_relations() {
         let task = project_task(table.project(index)?, DiscoverySource::Relations, &verified);
         if matches(&task.inputs[0]) {
             return Ok(Some(task));
@@ -1016,6 +1029,8 @@ fn probe_relations(
     Ok(())
 }
 
+enum ProjectedRow { Task(Task), Error(InputError, HashSet<String>) }
+
 struct PreparedScope {
     discovered: Discovered,
     batch: NativeEmbeddedBatch,
@@ -1024,7 +1039,35 @@ struct PreparedScope {
     inventories: Vec<read_views::RecursiveViews>,
 }
 
+impl PreparedScope {
+    fn take_settled(&mut self, table: &NativeCandidateTable) -> Vec<Task> {
+        if self.batch.len() == 0 || self.discovered.tasks.is_empty() {
+            return Vec::new();
+        }
+        let mut settled = self.batch.settled_paths(table);
+        let mut seen = HashSet::new();
+        for path in self.discovered.tasks.iter().flat_map(|task| &task.owned_paths) {
+            if let Some(&key) = settled.get(path_key(path).as_str()) {
+                if !seen.insert(key) { settled.remove(key); }
+            }
+        }
+        // Both partitions retain discovery order. A preceding unresolved
+        // family does not stall a standalone file with exclusive ownership.
+        self.discovered.tasks.extract_if(.., |task| {
+            matches!(task.owned_paths.as_slice(), [path] if settled.contains(path_key(path).as_str()))
+                && task.inputs.len() == 1 && task.inputs[0].failure.is_none()
+                && task.entry().volume_attempts.is_none()
+        }).collect()
+    }
+}
+
 impl Discovered {
+    fn absorb(&mut self, scoped: Self) {
+        self.tasks.extend(scoped.tasks);
+        self.blocked_paths.extend(scoped.blocked_paths);
+        self.errors.extend(scoped.errors);
+    }
+
     fn project(
         &mut self,
         tables: &mut [NativeCandidateTable],
@@ -1033,11 +1076,7 @@ impl Discovered {
         request: &Request,
         recursive: bool,
     ) -> io::Result<()> {
-        Self::project_into(tables, candidates, verified, request, recursive, |scoped| {
-            self.tasks.extend(scoped.tasks);
-            self.blocked_paths.extend(scoped.blocked_paths);
-            self.errors.extend(scoped.errors);
-        })
+        Self::project_into(tables, candidates, verified, request, recursive, None, |scoped| self.absorb(scoped))
     }
 
     fn project_into(
@@ -1046,62 +1085,59 @@ impl Discovered {
         verified: &VerifiedPasswords,
         request: &Request,
         recursive: bool,
+        prepared: Option<PreparedScope>,
         mut emit: impl FnMut(Self),
     ) -> io::Result<()> {
-        // Keep relation ownership local, but fill each bounded Embedded page
-        // across scopes, as main's discover_many_native does.
-        const PAGE_SIZE: usize = 256;
-        let mut scopes = VecDeque::new();
-        let mut first = 0;
-        while first < tables.len() {
-            if scopes.is_empty() {
-                scopes.push_back(Self::prepare(&mut tables[first], verified, request, recursive)?);
-            }
-            if scopes[0].batch.len() == 0 {
-                let PreparedScope { discovered: mut scoped, mut batch, mut embedded_tasks, admission, inventories }
-                    = scopes.pop_front().unwrap();
-                let mut table = std::mem::take(&mut tables[first]);
-                // No further page can use this scope once its peer frontier
-                // is drained. Resolve and release its evidence before scanning
-                // the remaining scopes.
-                let mut needs_merge = scoped.finish(&mut table, &mut batch, &mut embedded_tasks, candidates, verified)?;
-                if !table.read_scopes.is_empty() {
-                    let scopes = std::mem::take(&mut table.read_scopes);
-                    let mut masks = HashMap::new();
-                    let mut inventories = inventories.into_iter();
-                    for scope in &scopes {
-                        needs_merge |= read_views::discover(scope, &table,
-                            candidates, verified, request, admission, inventories.next(), &mut scoped, &mut masks)?;
+        let project = |mut table: NativeCandidateTable, prepared: Option<PreparedScope>| -> io::Result<Self> {
+            let mut scope = match prepared {
+                Some(prepared) => prepared,
+                None => Self::prepare(&mut table, verified, request, recursive)?,
+            };
+            while scope.batch.len() > 0 {
+                request.cancel.check_io()?;
+                let rows = scope.batch.scan_frontier(&mut table, |table, row| {
+                    Self::project_row(table, row, candidates, verified)
+                })?;
+                for row in rows {
+                    match row {
+                        Some(ProjectedRow::Task(task)) => scope.embedded_tasks.push(task),
+                        Some(ProjectedRow::Error(error, paths)) => {
+                            scope.discovered.errors.push(error);
+                            scope.discovered.blocked_paths.extend(paths);
+                        }
+                        None => {}
                     }
-                    read_views::refine_stream_masks(&mut scoped.tasks, request.deep, &masks)?;
                 }
-                if needs_merge && scoped.tasks.len() > 1 {
-                    merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
-                }
-                drop(table);
-                emit(scoped);
-                first += 1;
-                continue;
             }
+            let PreparedScope { discovered: mut scoped, mut batch, mut embedded_tasks, admission, inventories } = scope;
+            let mut needs_merge = scoped.finish(&mut table, &mut batch, &mut embedded_tasks, candidates, verified)?;
+            if !table.read_scopes.is_empty() {
+                let mut masks = HashMap::new();
+                let mut inventories = inventories.into_iter();
+                let scopes = std::mem::take(&mut table.read_scopes);
+                for scope in &scopes {
+                    needs_merge |= read_views::discover(scope, &table, candidates,
+                        verified, request, admission, inventories.next(), &mut scoped, &mut masks)?;
+                }
+                read_views::refine_stream_masks(&mut scoped.tasks, request.deep, &masks)?;
+            }
+            if needs_merge && scoped.tasks.len() > 1 {
+                merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
+            }
+            Ok(scoped)
+        };
+        if tables.len() == 1 {
+            emit(project(std::mem::take(&mut tables[0]), prepared)?);
+        } else if !tables.is_empty() {
+            // Independent roots use the same completion-driven leases as files.
+            // No thread waits on another root to scan or resolve its own peers.
+            let mut first = prepared;
+            let work = tables.iter_mut().map(|table| (std::mem::take(table), first.take()));
+            let rows = crate::scan::dispatch::scan(work, |(table, _)| table.scan_bytes(),
+                &request.cancel, &mut None, |(table, scope), _| Some(project(table, scope)));
             request.cancel.check_io()?;
-            let mut count = 0;
-            let mut width = 0;
-            while count < PAGE_SIZE && first + width < tables.len() {
-                if width == scopes.len() {
-                    scopes.push_back(Self::prepare(&mut tables[first + width], verified, request, recursive)?);
-                }
-                let scope = &scopes[width];
-                width += 1;
-                // Include mapped files in the lookahead even when they have no physical jobs.
-                let mapped = scope.inventories.iter().map(|inv| inv.len()).sum::<usize>();
-                count += scope.batch.len().max(mapped).max(1);
-            }
-            let groups = tables[first..first + width].iter_mut().zip(scopes.iter_mut())
-                .map(|(table, scope)| (table, &mut scope.batch)).collect();
-            for (group, rows) in NativeEmbeddedBatch::scan_pages(groups, PAGE_SIZE)? {
-                let scope = &mut scopes[group];
-                scope.discovered.project_rows(&tables[first + group], rows, &mut scope.embedded_tasks, candidates, verified)?;
-            }
+            // Recursive authorization and reporting consume original table order.
+            for (_, result) in rows { emit(result?); }
         }
         Ok(())
     }
@@ -1114,7 +1150,16 @@ impl Discovered {
     ) -> io::Result<PreparedScope> {
         table.dedupe();
         let mut discovered = Self::default();
-        let mut routes = if request.deep { table.deep_routes() } else { table.resolve()? };
+        let embedded = request.config.embedded_scan;
+        let ratio = if recursive { embedded.recursive_candidate_ratio } else { 0.0 };
+        let embedded_disabled = (!embedded.enabled && !request.deep) || ratio >= 1.0;
+        let mut routes = if !request.deep {
+            table.resolve(!embedded_disabled)?
+        } else if embedded_disabled {
+            Default::default()
+        } else {
+            table.deep_routes()
+        };
         let relations = routes.relations.iter().map(|&(index, _)| (index, DiscoverySource::Relations));
         let detected = routes.detected.iter().map(|&index| (index, DiscoverySource::Detection));
         let require_complete = request.config.extraction.content_requirement == ContentRequirement::Complete;
@@ -1123,10 +1168,8 @@ impl Discovered {
             task.apply_content_requirement(require_complete);
             discovered.tasks.push(task);
         }
-        let embedded = request.config.embedded_scan;
-        let ratio = if recursive { embedded.recursive_candidate_ratio } else { 0.0 };
         let mut inventories = Vec::new();
-        let admission = if (!embedded.enabled && !request.deep) || ratio >= 1.0 {
+        let admission = if embedded_disabled {
             EmbeddedAdmission::Disabled
         } else if ratio <= 0.0 {
             EmbeddedAdmission::All
@@ -1152,47 +1195,30 @@ impl Discovered {
         })
     }
 
-    fn project_rows(
-        &mut self,
-        table: &NativeCandidateTable,
-        rows: Vec<EmbeddedPageRow>,
-        embedded_tasks: &mut Vec<Task>,
-        candidates: &CandidateSet,
+    fn project_row(table: &NativeCandidateTable, row: EmbeddedPageRow, candidates: &CandidateSet,
         verified: &VerifiedPasswords,
-    ) -> io::Result<()> {
-        for row in rows {
-            let scan = match row.result {
-                Ok(scan) => scan,
-                Err(error) => {
-                    let (path, format) = table.summary(row.index);
-                    let failure = embedded_read_failure(path, error.to_string());
-                    if format.is_empty() {
-                        table.extend_path_keys(row.index, &mut self.blocked_paths);
-                        self.errors.push(InputError {
-                            path: PathBuf::from(path),
-                            message: failure.message.clone(),
-                            kind: InputErrorKind::EmbeddedDiscovery,
-                            failure: Some(Box::new(failure)),
-                            scan_operation: None,
-                        });
-                    } else {
-                        let mut task = project_task(
-                            table.project(row.index)?,
-                            DiscoverySource::Embedded,
-                            verified,
-                        );
-                        task.inputs[0].failure = Some(failure);
-                        embedded_tasks.push(task);
-                    }
-                    continue;
+    ) -> io::Result<Option<ProjectedRow>> {
+        let scan = match row.result {
+            Ok(scan) => scan,
+            Err(error) => {
+                let (path, format) = table.summary(row.index);
+                let failure = embedded_read_failure(path, error.to_string());
+                if format.is_empty() {
+                    let mut paths = HashSet::new();
+                    table.extend_path_keys(row.index, &mut paths, None);
+                    let error = InputError {
+                        path: PathBuf::from(path), message: failure.message.clone(),
+                        kind: InputErrorKind::EmbeddedDiscovery, failure: Some(Box::new(failure)), scan_operation: None,
+                    };
+                    return Ok(Some(ProjectedRow::Error(error, paths)));
                 }
-            };
-            let task = project_task(table.project(row.index)?, DiscoverySource::Embedded, verified);
-            if let Some(task) = project_segments(task, &scan, HashMap::new(), candidates, None)? {
-                embedded_tasks.push(task);
+                let mut task = project_task(table.project(row.index)?, DiscoverySource::Embedded, verified);
+                task.inputs[0].failure = Some(failure);
+                return Ok(Some(ProjectedRow::Task(task)));
             }
-        }
-        Ok(())
+        };
+        let task = project_task(table.project(row.index)?, DiscoverySource::Embedded, verified);
+        Ok(project_segments(task, &scan, HashMap::new(), candidates, None)?.map(ProjectedRow::Task))
     }
 
     fn finish(

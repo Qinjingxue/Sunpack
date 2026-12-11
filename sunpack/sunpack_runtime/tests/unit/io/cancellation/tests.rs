@@ -82,7 +82,7 @@ fn cancellation_drains_live_scan_and_preserves_other_requests() {
                     discarded_results: 0,
                 }
             },
-            |count| {
+            |count, _| {
                 matched += count;
                 Ok(())
             },
@@ -106,7 +106,7 @@ fn cancellation_drains_live_scan_and_preserves_other_requests() {
             results: data.len(),
             discarded_results: 0,
         },
-        |count| {
+        |count, _| {
             surviving += count;
             Ok(())
         },

@@ -244,7 +244,7 @@ fn cancel_and_shared_driver_progress_while_request_configuration_is_blocked() {
     impl Drop for Release { fn drop(&mut self) { if let Some(sender) = self.0.take() { let _ = sender.send(()); } } }
     let release = Release(Some(release));
     let token = cancel.clone();
-    let request = server.host.scheduler.submit(server.host.scheduler.next_id(), Origin::Foreground, &cancel,
+    let request = server.host.scheduler().submit(server.host.scheduler().next_id(), Origin::Foreground, &cancel,
         move |spawner| Box::pin(async move {
             let writer = connection.clone();
             let output = spawner.spawn(Box::pin(async move { writer.pump_output().await }));
@@ -266,7 +266,7 @@ fn cancel_and_shared_driver_progress_while_request_configuration_is_blocked() {
     client.write_all(&CANCEL.to_be_bytes()).unwrap();
     observed.recv_timeout(Duration::from_secs(10)).expect("cancel waited for configuration");
     let (advanced, light) = mpsc::channel();
-    let second = server.host.scheduler.submit(server.host.scheduler.next_id(), Origin::Foreground, &Cancellation::new(),
+    let second = server.host.scheduler().submit(server.host.scheduler().next_id(), Origin::Foreground, &Cancellation::new(),
         move |_| Box::pin(async move { advanced.send(()).unwrap(); }));
     light.recv_timeout(Duration::from_secs(10)).expect("shared control driver was blocked");
     let mut kind = [0]; client.read_exact(&mut kind).unwrap();
@@ -291,7 +291,7 @@ fn real_prompt_resize_cancel_and_panic_flush_settle_all_connection_work() {
     });
     connection.set_language(crate::core::i18n::Language::Zh);
     let cancel = connection.cancel.clone();
-    let request = server.host.scheduler.submit(server.host.scheduler.next_id(), Origin::Foreground, &cancel,
+    let request = server.host.scheduler().submit(server.host.scheduler().next_id(), Origin::Foreground, &cancel,
         move |spawner| Box::pin(async move {
             let _close = CloseConnection(connection.clone());
             let writer = connection.clone();
@@ -391,7 +391,7 @@ fn status_stream_is_passive_and_disconnect_releases_subscription() {
     let bytes = read_field(&mut client, length).unwrap();
     let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(status, serde_json::json!({"running":false,"enabled":false,"phase":"stopped"}));
-    assert!(!server.host.scheduler.pool_retained());
+    assert!(!server.host.scheduler().pool_retained());
     {
         let activity = server.activity.lock().unwrap();
         assert_eq!(activity.active, 1);

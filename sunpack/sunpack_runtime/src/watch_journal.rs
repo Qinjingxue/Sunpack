@@ -7,6 +7,7 @@ use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::task::{Poll, Waker};
 use std::thread;
 
 const WRITER_BATCH_MAX_RECORDS: usize = 64;
@@ -44,27 +45,32 @@ impl Shared {
     fn wait_for(&self, id: &Arc<StreamId>, seq: u64, goal: TicketGoal) -> Result<u64, String> {
         let mut state = lock_state(self);
         loop {
-            let live = state.streams.get(id.key.as_ref()).filter(|stream| Arc::ptr_eq(&stream.id, id));
-            let frontier = live.map(|stream| &stream.frontier).or_else(|| id.retired.get())
-                .ok_or("Watch journal stream is unavailable")?;
-            if let Some(error) = &frontier.error {
-                return Err(error.clone());
-            }
-            let reached = match goal {
-                TicketGoal::Written => frontier.written_seq,
-                TicketGoal::Durable => frontier.durable_seq,
-                TicketGoal::Sealed => frontier.sealed_seq,
-            };
-            if reached >= seq {
-                return Ok(frontier.written_bytes);
-            }
-            if live.is_none() {
-                return Err("Watch journal stream closed before the requested frontier".to_string());
-            }
+            if let Poll::Ready(result) = state.progress(id, seq, goal) { return result; }
             state = self
                 .cv
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+impl RuntimeState {
+    fn progress(&self, id: &Arc<StreamId>, seq: u64, goal: TicketGoal) -> Poll<Result<u64, String>> {
+        let live = self.streams.get(id.key.as_ref()).filter(|stream| Arc::ptr_eq(&stream.id, id));
+        let frontier = live.map(|stream| &stream.frontier).or_else(|| id.retired.get())
+            .ok_or("Watch journal stream is unavailable")?;
+        if let Some(error) = &frontier.error { return Poll::Ready(Err(error.clone())); }
+        let reached = match goal {
+            TicketGoal::Written => frontier.written_seq,
+            TicketGoal::Durable => frontier.durable_seq,
+            TicketGoal::Sealed => frontier.sealed_seq,
+        };
+        if reached >= seq {
+            Poll::Ready(Ok(frontier.written_bytes))
+        } else if live.is_none() {
+            Poll::Ready(Err("Watch journal stream closed before the requested frontier".into()))
+        } else {
+            Poll::Pending
         }
     }
 }
@@ -198,6 +204,43 @@ impl NativeJournalTicket {
         self.wait_for(self.goal).map_err(io::Error::other)
     }
 
+    // Each submitted append owns a distinct sequence. Only its owner may
+    // register the async acknowledgement, including across a stream restart.
+    pub(crate) async fn wait_durable_append(&mut self) -> io::Result<u64> {
+        debug_assert!(self.requires_durability());
+        let mut wait = DurableAppendWait { ticket: self, registered: false };
+        std::future::poll_fn(|cx| {
+            let ticket = &wait.ticket;
+            let mut state = lock_state(&ticket.shared);
+            let progress = state.progress(&ticket.stream, ticket.seq, TicketGoal::Durable);
+            if progress.is_pending() {
+                let stream = state.streams.get_mut(&ticket.stream.key).unwrap();
+                stream.durable_waiters.entry(ticket.seq)
+                    .and_modify(|wake| wake.clone_from(cx.waker())).or_insert_with(|| cx.waker().clone());
+                wait.registered = true;
+            } else {
+                wait.registered = false;
+            }
+            progress
+        }).await.map_err(io::Error::other)
+    }
+}
+
+struct DurableAppendWait<'a> {
+    ticket: &'a NativeJournalTicket,
+    registered: bool,
+}
+
+impl Drop for DurableAppendWait<'_> {
+    fn drop(&mut self) {
+        if self.registered {
+            let mut state = lock_state(&self.ticket.shared);
+            if let Some(stream) = state.streams.get_mut(&self.ticket.stream.key)
+                .filter(|stream| Arc::ptr_eq(&stream.id, &self.ticket.stream)) {
+                stream.durable_waiters.remove(&self.ticket.seq);
+            }
+        }
+    }
 }
 
 struct SegmentState {
@@ -212,6 +255,7 @@ struct StreamState {
     id: Arc<StreamId>,
     frontier: StreamFrontier,
     requested_seq: u64,
+    durable_waiters: BTreeMap<u64, Waker>,
     segments: BTreeMap<u64, SegmentState>,
     #[cfg(test)]
     write_calls: u64,
@@ -229,6 +273,7 @@ impl StreamState {
             }),
             frontier: StreamFrontier::default(),
             requested_seq: 0,
+            durable_waiters: BTreeMap::new(),
             segments: BTreeMap::new(),
             #[cfg(test)]
             write_calls: 0,
@@ -426,7 +471,7 @@ impl JournalRuntime {
                 stream_state.frontier.written_seq
             ));
         }
-        self.shared.cv.notify_all();
+        publish_frontier(&self.shared, state, stream);
         Ok(())
     }
 
@@ -450,25 +495,33 @@ fn fail_stream(shared: &Shared, stream: &str, error: impl Into<String>) {
     if let Some(stream_state) = state.streams.get_mut(stream) {
         stream_state.frontier.error.get_or_insert_with(|| error.into());
     }
-    retire_closed_stream(&mut state, stream);
-    shared.cv.notify_all();
+    publish_frontier(shared, state, stream);
 }
 
-fn retire_closed_stream(state: &mut RuntimeState, key: &str) {
-    let ready = state
-        .streams
-        .get(key)
-        .is_some_and(|stream| {
-            let frontier = &stream.frontier;
-            stream.owners == 0 && (frontier.error.is_some() || frontier.durable_seq >= frontier.written_seq)
-        });
-    if !ready {
-        return;
+fn publish_frontier(shared: &Shared, mut state: MutexGuard<'_, RuntimeState>, key: &str) {
+    let mut wakes = BTreeMap::new();
+    if let Some(stream) = state.streams.get_mut(key) {
+        let frontier = &stream.frontier;
+        let retire = stream.owners == 0 && (frontier.error.is_some() || frontier.durable_seq >= frontier.written_seq);
+        if !stream.durable_waiters.is_empty() {
+            let through = if retire || frontier.error.is_some() { u64::MAX } else { frontier.durable_seq };
+            if stream.durable_waiters.first_key_value().is_some_and(|(&seq, _)| seq <= through) {
+                wakes = std::mem::take(&mut stream.durable_waiters);
+                if wakes.last_key_value().is_some_and(|(&seq, _)| seq > through) {
+                    stream.durable_waiters = wakes.split_off(&(through + 1));
+                }
+            }
+        }
+        if retire {
+            let stream = state.streams.remove(key).unwrap();
+            // Tickets for this incarnation retain its final result across reopen.
+            let _ = stream.id.retired.set(stream.frontier);
+            crate::collections::trim_map(&mut state.streams);
+        }
     }
-    let stream = state.streams.remove(key).expect("checked stream");
-    // Removal uniquely owns publication; tickets only read this terminal state.
-    let _ = stream.id.retired.set(stream.frontier);
-    crate::collections::trim_map(&mut state.streams);
+    drop(state);
+    shared.cv.notify_all();
+    for wake in wakes.into_values() { wake.wake(); }
 }
 
 fn open_segment(path: &Path, kind: Kind) -> io::Result<TrackedFile> {
@@ -671,8 +724,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     entry.requested_seq = entry.requested_seq.max(target);
                     entry.owners = entry.owners.saturating_sub(1);
                 }
-                retire_closed_stream(&mut state, &stream.key);
-                shared.cv.notify_all();
+                publish_frontier(&shared, state, &stream.key);
                 if let Some(done) = done {
                     let _ = done.send(target);
                 }
@@ -811,8 +863,8 @@ fn next_flush_work(shared: &Shared) -> FlushWork {
                 frontier.durable_seq = frontier.durable_seq.max(target);
                 close_ready_segments(stream);
                 let key = Arc::clone(&stream.id.key);
-                retire_closed_stream(&mut state, &key);
-                shared.cv.notify_all();
+                publish_frontier(shared, state, &key);
+                state = lock_state(shared);
                 continue;
             }
 
@@ -855,8 +907,7 @@ fn flusher_loop(shared: Arc<Shared>) {
                 .frontier
                 .error
                 .get_or_insert_with(|| format!("native Watch journal flush failed: {error}"));
-            retire_closed_stream(&mut state, &stream.key);
-            shared.cv.notify_all();
+            publish_frontier(&shared, state, &stream.key);
             continue;
         }
         #[cfg(test)]
@@ -865,8 +916,7 @@ fn flusher_loop(shared: Arc<Shared>) {
         }
         stream_state.frontier.durable_seq = stream_state.frontier.durable_seq.max(target);
         close_ready_segments(stream_state);
-        retire_closed_stream(&mut state, &stream.key);
-        shared.cv.notify_all();
+        publish_frontier(&shared, state, &stream.key);
     }
 }
 

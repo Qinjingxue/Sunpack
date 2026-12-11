@@ -121,7 +121,7 @@ fn embedded() -> Result<(), Box<dyn std::error::Error>> {
     measure(
         || {
             let started = Instant::now();
-            let scan = scan_embedded_path(&args.path, 1)?;
+            let scan = scan_embedded_path(&args.path, true)?;
             Ok((started.elapsed().as_secs_f64(), scan))
         },
         args.runs,

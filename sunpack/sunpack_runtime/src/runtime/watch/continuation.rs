@@ -266,7 +266,7 @@ struct FlattenPublication<'a> {
 impl Observer for FlattenPublication<'_> {
     fn notify(&self, _: Event) {}
 
-    fn before_flatten(
+    async fn before_flatten(
         &self,
         root: &Path,
         work: &Path,
@@ -286,7 +286,7 @@ impl Observer for FlattenPublication<'_> {
         )
     }
 
-    fn after_flatten(
+    async fn after_flatten(
         &self,
         _: crate::pipeline::TaskId,
         root: &Path,

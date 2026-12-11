@@ -1,7 +1,8 @@
 use std::fs;
+use std::io::Write;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) fn fuzz_random(state: &mut u32) -> u32 {
     *state ^= *state << 13;
@@ -34,12 +35,20 @@ pub(crate) fn fuzz_replay(default_seed: u32, default_cases: usize) -> (u32, Rang
 }
 
 pub(crate) fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time should be monotonic enough for tests")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("sunpack_runtime_{name}_{nonce}.bin"));
-    fs::write(&path, contents).expect("write test file");
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir();
+    let path = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("sunpack_runtime_{name}_{}_{id}.bin", std::process::id()));
+        match fs::File::create_new(&path) {
+            Ok(mut file) => {
+                file.write_all(contents).expect("write test file");
+                break path;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create test file: {error}"),
+        }
+    };
     // CI's TEMP can use an 8.3 user directory. Production observations resolve
     // existing files, so fixtures must use the same namespace before deriving
     // sibling directories and constructing Watch state directly.

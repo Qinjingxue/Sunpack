@@ -9,6 +9,7 @@ extern "C" __declspec(dllimport) void __cdecl SetOaNoCache();
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -76,22 +77,29 @@ std::wstring utf8_to_wide(std::string_view value) {
 #endif
 }
 
-void wide_to_utf8(std::wstring_view value, std::string& out) {
+std::size_t append_utf8(std::string& out, std::wstring_view value) {
+    if (value.empty()) return 0;
+    const auto offset = out.size();
 #ifdef _WIN32
-    const int bytes = value.empty() ? 0 : WideCharToMultiByte(CP_UTF8, 0, value.data(),
-        static_cast<int>(value.size()), nullptr, 0, nullptr, nullptr);
-    out.resize(bytes);
-    if (bytes != 0) {
-        WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), out.data(), bytes, nullptr, nullptr);
-    }
+    if (value.size() > INT_MAX) throw std::length_error("UTF-16 string exceeds Windows conversion length");
+    const int chars = static_cast<int>(value.size());
+    // Each UTF-16 code unit needs at most three UTF-8 bytes, including lone
+    // surrogates converted to replacement characters. Convert directly once.
+    const int capacity = chars <= INT_MAX / 3 ? chars * 3 :
+        WideCharToMultiByte(CP_UTF8, 0, value.data(), chars, nullptr, 0, nullptr, nullptr);
+    out.resize(offset + capacity);
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, value.data(), chars,
+        out.data() + offset, capacity, nullptr, nullptr);
+    out.resize(offset + bytes);
 #else
-    out.assign(value.begin(), value.end());
+    out.append(value.begin(), value.end());
 #endif
+    return out.size() - offset;
 }
 
 std::string wide_to_utf8(std::wstring_view value) {
     std::string out;
-    wide_to_utf8(value, out);
+    append_utf8(out, value);
     return out;
 }
 
@@ -467,12 +475,131 @@ WorkerRequest parse_worker_request(wire::RequestReader& reader) {
     return request;
 }
 
-std::mutex g_output_mutex;
+constexpr std::size_t kManifestChunkBytes = 512 * 1024;
 
-void print_frame(const std::string& payload) {
-    std::lock_guard<std::mutex> lock(g_output_mutex);
-    wire::write(std::cout, payload);
-    std::cout.flush();
+// Small events normally take the direct path. A manifest that can fill the
+// pipe hands stdout to one thread-pool callback. While it drains, every sender
+// uses the same ordered queue, including the result following the last chunk.
+class FrameOutput {
+public:
+    // Installed once by the protocol owner before the first send.
+    void on_failure(std::function<void()> notify) { on_failure_ = std::move(notify); }
+    bool failed() const noexcept { return failed_.load(std::memory_order_acquire); }
+    void check() const {
+        if (failed()) throw std::runtime_error("worker stdout write or flush failed");
+    }
+
+    void send(std::string payload, bool manifest = false) {
+        const auto bytes = payload.size() + 8;
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [&] {
+            return failed() || queued_bytes_ == 0 ||
+                (bytes <= kManifestChunkBytes && queued_bytes_ <= kManifestChunkBytes - bytes);
+        });
+        if (failed()) return;
+        if (!running_ && (!manifest || bytes <= pipe_capacity())) {
+            running_ = true;
+            lock.unlock();
+            drain(&payload);
+            return;
+        }
+        // Queued storage must outlive the caller's memory job, including for
+        // diagnostic/progress frames emitted inside a decoder callback.
+        const bool job_owned = payload.capacity() >= SUNPACK_LARGE_ALLOCATION - 1 &&
+            sunpack::sevenzip::current_native_memory_job() != nullptr;
+        sunpack::sevenzip::NativeMemoryScope uncharged(nullptr);
+        if (job_owned) pending_.push_back(payload);
+        else pending_.push_back(std::move(payload));
+        queued_bytes_ += bytes;
+        if (running_) return;
+        running_ = true;
+        if (!start_callback()) {
+            lock.unlock();
+            drain();
+        }
+    }
+
+    void finish() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        changed_.wait(lock, [&] { return !running_; });
+    }
+
+private:
+    static std::size_t pipe_capacity() {
+        static const std::size_t bytes = [] {
+            DWORD out = 0;
+            return GetNamedPipeInfo(GetStdHandle(STD_OUTPUT_HANDLE), nullptr, &out, nullptr, nullptr) && out
+                ? static_cast<std::size_t>(out) : kManifestChunkBytes;
+        }();
+        return bytes;
+    }
+
+    bool start_callback() noexcept {
+        return TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void* context) {
+            static_cast<FrameOutput*>(context)->drain();
+        }, this, nullptr) != FALSE;
+    }
+
+    static void flush() {
+        if (!std::cout.flush()) throw std::runtime_error("worker frame flush failed");
+    }
+
+    void drain(const std::string* direct = nullptr) noexcept {
+        try {
+            if (direct) {
+                wire::write(std::cout, *direct);
+                flush();
+            }
+            for (;;) {
+                std::vector<std::string> batch;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (pending_.empty()) {
+                        running_ = false;
+                        changed_.notify_all();
+                        return;
+                    }
+                    // Other senders queued behind a direct write. Hand the
+                    // backlog off without tying this producer to their writes.
+                    if (direct && start_callback()) return;
+                    direct = nullptr;
+                    batch.swap(pending_);
+                    queued_bytes_ = 0;
+                    changed_.notify_all();
+                }
+                for (const auto& payload : batch) wire::write(std::cout, payload);
+                flush();
+            }
+        } catch (...) {
+            // The stream is terminal. Never throw through a worker, monitor
+            // or Win32 callback. Stop retaining frames and wake their producers.
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                failed_.store(true, std::memory_order_release);
+                decltype(pending_){}.swap(pending_);
+                queued_bytes_ = 0;
+                changed_.notify_all();
+            }
+            if (on_failure_) on_failure_();
+            std::lock_guard<std::mutex> lock(mutex_);
+            running_ = false;
+            changed_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable changed_;
+    std::vector<std::string> pending_;
+    std::size_t queued_bytes_ = 0;
+    bool running_ = false;
+    std::atomic<bool> failed_{false};
+    std::function<void()> on_failure_;
+};
+
+FrameOutput g_output;
+
+void print_frame(std::string payload) {
+    g_output.send(std::move(payload));
 }
 
 void print_job_event(const std::string& job_id, const char* event) {
@@ -495,27 +622,24 @@ std::string input_trace_wire(const sunpack::sevenzip::ExtractInputTrace& trace) 
 }
 #endif
 
-// Bound each serialized event by bytes, including its routing envelope. The
-// retained buffer is reused; no result-sized intermediate string is built.
+// Write each row straight into its frame. A single unusually large row is
+// permitted as before, and no result-sized intermediate string is built.
 class WorkerChunks {
 public:
     WorkerChunks(const std::string& job_id, const char* type, const char* field)
         : prefix_((wire::object() + wire::key("type")) + wire::text(type) + wire::key("job_id") + wire::text(job_id) + wire::key("seq")),
           field_(field) {}
 
-    void append(const std::string& row) {
-        // A single large row is its own frame; chunk size is a batching target.
-        if (count_ && buffer_.size() + 1 + row.size() + 2 > kChunkBytes) {
-            flush();
-        }
-        if (!count_) {
+    std::string& begin_row(std::size_t max_bytes) {
+        if (!buffer_.empty() && buffer_.size() + max_bytes + 2 > kManifestChunkBytes) flush();
+        if (buffer_.empty()) {
             buffer_ += prefix_;
             buffer_ += wire::number(seq_);
             buffer_ += wire::key(field_);
             buffer_ += wire::array();
         }
-        buffer_ += row;
-        ++count_;
+        buffer_.push_back(wire::kArray);
+        return buffer_;
     }
 
     std::size_t finish() {
@@ -525,20 +649,17 @@ public:
 
 private:
     void flush() {
-        if (!count_) { return; }
+        if (buffer_.empty()) return;
         buffer_ += (wire::end() + wire::end());
-        print_frame(buffer_);
+        g_output.send(std::move(buffer_), true);
         ++seq_;
-        count_ = 0;
         buffer_.clear();
     }
 
-    static constexpr std::size_t kChunkBytes = 512 * 1024;
     std::string prefix_;
     std::string_view field_;
     std::string buffer_;
     std::size_t seq_ = 0;
-    std::size_t count_ = 0;
 };
 
 #ifdef SUP7Z_DEBUG
@@ -581,8 +702,6 @@ std::string verified_manifest_wire(const std::string& job_id, sunpack::sevenzip:
     unsigned int file_count = 0;
     unsigned long long total_size = 0;
     bool complete = true;
-    std::string row, path;
-    if (chunks) row.reserve(256);
     auto& items = result.output_trace.items;
     for (auto& item : items) {
         if (item.is_dir) continue;
@@ -590,10 +709,13 @@ std::string verified_manifest_wire(const std::string& job_id, sunpack::sevenzip:
         total_size += item.bytes_written;
         complete = complete && item.done;
         if (!chunks) continue;
-        row.clear();
-        row += wire::array();
-        wide_to_utf8(item.output_path, path);
-        wire::append_text(row, path);
+        // Two string headers, two row delimiters, three variable-width numbers.
+        auto& row = chunks->begin_row(item.output_path.size() * 3 + item.magic.size() + 2 * 5 + 2 + 3 * 9);
+        row.push_back(wire::kText);
+        const auto length_offset = row.size();
+        row.resize(length_offset + sizeof(std::uint32_t));
+        const auto bytes = static_cast<std::uint32_t>(append_utf8(row, item.output_path));
+        std::memcpy(row.data() + length_offset, &bytes, sizeof(bytes)); // Windows is little-endian.
         wire::append_number(row, item.has_expected_size ? item.expected_size : item.bytes_written);
         if (partial) {
             const bool verified = verified_file(item);
@@ -605,11 +727,10 @@ std::string verified_manifest_wire(const std::string& job_id, sunpack::sevenzip:
         if (item.has_mtime_ns) wire::append_number(row, item.mtime_ns);
         else row.push_back(wire::kNull);
         wire::append_text(row, std::string_view(reinterpret_cast<const char*>(item.magic.data()), item.magic.size()), wire::kBytes);
-        row += wire::end();
+        row.push_back(wire::kEnd);
         // The serialized row now owns its data, even if sending the chunk blocks.
         decltype(item.output_path){}.swap(item.output_path);
         decltype(item.magic){}.swap(item.magic);
-        chunks->append(row);
     }
     decltype(result.output_trace.items){}.swap(items);
     const std::string chunk_count = chunks
@@ -1921,7 +2042,21 @@ std::size_t native_logical_processor_count() noexcept {
     return hardware == 0 ? std::size_t{2} : hardware;
 }
 
-std::size_t native_physical_processor_count() {
+std::size_t native_worker_capacity() {
+    // The runtime accounts for hard affinity, default CPU sets and SMT once
+    // at launch. Standalone worker tools retain their topology fallback.
+    const auto capacity = [](const char* key) -> std::size_t {
+        const char* value = std::getenv(key);
+        if (!value) return 0;
+        const auto end = value + std::char_traits<char>::length(value);
+        std::size_t n = 0;
+        const auto parsed = std::from_chars(value, end, n);
+        return parsed.ec == std::errc{} && parsed.ptr == end && n <= native_logical_processor_count() ? n : 0;
+    };
+#ifdef SUP7Z_DEBUG
+    if (const auto n = capacity("SUNPACK_TEST_WORKER_CAPACITY")) return n;
+#endif
+    if (const auto n = capacity("SUNPACK_NATIVE_CPU_CAPACITY")) return n;
 #ifdef _WIN32
     DWORD bytes = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
@@ -2128,12 +2263,9 @@ public:
 
     bool had_job_failure() const noexcept { return any_job_failed_; }
 
-    // Waits for the queue and all active jobs to finish while the monitor and space gate remain alive.
-    void wait_for_pending_jobs_to_drain() noexcept {
-        std::unique_lock<std::mutex> lock(mutex_);
-        drain_condition_.wait(
-            lock,
-            [this] { return queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0; });
+    void notify_output_failure() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        drain_condition_.notify_all();
     }
 
     // Normal shutdown and stdin EOF drain first; destructor fallback cancels.
@@ -2141,7 +2273,11 @@ public:
     void stop(bool cancel_pending_jobs = true) noexcept {
         if (!cancel_pending_jobs) {
             // Keep the monitor sampling so jobs blocked on a full disk can finish draining.
-            wait_for_pending_jobs_to_drain();
+            std::unique_lock<std::mutex> lock(mutex_);
+            drain_condition_.wait(lock, [this] {
+                return g_output.failed() || (queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0);
+            });
+            cancel_pending_jobs = g_output.failed();
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -2183,6 +2319,7 @@ public:
         workers_.clear();
         for (auto &worker : spare_workers_) if (worker.joinable()) worker.join();
         spare_workers_.clear();
+        g_output.finish();
 #ifdef _WIN32
         // All leases are released by now (worker threads joined, a lease never outlives its job); the registry mutex is not held here.
         writer_registry_.shutdown();
@@ -2575,6 +2712,14 @@ private:
             const std::string& job_id = job.request.job_id;
             auto &memory_job = job.execution->memory;
             memory_.begin(memory_job);
+            bool executing = true;
+            const auto retire_execution = [&] {
+                if (executing) {
+                    executing = false;
+                    cpu_budget_.release(1);
+                    memory_.end(memory_job);
+                }
+            };
             {
                 std::lock_guard<std::mutex> lock(cancel_mutex_);
                 const auto found = cancel_tokens_.find(job_id);
@@ -2630,6 +2775,7 @@ private:
                             WorkerRequest terminal;
                             terminal.job_id = std::move(job.request.job_id);
                             job.request = std::move(terminal);
+                            retire_execution();
                         });
                     } else outcome = run_request(job.request, nullptr, memory_job.cancel);
                     if (outcome.response.size() > UINT32_MAX) {
@@ -2667,8 +2813,7 @@ private:
             }
             // Pending output and decoder threads have drained. Parked tasks
             // retain neither dictionaries, writer leases nor execution threads.
-            cpu_budget_.release(1);
-            memory_.end(memory_job);
+            retire_execution();
             bool idle_cleanup_armed;
             if (outcome.code == kMemoryRetry) {
                 {
@@ -2731,8 +2876,7 @@ private:
                 print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(finished_job_id) +
                     (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("native_exception") + wire::key("failure_stage") + wire::text("native_execution") + wire::key("message") + wire::text("unexpected native execution exception") + wire::end()));
             } else {
-                const auto response = std::move(outcome.response);
-                print_frame(response);
+                print_frame(std::move(outcome.response));
             }
             print_job_event(finished_job_id, "job_finished");
         }
@@ -2817,28 +2961,36 @@ int main() {
     std::cerr.tie(nullptr);
     const std::string requested_process_mode = requested_native_process_mode();
     const bool process_mode_applied = apply_native_process_mode(requested_process_mode);
-    auto worker_count = native_physical_processor_count();
-#ifdef SUP7Z_DEBUG
-    if (const char *test = std::getenv("SUNPACK_TEST_WORKER_CAPACITY")) {
-        const unsigned long count = std::strtoul(test, nullptr, 10);
-        if (count >= 1 && count <= native_logical_processor_count())
-            worker_count = static_cast<std::size_t>(count);
-    }
-#endif
+    const auto worker_count = native_worker_capacity();
     const auto memory_reserve_bytes = sunpack::sevenzip::NativeMemoryManager::default_reserve_bytes(worker_count);
     NativeJobExecutor executor(worker_count, memory_reserve_bytes);
-    print_frame(
-        (wire::object() + wire::key("type") + wire::text("worker_ready")) +
-        wire::key("thread_capacity") + wire::number(worker_count) +
-#ifdef SUP7Z_DEBUG
-        (wire::key("memory_management") + wire::text("commitment_replay")) +
-        wire::key("memory_reserve_bytes") + wire::number(memory_reserve_bytes) +
-#endif
-        wire::key("process_mode") + wire::text(requested_process_mode) +
-        wire::key("process_mode_applied") + wire::boolean(process_mode_applied) + wire::end());
-    wire::RequestReader reader(std::cin);
+    const auto command_thread = GetCurrentThreadId();
+    g_output.on_failure([&executor, command_thread] {
+        executor.notify_output_failure();
+        // A failed write can arrive while the command loop is already
+        // blocked in stdin. Normal parent disconnect also closes stdin.
+        if (GetCurrentThreadId() != command_thread) {
+            if (const auto thread = OpenThread(THREAD_TERMINATE, FALSE, command_thread)) {
+                CancelSynchronousIo(thread);
+                CloseHandle(thread);
+            }
+        }
+    });
     try {
-        while (reader.start()) {
+        print_frame(
+            (wire::object() + wire::key("type") + wire::text("worker_ready")) +
+            wire::key("thread_capacity") + wire::number(worker_count) +
+#ifdef SUP7Z_DEBUG
+            (wire::key("memory_management") + wire::text("commitment_replay")) +
+            wire::key("memory_reserve_bytes") + wire::number(memory_reserve_bytes) +
+#endif
+            wire::key("process_mode") + wire::text(requested_process_mode) +
+            wire::key("process_mode_applied") + wire::boolean(process_mode_applied) + wire::end());
+        wire::RequestReader reader(std::cin);
+        bool shutdown = false;
+        for (;;) {
+            g_output.check();
+            if (!reader.start()) break;
             WorkerRequest request;
             try {
                 request = parse_worker_request(reader);
@@ -2846,16 +2998,22 @@ int main() {
                 reader.retire_request();
                 continue;
             }
+            g_output.check();
             if (request.worker_command == "shutdown") {
-                executor.stop(/*cancel_pending_jobs=*/false);
-                return 0;
+                shutdown = true;
+                break;
             }
             run_message(std::move(request), executor);
         }
+        executor.stop(/*cancel_pending_jobs=*/false);
+        g_output.check();
+        return !shutdown && executor.had_job_failure() ? 1 : 0;
     } catch (const std::exception& error) {
         try {
+            g_output.check();
             print_frame(wire::object() + wire::key("type") + wire::text("worker_fatal") +
                 wire::key("message") + wire::text(error.what()) + wire::end());
+            g_output.check();
         } catch (...) {
             // The stdout transport itself can fail.
             std::cerr << "worker protocol: " << error.what() << "\n";
@@ -2863,6 +3021,4 @@ int main() {
         executor.stop(/*cancel_pending_jobs=*/true);
         return 2;
     }
-    executor.stop(/*cancel_pending_jobs=*/false);
-    return executor.had_job_failure() ? 1 : 0;
 }

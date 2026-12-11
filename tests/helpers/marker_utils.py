@@ -20,6 +20,32 @@ _kernel32.ReplaceFileW.argtypes = (
     wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID,
 )
 _kernel32.ReplaceFileW.restype = wintypes.BOOL
+_kernel32.SetFileInformationByHandle.argtypes = (
+    wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+)
+_kernel32.SetFileInformationByHandle.restype = wintypes.BOOL
+
+
+def rename_over_shared_file(source: Path, target: Path):
+    """Atomically replace a watched name without exposing a backup of its old contents."""
+    name = str(target.absolute())
+    byte_count = len(name.encode("utf-16-le"))
+
+    class RenameInfo(ctypes.Structure):
+        _fields_ = [("flags", wintypes.DWORD), ("root", wintypes.HANDLE),
+                    ("name_bytes", wintypes.DWORD), ("name", wintypes.WCHAR * (byte_count // 2 + 1))]
+
+    # FileRenameInfoEx with REPLACE_IF_EXISTS | POSIX_SEMANTICS keeps existing
+    # delete-shared readers on the old object while new opens see the replacement.
+    info = RenameInfo(3, None, byte_count, name)
+    handle = _kernel32.CreateFileW(str(source), 0x10000, 7, None, 3, 0, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not _kernel32.SetFileInformationByHandle(handle, 22, ctypes.byref(info), ctypes.sizeof(info)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        _kernel32.CloseHandle(handle)
 
 
 def replace_shared_file(source: Path, target: Path):

@@ -26,7 +26,16 @@ def test_nested_carrier_ratio_is_local_to_each_extracted_tree(package, tmp_path,
     # carriers must make opposite decisions in one batch because only one
     # of their trees contains a large unrelated file. The endpoints apply
     # only to nested Embedded scanning, so both outer archives still extract.
-    inputs = tmp_path / "inputs"
+    package.configure(
+        embedded_scan={"enabled": True, "recursive_candidate_ratio": ratio},
+        filesystem={"scan_filters_enabled": False},
+        recursive_authorization={"enabled": False},
+    )
+    watch = None
+    if entry_mode == "watch":
+        watch = watch_setup(package, tmp_path, passwords=[], cleanup="d", recursive=True, deep=True, start=False)
+    # Both archives exist in one subdirectory before Watch's initial inventory.
+    inputs = (watch.root if watch else tmp_path) / "inputs"
     inputs.mkdir()
     expected = b"nested payload selected by its own tree's size"
     for name in ("sparse", "dense"):
@@ -40,21 +49,16 @@ def test_nested_carrier_ratio_is_local_to_each_extracted_tree(package, tmp_path,
             if name == "dense":
                 outer.writestr("asset.bin", b"x" * (10 * carrier.stat().st_size))
 
-    package.configure(
-        embedded_scan={"enabled": True, "recursive_candidate_ratio": ratio},
-        filesystem={"scan_filters_enabled": False},
-        recursive_authorization={"enabled": False},
-    )
     output = tmp_path / "out"
-    if entry_mode == "cli":
+    if watch is None:
         report = extract_report(package, inputs, output, cleanup="d", deep=True)
         assert report["summary"]["success_count"] == 2 + len(selected), report
         assert report["summary"]["failed_count"] == 0, report
         assert not any(inputs.iterdir())
     else:
-        watch = watch_setup(package, tmp_path, passwords=[], cleanup="d", recursive=True, deep=True)
-        target = inputs.rename(watch.root / inputs.name)
-        wait_for(lambda: source_directory_cleaned(target), "cleanup of both extracted outer archives")
+        watch.start()
+        assert watch.await_event("pipeline_request_started")["count"] == 2
+        wait_for(lambda: source_directory_cleaned(inputs), "cleanup of both extracted outer archives")
         watch.stop()
         watch.assert_no_terminal_failures()
 

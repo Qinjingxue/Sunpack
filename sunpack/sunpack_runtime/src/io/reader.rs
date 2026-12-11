@@ -1558,7 +1558,7 @@ fn windows_file_generation(file: &File) -> io::Result<WindowsFileGeneration> {
     })
 }
 
-fn read_file_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+pub(crate) fn read_file_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
     let mut data = crate::io::resource_error::zeroed_bytes(len)?;
     let mut read = 0usize;
     while read < len {

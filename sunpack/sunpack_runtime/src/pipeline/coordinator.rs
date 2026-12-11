@@ -4,7 +4,7 @@ use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
 use super::passwords::CandidateSet;
 use crate::core::passwords::History;
-use super::scheduling::{boxed_phase, stage, Scheduler, Spawner};
+use super::scheduling::{boxed_phase, resume_stage, stage, Scheduler, Spawner};
 use super::shell_updates::{ShellNotifier, ShellUpdates};
 use super::worker::{self, Process};
 use super::{
@@ -161,7 +161,7 @@ impl Engine {
         let names = OutputReservationGuard { registry: Arc::clone(&self.output_names), owner: id };
         let mut result = ArchiveResult { path: source.to_owned(), output: Some(output), ..ArchiveResult::default() };
         let mut outcome = Outcome::default();
-        flatten_result(observer, id, &mut result, &mut outcome, None, &names, naming, None)?;
+        super::block_on(flatten_result(observer, id, &mut result, &mut outcome, None, &names, naming, None))?;
         Ok((result.output, outcome.cleanup_results.into_vec()))
     }
 
@@ -188,9 +188,6 @@ impl Engine {
             request_id, request.origin, &request.cancel.clone(), move |spawner| {
                 Box::pin(async move {
                     let result = async {
-                        if request.origin == Origin::Watch || request.mode == Mode::Scan {
-                            engine.worker_ready(&request.config.performance.worker, &request.cancel).await?;
-                        }
                         let _claim = if reservation.is_some() {
                             reservation
                         } else if request.mode == Mode::Extract {
@@ -274,7 +271,7 @@ impl Engine {
             scan_errors: Mutex::new(DirectoryReadErrors::report()),
             cleanup_tasks: Mutex::default(),
             cleanup_refs: Arc::default(),
-            shared_source_publication: Mutex::default(),
+            initial_owners: OnceLock::new(),
             completed_passwords: Mutex::default(),
         }))
     }
@@ -422,8 +419,6 @@ impl Engine {
 
     pub(crate) fn clear_idle_caches(&self) {
         self.clear_idle_stage_pool();
-        #[cfg(windows)]
-        crate::io::iocp::clear_scan_pool();
         crate::io::reader::clear_idle_reader_bookkeeping();
         crate::analysis_native::volume_anchor::clear_cheap_probe_pool();
         crate::password::seven_zip::clear_password_pool();
@@ -482,7 +477,7 @@ struct Run<'a, O> {
     scan_errors: Mutex<DirectoryReadErrors>,
     cleanup_tasks: Mutex<CleanupTasks>,
     cleanup_refs: Arc<Mutex<CleanupRefs>>,
-    shared_source_publication: Mutex<()>,
+    initial_owners: OnceLock<Arc<RequestDecision>>,
     completed_passwords: Mutex<CompletedPasswords>,
 }
 
@@ -491,6 +486,7 @@ struct Run<'a, O> {
 #[derive(Default)]
 struct CleanupRefs {
     paths: HashMap<String, (usize, bool, bool)>,
+    publication: Option<Arc<Leases>>,
 }
 
 struct CleanupOwner {
@@ -539,9 +535,20 @@ impl CleanupOwner {
         }
     }
 
-    fn overlaps(&self) -> bool {
-        let refs = self.registry.lock().unwrap();
-        self.paths.iter().any(|key| refs.paths[key].2)
+    async fn publication(&self) -> io::Result<Option<Lease>> {
+        let (registry, keys) = {
+            let mut refs = self.registry.lock().unwrap();
+            let keys: HashSet<Arc<str>> = self.paths.iter()
+                .filter(|key| refs.paths[*key].2).map(|key| Arc::from(key.as_str())).collect();
+            if keys.is_empty() { return Ok(None); }
+            (Arc::clone(refs.publication.get_or_insert_with(Arc::default)), keys)
+        };
+        // Only overlapping publishers need to order their durable receipts.
+        // Acquire the entire key set atomically, including intersecting split families.
+        let settlement = Cancellation::default();
+        let guard = registry.acquire_paths(keys, None, &settlement).await?;
+        resume_stage("output_state", &settlement).await?;
+        Ok(Some(guard))
     }
 
     fn allowed(&self) -> HashSet<&str> {
@@ -569,10 +576,6 @@ impl Drop for CleanupOwner {
     fn drop(&mut self) {
         self.release(false);
     }
-}
-
-struct RecursiveScope {
-    password: Option<Arc<Path>>,
 }
 
 enum RetryOutput<'a> {
@@ -657,25 +660,25 @@ struct PendingCleanup {
 /// scheduler's Pending/Waker path and return their host admission slots.
 #[derive(Default)]
 struct RecursivePrompts {
-    decisions: Arc<Mutex<HashMap<usize, Arc<RecursiveDecision>>>>,
+    decisions: Arc<Mutex<HashMap<usize, Arc<RequestDecision>>>>,
     #[cfg(test)]
     requests: OnceLock<mpsc::Sender<Option<RecursivePrompt>>>,
 }
 
 #[cfg(test)]
-type RecursivePrompt = (usize, usize, Arc<RecursiveDecision>);
+type RecursivePrompt = (usize, usize, Arc<RequestDecision>);
 
 #[derive(Default)]
-struct RecursiveDecision(Mutex<RecursiveDecisionState>);
+struct RequestDecision(Mutex<RequestDecisionState>);
 
 #[derive(Default)]
-struct RecursiveDecisionState {
+struct RequestDecisionState {
     value: Option<bool>,
     next_waiter: u64,
     waiters: HashMap<u64, Waker>,
 }
 
-impl RecursiveDecision {
+impl RequestDecision {
     fn complete(&self, value: bool) {
         let mut state = self.0.lock().unwrap();
         // Cancellation can settle a gate before a late input answer arrives.
@@ -686,6 +689,33 @@ impl RecursiveDecision {
             waker.wake();
         }
     }
+
+    async fn wait(&self, cancel: &Cancellation) -> bool {
+        let mut waiter = None;
+        poll_fn(|cx| {
+            let mut state = self.0.lock().unwrap();
+            if cancel.cancelled() {
+                return Poll::Ready(false);
+            }
+            if let Some(value) = state.value {
+                return Poll::Ready(value);
+            }
+            let id = *waiter.get_or_insert_with(|| {
+                state.next_waiter += 1;
+                state.next_waiter
+            });
+            state.waiters.insert(id, cx.waker().clone());
+            Poll::Pending
+        }).await
+    }
+
+}
+
+// A failed or unwinding discovery must release any early missing-volume retry.
+struct InitialOwners<'a>(&'a RequestDecision);
+
+impl Drop for InitialOwners<'_> {
+    fn drop(&mut self) { self.0.complete(false); }
 }
 
 impl RecursivePrompts {
@@ -752,22 +782,7 @@ impl RecursivePrompts {
                 unreachable!("production prompts use the async observer");
             }
         }
-        let mut waiter = None;
-        poll_fn(|cx| {
-            let mut state = decision.0.lock().unwrap();
-            if cancel.cancelled() {
-                return Poll::Ready(false);
-            }
-            if let Some(value) = state.value {
-                return Poll::Ready(value);
-            }
-            let id = *waiter.get_or_insert_with(|| {
-                state.next_waiter += 1;
-                state.next_waiter
-            });
-            state.waiters.insert(id, cx.waker().clone());
-            Poll::Pending
-        }).await
+        decision.wait(cancel).await
     }
 }
 
@@ -972,7 +987,7 @@ impl OutputNames {
         true
     }
 
-    fn reserve(
+    async fn reserve(
         registry: &Mutex<Self>, preferred: PathBuf, result: &ArchiveResult,
         observer: &impl Observer, owner: u64, input: Option<&Path>,
     ) -> io::Result<Result<PathBuf, Failure>> {
@@ -987,7 +1002,7 @@ impl OutputNames {
             // The memory claim prevents peers selecting this tree. Creation
             // and durable publication have their own exclusive boundary and
             // must not block unrelated Engine name allocations.
-            match observer.register_output(result, &path) {
+            match observer.register_output(result, &path, true).await {
                 Ok(()) => return Ok(Ok(path)),
                 Err(error) => {
                     registry.lock().unwrap().release_path(&claim_key, owner);
@@ -1316,6 +1331,33 @@ impl CreatedOutputs {
 
 type ParentOutput = (ArchiveResult, Option<NativeOutputInventory>, Arc<ArchiveInput>, TaskId);
 
+struct SegmentSlot {
+    id: TaskId,
+    path: Option<PathBuf>,
+    checkpoint: Option<usize>,
+    retained: bool,
+    retry: bool,
+}
+
+#[derive(Default)]
+enum SegmentState {
+    #[default]
+    Pending,
+    // A Watch carrier must not publish an enclosing root before every
+    // sibling has finished extraction. Discovery itself is read-only.
+    Discovered(Box<(Discovered, bool)>),
+    Settled(Option<Box<(Outcome, bool)>>),
+}
+
+struct SegmentOutput {
+    slot: SegmentSlot,
+    executed: Executed,
+    attempted: Option<Vec<String>>,
+    before_worker: bool,
+    subtree: SegmentState,
+    cleanup: super::results::Results<CleanupResult>,
+}
+
 struct Executed {
     planned_output: Option<PathBuf>,
     result: ArchiveResult,
@@ -1334,6 +1376,24 @@ enum BatchTaskResult {
     Failed(io::Error),
 }
 
+impl Outcome {
+    fn append_batch(&mut self, mut other: Self) {
+        for mut failure in other.scan_failures {
+            failure.archives.start += self.archives.len();
+            failure.archives.end += self.archives.len();
+            self.scan_failures.push(failure);
+        }
+        self.archives.append(&mut other.archives);
+        self.errors.append(&mut other.errors);
+        self.scan_incomplete |= other.scan_incomplete;
+        self.uncommitted |= other.uncommitted;
+        self.checkpoints.append(&mut other.checkpoints);
+        self.cleanup_results.append(&mut other.cleanup_results);
+        self.deferred_flatten.append(&mut other.deferred_flatten);
+        self.generated_sources.append(&mut other.generated_sources);
+    }
+}
+
 impl<'run, O: Observer> Run<'run, O> {
     async fn execute_request(self: &Arc<Self>, spawner: Spawner<'run>) -> io::Result<PublicOutcome> {
         let _cancellation = if self.request.config.recursive_extract == Recursion::Prompt {
@@ -1344,14 +1404,78 @@ impl<'run, O: Observer> Run<'run, O> {
             })
         } else { None };
         self.request.cancel.check_io()?;
-        let discovered = discovery::discover(&self.request, self.options_at(1)?, &self.candidates, true)?;
-        if self.request.origin == Origin::Foreground && self.request.mode == Mode::Extract
-            && discovered.tasks.iter().flat_map(|task| &task.inputs).any(|logical|
-                logical.failure.as_ref().is_none_or(|failure| failure.kind == FailureKind::MissingVolume))
-        {
-            // A missing volume can be discovered again during task execution.
-            self.engine.worker_ready(&self.request.config.performance.worker, &self.request.cancel).await?;
-        }
+        let options = self.options_at(1)?;
+        // Scanning and Watch need the worker even for an empty result. Its
+        // handshake can proceed while Rust inventories and identifies inputs.
+        let startup = (self.request.origin == Origin::Watch || self.request.mode == Mode::Scan).then(|| {
+            let owner = Arc::clone(self);
+            spawner.spawn(Box::pin(async move {
+                owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await
+            }))
+        });
+        let inherited_scope = self.request.password_scope.as_deref()
+            .filter(|_| self.request.start_depth > 1)
+            .map(|path| self.candidates.with_scope(Some(path)));
+        let mut early = None;
+        let mut registration = None;
+        let mut cancellation_signal = None;
+        let mut dispatch = |tasks: Vec<Task>| {
+            let owner = Arc::clone(self);
+            let children = spawner.clone();
+            let scope = inherited_scope.clone();
+            let sources = self.cleanup_owners(&tasks);
+            if sources.is_some() {
+                let signal = self.initial_owners.get_or_init(Arc::default);
+                registration = Some(InitialOwners(signal));
+                let signal = Arc::clone(signal);
+                cancellation_signal = self.request.cancel.subscribe(move || signal.complete(false));
+            }
+            early = Some(spawner.spawn(Box::pin(async move {
+                owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await?;
+                owner.plan_stage().await?;
+                owner.execute_batch(Discovered { tasks, ..Default::default() }, owner.request.start_depth,
+                    scope, None, children, None, sources).await
+            })));
+        };
+        // Watch ownership and unresolved explicit-selection aliases require a
+        // complete batch. Extract admission already checked foreground aliases.
+        let stream = self.request.origin == Origin::Foreground && !self.resolve_aliases
+            && (self.request.mode == Mode::Extract || self.request.inputs.len() == 1)
+            && !self.request.deep && self.request.watch_catalog.is_none();
+        let discovered = discovery::discover_ready(&self.request, options, &self.candidates, true,
+            stream.then_some(&mut dispatch as &mut dyn FnMut(_)));
+        // Establish all remaining consumers before a worker can expand an early
+        // task's cleanup ownership to one of their paths during volume recovery.
+        let sources = registration.and_then(|guard| {
+            let batch = discovered.as_ref().ok()?;
+            let sources = self.cleanup_owners(&batch.tasks);
+            guard.0.complete(true);
+            sources
+        });
+        drop(cancellation_signal);
+        let worker = if let Some(startup) = startup {
+            startup.wait().await
+        } else if self.request.mode == Mode::Extract && discovered.as_ref().is_ok_and(|batch|
+            batch.tasks.iter().flat_map(|task| &task.inputs).any(|logical|
+                logical.failure.as_ref().is_none_or(|failure| failure.kind == FailureKind::MissingVolume))) {
+            self.engine.worker_ready(&self.request.config.performance.worker, &self.request.cancel).await
+        } else { Ok(()) };
+        // A completed handshake may have resumed this request on the control
+        // driver. Generations, leases and batch planning can all touch disk.
+        let discovered = match worker.and(discovered) {
+            Ok(batch) => self.plan_stage().await.map(|()| batch),
+            Err(error) => Err(error),
+        };
+        let discovered = match discovered {
+            Ok(result) => result,
+            Err(error) => {
+                if let Some(early) = early {
+                    let _ = early.wait().await;
+                    return self.finish(Err(error)).await.map(PublicOutcome::from);
+                }
+                return Err(error);
+            }
+        };
         let requested = self.watch_generations(&discovered);
         let mut watch = None;
         if let Some((members, layouts)) = &requested {
@@ -1369,13 +1493,26 @@ impl<'run, O: Observer> Run<'run, O> {
         // Request admission covers only the user's original selections, as in
         // main. Discovery may resolve different selections to one volume family;
         // claim_task shares reads within a request and serializes other requests.
-        let inherited_scope = self.request.password_scope.as_deref()
-            .filter(|_| self.request.start_depth > 1)
-            .map(|path| Arc::new(RecursiveScope { password: Some(Arc::from(path)) }));
-        let executed = self.execute_batch(discovered, self.request.start_depth, inherited_scope, None, spawner, requested).await;
+        let executed = self.execute_batch(discovered, self.request.start_depth, inherited_scope, None, spawner, requested, sources).await;
+        let executed = if let Some(early) = early {
+            early.wait().await.and_then(|mut first| {
+                first.append_batch(executed?);
+                Ok(first)
+            })
+        } else { executed };
         let result = self.finish(executed).await.map(PublicOutcome::from);
         if let Some(watch) = watch { watch.finish(&result, &self.request.cancel); }
         result
+    }
+
+    async fn plan_stage(&self) -> io::Result<()> {
+        if super::scheduling::in_stage() { self.request.cancel.check_io() }
+        else { stage("discovery", &self.request.cancel).await }
+    }
+
+    fn cleanup_owners(&self, tasks: &[Task]) -> Option<Vec<CleanupOwner>> {
+        (self.request.mode == Mode::Extract).then(|| tasks.iter()
+            .map(|task| CleanupOwner::new(&self.cleanup_refs, &task.owned_paths)).collect())
     }
 
     fn watch_generations(&self, discovered: &Discovered) -> Option<WatchBatchGenerations> {
@@ -1498,10 +1635,11 @@ impl<'run, O: Observer> Run<'run, O> {
         self: &Arc<Self>,
         mut batch: Discovered,
         depth: usize,
-        inherited_scope: Option<Arc<RecursiveScope>>,
+        inherited_scope: Option<CandidateSet>,
         parent_id: Option<TaskId>,
         spawner: Spawner<'run>,
         requested: Option<WatchBatchGenerations>,
+        registered: Option<Vec<CleanupOwner>>,
     ) -> io::Result<Outcome> {
         // Blocked paths are only used while projecting discovery candidates.
         drop(batch.blocked_paths);
@@ -1555,10 +1693,8 @@ impl<'run, O: Observer> Run<'run, O> {
             }));
         }
         // Register every planned consumer before any one of them can finish.
-        let mut sources = (self.request.mode == Mode::Extract).then(|| {
-            batch.tasks.iter().map(|task| CleanupOwner::new(&self.cleanup_refs, &task.owned_paths))
-                .collect::<Vec<_>>().into_iter()
-        });
+        debug_assert!(registered.as_ref().is_none_or(|owners| !dedup_aliases && owners.len() == batch.tasks.len()));
+        let mut sources = registered.or_else(|| self.cleanup_owners(&batch.tasks)).map(Vec::into_iter);
         let tasks = batch.tasks.into_iter().enumerate().map(move |(index, task)| {
             let sources = sources.as_mut().and_then(Iterator::next);
             (index, task, sources)
@@ -1627,7 +1763,7 @@ impl<'run, O: Observer> Run<'run, O> {
             if let Some(errors) = unowned_errors {
                 outcome.errors.extend(errors);
             }
-            let mut branch = match branch {
+            let branch = match branch {
                 BatchTaskResult::Completed(branch) => branch,
                 BatchTaskResult::Cancelled(id, cancelled) => {
                     self.notify(|| Event::Finished {
@@ -1642,21 +1778,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     continue;
                 }
             };
-            for mut failed in branch.scan_failures {
-                failed.archives.start += outcome.archives.len();
-                failed.archives.end += outcome.archives.len();
-                outcome.scan_failures.push(failed);
-            }
-            outcome.archives.append(&mut branch.archives);
-            outcome.errors.append(&mut branch.errors);
-            outcome.scan_incomplete |= branch.scan_incomplete;
-            outcome.uncommitted |= branch.uncommitted;
-            outcome.checkpoints.append(&mut branch.checkpoints);
-            outcome.cleanup_results.append(&mut branch.cleanup_results);
-            outcome.deferred_flatten.append(&mut branch.deferred_flatten);
-            outcome
-                .generated_sources
-                .append(&mut branch.generated_sources);
+            outcome.append_batch(branch);
         }
         first_error.map_or(Ok(outcome), Err)
     }
@@ -1808,7 +1930,7 @@ impl<'run, O: Observer> Run<'run, O> {
         (mut task, mut sources, keys, requested): (Task, Option<CleanupOwner>, Option<HashSet<Arc<str>>>, Option<WatchTaskGenerations>),
         task_id: TaskId,
         depth: usize,
-        inherited_scope: Option<Arc<RecursiveScope>>,
+        inherited_scope: Option<CandidateSet>,
         spawner: Spawner<'run>,
     ) -> super::scheduling::Task<'run, io::Result<Outcome>> {
         let owner = Arc::clone(self);
@@ -1877,8 +1999,6 @@ impl<'run, O: Observer> Run<'run, O> {
                 this.observer.claim_sources(Path::new(&task.entry().entry_path), &task.owned_paths,
                     dispatch_depth, task.inputs.iter().map(|logical| &logical.input))?;
                 let owner_path = PathBuf::from(&task.entry().entry_path);
-                let source_scope = inherited_scope.as_ref().and_then(|scope| scope.password.as_deref())
-                    .or_else(|| owner_path.parent());
                 // Task preflight precedes segment queueing. Keep single missing-
                 // volume failures on the existing one-replacement retry path.
                 let admission = task.inputs.iter().all(|logical| logical.failure.as_ref().is_some_and(|failure|
@@ -1963,11 +2083,13 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     return Ok(ExecutedTask::Complete(outcome));
                 }
-                let candidates = this.candidates.with_scope(source_scope);
+                let candidates = inherited_scope.unwrap_or_else(|| this.candidates.with_scope(owner_path.parent()));
                 let multi = task.inputs.len() > 1;
                 let preferred_carrier = (this.request.mode == Mode::Extract && (multi || !this.checkpoints.is_empty()))
                     .then(|| this.preferred_output(task.entry(), depth));
-                let report_previous = this.select_checkpoints(&owner_path, &task.inputs);
+                let positions = this.checkpoint_positions(&owner_path, &task.inputs);
+                let report_previous: Vec<_> = positions.iter()
+                    .map(|position| position.map(|p| &this.request.checkpoints[p])).collect();
                 let retained: Vec<_> = task
                     .inputs
                     .iter().zip(&report_previous)
@@ -2000,7 +2122,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         None if task.inputs.iter().enumerate()
                             .any(|(index, input)| retained.get(index).is_none_or(Option::is_none) && input.failure.is_none()) => {
                             let receipt = receipt(task.entry(), task.source, depth);
-                            match this.reserve_output(preferred_carrier.expect("carrier has a preferred output"), &receipt, None)? {
+                            match this.reserve_output(preferred_carrier.expect("carrier has a preferred output"), &receipt, None).await? {
                                 Ok(path) => {
                                     shell.output(&path);
                                     Some(path)
@@ -2066,77 +2188,55 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut retry = retry.filter(|_| !multi);
                 let mut physical_sources = task.owned_paths;
                 let mut superseded_candidates = HashSet::new();
-                for (index, (logical, &original_id)) in task.inputs.into_iter().zip(&ids).enumerate() {
-                    let checkpoint = retained.get(index).copied().flatten();
-                    let retry_slot = retry_slots.get(index).copied().flatten();
-                    let previous = report_previous.get(index).copied().flatten();
-                    let planned_slot = planned_slots.get(index).and_then(Option::as_deref);
-                    let mut id = original_id;
-                    if multi {
-                        this.notify(|| Event::Started { id });
+                let source = task.source;
+                let mut slots = planned_slots.into_iter();
+                let mut checkpoint_slots = positions.into_iter().enumerate().map(|(i, position)|
+                    (position, retained[i].is_some(), retry_slots[i].is_some())).collect::<Vec<_>>().into_iter();
+                let mut segment_ids = multi.then(|| ids.clone().into_iter());
+                let mut inputs = task.inputs.into_iter().map(move |logical| {
+                    let id = segment_ids.as_mut().and_then(Iterator::next).unwrap_or(task_id);
+                    let (checkpoint, retained, retry) = checkpoint_slots.next().unwrap_or_default();
+                    (logical, SegmentSlot { id, path: slots.next().flatten(), checkpoint, retained, retry })
+                });
+                let mut executed_inputs = Vec::new();
+                let single = if multi {
+                    let run = Arc::clone(this);
+                    let carrier: Option<Arc<Path>> = carrier.as_deref().map(Arc::from);
+                    let candidates = candidates.clone();
+                    let children = spawner.clone();
+                    executed_inputs = spawner.bounded_map(inputs, move |(logical, slot)| {
+                        let run = Arc::clone(&run);
+                        let carrier = carrier.clone();
+                        let candidates = candidates.clone();
+                        let children = children.clone();
+                        Box::pin(async move {
+                            let mut created = None;
+                            let result = run.execute_segment(logical, slot, source, depth, true, carrier.as_deref(),
+                                &candidates, &children, |path| created = Some(path.to_owned())).await;
+                            (result, created)
+                        })
+                    }).await;
+                    for (_, path) in &mut executed_inputs {
+                        if let Some(path) = path.take() { shell.output(&path); }
                     }
-                    let before_worker = logical.failure.is_some();
-                    let mut attempted = logical.input.volume_attempts.as_ref().map(|_| {
-                        logical
-                            .input
-                            .physical_paths()
-                            .map(path_key)
-                            .collect::<Vec<_>>()
-                    });
-                    let mut executed = if let Some(checkpoint) = checkpoint {
-                        let input = checkpoint.shared_input();
-                        let mut result = checkpoint.result(depth);
-                        if multi && checkpoint.container() != carrier.as_deref() && result.failure.is_some() {
-                            // A purely failed old carrier is not a reusable output
-                            // root. Carry its logical failure, not its output slot.
-                            result.output = None;
-                        }
-                        if let Some(failure) = result.failure.as_ref() {
-                            // Receipts preserve extraction facts, not the old policy's
-                            // acceptance decision. Main reevaluates retained results
-                            // after a content-policy reload in either direction.
-                            result.partial = result.output.is_some()
-                                && accepts_partial_content(
-                                    this.request.config.extraction.content_requirement,
-                                    failure.kind, result.recovered_complete_files,
-                                );
-                        }
-                        // Main never rediscovers retained outputs on a sibling retry.
-                        // The previous attempt already owned their recursive work.
-                        Executed {
-                            planned_output: result.output.clone(),
-                            input,
-                            result,
-                            inventory: None,
-                        }
-                    } else {
-                        let retry_output = if let Some(previous) = retry_slot {
-                            stage("preflight", cancel).await?;
-                            let result = previous.result(depth);
-                            let slot = previous.output_slot().expect("selected retry slot");
-                            let cleared = !previous.has_output()
-                                || this.discard_failed_output(&result, slot, &mut outcome)?;
-                            // Main records cleanup errors but still executes this
-                            // selected input in its fixed slot. Never turn the old
-                            // result into a receipt for the changed dependencies.
-                            Some(if cleared { RetryOutput::Recreate(slot) }
-                                 else { RetryOutput::Existing(slot) })
-                        } else { planned_slot.map(RetryOutput::Recreate) };
-                        this.execute_input(
-                            logical,
-                            id,
-                            task.source,
-                            depth,
-                            carrier.as_deref(),
-                            retry_output,
-                            &candidates,
-                            &mut shell,
-                            &mut outcome,
-                        )
-                        .await?
-                    };
+                    if executed_inputs.len() != count { cancel.check_io()?; }
+                    resume_stage("output_state", &Cancellation::default()).await?;
+                    None
+                } else {
+                    let (logical, slot) = inputs.next().expect("a physical task has an input");
+                    Some(this.execute_segment(logical, slot, source, depth, false, None,
+                        &candidates, &spawner, |path| shell.output(path)).await)
+                };
+                let mut segment_outputs = Vec::new();
+                for (index, segment) in single.into_iter().chain(executed_inputs.into_iter().map(|(segment, _)| segment)).enumerate() {
+                    let SegmentOutput { slot, mut executed, before_worker, mut attempted, subtree, mut cleanup } = segment?;
+                    outcome.cleanup_results.append(&mut cleanup);
+                    let previous = slot.checkpoint.map(|i| &this.request.checkpoints[i]);
+                    let checkpoint = previous.filter(|_| slot.retained);
+                    let planned_slot = slot.path.as_deref();
+                    let mut id = slot.id;
                     let mut replacement_checkpoint = None;
-                    if let Some(context) = retry.take().filter(|_| {
+                    let retry_context = retry.take().filter(|_| {
                         !cancel.cancelled()
                             && !multi
                             && (before_worker || this.request.mode == Mode::Extract)
@@ -2145,7 +2245,15 @@ impl<'run, O: Observer> Run<'run, O> {
                                 .failure
                                 .as_ref()
                                 .is_some_and(|failure| failure.kind == FailureKind::MissingVolume)
-                    }) {
+                    });
+                    let retry_context = match (retry_context, this.initial_owners.get()) {
+                        (Some(_), Some(ready)) if depth == this.request.start_depth && !ready.wait(cancel).await => {
+                            cancel.check_io()?;
+                            None
+                        }
+                        (context, _) => context,
+                    };
+                    if let Some(context) = retry_context {
                         this.notify(|| Event::ResolvingVolumes { id });
                         stage("missing_volume", cancel).await?;
                         let replacement = discovery::retry_volume(
@@ -2183,7 +2291,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 replacement_checkpoint = first_checkpoint;
                                 had_checkpoints |= replacement_checkpoint.is_some();
                                 executed.result.output = None;
-                                this.observer.after_output(&executed.result, None)?;
+                                this.observer.after_outputs(std::iter::once(&executed.result), None).await?;
                                 if let Some(sources) = &mut sources { sources.refresh(&replacement.owned_paths); }
                                 drop(lease);
                                 let requested = this.requested_generation(&replacement, watch_root);
@@ -2242,7 +2350,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                         None,
                                         retry_output.as_deref().map(RetryOutput::Recreate),
                                         &candidates,
-                                        &mut shell,
+                                        |path| shell.output(path),
                                         &mut outcome,
                                     )
                                     .await?;
@@ -2275,7 +2383,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         .is_some_and(|previous| previous.same_report_input(&input));
                     let state_previous = if replacement_checkpoint.is_some() {
                         replacement_checkpoint.as_ref().filter(|_| replacement_matches)
-                    } else { previous.or(checkpoint).or(retry_slot) };
+                    } else { previous };
                     let keeps_replaced = replacement_checkpoint.is_some() && !replacement_matches;
                     if report_enabled && (multi || result.failure.is_some() || keeps_replaced) {
                         // An ordinary successful input cannot be retried from its
@@ -2296,20 +2404,21 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Segment progress ends with its own extraction, as main's
                     // input_finished does. Physical root completion still waits
                     // for every recursive subtree and the final source cleanup.
-                    if multi || replacement_rows.is_some() {
+                    if replacement_rows.is_some() {
                         this.notify(|| Event::Finished {
                         id,
                             result: super::TaskCompletion::from_result(&result),
                         });
                     }
                     parent_outputs.push((result, inventory, input, id));
+                    if multi { segment_outputs.push((slot.path, subtree)); }
                 }
                 // Reserve post-processing state only after every logical input finishes.
                 let postprocess = boxed_phase(move || async move {
                     let _shell = shell;
                     this.apply_complete_content_policy(&mut parent_outputs, &mut report_states,
                         replacement_retained.as_mut(), &mut outcome)?;
-                    // Settle physical ownership before any successful sibling descends.
+                    // Settle physical source ownership before releasing or flattening the carrier.
                     // Promoted retryable sources remain failures, but no longer block
                     // flattening the independent retained output subtree.
                     let mut parent_checkpoints: Vec<_> = if this.request.mode == Mode::Extract
@@ -2320,7 +2429,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(input),
                                 result, &generations, carrier.as_deref())?;
                             checkpoint.install_report(report_states.get_mut(index).and_then(Option::take));
-                            checkpoint.set_planned_output(planned_slots.get(index).and_then(Option::as_deref));
+                            checkpoint.set_planned_output(segment_outputs.get(index).and_then(|(slot, _)| slot.as_deref()));
                             checkpoint.set_password_signature(|| candidates.signature(&input.entry_path));
                             Some(checkpoint)
                         }).collect()
@@ -2368,94 +2477,61 @@ impl<'run, O: Observer> Run<'run, O> {
                     let cleanup_mode = if dispatch_depth > 1 { CleanupMode::Delete }
                         else { this.request.config.post_extract.archive_cleanup_mode };
                     let mut cleanup_plan = None;
-                    let parent_outputs = parent_outputs.into_iter()
-                        .map(|(result, inventory, _input, id)| (result, inventory, id));
-                    // Finish every logical parent before prompting or descending into
-                    // any segment. Independent output trees share the existing request
-                    // consumer budget rather than serializing behind the first subtree.
-                    let mut recursive = Vec::new();
-                    let mut descendants: Vec<_> =
-                        std::iter::repeat_with(|| None).take(parent_outputs.len()).collect();
-                    for (index, (result, inventory, id)) in parent_outputs.enumerate() {
-                        if let Some(inventory) = inventory.filter(|_| depth <= this.request.max_depth && !cancel.cancelled()) {
-                            recursive.push(((index, result, id), inventory));
-                        } else {
-                            descendants[index] = Some(Ok((result, Outcome::default(), false)));
+                    // Watch's durable segment publication also promotes its active
+                    // container. Only expose these subtrees after every sibling
+                    // worker has joined. Run their descendants concurrently and
+                    // commit the group after all writers finish. CLI segments
+                    // normally arrive already published.
+                    let mut pending = Vec::new();
+                    for (index, (_, state)) in segment_outputs.iter_mut().enumerate() {
+                        if !matches!(state, SegmentState::Settled(_)) {
+                            let (result, inventory, _, id) = &mut parent_outputs[index];
+                            pending.push((index, std::mem::take(result), inventory.take(), *id, std::mem::take(state)));
                         }
                     }
-                    let recursive_spawner = spawner.clone();
-                    let scope = if recursive.is_empty() {
-                        None
-                    } else {
-                        inherited_scope.clone().or_else(|| Some(Arc::new(RecursiveScope {
-                            password: owner_path.parent().map(Arc::from),
-                        })))
-                    };
-                    if !recursive.is_empty() {
-                        let candidates = this.candidates.with_scope(scope.as_ref().and_then(|scope| scope.password.as_deref()));
-                        let recursive = this.discover_children_many(recursive.into_iter(), depth, &candidates).await?;
-                        let descendant_owner = Arc::clone(this);
-                        let descend = move |((index, result, id), nested, scanned)| -> super::scheduling::Task<'_, _> {
-                            let this = Arc::clone(&descendant_owner);
-                            let spawner = recursive_spawner.clone();
-                            let scope = scope.clone();
+                    if !pending.is_empty() {
+                        let owner = Arc::clone(this);
+                        let children = spawner.clone();
+                        let candidates = candidates.clone();
+                        let count = pending.len();
+                        let results = spawner.bounded_map(pending.into_iter(), move |(index, mut result, inventory, id, state)| {
+                            let run = Arc::clone(&owner);
+                            let candidates = candidates.clone();
+                            let children = children.clone();
                             Box::pin(async move {
-                                let branch = if scanned {
-                                    this.execute_batch(nested, depth + 1, scope, Some(id), spawner, None)
-                                        .await.map(|descendants| (result, descendants, true))
-                                } else {
-                                    let descendants = Outcome {
-                                        errors: nested.errors.into(),
-                                        scan_incomplete: this.record_scan_errors(nested.scan_errors),
-                                        ..Outcome::default()
-                                    };
-                                    Ok((result, descendants, false))
-                                };
-                                (index, branch)
+                                let finished = run.finish_segment(&mut result, inventory, state, depth, id, &candidates, &children).await?;
+                                Ok::<_, io::Error>((index, result, finished))
                             })
-                        };
-                        // Single-output archives keep their consumer. Carrier branches
-                        // share the request's existing recursive consumer budget.
-                        if recursive.len() == 1 {
-                            let (index, branch) = descend(recursive.into_iter().next().unwrap()).await;
-                            descendants[index] = Some(branch);
-                        } else {
-                            for (index, branch) in spawner.bounded_map(recursive.into_iter(), descend).await {
-                                descendants[index] = Some(branch);
-                            }
+                        }).await;
+                        if results.len() != count { cancel.check_io()?; }
+                        resume_stage("output_state", &Cancellation::default()).await?;
+                        for entry in results {
+                            let (index, result, state) = entry?;
+                            parent_outputs[index].0 = result;
+                            segment_outputs[index].1 = state;
                         }
                     }
-                    // Cancellation may leave recursive outputs undispatched. Their
-                    // existing carrier receipts must stay owned for request rollback.
-                    // Every writer has joined before commit, and the slots already
-                    // preserve logical segment order including skipped recursion.
+                    let mut subtrees = segment_outputs.into_iter().map(|(_, state)| state);
                     let mut completed = Vec::with_capacity(count);
                     let mut outputs_committed = true;
+                    let mut layout_complete = true;
                     let mut carrier_children_complete = true;
                     let mut children = Outcome::default();
-                    for (index, descendant) in descendants.into_iter().enumerate() {
-                        let Some(descendant) = descendant else {
-                            outputs_committed = false;
-                            carrier_children_complete = false;
-                            continue;
+                    for (index, (mut result, inventory, _input, id)) in parent_outputs.into_iter().enumerate() {
+                        let (mut descendants, ran_recursive_children) = match subtrees.next() {
+                            Some(SegmentState::Settled(Some(branch))) => *branch,
+                            Some(SegmentState::Settled(None)) => (Outcome::default(), false),
+                            Some(_) => unreachable!("segment publication joined"),
+                            None => match inventory {
+                                Some(inventory) => {
+                                    let (nested, scanned) = this.discover_children(inventory, depth, &candidates).await?;
+                                    this.descend_discovered(nested, scanned, depth, id, &candidates, &spawner).await?
+                                }
+                                None => (Outcome::default(), false),
+                            },
                         };
-                        let (mut result, mut descendants, ran_recursive_children) = descendant?;
-                        stage("output_state", &Cancellation::default()).await?;
+                        if !multi { this.settle_output_tree(&mut result, &mut descendants, ran_recursive_children).await?; }
                         let mut children_complete = !cancel.cancelled() && descendants.subtree_complete();
-                        if result.failure.is_none() && children_complete && !cancel.cancelled()
-                        {
-                            if let Some(output) = result.output.as_deref() {
-                                if ran_recursive_children {
-                                    this.drain_cleanup(Some(output), &mut descendants).await;
-                                    stage("postprocess", cancel).await?;
-                                }
-                                if output_is_gone(output, ran_recursive_children) {
-                                    this.observer.discard_output(&result.path, &result.source_paths, output)?;
-                                    CreatedOutputs::commit(&this.created_outputs, output);
-                                    result.output = None;
-                                }
-                            }
-                        }
                         // A carrier's segments are independent output trees. Their
                         // containers must keep the original layout for continuation.
                         let flatten = !multi
@@ -2468,20 +2544,22 @@ impl<'run, O: Observer> Run<'run, O> {
                                 if let Some(output) = result.output.as_deref() {
                                     this.drain_cleanup(Some(output), &mut descendants).await;
                                 }
-                                stage("postprocess", cancel).await?;
+                                resume_stage("postprocess", cancel).await?;
                             }
                         }
                         let source = sources.as_mut().filter(|_| !multi && cleanup_eligible && !cancel.cancelled());
-                        let _sharing = source.as_ref().filter(|s| s.overlaps())
-                            .map(|_| this.shared_source_publication.lock().unwrap());
+                        let _sharing = match &source {
+                            Some(owner) => owner.publication().await?,
+                            None => None,
+                        };
                         let plan = source.as_ref().map(|s| this.plan_cleanup(s, &physical_sources,
                             &generations, cleanup_mode, watch_root, depth));
                         let delete_receipt = plan.as_ref().and_then(|p| p.receipt(task_id));
                         if flatten && children_complete {
-                            flatten_result(
+                            layout_complete = flatten_result(
                                 &*this.observer, task_id, &mut result, &mut descendants, Some(&this.created_outputs), &this.output_names,
                                 this.request.config.post_extract.flatten_directory_name, delete_receipt,
-                            )?;
+                            ).await?;
                             children_complete &= descendants.subtree_complete();
                         } else if flatten && this.request.origin == Origin::Watch {
                             if let Some(output) = &result.output { outcome.deferred_flatten.push_back(output.clone()); }
@@ -2494,19 +2572,19 @@ impl<'run, O: Observer> Run<'run, O> {
                         // request-level rollback has joined all recursive writers.
                         let commit_completed = !cancel.cancelled();
                         outputs_committed &= commit_completed || result.retained || result.output.is_none();
-                        if commit_completed || result.retained {
-                            this.observer.after_output(&result, delete_receipt)?;
+                        if !multi && (commit_completed || result.retained) {
+                            this.observer.after_outputs(std::iter::once(&result), delete_receipt.filter(|_| layout_complete)).await?;
                             // Cancellation after this durable commit must not roll it
                             // back. Match main's commit/check then retire ordering.
-                            if commit_completed && !multi && physical_complete {
+                            if commit_completed && physical_complete {
                                 if let Some(output) = result.output.as_deref() {
                                     CreatedOutputs::commit_if_unowned(&this.created_outputs, output);
                                 }
                             }
                         }
                         if let Some(source) = source {
-                            source.release(commit_completed);
-                            if commit_completed { cleanup_plan = plan; }
+                            source.release(commit_completed && layout_complete);
+                            if commit_completed && layout_complete { cleanup_plan = plan; }
                         }
                         if let Some(checkpoint) = checkpoint {
                             outcome.checkpoints.push(checkpoint);
@@ -2524,6 +2602,16 @@ impl<'run, O: Observer> Run<'run, O> {
                             .append(&mut descendants.cleanup_results);
                         completed.push(result);
                     }
+                    if multi && this.request.origin == Origin::Watch {
+                        // The first finished segment can promote the whole carrier
+                        // into the WAL's committed roots. Preserve the subtree
+                        // boundary and acknowledge this group with one durable wait.
+                        let publish = !cancel.cancelled();
+                        if !publish {
+                            outputs_committed &= completed.iter().all(|result| result.retained || result.output.is_none());
+                        }
+                        this.observer.after_outputs(completed.iter().filter(|result| publish || result.retained), None).await?;
+                    }
                     if let Some(retained) = replacement_result { completed.push(retained); }
                     // Only the final carrier namespace is flattened. Individual segment
                     // layouts remain intact while any input or recursive subtree may resume.
@@ -2537,12 +2625,14 @@ impl<'run, O: Observer> Run<'run, O> {
                     } else { None };
                     if let Some(root) = &flatten_root {
                         this.drain_cleanup(Some(root), &mut children).await;
-                        stage("postprocess", cancel).await?;
+                        resume_stage("postprocess", cancel).await?;
                     }
                     {
                     let source = sources.as_mut().filter(|_| multi && cleanup_eligible && !cancel.cancelled());
-                    let _sharing = source.as_ref().filter(|s| s.overlaps())
-                        .map(|_| this.shared_source_publication.lock().unwrap());
+                    let _sharing = match &source {
+                        Some(owner) => owner.publication().await?,
+                        None => None,
+                    };
                     let plan = source.as_ref().map(|s| this.plan_cleanup(s, &physical_sources,
                         &generations, cleanup_mode, watch_root, depth));
                     let delete_receipt = plan.as_ref().and_then(|p| p.receipt(task_id));
@@ -2556,13 +2646,13 @@ impl<'run, O: Observer> Run<'run, O> {
                             let flattened = flatten_result(
                                 &*this.observer, task_id, &mut container, &mut children, Some(&this.created_outputs), &this.output_names,
                                 this.request.config.post_extract.flatten_directory_name, delete_receipt,
-                            );
+                            ).await;
                             completed = children.archives.take_tail();
                             if has_local_checkpoints {
                                 outcome.checkpoints = children.checkpoints.take_tail().into();
                             }
                             carrier = container.output;
-                            flattened?;
+                            layout_complete = flattened?;
                     } else if flatten && this.request.origin == Origin::Watch {
                         if let Some(root) = &carrier { outcome.deferred_flatten.push_back(root.clone()); }
                     }
@@ -2584,7 +2674,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 .expect("carrier has a retained output");
                             let first = &mut completed[index];
                             let segment = first.output.replace(root.clone());
-                            let published = this.observer.after_output(first, delete_receipt);
+                            let published = this.observer.after_outputs(std::iter::once(&*first), delete_receipt.filter(|_| layout_complete)).await;
                             first.output = segment;
                             published?;
                         }
@@ -2601,8 +2691,8 @@ impl<'run, O: Observer> Run<'run, O> {
                         }
                     }
                     if let Some(source) = source {
-                        source.release(!cancel.cancelled());
-                        if !cancel.cancelled() { cleanup_plan = plan; }
+                        source.release(!cancel.cancelled() && layout_complete);
+                        if !cancel.cancelled() && layout_complete { cleanup_plan = plan; }
                     }
                     }
                     if let Some(root) = &carrier {
@@ -2642,7 +2732,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Cleanup belongs to this physical source family, not its output
                     // descendants. A failed/partial inner archive must keep its own
                     // source, but does not revoke a fully extracted outer source.
-                    let sources_complete = completed
+                    let sources_complete = layout_complete && completed
                         .iter()
                         .all(|result| result.failure.is_none() && !result.partial)
                         && !cancel.cancelled();
@@ -2884,7 +2974,7 @@ impl<'run, O: Observer> Run<'run, O> {
     /// Recovery belongs to one physical task, not the whole request. A newly
     /// arrived first volume can change its carrier; only a unique old carrier
     /// reached by its physical sources supplies that task's recovery scope.
-    fn select_checkpoints(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<&InputCheckpoint>> {
+    fn checkpoint_positions(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<usize>> {
         if self.checkpoints.is_empty() { return Vec::new(); }
         let carrier = path_key(&carrier.to_string_lossy());
         let group = self.checkpoints.get_key_value(carrier.as_str()).or_else(|| {
@@ -2911,7 +3001,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let exact: Vec<_> = inputs.iter().map(|logical|
             group.get(checkpoint_input_id(&logical.input).as_str()).copied()).collect();
         if exact.iter().all(Option::is_some) {
-            return exact.into_iter().map(|index| index.map(|index| &self.request.checkpoints[index])).collect();
+            return exact;
         }
         let mut used: HashSet<_> = exact.iter().flatten().copied().collect();
         inputs.iter().zip(exact).map(|(logical, exact)| {
@@ -2932,8 +3022,14 @@ impl<'run, O: Observer> Run<'run, O> {
                 matched
             });
             if let Some(index) = previous { used.insert(index); }
-            previous.map(|index| &self.request.checkpoints[index])
+            previous
         }).collect()
+    }
+
+    #[cfg(test)]
+    fn select_checkpoints(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<&InputCheckpoint>> {
+        self.checkpoint_positions(carrier, inputs).into_iter()
+            .map(|position| position.map(|p| &self.request.checkpoints[p])).collect()
     }
 
     fn retry_slot_for<'b>(&self, input: &ArchiveInput, previous: Option<&'b InputCheckpoint>, carrier: &Path) -> Option<&'b InputCheckpoint> {
@@ -3083,6 +3179,156 @@ impl<'run, O: Observer> Run<'run, O> {
         outcome.archives.push(result);
     }
 
+    async fn execute_segment(
+        self: &Arc<Self>, logical: LogicalInput, slot: SegmentSlot, source: DiscoverySource,
+        depth: usize, multi: bool, carrier: Option<&Path>,
+        candidates: &CandidateSet, spawner: &Spawner<'run>, created: impl FnOnce(&Path) + Send,
+    ) -> io::Result<SegmentOutput> {
+        let id = slot.id;
+        let previous = slot.checkpoint.map(|i| &self.request.checkpoints[i]);
+        if multi { self.notify(|| Event::Started { id }); }
+        let mut outcome = Outcome::default();
+        let before_worker = logical.failure.is_some();
+        let attempted = logical.input.volume_attempts.as_ref().map(|_| {
+            logical
+                .input
+                .physical_paths()
+                .map(path_key)
+                .collect::<Vec<_>>()
+        });
+        let mut executed = if let Some(checkpoint) = previous.filter(|_| slot.retained) {
+            let input = checkpoint.shared_input();
+            let mut result = checkpoint.result(depth);
+            if multi && checkpoint.container() != carrier && result.failure.is_some() {
+                // A purely failed old carrier is not a reusable output
+                // root. Carry its logical failure, not its output slot.
+                result.output = None;
+            }
+            if let Some(failure) = result.failure.as_ref() {
+                // Receipts preserve extraction facts, not the old policy's
+                // acceptance decision. Main reevaluates retained results
+                // after a content-policy reload in either direction.
+                result.partial = result.output.is_some()
+                    && accepts_partial_content(
+                        self.request.config.extraction.content_requirement,
+                        failure.kind, result.recovered_complete_files,
+                    );
+            }
+            // Main never rediscovers retained outputs on a sibling retry.
+            // The previous attempt already owned their recursive work.
+            Executed {
+                planned_output: result.output.clone(),
+                input,
+                result,
+                inventory: None,
+            }
+        } else {
+            let retry_output = if let Some(previous) = previous.filter(|_| slot.retry) {
+                stage("preflight", &self.request.cancel).await?;
+                let result = previous.result(depth);
+                let slot = previous.output_slot().expect("selected retry slot");
+                let cleared = !previous.has_output()
+                    || self.discard_failed_output(&result, slot, &mut outcome)?;
+                // Main records cleanup errors but still executes this
+                // selected input in its fixed slot. Never turn the old
+                // result into a receipt for the changed dependencies.
+                Some(if cleared { RetryOutput::Recreate(slot) }
+                     else { RetryOutput::Existing(slot) })
+            } else { slot.path.as_deref().map(RetryOutput::Recreate) };
+            self.execute_input(
+                logical,
+                id,
+                source,
+                depth,
+                carrier,
+                retry_output,
+                candidates,
+                created,
+                &mut outcome,
+            )
+            .await?
+        };
+        let mut subtree = SegmentState::Pending;
+        if multi {
+            self.notify(|| Event::Finished { id, result: super::TaskCompletion::from_result(&executed.result) });
+            // Complete-policy rejection can discard a failed segment's output
+            // when every sibling failed. Other inventories are already final.
+            let independent = executed.result.failure.is_none()
+                || self.request.config.extraction.content_requirement != ContentRequirement::Complete;
+            if independent {
+                if self.request.origin == Origin::Watch {
+                    if let Some(inventory) = executed.inventory.take() {
+                        let nested = self.discover_children(inventory, depth, candidates).await?;
+                        subtree = SegmentState::Discovered(Box::new(nested));
+                    }
+                } else {
+                    subtree = self.finish_segment(&mut executed.result, executed.inventory.take(),
+                        subtree, depth, id, candidates, spawner).await?;
+                }
+            }
+        }
+        Ok(SegmentOutput { slot, executed, attempted, before_worker, subtree, cleanup: outcome.cleanup_results })
+    }
+
+    async fn settle_output_tree(&self, result: &mut ArchiveResult, descendants: &mut Outcome, scanned: bool) -> io::Result<()> {
+        resume_stage("output_state", &Cancellation::default()).await?;
+        if result.failure.is_none() && descendants.subtree_complete() && !self.request.cancel.cancelled() {
+            if let Some(output) = result.output.as_deref() {
+                if scanned {
+                    self.drain_cleanup(Some(output), descendants).await;
+                    resume_stage("postprocess", &self.request.cancel).await?;
+                }
+                if output_is_gone(output, scanned) {
+                    self.observer.discard_output(&result.path, &result.source_paths, output)?;
+                    CreatedOutputs::commit(&self.created_outputs, output);
+                    result.output = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish_segment(
+        self: &Arc<Self>, result: &mut ArchiveResult, inventory: Option<NativeOutputInventory>,
+        state: SegmentState, depth: usize, id: TaskId, candidates: &CandidateSet, spawner: &Spawner<'run>,
+    ) -> io::Result<SegmentState> {
+        let nested = match state {
+            SegmentState::Discovered(nested) => Some(*nested),
+            SegmentState::Pending => match inventory {
+                Some(inventory) => Some(self.discover_children(inventory, depth, candidates).await?),
+                None => None,
+            },
+            settled @ SegmentState::Settled(_) => return Ok(settled),
+        };
+        let mut branch = match nested {
+            Some((nested, scanned)) => Some(Box::new(self.descend_discovered(nested, scanned, depth, id, candidates, spawner).await?)),
+            None => None,
+        };
+        let mut empty = Outcome::default();
+        let (outcome, scanned) = branch.as_deref_mut()
+            .map_or((&mut empty, false), |(outcome, scanned)| (outcome, *scanned));
+        self.settle_output_tree(result, outcome, scanned).await?;
+        if self.request.origin != Origin::Watch && (!self.request.cancel.cancelled() || result.retained) {
+            self.observer.after_outputs(std::iter::once(&*result), None).await?;
+        }
+        Ok(SegmentState::Settled(branch))
+    }
+
+    async fn descend_discovered(
+        self: &Arc<Self>, nested: Discovered, scanned: bool, depth: usize, id: TaskId,
+        candidates: &CandidateSet, spawner: &Spawner<'run>,
+    ) -> io::Result<(Outcome, bool)> {
+        let outcome = if scanned {
+            self.execute_batch(nested, depth + 1, Some(candidates.clone()), Some(id), spawner.clone(), None, None).await?
+        } else {
+            Outcome {
+                errors: nested.errors.into(), scan_incomplete: self.record_scan_errors(nested.scan_errors),
+                ..Outcome::default()
+            }
+        };
+        Ok((outcome, scanned))
+    }
+
     async fn execute_input(
         &self,
         logical: LogicalInput,
@@ -3092,7 +3338,7 @@ impl<'run, O: Observer> Run<'run, O> {
         carrier: Option<&Path>,
         retry_output: Option<RetryOutput<'_>>,
         candidates: &CandidateSet,
-        shell: &mut ShellUpdates<'_>,
+        created: impl FnOnce(&Path) + Send,
         outcome: &mut Outcome,
     ) -> io::Result<Executed> {
         let LogicalInput {
@@ -3123,12 +3369,12 @@ impl<'run, O: Observer> Run<'run, O> {
         self.notify(|| Event::Extracting { id });
         let output = if self.request.mode == Mode::Extract {
             let reserved = match retry_output {
-                Some(RetryOutput::Recreate(path)) => self.recreate_reserved_output(path, &result)?,
+                Some(RetryOutput::Recreate(path)) => self.recreate_reserved_output(path, &result).await?,
                 Some(RetryOutput::Existing(path)) => {
                     // This was a retained, claimed child slot whose cleanup
                     // failed. Match main's mkdir(exist_ok=True) and start the
                     // current attempt rather than accepting the old receipt.
-                    match self.observer.reuse_output(&result, path) {
+                    match self.observer.register_output(&result, path, false).await {
                         Ok(()) => {
                             CreatedOutputs::register(&self.created_outputs, path, &result);
                             Ok(path.to_owned())
@@ -3144,12 +3390,12 @@ impl<'run, O: Observer> Run<'run, O> {
                         || self.preferred_output(&input, depth),
                         |root| root.join(archive_name(&input)),
                     );
-                    self.reserve_output(preferred, &result, carrier)?
+                    self.reserve_output(preferred, &result, carrier).await?
                 }
             };
             match reserved {
                 Ok(path) => {
-                    shell.output(&path);
+                    created(&path);
                     Some(path)
                 }
                 Err(failure) => {
@@ -3580,59 +3826,27 @@ impl<'run, O: Observer> Run<'run, O> {
         }
     }
 
-    async fn discover_children_many<T: Send>(
-        &self,
-        inventories: impl ExactSizeIterator<Item = (T, NativeOutputInventory)>,
-        depth: usize,
-        candidates: &CandidateSet,
-    ) -> io::Result<Vec<(T, Discovered, bool)>> {
+    async fn discover_children(
+        &self, inventory: NativeOutputInventory, depth: usize, candidates: &CandidateSet,
+    ) -> io::Result<(Discovered, bool)> {
         if depth > self.request.max_depth || self.request.cancel.cancelled() {
-            return Ok(inventories.map(|(parent, _)| (parent, Discovered::default(), false)).collect());
+            return Ok((Discovered::default(), false));
         }
         stage("nested_scan", &self.request.cancel).await?;
-        let options = self.filtered_options()?;
-        let mut results = Vec::with_capacity(inventories.len());
-        let mut outputs = Vec::new();
-        discovery::OutputDiscovery::prepare_many(
-            inventories, options, &self.request.cancel, |item| item,
-            |parent, output| {
-                let mut nested = Discovered::default();
-                nested.scan_errors.extend(output.scan_errors());
-                let has_files = output.has_files();
-                results.push((parent, nested, has_files));
-                if has_files { outputs.push(output); }
-            },
-        )?;
-        // Main asks once for this round when any filtered output contains
-        // files. Archive detection and password probing start after consent.
-        if outputs.is_empty() || !self.allow_recursive(depth + 1, 1).await {
-            for (_, _, scan) in &mut results { *scan = false; }
-            return Ok(results);
-        }
-        stage("discovery", &self.request.cancel).await?;
-        match discovery::OutputDiscovery::discover_many(outputs, candidates, &self.request) {
-            Ok(discovered) => for ((_, current, _), mut nested) in results.iter_mut()
-                .filter(|(_, _, scan)| *scan).zip(discovered)
-            {
-                nested.scan_errors = std::mem::take(&mut current.scan_errors);
-                *current = nested;
-            },
-            Err(error) if is_cancellation(&error) => {},
-            Err(error) => return Err(error),
-        }
-        Ok(results)
-    }
-
-    #[cfg(test)]
-    async fn discover_children(
-        &self,
-        inventory: NativeOutputInventory,
-        depth: usize,
-        candidates: &CandidateSet,
-    ) -> io::Result<(Discovered, bool)> {
-        let (_, nested, scanned) = self.discover_children_many(
-            std::iter::once(((), inventory)), depth, candidates,
-        ).await?.pop().unwrap();
+        let output = discovery::OutputDiscovery::prepare(inventory, self.filtered_options()?)?;
+        let scan_errors = output.scan_errors();
+        let scanned = output.has_files() && self.allow_recursive(depth + 1, 1).await;
+        let mut nested = if scanned {
+            stage("discovery", &self.request.cancel).await?;
+            match output.discover(candidates, &self.request) {
+                Ok(nested) => nested,
+                Err(error) if is_cancellation(&error) => Discovered::default(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            Discovered::default()
+        };
+        nested.scan_errors.extend(scan_errors);
         Ok((nested, scanned))
     }
 
@@ -3667,8 +3881,8 @@ impl<'run, O: Observer> Run<'run, O> {
         root.join(archive_name(input))
     }
 
-    fn recreate_reserved_output(&self, path: &Path, result: &ArchiveResult) -> io::Result<Result<PathBuf, Failure>> {
-        match self.observer.register_output(result, path) {
+    async fn recreate_reserved_output(&self, path: &Path, result: &ArchiveResult) -> io::Result<Result<PathBuf, Failure>> {
+        match self.observer.register_output(result, path, true).await {
             Ok(()) => {
                 CreatedOutputs::register(&self.created_outputs, path, result);
                 Ok(Ok(path.to_owned()))
@@ -3680,7 +3894,7 @@ impl<'run, O: Observer> Run<'run, O> {
         }
     }
 
-    fn reserve_output(
+    async fn reserve_output(
         &self,
         preferred: PathBuf,
         result: &ArchiveResult,
@@ -3690,7 +3904,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let input = carrier.or_else(|| (result.depth > 1).then_some(result.path.as_path()));
         let reserved = OutputNames::reserve(&self.output_names.registry,
             preferred, result, &*self.observer, self.output_names.owner, input,
-        )?;
+        ).await?;
         if let Ok(path) = &reserved {
             CreatedOutputs::register(&self.created_outputs, path, result);
         }
@@ -3779,30 +3993,53 @@ impl Engine {
                 return false;
             }
         };
-        let mut settled = true;
-        for source in sources {
-            match super::cleanup::clean_source(source, durable) {
-                Ok(true) => source_removed(&source.path, &protected, shell),
-                Ok(false) => {}
-                Err(error) => {
-                    settled = false;
-                    failure(source, error);
+        let clean = |source: &CleanupSource| super::cleanup::clean_source(source, durable);
+        if let [source] = sources {
+            return match clean(source) {
+                Ok(true) => {
+                    if let Some(parent) = source.path.parent() { source_directory_changed(parent, &protected, shell); }
+                    true
                 }
-            }
+                Ok(false) => true,
+                Err(error) => { failure(source, error); false }
+            };
         }
+        // Two hard links can refer to the same NTFS object. Their validated
+        // deletion handles exclude one another, even when the names differ.
+        let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && {
+            let mut objects = HashSet::with_capacity(sources.len());
+            sources.iter().all(|s| s.generation.object_id().is_some_and(|id| objects.insert(id)))
+        };
+        let mut parents = BTreeSet::new();
+        let mut settled = true;
+        let mut record = |(index, result): (usize, io::Result<bool>)| {
+            let source = &sources[index];
+            match result {
+                Ok(true) => { if let Some(parent) = source.path.parent() { parents.insert(parent); } }
+                Ok(false) => {}
+                Err(error) => { settled = false; failure(source, error); }
+            }
+        };
+        if parallel {
+            use rayon::prelude::*;
+            let results: Vec<_> = sources.par_iter().map(clean).collect();
+            results.into_iter().enumerate().for_each(record);
+        } else {
+            for (index, source) in sources.iter().enumerate() { record((index, clean(source))); }
+        }
+        // Descendants precede ancestors. A split family usually has one parent.
+        for parent in parents.into_iter().rev() { source_directory_changed(parent, &protected, shell); }
         settled
     }
 }
 
-fn source_removed(path: &Path, protected: impl FnOnce(&Path) -> bool, shell: &mut ShellUpdates<'_>) {
-    shell.parent(path);
-    if let Some(parent) = path.parent().filter(|parent| parent.parent().is_some()) {
-        // RemoveDirectory checks emptiness atomically. Never recurse.
-        if !protected(parent) && fs::remove_dir(parent).is_ok() { shell.parent(parent); }
-    }
+fn source_directory_changed(parent: &Path, protected: impl FnOnce(&Path) -> bool, shell: &mut ShellUpdates<'_>) {
+    shell.directory(parent);
+    // RemoveDirectory checks emptiness atomically. Never recurse.
+    if parent.parent().is_some() && !protected(parent) && fs::remove_dir(parent).is_ok() { shell.parent(parent); }
 }
 
-fn flatten_result(
+async fn flatten_result(
     observer: &impl Observer,
     id: TaskId,
     result: &mut ArchiveResult,
@@ -3811,15 +4048,15 @@ fn flatten_result(
     names: &OutputReservationGuard,
     naming: crate::core::config::FlattenDirectoryName,
     cleanup: Option<CleanupReceipt<'_>>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let Some(output) = result.output.as_ref() else {
-        return Ok(());
+        return Ok(true);
     };
     let Some(leaf) = discover_flatten_leaf(output) else {
-        return Ok(());
+        return Ok(true);
     };
     let mut destination_claim = None;
-    let mut attempt = || -> io::Result<_> {
+    let attempted: io::Result<_> = async {
         use crate::core::config::FlattenDirectoryName;
         let mut destination = output.as_path();
         let mut alias = None;
@@ -3840,21 +4077,17 @@ fn flatten_result(
         let (available, available_key) = OutputNames::plan_checked(&names.registry,
             work, &result.path, names.owner, Some(output), Path::try_exists,
         )?.map_err(|failure| io::Error::other(failure.message))?;
-        let attempt = (|| {
+        let attempt: io::Result<_> = async {
             let _promotion = Promotion::begin(std::iter::once(output.to_owned())
                 .chain(destination_claim.as_ref().map(|(path, _)| path.clone())))?;
-            Ok(flatten_single_branch_directories(
-                output,
-                &available,
-                FlattenLeaf::Prepared(&leaf),
-                destination,
-                || observer.before_flatten(output, &available, &leaf, destination, cleanup),
-            ))
-        })();
+            match observer.before_flatten(output, &available, &leaf, destination, cleanup).await {
+                Ok(()) => Ok(flatten_single_branch_directories(output, &available, FlattenLeaf::Prepared(&leaf), destination)),
+                Err(error) => Ok(FlattenOutcome::Unmoved(format!("{}: {error}", available.display()))),
+            }
+        }.await;
         names.registry.lock().unwrap().release_path(&available_key, names.owner);
         attempt.map(|outcome| (outcome, available, alias))
-    };
-    let attempted = attempt();
+    }.await;
     if let Some((_, key)) = &destination_claim {
         if !matches!(attempted, Ok((FlattenOutcome::Published { .. }, _, _))) {
             names.registry.lock().unwrap().release_path(key, names.owner);
@@ -3867,13 +4100,14 @@ fn flatten_result(
         }
         Err(error) => {
             record_cleanup(children, output, "flatten", Err(io::Error::other(error)));
-            return Ok(());
+            return Ok(false);
         }
     };
+    let published = matches!(outcome, FlattenOutcome::Published { .. });
     let (old, new) = match outcome {
         FlattenOutcome::Unmoved(error) => {
             record_cleanup(children, output, "flatten", Err(io::Error::other(error)));
-            return Ok(());
+            return Ok(false);
         }
         FlattenOutcome::Staged(error) => {
             record_cleanup(children, &work, "flatten", Err(io::Error::other(error)));
@@ -3893,7 +4127,7 @@ fn flatten_result(
         created.lock().unwrap().relocate_flatten(output, old, &new);
     }
     crate::io::atomic_file::sync_parent(&new)?;
-    observer.after_flatten(id, output, old, &new)?;
+    observer.after_flatten(id, output, old, &new).await?;
     for checkpoint in &mut children.checkpoints {
         checkpoint.relocate_flatten(output, old, &new);
     }
@@ -3920,7 +4154,7 @@ fn flatten_result(
         }
     }
     result.output = Some(new);
-    Ok(())
+    Ok(published)
 }
 
 fn record_cleanup(outcome: &mut Outcome, path: &Path, mode: &'static str, removed: io::Result<()>) {

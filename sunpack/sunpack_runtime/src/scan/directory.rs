@@ -374,7 +374,9 @@ impl NativeOutputInventory {
             &options.options,
             deduplicate_paths,
         );
-        options.populate_anchors(&mut files, &[], Some(&self.root), true);
+        if let Some(probes) = options.probes(true, None) {
+            probes.populate(&mut files, &[], &self.root);
+        }
         Ok(NativeDirectorySnapshot::from_views(
             filtered,
             // Directory rows precede files in both views. Consume the two
@@ -487,13 +489,9 @@ pub(crate) struct NativeDirectoryScanOptions {
 }
 
 impl NativeDirectoryScanOptions {
-    fn populate_anchors(
-        &self, records: &mut [DirectoryEntryRecord], cells: &[Option<CheapAnchorCell>],
-        root: Option<&str>, full_directory: bool,
-    ) {
-        if self.probe_plain {
-            populate_relation_anchors_cached(records, cells, root, if full_directory { self.probe_views } else { Default::default() });
-        }
+    fn probes<'a>(&self, full_directory: bool, target: Option<WatchTarget<'a>>) -> Option<DirectoryProbes<'a>> {
+        let views = self.probe_plain.then(|| if full_directory { self.probe_views } else { Default::default() });
+        (views.is_some() || target.is_some()).then_some(DirectoryProbes { views, target })
     }
 
     pub(crate) fn can_share_recursive_context(&self) -> bool {
@@ -553,7 +551,7 @@ impl NativeDirectoryScanOptions {
         state: &NativeWatchCatalog,
         scope: &crate::scan::scope::NativeDiscoveryScope,
         stem: &str,
-        is_target: impl Fn(&str) -> bool,
+        is_target: impl Fn(&str) -> bool + Sync,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
         state.validate_generated_keys(scope, |table| {
             table.buckets.get(stem).into_iter().flat_map(|bucket| bucket.iter())
@@ -603,10 +601,10 @@ impl NativeDirectoryScanOptions {
                 }
                 (records, cells)
             };
-            for (record, cell) in raw.iter_mut().zip(&mut cells) {
-                if exclude_unready_watch_peer(record, &is_target) {
-                    *cell = None;
-                }
+            let probes = DirectoryProbes { views: self.probe_plain.then_some(self.probe_views), target: Some(&is_target) };
+            probes.populate(&mut raw, &cells, &scope.root);
+            for (record, cell) in raw.iter().zip(&mut cells) {
+                if !record.relation_member_eligible { *cell = None; }
             }
             let mut accepted = HashSet::new();
             let size_ranges = &self.options.size_ranges;
@@ -632,7 +630,6 @@ impl NativeDirectoryScanOptions {
                 })
                 .map(|(index, _)| index)
                 .collect();
-            self.populate_anchors(&mut raw, &cells, Some(&scope.root), true);
             NativeDirectorySnapshot::from_views(filtered, raw, DirectoryReadErrors::report(), cells)
         })();
         Ok((filtered, raw))
@@ -661,11 +658,11 @@ impl NativeDirectoryScanOptions {
         if watch {
             records.exclude_unready_watch_peers(&is_target);
         }
-        if self.probe_plain {
+        if let Some(probes) = self.probes(true, None) {
             if let Some(previous) = previous {
                 reuse_retry_anchors(&mut records.raw, previous);
             }
-            self.populate_anchors(&mut records.raw, &[], Some(&scope.root), true);
+            probes.populate(&mut records.raw, &[], &scope.root);
         }
         Ok(NativeDirectorySnapshot::from_views(
             records.filtered,
@@ -678,16 +675,13 @@ impl NativeDirectoryScanOptions {
     pub(crate) fn scan_scope(
         &self,
         scope: &crate::scan::scope::NativeDiscoveryScope,
-        watch_target: Option<&dyn Fn(&str) -> bool>,
+        watch_target: Option<WatchTarget<'_>>,
         full_directory: bool,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
         let mut options = self.options.clone();
         options.scope = Some(scope.clone());
-        let mut records = scan_directory_views(&scope.root, scope.max_depth, &options)?;
-        if let Some(is_target) = watch_target {
-            records.exclude_unready_watch_peers(is_target);
-        }
-        self.populate_anchors(&mut records.raw, &[], Some(&scope.root), full_directory);
+        let records = scan_directory_impl(&scope.root, scope.max_depth, &options, None, true,
+            self.probes(full_directory, watch_target))?;
         Ok(NativeDirectorySnapshot::from_views(
             records.filtered,
             records.raw,
@@ -1142,44 +1136,107 @@ pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn populate_relation_anchors_cached(
-    records: &mut [DirectoryEntryRecord],
-    cells: &[Option<CheapAnchorCell>],
-    root: Option<&str>,
-    probe_views: crate::io::view::ViewProbes,
-) {
-    let needs_anchor = |record: &DirectoryEntryRecord| {
-        !record.is_dir && record.relation_member_eligible && record.relation_anchor.is_none()
-    };
-    if !records.iter().any(needs_anchor) {
-        return;
+type WatchTarget<'a> = &'a (dyn Fn(&str) -> bool + Sync);
+
+#[derive(Clone, Copy)]
+struct DirectoryProbes<'a> {
+    views: Option<crate::io::view::ViewProbes>,
+    target: Option<WatchTarget<'a>>,
+}
+
+impl DirectoryProbes<'_> {
+    fn read_scope(&self, root: &str) -> Option<NativeReadScope> {
+        self.views.and_then(|_| NativeReadScope::new(Path::new(root)).ok())
     }
-    let cancellation = crate::io::cancellation::Cancellation::current();
-    cheap_fast_probe_pool().install(|| {
-        // The calling Rayon worker can run cleanup while waiting for this pool.
-        // Keep the guard on the probe worker so cleanup can wait for it safely.
-        let scope = root.and_then(|root| NativeReadScope::new(Path::new(root)).ok());
-        records
-            .par_iter_mut()
-            .enumerate()
-            .filter(|(_, record)| needs_anchor(record))
-            .for_each(|(index, record)| {
-                // A worker may steal another root's probe while it prepares
-                // its own root. Use the cancellation scope of this probe.
-                let anchor = cancellation.run(|| match record.size {
-                    Some(size) => probe_volume_anchor_record_cheap(
-                        &record.path,
-                        size,
-                        cells.get(index).and_then(Option::as_ref),
-                        scope.as_ref(),
-                        probe_views,
-                    ),
-                    // Without a size column the full anchor owns the probed size.
-                    None => CheapAnchor::Full(Arc::new(probe_volume_anchor_path_cheap(&record.path))),
-                });
-                record.relation_anchor = Some(anchor);
+
+    fn with_scope<R: Send>(&self, root: &str, work: impl FnOnce(Option<&NativeReadScope>,
+        &crate::io::cancellation::Cancellation) -> R + Send) -> R {
+        let cancellation = crate::io::cancellation::Cancellation::current();
+        cheap_fast_probe_pool().install(|| {
+            // Only hold the promotion guard on the probe pool. A caller waiting
+            // in another Rayon pool may execute cleanup on that same root.
+            let scope = self.read_scope(root);
+            work(scope.as_ref(), &cancellation)
+        })
+    }
+
+    fn prepare(&self, row: &mut DirectoryEntryRecord, cell: Option<&CheapAnchorCell>,
+        scope: Option<&NativeReadScope>) {
+        if row.is_dir || !row.relation_member_eligible { return; }
+        if self.target.is_some_and(|target| exclude_unready_watch_peer(row, target)) { return; }
+        let Some(views) = self.views.filter(|_| row.relation_anchor.is_none()) else { return; };
+        row.relation_anchor = Some(match row.size {
+            Some(size) => probe_volume_anchor_record_cheap(&row.path, size, cell, scope, views),
+            None => CheapAnchor::Full(Arc::new(probe_volume_anchor_path_cheap(&row.path))),
+        });
+    }
+
+    fn populate(&self, records: &mut [DirectoryEntryRecord], cells: &[Option<CheapAnchorCell>], root: &str) {
+        if !records.iter().any(|row| !row.is_dir && row.relation_member_eligible &&
+            (self.target.is_some() || row.relation_anchor.is_none())) { return; }
+        if let [row] = records {
+            // No pool handoff or nested Rayon work while this guard is held.
+            self.prepare(row, cells.first().and_then(Option::as_ref), self.read_scope(root).as_ref());
+            return;
+        }
+        self.with_scope(root, |scope, cancel| self.probe_batch(records, cells, scope, cancel));
+    }
+
+    fn probe_batch(&self, rows: &mut [DirectoryEntryRecord], cells: &[Option<CheapAnchorCell>],
+        scope: Option<&NativeReadScope>, cancel: &crate::io::cancellation::Cancellation) {
+        if rows.is_empty() { return; }
+        // Bind cancellation once per worker-sized slice, including on stolen work.
+        let width = rows.len().div_ceil(rayon::current_num_threads());
+        rows.par_chunks_mut(width).enumerate().for_each(|(chunk_index, chunk)| {
+            cancel.run(|| {
+                let start = chunk_index * width;
+                for (index, row) in chunk.iter_mut().enumerate() {
+                    self.prepare(row, cells.get(start + index).and_then(Option::as_ref), scope);
+                }
             });
-    });
+        });
+    }
+
+    fn collect(&self, root: &str, mut rows: impl Iterator<Item = DirectoryEntryRecord> + Send) -> Vec<DirectoryEntryRecord> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let Some(first) = rows.next() else { return Vec::new(); };
+        self.with_scope(root, |guard, cancel| {
+            let rows = std::iter::once(first).chain(rows);
+            if rayon::current_num_threads() == 1 {
+                return cancel.run(|| rows.map(|mut row| {
+                    self.prepare(&mut row, None, guard);
+                    row
+                }).collect());
+            }
+            // While one batch is being probed, enumerate the next. Its size follows
+            // the relative costs of enumeration and probing, even in a single directory.
+            let completed = Mutex::new(Vec::new());
+            let ready = AtomicBool::new(true);
+            let mut raw = Vec::new();
+            let mut next = Vec::new();
+            rayon::scope_fifo(|tasks| {
+                for row in rows {
+                    let needs_probe = !row.is_dir && row.relation_member_eligible;
+                    next.push(row);
+                    if !needs_probe || !ready.load(Ordering::Acquire) { continue; }
+                    let mut batch = std::mem::take(&mut *completed.lock().unwrap());
+                    raw.append(&mut batch);
+                    std::mem::swap(&mut batch, &mut next);
+                    ready.store(false, Ordering::Relaxed);
+                    let (completed, ready) = (&completed, &ready);
+                    tasks.spawn_fifo(move |_| {
+                        self.probe_batch(&mut batch, &[], guard, cancel);
+                        *completed.lock().unwrap() = batch;
+                        ready.store(true, Ordering::Release);
+                    });
+                }
+                self.probe_batch(&mut next, &[], guard, cancel);
+            });
+            raw.append(&mut completed.into_inner().unwrap());
+            raw.append(&mut next);
+            raw
+        })
+    }
 }
 
 fn scan_directory_views(
@@ -1187,7 +1244,7 @@ fn scan_directory_views(
     max_depth: Option<usize>,
     options: &DirectoryScanOptions,
 ) -> std::io::Result<DirectoryScanRecords> {
-    scan_directory_impl(root_path, max_depth, options, None, true)
+    scan_directory_impl(root_path, max_depth, options, None, true, None)
 }
 
 fn scan_directory_impl(
@@ -1196,6 +1253,7 @@ fn scan_directory_impl(
     options: &DirectoryScanOptions,
     known_metadata: Option<fs::Metadata>,
     collect_filtered: bool,
+    probes: Option<DirectoryProbes<'_>>,
 ) -> std::io::Result<DirectoryScanRecords> {
     let root = PathBuf::from(root_path);
     let filter_root = options
@@ -1275,16 +1333,15 @@ fn scan_directory_impl(
             relation_anchor: None,
         };
         let accepted = eligible && numeric_ranges_allow(&options.size_ranges, Some(size));
-        let filtered = if accepted { vec![0] } else { Vec::new() };
-        return Ok(DirectoryScanRecords {
-            filtered,
-            raw: vec![record],
-            errors,
-        });
+        let mut raw = vec![record];
+        if let Some(probes) = probes {
+            probes.populate(&mut raw, &[], root_path);
+        }
+        let filtered = if accepted && raw[0].relation_member_eligible { vec![0] } else { Vec::new() };
+        return Ok(DirectoryScanRecords { filtered, raw, errors });
     }
 
     let mut records = Vec::new();
-    let mut raw_records = Vec::new();
     let mut size_accepted_split_families = HashSet::new();
     let mut size_deferred_split_records = Vec::new();
     let exclusion_scope = options
@@ -1305,110 +1362,127 @@ fn scan_directory_impl(
     }
     let mut stack = vec![(root.clone(), start_depth)];
     let mut entry_stem = String::new();
-    while let Some((dir, depth)) = stack.pop() {
-        let read_dir = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
+    let mut current: Option<(PathBuf, usize, fs::ReadDir)> = None;
+    let mut child_dirs = Vec::new();
+    let mut next_row = 0;
+    let cancellation = crate::io::cancellation::Cancellation::current();
+    let rows = std::iter::from_fn(|| loop {
+        if cancellation.cancelled() { return None; }
+        if current.is_none() {
+            let (dir, depth) = stack.pop()?;
+            match fs::read_dir(&dir) {
+                Ok(entries) => current = Some((dir, depth, entries)),
+                Err(error) => {
+                    errors.push(&dir, "read_dir", error);
+                    continue;
+                }
+            }
+        }
+        let (dir, depth, entries) = current.as_mut().unwrap();
+        let Some(item) = entries.next() else {
+            child_dirs.sort();
+            let next_depth = *depth + 1;
+            stack.extend(child_dirs.drain(..).rev().map(|child| (child, next_depth)));
+            current = None;
+            continue;
+        };
+        let entry = match item {
+            Ok(entry) => entry,
             Err(error) => {
-                errors.push(&dir, "read_dir", error);
+                errors.push(dir, "read_dir_entry", error);
                 continue;
             }
         };
-        let mut child_dirs = Vec::new();
-        for item in read_dir {
-            let entry = match item {
-                Ok(entry) => entry,
-                Err(error) => {
-                    errors.push(&dir, "read_dir_entry", error);
-                    continue;
-                }
-            };
-            let path = entry.path();
-            if exclusion_scope.is_some_and(|scope| scope.excludes(&path.to_string_lossy())) {
-                continue;
-            }
-            let outside_relation = options
-                .relation_stem
-                .as_ref()
-                .is_some_and(|stem| {
-                    super::catalog::catalog_stem_into(&path.to_string_lossy(), &mut entry_stem);
-                    entry_stem != *stem
-                });
-            // Windows caches file_type in the directory entry. Skip unrelated
-            // files before building full metadata, but keep directories and
-            // unknown types on the existing traversal/reparse-point path.
-            // A failed type query also falls back to normal metadata handling.
-            if outside_relation && entry.file_type().is_ok_and(|kind| kind.is_file()) {
-                continue;
-            }
-            let metadata = match entry.metadata() {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    errors.push(&path, "metadata", error);
-                    continue;
-                }
-            };
-            #[cfg(windows)]
-            if is_reparse_point(&metadata) {
-                continue;
-            }
-            if metadata.is_dir() {
-                let rejected = max_depth.is_some_and(|limit| depth >= limit)
-                    || dir_rejected(&path, filter_root, options, &mut filter_scratch);
-                raw_records.push(DirectoryEntryRecord {
-                    path: path_to_string(&path),
-                    is_dir: true,
-                    size: None,
-                    mtime_ns: None,
-                    relation_member_eligible: false,
-                    relation_anchor: None,
-                });
-                if !rejected {
-                    if collect_filtered {
-                        records.push(raw_records.len() - 1);
-                    }
-                    child_dirs.push(path);
-                }
-                continue;
-            }
-            if outside_relation {
-                continue;
-            }
-
-            let size = metadata.len();
-            let mtime_ns = metadata_mtime_ns(&metadata);
-            let hard_rejected = !collect_filtered || !metadata.is_file()
-                || file_rejected_by_path(&path, filter_root, options, &mut filter_scratch)
-                || !numeric_ranges_allow(&options.mtime_ranges, mtime_ns);
-            let raw_file_index = raw_records.len();
-            raw_records.push(DirectoryEntryRecord {
-                path: path_to_string(&path),
-                is_dir: false,
-                size: Some(size),
-                mtime_ns,
-                relation_member_eligible: !hard_rejected,
-                relation_anchor: None,
+        let path = entry.path();
+        if exclusion_scope.is_some_and(|scope| scope.excludes(&path.to_string_lossy())) {
+            continue;
+        }
+        let outside_relation = options
+            .relation_stem
+            .as_ref()
+            .is_some_and(|stem| {
+                super::catalog::catalog_stem_into(&path.to_string_lossy(), &mut entry_stem);
+                entry_stem != *stem
             });
-            if hard_rejected {
+        // Windows caches file_type in the directory entry. Skip unrelated
+        // files before building full metadata, but keep directories and
+        // unknown types on the existing traversal/reparse-point path.
+        // A failed type query also falls back to normal metadata handling.
+        if outside_relation && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(&path, "metadata", error);
                 continue;
             }
-            let split_family_keys = if options.size_ranges.is_empty() {
-                Vec::new()
-            } else {
-                crate::relations::relations_size_filter_split_family_keys(
-                    &raw_records[raw_file_index].path,
-                )
+        };
+        #[cfg(windows)]
+        if is_reparse_point(&metadata) {
+            continue;
+        }
+        if !metadata.is_dir() && outside_relation {
+            continue;
+        }
+        let row = next_row;
+        next_row += 1;
+        if metadata.is_dir() {
+            let rejected = max_depth.is_some_and(|limit| *depth >= limit)
+                || dir_rejected(&path, filter_root, options, &mut filter_scratch);
+            let record = DirectoryEntryRecord {
+                path: path_to_string(&path),
+                is_dir: true,
+                size: None,
+                mtime_ns: None,
+                relation_member_eligible: false,
+                relation_anchor: None,
             };
-            if numeric_ranges_allow(&options.size_ranges, Some(size)) {
-                size_accepted_split_families.extend(split_family_keys);
-                records.push(raw_file_index);
-            } else if !split_family_keys.is_empty() {
-                size_deferred_split_records.push((raw_file_index, split_family_keys));
+            if !rejected {
+                if collect_filtered {
+                    records.push(row);
+                }
+                child_dirs.push(path);
             }
+            return Some(record);
         }
 
-        child_dirs.sort();
-        stack.extend(child_dirs.into_iter().rev().map(|child| (child, depth + 1)));
-    }
+        let size = metadata.len();
+        let mtime_ns = metadata_mtime_ns(&metadata);
+        let hard_rejected = !collect_filtered || !metadata.is_file()
+            || file_rejected_by_path(&path, filter_root, options, &mut filter_scratch)
+            || !numeric_ranges_allow(&options.mtime_ranges, mtime_ns);
+        let record = DirectoryEntryRecord {
+            path: path_to_string(&path),
+            is_dir: false,
+            size: Some(size),
+            mtime_ns,
+            relation_member_eligible: !hard_rejected,
+            relation_anchor: None,
+        };
+        if hard_rejected {
+            return Some(record);
+        }
+        let split_family_keys = if options.size_ranges.is_empty() {
+            Vec::new()
+        } else {
+            crate::relations::relations_size_filter_split_family_keys(
+                &record.path,
+            )
+        };
+        if numeric_ranges_allow(&options.size_ranges, Some(size)) {
+            size_accepted_split_families.extend(split_family_keys);
+            records.push(row);
+        } else if !split_family_keys.is_empty() {
+            size_deferred_split_records.push((row, split_family_keys));
+        }
+        return Some(record);
+    });
+    let raw_records = match probes {
+        Some(probes) => probes.collect(root_path, rows),
+        None => rows.collect(),
+    };
+    cancellation.check_io()?;
     for (record, family_keys) in size_deferred_split_records {
         if family_keys
             .iter()
@@ -1416,6 +1490,9 @@ fn scan_directory_impl(
         {
             records.push(record);
         }
+    }
+    if probes.is_some_and(|probes| probes.target.is_some()) {
+        records.retain(|&row| raw_records[row].relation_member_eligible || raw_records[row].is_dir);
     }
     Ok(DirectoryScanRecords {
         filtered: records,
@@ -2281,7 +2358,7 @@ fn scan_catalog(
             Ok(metadata) => {
                 // Catalog rows use raw metadata. Discovery applies file rules
                 // later when it builds the filtered view for a relation bucket.
-                scan_directory_impl(target, effective.max_depth, &options, Some(metadata.clone()), false)?
+                scan_directory_impl(target, effective.max_depth, &options, Some(metadata.clone()), false, None)?
             }
             Err(error) => {
                 let mut errors = DirectoryReadErrors::default();

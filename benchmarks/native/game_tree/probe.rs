@@ -4,6 +4,7 @@ use crate::benchmark_process_memory::process_memory;
 use crate::core::config;
 use crate::pipeline::Mode;
 use crate::scan::directory::scan_output_stats;
+use rayon::prelude::*;
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,26 +31,21 @@ fn scan() -> Result<(), Box<dyn std::error::Error>> {
     let mut file_bytes = 0;
     let mut directory_errors = Vec::new();
     let mut outputs = Vec::new();
-    OutputDiscovery::prepare_many(
-        request.inputs.iter(),
-        &options,
-        &request.cancel,
-        |path| {
-            let stats = scan_output_stats(&path.to_string_lossy(), true);
-            ((stats.file_count, stats.total_size), stats.inventory.unwrap())
-        },
-        |(count, bytes), output| {
-            file_count += count;
-            file_bytes += bytes;
-            directory_errors.extend(output.scan_errors());
-            if output.has_files() {
-                outputs.push(output);
-            }
-        },
-    )?;
+    let prepared = request.inputs.par_iter().map(|path| {
+        let stats = scan_output_stats(&path.to_string_lossy(), true);
+        let output = OutputDiscovery::prepare(stats.inventory.unwrap(), &options)?;
+        Ok((stats.file_count, stats.total_size, output))
+    }).collect::<io::Result<Vec<_>>>()?;
+    for (count, bytes, output) in prepared {
+        file_count += count;
+        file_bytes += bytes;
+        directory_errors.extend(output.scan_errors());
+        if output.has_files() { outputs.push(output); }
+    }
     let active_roots = outputs.len();
     let preparation = start.elapsed();
-    let results = OutputDiscovery::discover_many(outputs, &candidates, &request)?;
+    let results = outputs.into_par_iter().map(|output| output.discover(&candidates, &request))
+        .collect::<io::Result<Vec<_>>>()?;
     let elapsed = start.elapsed();
     let after = process_memory()?;
 

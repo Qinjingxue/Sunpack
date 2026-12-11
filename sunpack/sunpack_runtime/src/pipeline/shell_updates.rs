@@ -67,24 +67,26 @@ impl ShellNotifier {
 impl ShellUpdates<'_> {
     pub(super) fn output(&mut self, path: &Path) {
         #[cfg(windows)]
-        self.insert(path);
+        self.directory(path);
         self.parent(path);
     }
 
     pub(super) fn parent(&mut self, path: &Path) {
         #[cfg(windows)]
         if let Some(parent) = path.parent() {
-            self.insert(parent);
+            self.directory(parent);
         }
     }
 
-    #[cfg(windows)]
-    fn insert(&mut self, path: &Path) {
-        use crate::path_keys::{normalize_windows_extended_prefix, path_key};
-        let path = normalize_windows_extended_prefix(path.to_string_lossy().into_owned());
-        self.directories
-            .entry(path_key(&path))
-            .or_insert_with(|| path.into());
+    pub(super) fn directory(&mut self, path: &Path) {
+        #[cfg(windows)]
+        {
+            use crate::path_keys::{normalize_windows_extended_prefix, path_key};
+            let path = normalize_windows_extended_prefix(path.to_string_lossy().into_owned());
+            self.directories
+                .entry(path_key(&path))
+                .or_insert_with(|| path.into());
+        }
     }
 }
 

@@ -2,13 +2,15 @@ import json
 import subprocess
 import time
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 import psutil
 
-from tests.helpers.marker_utils import open_shared_file
+from tests.helpers.marker_utils import open_shared_file, rename_over_shared_file
 from tests.helpers.native_fixture import native_fixture
+from tests.helpers.package import wait_for
 
 
 pytestmark = pytest.mark.requires_watch_broker
@@ -42,6 +44,48 @@ def _wait_for_output(output, name, expected):
             pass  # The worker can still hold the output open while writing.
         time.sleep(0.05)
     pytest.fail(f"Watch did not produce {name} in {output}")
+
+
+def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_path):
+    watched = tmp_path / "input"
+    watched.mkdir()
+    archive = watched / "carrier.zip"
+    output = tmp_path / "out"
+    delivery = output / "carrier"
+    first = delivery / "wrapper/inner/file000.proof"
+    expected = {f"file{i:03}.proof": str(i).encode() for i in range(800)}
+    with zipfile.ZipFile(archive, "w") as writer:
+        for name, content in expected.items():
+            writer.writestr(f"wrapper/inner/{name}", content)
+    package.configure(
+        recursive_extract=1,
+        post_extract={"archive_cleanup_mode": "d", "flatten_single_directory": True, "flatten_directory_name": "outer"},
+    )
+    package.json("watch", "add", watched, "-o", output)
+
+    def open_first():
+        try:
+            return first.open("rb")
+        except (FileNotFoundError, PermissionError):
+            return None
+
+    # Keep the real reader across both request retirement and a cold restart.
+    with ExitStack() as reader:
+        with package.watch_session():
+            handle = reader.enter_context(wait_for(open_first, "first worker output"))
+            assert handle.read() == b"0"
+            file_id = first.stat().st_ino
+            event = package.await_watch_event("pipeline_cleanup_failed", raw=True)
+            assert event["cleanup"]["mode"] == "flatten" and archive.exists()
+        assert package.run("--persistent-shutdown").returncode == 0
+        with package.watch_session():
+            assert first.is_file() and archive.exists()
+        assert package.run("--persistent-shutdown").returncode == 0
+
+    with package.watch_session():
+        wait_for(lambda: not archive.exists(), "recovered layout and source retirement", timeout=20)
+    assert (delivery / first.name).stat().st_ino == file_id
+    assert {path.name: path.read_bytes() for path in delivery.iterdir()} == expected
 
 
 def test_watch_rearms_the_root_object_after_rename_and_recreation(package, tmp_path):
@@ -452,7 +496,7 @@ def test_settled_outputs_ignore_old_writes_but_admit_changes_after_restart(
         _wait_for_output(real, "external.txt", b"new input at the old output path")
         replacement = tmp_path / "replacement.zip"
         _zip(replacement, "changed.txt", b"changed nested archive is now an input")
-        replacement.replace(nested)
+        rename_over_shared_file(replacement, nested)
         _wait_for_output(real, "changed.txt", b"changed nested archive is now an input")
         assert package.json("daemon", "stop")["summary"]["running"] is False
         assert not list(real.rglob("generated.txt"))

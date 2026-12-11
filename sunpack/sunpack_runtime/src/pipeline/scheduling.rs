@@ -258,7 +258,7 @@ impl Drop for Slot {
 
 impl Scheduler {
     pub(crate) fn new() -> Arc<Self> {
-        Self::with_capacity(std::thread::available_parallelism().map_or(1, usize::from).clamp(4, 32))
+        Self::with_capacity(crate::core::available_parallelism())
     }
 
     fn with_capacity(capacity: usize) -> Arc<Self> {
@@ -288,7 +288,8 @@ impl Scheduler {
                     }
                 }
             }
-            rayon::ThreadPoolBuilder::new().num_threads(self.capacity)
+            let threads = self.capacity.min(crate::core::available_parallelism());
+            rayon::ThreadPoolBuilder::new().num_threads(threads)
                 .thread_name(|id| format!("sunpack-stage-{id}"))
                 .build().map(Some).map_err(io::Error::other)
         }).map(|pool| pool.expect("stage pool is required"))
@@ -726,6 +727,12 @@ pub(crate) fn in_control_poll() -> bool {
     CURRENT_TASK.with(|task| task.borrow().is_some()) && !in_stage()
 }
 
+/// Continue a short blocking phase in the current slot. After an async wait
+/// parks the task, its control poll must reacquire a slot before touching IO.
+pub(crate) async fn resume_stage(name: &'static str, cancel: &Cancellation) -> io::Result<()> {
+    if in_control_poll() { stage(name, cancel).await } else { cancel.check_io() }
+}
+
 pub(super) fn in_stage() -> bool { IN_STAGE.with(Cell::get) }
 struct CurrentStage(bool);
 impl Drop for CurrentStage {
@@ -809,7 +816,9 @@ struct ConsumerReservation {
 
 impl Drop for ConsumerReservation {
     fn drop(&mut self) {
-        self.available.fetch_add(self.count, Ordering::AcqRel);
+        if self.count != 0 {
+            self.available.fetch_add(self.count, Ordering::AcqRel);
+        }
     }
 }
 
@@ -890,21 +899,11 @@ impl<'a> Spawner<'a> {
         Box::pin(async move {
             let len = items.len();
             if len == 0 || spawner.cancel.cancelled() { return Vec::new(); }
-            let mut available = spawner.consumers.load(Ordering::Acquire);
-            loop {
-                let remaining = available.saturating_sub(len);
-                match spawner.consumers.compare_exchange_weak(
-                    available,
-                    remaining,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(current) => available = current,
-                }
-            }
-            let count = available.min(len);
-            let _reservation = ConsumerReservation {
+            let count = if len == 1 { 0 } else {
+                spawner.consumers.try_update(Ordering::AcqRel, Ordering::Acquire,
+                    |available| Some(available.saturating_sub(len))).unwrap().min(len)
+            };
+            let mut reservation = ConsumerReservation {
                 available: Arc::clone(&spawner.consumers),
                 count,
             };
@@ -925,11 +924,16 @@ impl<'a> Spawner<'a> {
             let operation = Arc::new(operation);
             let mut consumers = Vec::with_capacity(count);
             for _ in 0..count {
+                // Return each permit when its consumer drains. A slow sibling
+                // can then use the released capacity for its own descendants.
+                reservation.count -= 1;
+                let permit = ConsumerReservation { available: Arc::clone(&spawner.consumers), count: 1 };
                 let remaining = Arc::clone(&remaining);
                 let operation = Arc::clone(&operation);
                 let results = Arc::clone(&results);
                 let cancel = spawner.cancel.clone();
                 consumers.push(spawner.spawn(Box::pin(async move {
+                    let _permit = permit;
                     loop {
                         // Cancellation stops claiming the tail, but already
                         // started operations still run to their cleanup barrier.

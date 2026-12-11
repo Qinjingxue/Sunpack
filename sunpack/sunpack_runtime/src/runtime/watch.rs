@@ -1007,15 +1007,7 @@ impl Watch {
 }
 
 impl Watch {
-    pub(super) fn register_external_output(&self, path: &Path) -> io::Result<()> {
-        self.external_output(path, true)
-    }
-
-    pub(super) fn reuse_external_output(&self, path: &Path) -> io::Result<()> {
-        self.external_output(path, false)
-    }
-
-    fn external_output(&self, path: &Path, exclusive: bool) -> io::Result<()> {
+    pub(super) async fn register_external_output(&self, path: &Path, exclusive: bool) -> io::Result<()> {
         use crate::watch_store::active_outputs::{covers_path, register, OutputReservations};
         let reserve = |outputs: &OutputReservations| -> io::Result<()> {
             let creation = crate::scan::scope::OutputRootCreation::create(path, exclusive)
@@ -1033,11 +1025,11 @@ impl Watch {
             if let Some(journal) = journal {
                 // mkdir and reservation share the observer publication gate.
                 let mut created = false;
-                journal.commit(true, |state| {
+                journal.publish_output("output_state", || journal.commit(true, |state| {
                     reserve(&state.outputs)?;
                     created = true;
                     Ok(crate::watch_store::NativeWatchOperations::empty())
-                })?;
+                })).await?;
                 if created { return Ok(()); }
                 // Root removal suspended this journal before the callback.
                 // Re-read the publication target without creating twice.
@@ -1069,27 +1061,31 @@ impl Watch {
         Ok(())
     }
 
-    pub(super) fn prepare_external_flatten(
+    pub(super) async fn prepare_external_flatten(
         &self, output: &Path, work: &Path, leaf: &Path, destination: &Path,
     ) -> io::Result<()> {
-        let external = self.external.current.write().unwrap();
-        if let Some(journal) = external.as_ref().and_then(|external| external.journal.upgrade()) {
-            prepare_flatten(&journal, "", output, work, leaf, destination, None, None)?;
-        } else {
-            let mut paths = crate::path_keys::output_path_aliases(output)?;
-            paths.extend(crate::path_keys::output_path_aliases(work)?);
-            if key(output) != key(destination) { paths.extend(crate::path_keys::output_path_aliases(destination)?); }
-            crate::watch_store::active_outputs::register(&self.external.reservations, &paths,
-                &[&output_identity(&output.to_string_lossy())?, &output_identity(&leaf.to_string_lossy())?]);
-        }
-        Ok(())
+        let journal;
+        let confirmation = {
+            let external = self.external.current.write().unwrap();
+            if let Some(active) = external.as_ref().and_then(|external| external.journal.upgrade()) {
+                journal = active;
+                journal.publish_output("postprocess", || prepare_flatten(&journal, "", output, work, leaf, destination, None, None))
+            } else {
+                let mut paths = crate::path_keys::output_path_aliases(output)?;
+                paths.extend(crate::path_keys::output_path_aliases(work)?);
+                if key(output) != key(destination) { paths.extend(crate::path_keys::output_path_aliases(destination)?); }
+                crate::watch_store::active_outputs::register(&self.external.reservations, &paths,
+                    &[&output_identity(&output.to_string_lossy())?, &output_identity(&leaf.to_string_lossy())?]);
+                return Ok(());
+            }
+        };
+        confirmation.await
     }
 
-    pub(super) fn finish_external_flatten(&self, root: &Path, moved_to: Option<&Path>) -> io::Result<()> {
-        let journal = self.external.current.read().unwrap().as_ref()
-            .and_then(|external| external.journal.upgrade());
+    pub(super) async fn finish_external_flatten(&self, output: &Path, moved_to: Option<&Path>) -> io::Result<()> {
+        let journal = self.external.current.read().unwrap().as_ref().and_then(|external| external.journal.upgrade());
         if let Some(journal) = journal {
-            finish_flatten(&journal, &root.to_string_lossy(), moved_to)?;
+            journal.publish_output("output_state", || finish_flatten(&journal, &output.to_string_lossy(), moved_to)).await?;
         }
         Ok(())
     }
@@ -2690,6 +2686,9 @@ struct Scheduler {
     tray: Option<super::tray::Tray>,
     monitor: Option<(crate::core::clipboard_monitor::Monitor, bool, usize)>,
     toast: Option<super::toast::Toast>,
+    // WAL keys for failed moves only. A joined request and existing cache
+    // maintenance each offer a fresh opportunity after readers have retired.
+    flatten_retries: HashMap<String, HashSet<String>>,
     cache_deadline: Option<Instant>,
     password_reload: PasswordReload,
     external: Arc<OutputPublications>,
@@ -2974,6 +2973,7 @@ impl Scheduler {
             tray: None,
             monitor: None,
             toast: None,
+            flatten_retries: HashMap::new(),
             cache_deadline: None,
             password_reload: PasswordReload::default(),
             candidate_diagnostics: CandidateDiagnostics::default(),
@@ -3049,6 +3049,7 @@ impl Scheduler {
         self.root_scope_records = HashMap::new();
         self.recovery_ids = HashMap::new();
         self.due.clear();
+        self.flatten_retries = HashMap::new();
         self.candidate_diagnostics = CandidateDiagnostics::default();
         self.cache_deadline = None;
         self.hub.clear_idle_completed_families();
@@ -3870,7 +3871,9 @@ impl Scheduler {
                         engine.run_stage("catalog_maintenance", Origin::Watch, || {
                             self.commit_idle_catalog();
                             self.hub.clear_idle_completed_families();
-                        })
+                            let batches: Vec<_> = self.flatten_retries.keys().cloned().collect();
+                            batches.iter().try_for_each(|batch| self.retry_batch_flattens(batch, false))
+                        })?
                     })?;
                 }
             }
@@ -5173,11 +5176,13 @@ impl Scheduler {
     }
 
     fn recover_pending(&mut self, roots: Option<&HashSet<String>>) -> io::Result<()> {
-        let settled = recover_flattens(&self.journal, |owner| {
+        let state = self.journal.state();
+        let settled = recover_flattens(&self.journal, state.runtime_keys("flatten|"), |record| {
+            let owner = record["owner"].as_str().unwrap_or_default();
             roots.is_none_or(|roots| {
-                self.journal.state().pending(owner).is_some_and(|record| {
-                    roots.contains(&watch_path_key(&record.source_input_root))
-                }) && !self.active_paths.contains_key(&watch_path_key(owner))
+                (state.pending(owner).is_some_and(|record| roots.contains(&watch_path_key(&record.source_input_root)))
+                    || containing_root(&self.roots, &watch_path_key(owner)).is_some_and(|(root, _)| roots.contains(root)))
+                    && !self.active_paths.contains_key(&watch_path_key(owner))
                     && !self
                         .hub
                         .claims
@@ -5185,8 +5190,8 @@ impl Scheduler {
                         .unwrap()
                         .contains_key(&watch_path_key(owner))
             })
-        })?;
-        self.recover_source_cleanup(roots)?;
+        }, |batch, id| { self.flatten_retries.entry(batch.to_owned()).or_default().insert(id); })?;
+        self.recover_source_cleanup(roots, SOURCE_DELETE_PREFIX)?;
         self.recover_continuations(roots)?;
         let scopes = self.roots.values().map(|(_, scope)| scope.clone()).collect::<Vec<_>>();
         let published = self.catalog.publish_outputs(&settled, &scopes, &self.deep_options, None)?;
@@ -5445,8 +5450,30 @@ impl Scheduler {
         Ok(())
     }
 
-    fn recover_source_cleanup(&self, roots: Option<&HashSet<String>>) -> io::Result<()> {
-        recover_source_cleanup(&self.journal, &self.engine,
+    fn retry_batch_flattens(&mut self, batch: &str, after_join: bool) -> io::Result<()> {
+        let Some(ids) = self.flatten_retries.remove(batch) else { return Ok(()); };
+        let mut scope = None;
+        let journal = &self.journal;
+        let settled = recover_flattens(journal, ids, |record| {
+            if record["cleanup_batch"].as_str() != Some(batch) { return false; }
+            let owner = watch_path_key(record["owner"].as_str().unwrap_or_default());
+            if self.active_paths.contains_key(&owner) || self.hub.claims.lock().unwrap().contains_key(&owner) { return false; }
+            if let Some((root, _)) = containing_root(&self.roots, &owner) { scope = Some(root.clone()); }
+            true
+        }, |batch, id| {
+            if after_join { self.flatten_retries.entry(batch.to_owned()).or_default().insert(id); }
+        })?;
+        if !settled.is_empty() {
+            self.recover_source_cleanup(None, &format!("{SOURCE_DELETE_PREFIX}{batch}|"))?;
+            let scopes: Vec<_> = self.roots.values().map(|(_, scope)| scope.clone()).collect();
+            let published = self.catalog.publish_outputs(&settled, &scopes, &self.deep_options, scope.as_deref())?;
+            if !published.is_empty() { self.hub.update(|signals| signals.published_outputs.extend(published)); }
+        }
+        Ok(())
+    }
+
+    fn recover_source_cleanup(&self, roots: Option<&HashSet<String>>, prefix: &str) -> io::Result<()> {
+        recover_source_cleanup(&self.journal, &self.engine, prefix,
             self.roots.values().map(|(root, _)| root.path.as_path()),
             |batch, record| {
                 !self.active.contains_key(batch)
@@ -5466,11 +5493,12 @@ impl Scheduler {
 fn recover_source_cleanup<'a>(
     journal: &journal::Journal,
     engine: &Engine,
+    prefix: &str,
     roots: impl Iterator<Item = &'a Path>,
     eligible: impl Fn(&str, &SourceCleanupPublication) -> bool,
 ) -> io::Result<()> {
     let state = journal.state();
-    let ids = state.runtime_keys(SOURCE_DELETE_PREFIX);
+    let ids = state.runtime_keys(prefix);
     if ids.is_empty() { return Ok(()); }
     let boundaries: HashSet<_> = roots.map(crate::pipeline::cleanup_boundary_key).collect();
     for id in ids {
@@ -6127,28 +6155,28 @@ impl Scheduler {
         let journal = Arc::clone(&self.journal);
         let waiting: Vec<_> = roots.iter().map(|root| Arc::clone(&root.reply)).collect();
         let result = engine.run_stage("watch_complete_state", Origin::Watch, || {
-            let replies = roots.into_iter().filter_map(|root| {
+            roots.into_iter().filter_map(|root| {
                 if !self.active.contains_key(&root.batch) {
                     root.reply.complete(Err(io::Error::other("Watch request already retired")));
                     return None;
                 }
                 let reply = super::cli::reporting::FailedReply(Arc::clone(&root.reply));
-                let toast = self.active.get(&root.batch).and_then(|active| active.toast.clone());
-                let id = root.id;
                 let request = root.request;
                 let (result, tickets) = journal.prepare_waits(|| self.prepare_root(root));
-                Some((reply, toast, id, request, result, tickets))
-            }).collect::<Vec<_>>();
+                Some((reply, request, result, tickets))
+            }).collect::<Vec<_>>()
+        }).map(|replies| {
+            // The Watch scheduler owns the batch boundary. Return its blocking
+            // stage to other requests before waiting for WAL acknowledgements.
             let mut failure = None;
-            for (reply, toast, id, request, result, tickets) in replies {
+            for (reply, request, result, tickets) in replies {
                 let durable = journal.wait_prepared(tickets);
                 let result = result.and_then(|(outcome, members)| durable.map(|()| {
                     engine.retire_watch_inputs(request, &members);
                     outcome
                 }));
-                match &result {
-                    Ok(outcome) => { if let Some(toast) = toast { toast.root_finished(id, outcome); } }
-                    Err(error) => { failure = Some(io::Error::new(error.kind(), error.to_string())); }
+                if let Err(error) = &result {
+                    failure = Some(io::Error::new(error.kind(), error.to_string()));
                 }
                 reply.0.complete(result);
             }
@@ -6234,6 +6262,8 @@ impl Scheduler {
                 // sibling must not suppress another request's projection.
                 prepared.push(journal.prepare_waits(|| self.complete(batch)));
             }
+            prepared
+        }).and_then(|prepared| {
             let mut result = Ok(());
             for (completion, tickets) in prepared {
                 let durable = journal.wait_prepared(tickets);
@@ -6244,11 +6274,17 @@ impl Scheduler {
                 }
             }
             result
-        }).and_then(|result| result);
+        });
         if result.is_err() {
             for batch in &batches { self.abandon_completed(batch); }
         }
-        result
+        result?;
+        if batches.iter().any(|batch| self.flatten_retries.contains_key(batch)) {
+            engine.run_stage("watch_flatten_recovery", Origin::Watch, || {
+                batches.iter().try_for_each(|batch| self.retry_batch_flattens(batch, true))
+            })??;
+        }
+        Ok(())
     }
 
     fn complete(&mut self, batch: &str) -> io::Result<Option<super::toast::Finish>> {
@@ -6434,6 +6470,14 @@ impl Scheduler {
                     "owner":batch,"depth":archive.depth,"offset":archive.offset}),
                     failure,
                 );
+            }
+        }
+        if outcome.cleanup_results.iter().any(|cleanup| cleanup.mode == "flatten") {
+            for path in completed.outputs.keys() {
+                let id = format!("flatten|{path}");
+                if self.journal.state().runtime_record(&id).is_some_and(|record| record["cleanup_batch"].as_str() == Some(batch)) {
+                    self.flatten_retries.entry(batch.to_owned()).or_default().insert(id);
+                }
             }
         }
         for cleanup in &outcome.cleanup_results {
@@ -7560,21 +7604,49 @@ impl WatchObserver {
         output_owner(&self.outputs.lock().unwrap().paths, &key(path)).map(str::to_owned)
     }
 
-    fn publish_output(&self, archive: &ArchiveResult, path: &Path, exclusive: bool) -> io::Result<()> {
-        let Some(owner) = self.owner(archive).or_else(|| self.owner_for_path(path)) else {
-            return Err(io::Error::other("Watch output has no durable input owner"));
+    fn prepare_finished_output(&self, archive: &ArchiveResult, cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        let Some(output) = &archive.output else {
+            return Ok(());
         };
-        let output = path.to_string_lossy().into_owned();
+        let Some(owner) = self.owner(archive) else {
+            return Ok(());
+        };
+        let output = output.to_string_lossy().into_owned();
+        finish_flatten(&self.journal, &output, None)?;
         let task = archive.path.to_string_lossy().into_owned();
-        let mut unpublished = None;
         self.journal.commit(true, |state| {
-            let action = OutputAction::Start { exclusive, unpublished: &mut unpublished };
-            state.output_operation(&owner, task, output, action)?
-                .ok_or_else(|| io::Error::other("Watch input owner was retired before output"))
-        })?;
-        if let Some(file) = unpublished { crate::filesystem::unpublished_output::clear(&file)?; }
-        self.outputs.lock().unwrap().insert(key(path), owner);
-        Ok(())
+            use crate::watch_store::NativeWatchOperations;
+            let keep = archive.failure.is_none() || archive.partial;
+            let intent = cleanup.filter(|receipt| keep && !receipt.sources.is_empty()).and_then(|receipt| {
+                let id = source_cleanup_id(&self.batch, receipt.id);
+                state.runtime_record(&id).is_none().then(|| (id, receipt))
+            });
+            let mut operations = state.output_operation(&owner, task, output.clone(), OutputAction::Finish(keep))?
+                .unwrap_or_else(NativeWatchOperations::empty);
+            if let Some((id, receipt)) = intent {
+                if let Some(identity) = operations.finished_output_identity().map(str::to_owned) {
+                    store_source_cleanup(&mut operations, id, &owner, (&output, &identity), None, receipt.sources);
+                }
+            }
+            if cleanup.is_some() && archive.source_paths.len() > 1 && keep {
+                // The owner can replay the whole family if its output is lost.
+                // Retire only peer admissions sealed by this complete publication.
+                let claimed = self.claimed.lock().unwrap();
+                let groups = self.groups.lock().unwrap();
+                let owner_key = watch_path_key(&owner);
+                for path in &archive.source_paths {
+                    let peer = key(path);
+                    if peer == owner_key || groups.owners.get(&peer).is_some_and(|owner| owner.shared)
+                        || groups.members.get(&peer) != Some(&1) { continue; }
+                    if let Some(Some(row)) = claimed.candidates.get(&peer) {
+                        if state.pending(&row.path).is_some_and(|p| !p.has_output_work() && p.matches_observation(row)) {
+                            operations.retire_pending(peer);
+                        }
+                    }
+                }
+            }
+            Ok(operations)
+        })
     }
 }
 
@@ -7672,10 +7744,11 @@ impl Observer for WatchObserver {
         let outcome = reply.wait().await?;
         if let Some(toast) = &self.toast {
             let mut completion = RootReportCompletion { activity: toast.clone(), id, failed: true };
-            // Match main's broker-backed failure report: synchronous report
-            // writes use the shared stage pool, not one thread per batch.
+            // Output probes and report writes run on the root's own stage;
+            // independent roots can finish while the scheduler admits new work.
+            crate::pipeline::stage("watch_failure_report", &Cancellation::new()).await?;
+            toast.root_finished(id, &outcome);
             if toast.needs_root_report(id) {
-                crate::pipeline::stage("watch_failure_report", &Cancellation::new()).await?;
                 toast.record_root(id, path, &outcome);
             }
             completion.failed = false;
@@ -7768,30 +7841,37 @@ impl Observer for WatchObserver {
         }
     }
 
-    fn register_output(&self, archive: &ArchiveResult, path: &Path) -> io::Result<()> {
-        self.publish_output(archive, path, true)
+    async fn register_output(&self, archive: &ArchiveResult, path: &Path, exclusive: bool) -> io::Result<()> {
+        let Some(owner) = self.owner(archive).or_else(|| self.owner_for_path(path)) else {
+            return Err(io::Error::other("Watch output has no durable input owner"));
+        };
+        let output = path.to_string_lossy().into_owned();
+        let task = archive.path.to_string_lossy().into_owned();
+        let mut unpublished = None;
+        self.journal.publish_output("output_state", || self.journal.commit(true, |state| {
+            let action = OutputAction::Start { exclusive, unpublished: &mut unpublished };
+            state.output_operation(&owner, task, output, action)?
+                .ok_or_else(|| io::Error::other("Watch input owner was retired before output"))
+        })).await?;
+        if let Some(file) = unpublished { crate::filesystem::unpublished_output::clear(&file)?; }
+        self.outputs.lock().unwrap().insert(key(path), owner);
+        Ok(())
     }
 
-    fn reuse_output(&self, archive: &ArchiveResult, path: &Path) -> io::Result<()> {
-        // Decryption can replace a provisional tail representative with the
-        // actual carrier. Its retained output already routes to the WAL owner.
-        self.publish_output(archive, path, false)
-    }
-
-    fn before_flatten(&self, root: &Path, work: &Path, leaf: &Path, destination: &Path,
+    async fn before_flatten(&self, root: &Path, work: &Path, leaf: &Path, destination: &Path,
         cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
         let owner = self.owner_for_path(root).unwrap_or_default();
-        prepare_flatten(&self.journal, &owner, root, work, leaf, destination, None,
-            Some((self.batch.as_ref(), cleanup)))?;
+        self.journal.publish_output("postprocess", || prepare_flatten(&self.journal, &owner, root, work, leaf, destination, None,
+            Some((self.batch.as_ref(), cleanup)))).await?;
         if !owner.is_empty() {
             self.outputs.lock().unwrap().insert(key(work), owner);
         }
         Ok(())
     }
 
-    fn after_flatten(&self, _id: crate::pipeline::TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
+    async fn after_flatten(&self, _id: crate::pipeline::TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
         if old != root {
-            finish_flatten(&self.journal, &root.to_string_lossy(), Some(output))?;
+            self.journal.publish_output("output_state", || finish_flatten(&self.journal, &root.to_string_lossy(), Some(output))).await?;
             if root != output && key(root) != key(output) {
                 let root_key = key(root);
                 let mut outputs = self.outputs.lock().unwrap();
@@ -7812,49 +7892,8 @@ impl Observer for WatchObserver {
         Ok(())
     }
 
-    fn after_output(&self, archive: &ArchiveResult, cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
-        let Some(output) = &archive.output else {
-            return Ok(());
-        };
-        let Some(owner) = self.owner(archive) else {
-            return Ok(());
-        };
-        let output = output.to_string_lossy().into_owned();
-        finish_flatten(&self.journal, &output, None)?;
-        let task = archive.path.to_string_lossy().into_owned();
-        self.journal.commit(true, |state| {
-            use crate::watch_store::NativeWatchOperations;
-            let keep = archive.failure.is_none() || archive.partial;
-            let intent = cleanup.filter(|receipt| keep && !receipt.sources.is_empty()).and_then(|receipt| {
-                let id = source_cleanup_id(&self.batch, receipt.id);
-                state.runtime_record(&id).is_none().then(|| (id, receipt))
-            });
-            let mut operations = state.output_operation(&owner, task, output.clone(), OutputAction::Finish(keep))?
-                .unwrap_or_else(NativeWatchOperations::empty);
-            if let Some((id, receipt)) = intent {
-                if let Some(identity) = operations.finished_output_identity().map(str::to_owned) {
-                    store_source_cleanup(&mut operations, id, &owner, (&output, &identity), None, receipt.sources);
-                }
-            }
-            if cleanup.is_some() && archive.source_paths.len() > 1 && keep {
-                // The owner can replay the whole family if its output is lost.
-                // Retire only peer admissions sealed by this complete publication.
-                let claimed = self.claimed.lock().unwrap();
-                let groups = self.groups.lock().unwrap();
-                let owner_key = watch_path_key(&owner);
-                for path in &archive.source_paths {
-                    let peer = key(path);
-                    if peer == owner_key || groups.owners.get(&peer).is_some_and(|owner| owner.shared)
-                        || groups.members.get(&peer) != Some(&1) { continue; }
-                    if let Some(Some(row)) = claimed.candidates.get(&peer) {
-                        if state.pending(&row.path).is_some_and(|p| !p.has_output_work() && p.matches_observation(row)) {
-                            operations.retire_pending(peer);
-                        }
-                    }
-                }
-            }
-            Ok(operations)
-        })
+    async fn after_outputs<'a>(&self, mut archives: impl Iterator<Item = &'a ArchiveResult> + Send, cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        self.journal.publish_output("output_state", || archives.try_for_each(|archive| self.prepare_finished_output(archive, cleanup))).await
     }
 
     fn source_cleanup_done(&self, id: crate::pipeline::TaskId) {
@@ -7990,15 +8029,18 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
                 }))
     });
     let current = if !published && renamed && !work_exists { output_identity(root)? } else { target? };
-    if !published && (work_exists || old != current) {
+    // An intact original directory is still a pending move. A reader of a
+    // descendant can deny a directory rename despite sharing the file for
+    // deletion. Keep both the flatten intent and its source cleanup barrier
+    // until the expected leaf actually reaches the final name.
+    if !published {
         return Ok(NativeWatchOperations::empty());
     }
     let already_rebased = record["outputs_rebased"].as_bool() == Some(true);
     if work_exists && already_rebased {
         return Ok(NativeWatchOperations::empty());
     }
-    let live = if published { destination } else { root };
-    let mut paths = crate::path_keys::output_path_aliases(Path::new(live))?;
+    let mut paths = crate::path_keys::output_path_aliases(Path::new(destination))?;
     let mut operations = NativeWatchOperations::empty();
     operations.set_runtime(record_key, work_exists.then(|| {
         let mut next = (*record).clone();
@@ -8008,14 +8050,14 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
     }));
     let owner = record["owner"]
         .as_str()
-        .filter(|owner| published && !already_rebased && !owner.is_empty());
+        .filter(|owner| !already_rebased && !owner.is_empty());
     if let Some(owner) = owner {
         let relative = Path::new(leaf).strip_prefix(root).map_err(io::Error::other)?;
         let work_leaf = Path::new(work).join(relative).to_string_lossy().into_owned();
         operations.relocate_output(owner, root.to_owned(), leaf.to_owned(), destination.to_owned(), current.clone());
         operations.relocate_output(owner, work.to_owned(), work_leaf, destination.to_owned(), current.clone());
     }
-    if published && !already_rebased {
+    if !already_rebased {
         if let Some(batch) = record["cleanup_batch"].as_str() {
             let changed_identity = expected.filter(|&expected| expected != current).map(|expected| (expected, current.as_str()));
             rebase_cleanup_sources(state, batch, Path::new(leaf), Path::new(destination), changed_identity, &mut operations)?;
@@ -8026,8 +8068,7 @@ fn finish_flatten_operations(state: &crate::watch_store::NativeWatchState, root:
     }
     if work_exists { paths.extend(work_paths.clone().map(str::to_owned)); }
     state.register_output_paths(&paths, &[&current, old]);
-    let retired_aliases = if published { &record["root_paths"] } else { &record["destination_paths"] };
-    if let Some(aliases) = retired_aliases.as_array() {
+    if let Some(aliases) = record["root_paths"].as_array() {
         state.remove_active_output(aliases.iter().filter_map(Value::as_str), old);
     }
     if !work_exists {
@@ -8121,13 +8162,16 @@ fn input_checkpoints(
         .map(|record| crate::pipeline::InputCheckpoint::deserialize(record).map_err(io::Error::other))
 }
 
-fn recover_flattens(journal: &journal::Journal, eligible: impl Fn(&str) -> bool) -> io::Result<Vec<String>> {
+fn recover_flattens(
+    journal: &journal::Journal, ids: impl IntoIterator<Item = String>, mut eligible: impl FnMut(&Value) -> bool,
+    mut blocked: impl FnMut(&str, String),
+) -> io::Result<Vec<String>> {
     let mut settled = Vec::new();
-    for id in journal.state().runtime_keys("flatten|") {
+    for id in ids {
         let Some(record) = journal.state().runtime_record(&id) else {
             continue;
         };
-        if !eligible(record["owner"].as_str().unwrap_or_default()) {
+        if !eligible(&record) {
             continue;
         }
         let (Some(root), Some(work), Some(leaf), Some(destination), Some(old), Some(new)) = (
@@ -8144,6 +8188,20 @@ fn recover_flattens(journal: &journal::Journal, eligible: impl Fn(&str) -> bool)
             journal.log(json!({"event":"flatten_recovery_failed","path":root,"error":error.to_string()}));
             continue;
         }
+        let mut retry = |id, message: &str| {
+            journal.log(json!({"event":"flatten_recovery_failed","path":root,"error":message}));
+            if let Some(batch) = record["cleanup_batch"].as_str() { blocked(batch, id); }
+        };
+        // Recovery can overlap cache holders and foreground discovery just like a
+        // live flatten. The same namespace guard evicts cached handles and
+        // prevents a new reader between identity validation and physical rename.
+        let promotion = match crate::io::resource_lifecycle::Promotion::begin(
+            [PathBuf::from(root), PathBuf::from(work), PathBuf::from(destination)],
+        ) {
+            Ok(guard) => guard,
+            Err(error) => { retry(id, &error.to_string()); continue; }
+        };
+        if !journal.state().runtime_record(&id).is_some_and(|current| Arc::ptr_eq(&record, &current)) { continue; }
         let Ok(work_id) = identity_if_present(work) else {
             continue;
         };
@@ -8171,10 +8229,12 @@ fn recover_flattens(journal: &journal::Journal, eligible: impl Fn(&str) -> bool)
             Path::new(work),
             operation,
             Path::new(destination),
-            || Ok(()),
         );
 
-        if matches!(outcome, crate::postprocess::FlattenOutcome::Published { .. }) {
+        drop(promotion);
+        if let crate::postprocess::FlattenOutcome::Unmoved(message) | crate::postprocess::FlattenOutcome::Staged(message) = &outcome {
+            retry(id, message);
+        } else {
             if let Err(error) = crate::io::atomic_file::sync_parent(Path::new(destination)) {
                 journal.log(json!({"event":"flatten_recovery_failed","path":destination,"error":error.to_string()}));
                 continue;

@@ -24,7 +24,7 @@ mod json;
 pub(super) mod reporting;
 
 pub(super) struct Host {
-    pub(super) scheduler: Arc<crate::pipeline::Scheduler>,
+    scheduler: OnceLock<Arc<crate::pipeline::Scheduler>>,
     engine: OnceLock<Arc<Engine>>,
     passwords: Arc<Mutex<Option<Arc<passwords::BuiltinStore>>>>,
     idle: Mutex<IdlePolicy>,
@@ -73,7 +73,7 @@ impl Host {
 
     pub(super) fn with_wake(wake: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
-            scheduler: crate::pipeline::Scheduler::new(),
+            scheduler: OnceLock::new(),
             engine: OnceLock::new(),
             passwords: Arc::default(),
             idle: Mutex::new(IdlePolicy {
@@ -83,6 +83,10 @@ impl Host {
             watch: Arc::new(watch::Watch::new(Arc::new(wake))),
             sources: Mutex::default(),
         }
+    }
+
+    pub(super) fn scheduler(&self) -> &Arc<crate::pipeline::Scheduler> {
+        self.scheduler.get_or_init(crate::pipeline::Scheduler::new)
     }
 
     pub(super) fn idle_policy(&self) -> IdlePolicy {
@@ -104,8 +108,8 @@ impl Host {
         }
         if let Some(engine) = self.engine.get() {
             engine.clear_idle_caches();
-        } else {
-            self.scheduler.clear_idle_pool();
+        } else if let Some(scheduler) = self.scheduler.get() {
+            scheduler.clear_idle_pool();
         }
     }
 
@@ -115,7 +119,7 @@ impl Host {
         }
         let worker = resources::worker_path(cwd)?;
         Ok(Arc::clone(
-            self.engine.get_or_init(|| Arc::new(Engine::with_scheduler(worker, Arc::clone(&self.scheduler)))),
+            self.engine.get_or_init(|| Arc::new(Engine::with_scheduler(worker, Arc::clone(self.scheduler())))),
         ))
     }
 
@@ -1470,21 +1474,17 @@ impl Observer for Progress {
         confirmed
     }
 
-    fn register_output(&self, _archive: &ArchiveResult, output: &Path) -> io::Result<()> {
-        self.watch.register_external_output(output)
+    async fn register_output(&self, _archive: &ArchiveResult, output: &Path, exclusive: bool) -> io::Result<()> {
+        self.watch.register_external_output(output, exclusive).await
     }
 
-    fn reuse_output(&self, _archive: &ArchiveResult, output: &Path) -> io::Result<()> {
-        self.watch.reuse_external_output(output)
-    }
-
-    fn before_flatten(&self, root: &Path, work: &Path, leaf: &Path, destination: &Path,
+    async fn before_flatten(&self, root: &Path, work: &Path, leaf: &Path, destination: &Path,
         _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        self.watch.prepare_external_flatten(root, work, leaf, destination)
+        self.watch.prepare_external_flatten(root, work, leaf, destination).await
     }
 
-    fn after_flatten(&self, id: TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
-        if old != root { self.watch.finish_external_flatten(root, Some(output))?; }
+    async fn after_flatten(&self, id: TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
+        if old != root { self.watch.finish_external_flatten(root, Some(output)).await?; }
         if self.visible {
             // Keep relocation in the same ordered stream as registration and
             // Finished, so buffered results cannot restore stale output paths.
@@ -1499,9 +1499,9 @@ impl Observer for Progress {
         self.watch.finish_external_outputs(&paths())
     }
 
-    fn after_output(&self, archive: &ArchiveResult, _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        if let Some(output) = &archive.output {
-            self.watch.finish_external_flatten(output, None)?;
+    async fn after_outputs<'a>(&self, archives: impl Iterator<Item = &'a ArchiveResult> + Send, _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
+        for output in archives.filter_map(|archive| archive.output.as_deref()) {
+            self.watch.finish_external_flatten(output, None).await?;
         }
         Ok(())
     }

@@ -69,13 +69,13 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
     let output = root.join("output");
     let state_dir = marker.with_extension("state");
     let watch = Watch::new(Arc::new(|| {}));
-    watch.register_external_output(&output).unwrap();
+    crate::pipeline::block_on(watch.register_external_output(&output, true)).unwrap();
     let member = output.join("nested.zip");
     fs::write(&member, b"generated content").unwrap();
     let leaf = output.join("leaf");
     fs::create_dir(&leaf).unwrap();
     let work = root.join("flatten-work");
-    watch.prepare_external_flatten(&output, &work, &leaf, &output).unwrap();
+    crate::pipeline::block_on(watch.prepare_external_flatten(&output, &work, &leaf, &output)).unwrap();
     let scope = NativeDiscoveryScope::new(root.to_string_lossy().into_owned(), None, Vec::new());
     let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
     for generation in 0..2 {
@@ -98,7 +98,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
                 let (registered, receive) = mpsc::channel();
                 let (watch, concurrent) = (&watch, &concurrent);
                 threads.spawn(move || {
-                    let _ = registered.send(watch.register_external_output(concurrent));
+                    let _ = registered.send(crate::pipeline::block_on(watch.register_external_output(concurrent, true)));
                 });
                 let result = receive.recv_timeout(std::time::Duration::from_secs(5));
                 drop(publication);
@@ -1674,7 +1674,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         dependency_observers: HashMap::new(), config_observers: Vec::new(),
         pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
         active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
+        tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
     };
     let limit = scheduler.admission_available();
@@ -2122,7 +2122,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
             discovery_source: crate::pipeline::DiscoverySource::Embedded,             partial: false, retained: false, recovered_complete_files: 0,
               scan_layout: Default::default(),
         };
-        observer.register_output(&archive, &nested_output).unwrap();
+        crate::pipeline::block_on(observer.register_output(&archive, &nested_output, true)).unwrap();
         assert!(nested_output.is_dir());
         assert_eq!(observer.owner_for_path(&nested_output).as_deref(), Some(owner));
         assert!(journal.state().pending(owner).unwrap().active_outputs
@@ -2133,10 +2133,10 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         // for legacy crash recovery to recursively discover.
         let failed_output = directory.join("failed-output");
         let mut failed = completion_archive(owner, 1, Some(FailureKind::Damaged));
-        observer.register_output(&failed, &failed_output).unwrap();
+        crate::pipeline::block_on(observer.register_output(&failed, &failed_output, true)).unwrap();
         fs::write(failed_output.join("unverified.zip"), b"damaged bytes").unwrap();
         failed.output = Some(failed_output.clone());
-        observer.after_output(&failed, None).unwrap();
+        crate::pipeline::block_on(observer.after_outputs(std::iter::once(&failed), None)).unwrap();
         assert!(failed_output.join("unverified.zip").is_file());
         let pending = journal.state().pending(owner).unwrap();
         assert!(!pending.active_outputs.values().any(|path| key(Path::new(path)) == key(&failed_output)));
@@ -2209,7 +2209,7 @@ fn flatten_recovery_rebases_durable_output_identities() {
 
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
-        recover_flattens(&journal, |_| true).unwrap();
+        recover_flattens(&journal, journal.state().runtime_keys("flatten|"), |_| true, |_, _| {}).unwrap();
         assert_eq!(fs::read(root.join("nested/payload")).unwrap(), b"extracted");
         assert!(!work.exists());
         assert!(journal.state().runtime_keys("flatten|").is_empty());

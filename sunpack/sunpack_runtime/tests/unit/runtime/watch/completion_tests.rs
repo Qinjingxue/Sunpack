@@ -50,7 +50,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
         pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
         active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
+        tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
     };
     let head_path = base.join("outer.001");

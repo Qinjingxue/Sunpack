@@ -156,7 +156,6 @@ pub(crate) fn flatten_single_branch_directories(
     work: &Path,
     leaf: FlattenLeaf<'_>,
     destination: &Path,
-    before_move: impl FnOnce() -> io::Result<()>,
 ) -> FlattenOutcome {
     let (leaf, resume, published) = match leaf {
         FlattenLeaf::Prepared(path) => (path, false, false),
@@ -173,7 +172,7 @@ pub(crate) fn flatten_single_branch_directories(
     };
 
     if !resume {
-        if let Err(error) = before_move().and_then(|_| rename_no_replace(root, work)) {
+        if let Err(error) = rename_no_replace(root, work) {
             return FlattenOutcome::Unmoved(format!("{}: {error}", normalize_path(work)));
         }
     }

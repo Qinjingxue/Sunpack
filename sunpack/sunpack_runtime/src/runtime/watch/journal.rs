@@ -348,6 +348,22 @@ impl Journal {
         }
     }
 
+    // Prepare and apply a publication under the caller's gate. Only its WAL
+    // acknowledgement crosses the async boundary. All appends in this scope
+    // request durability, so the last sequence covers the whole publication.
+    pub(super) fn publish_output(&self, continuation: &'static str, prepare: impl FnOnce() -> io::Result<()>)
+        -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
+        let (prepared, tickets) = self.prepare_waits(prepare);
+        async move {
+            let Some(mut last) = tickets.last else { return prepared; };
+            debug_assert!(tickets.durable.is_none() && last.requires_durability());
+            let written = last.wait_durable_append().await;
+            crate::pipeline::resume_stage(continuation, &crate::pipeline::Cancellation::default()).await?;
+            let durable = self.account_commit(&last, written);
+            prepared.and(durable)
+        }
+    }
+
     // A deferred completion must make its intent durable before changing files.
     pub(super) fn wait_before_mutation(&self) -> io::Result<()> {
         let tickets = DEFERRED.with(|slot| slot.borrow_mut().as_mut()
@@ -362,7 +378,10 @@ impl Journal {
     }
 
     fn wait_commits(&self, last: &NativeJournalTicket, durable: Option<&NativeJournalTicket>) -> io::Result<()> {
-        let result = last.wait_append(durable);
+        self.account_commit(last, last.wait_append(durable))
+    }
+
+    fn account_commit(&self, last: &NativeJournalTicket, result: io::Result<u64>) -> io::Result<()> {
         let mut frontier = self.frontier.lock().unwrap();
         if !frontier.open.as_ref().is_some_and(|active| active.stream.owns(last)) {
             return result.map(|_| ());

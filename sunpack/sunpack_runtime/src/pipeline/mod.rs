@@ -29,7 +29,7 @@ pub(crate) use checkpoint::{InputRecovery, GeneratedSource};
 pub use coordinator::Engine;
 pub(crate) use coordinator::{CommonAncestor, common_ancestor, common_output_base};
 pub(crate) use discovery::scan_options;
-pub(crate) use scheduling::{AsyncGate, block_on, in_control_poll, stage, Join as RequestHandle, Scheduler, MAX_PENDING_JOBS};
+pub(crate) use scheduling::{AsyncGate, block_on, in_control_poll, resume_stage, stage, Join as RequestHandle, Scheduler, MAX_PENDING_JOBS};
 
 // Initialization failures have a distinct CLI boundary in main: closing the
 // failed engine also closes its request broker, so the persistent host reports
@@ -750,22 +750,20 @@ pub(crate) trait Observer: Send + Sync {
         output.try_exists()
     }
 
-    fn register_output(&self, _archive: &ArchiveResult, output: &Path) -> io::Result<()> {
-        crate::scan::scope::create_output_root_exclusive(output).map_err(OutputCreateError::wrap)
-    }
-
-    /// Restart an already claimed retained output after best-effort cleanup.
-    /// New output names still use exclusive registration above.
-    fn reuse_output(&self, _archive: &ArchiveResult, output: &Path) -> io::Result<()> {
-        crate::scan::scope::OutputRootCreation::create(output, false)
+    /// A retained retry reuses its claimed directory. New output names require
+    /// exclusive creation even when another program races the name probe.
+    fn register_output(&self, _archive: &ArchiveResult, output: &Path, exclusive: bool)
+        -> impl std::future::Future<Output = io::Result<()>> + Send {
+        std::future::ready(crate::scan::scope::OutputRootCreation::create(output, exclusive)
             .map(crate::scan::scope::OutputRootCreation::commit)
-            .map_err(OutputCreateError::wrap)
+            .map_err(OutputCreateError::wrap))
     }
 
     fn exclude_recovery_files(&self, _archive: &ArchiveResult, _paths: Vec<String>) -> io::Result<()> { Ok(()) }
 
-    fn after_output(&self, _archive: &ArchiveResult, _cleanup: Option<cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        Ok(())
+    fn after_outputs<'a>(&self, _archives: impl Iterator<Item = &'a ArchiveResult> + Send, _cleanup: Option<cleanup::CleanupReceipt<'_>>)
+        -> impl std::future::Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     /// All request writers and rollback have joined. Paths are existing output
@@ -777,14 +775,15 @@ pub(crate) trait Observer: Send + Sync {
     }
 
     fn before_flatten(&self, _root: &Path, _work: &Path, _leaf: &Path, _destination: &Path,
-        _cleanup: Option<cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        Ok(())
+        _cleanup: Option<cleanup::CleanupReceipt<'_>>) -> impl std::future::Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn source_cleanup_done(&self, _id: TaskId) {}
 
-    fn after_flatten(&self, _id: TaskId, _root: &Path, _old: &Path, _output: &Path) -> io::Result<()> {
-        Ok(())
+    fn after_flatten(&self, _id: TaskId, _root: &Path, _old: &Path, _output: &Path)
+        -> impl std::future::Future<Output = io::Result<()>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn allow_recursive_async(&self, _depth: usize, _pending: usize)

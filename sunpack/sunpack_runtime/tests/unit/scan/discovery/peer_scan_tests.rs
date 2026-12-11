@@ -41,7 +41,7 @@ fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
     let prepared = table.prepared_zip_scan.as_ref().unwrap();
     assert!(prepared.zip_eocd_absent());
     let EmbeddedOutcome::Scan(scan) =
-        scan_embedded_candidate(path_str, false, Some(PeState::None), 1, Some(prepared), ScanRetention::Archives)
+        scan_embedded_candidate(path_str, false, Some(PeState::None), true, Some(prepared), ScanRetention::Archives)
     else {
         panic!("the carrier should retain the independent archive");
     };
@@ -116,16 +116,15 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
         scans.extend(source.paths.iter().cloned().map(|path| (path, 0)));
         scans.insert(other_path.clone(), 0);
     }
-    NativeEmbeddedBatch::scan_pages(vec![(&mut table, &mut batch)], 256).unwrap();
+    batch.enqueue_volume_peers(&mut table);
     assert_eq!(batch.supplemental.len(), 257);
-    assert_eq!(batch.len(), 1);
-    assert!(batch.ids.capacity() <= 256, "processed page must release its queue capacity");
+    assert_eq!(batch.len(), 257);
     // Only the unselected same-stem source remains indexed; 10,000 other
     // stems never allocate persistent buckets, and this scope cannot scan it.
     assert_eq!(batch.peer_rows.as_ref().unwrap().len(), 1);
     assert_eq!(table.rows[1].path(), paths[1]);
-    // Re-entering this request reuses its rows, without a second peer job.
-    NativeEmbeddedBatch::scan_pages(vec![(&mut table, &mut batch)], 256).unwrap();
+    // All admitted peers can be scanned without a page boundary or duplicate job.
+    batch.scan_frontier(&mut table, |_, _| Ok(())).unwrap();
     assert_eq!(table.rows.len(), 258);
     assert_eq!(batch.len(), 0);
     assert!(batch.peer_rows.is_none());
@@ -149,7 +148,7 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
     batch.nominated = 0;
     batch.peer_rows = None;
     batch.seen_paths.clear();
-    NativeEmbeddedBatch::scan_pages(vec![(&mut table, &mut batch)], 256).unwrap();
+    batch.scan_frontier(&mut table, |_, _| Ok(())).unwrap();
     assert!(batch.supplemental.is_empty());
     {
         let mut scans = SCANS.lock().unwrap();

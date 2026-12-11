@@ -74,7 +74,7 @@ impl Drop for TestDirectory {
 fn flatten(root: &Path) {
     let work = root.with_extension("flatten-work");
     let leaf = discover_flatten_leaf(root).unwrap();
-    let outcome = flatten_single_branch_directories(root, &work, FlattenLeaf::Prepared(&leaf), root, || Ok(()));
+    let outcome = flatten_single_branch_directories(root, &work, FlattenLeaf::Prepared(&leaf), root);
     assert!(matches!(outcome, FlattenOutcome::Published { cleanup_error: None }), "{outcome:?}");
     assert!(!work.exists());
 }
@@ -148,15 +148,13 @@ fn flatten_publish_failure_reports_retained_payload_without_touching_collision()
     fs::create_dir_all(output.join("outer/inner")).unwrap();
     fs::write(output.join("outer/inner/payload.txt"), b"payload").unwrap();
     let work = container.path().join("flatten-work");
+    fs::create_dir(&destination).unwrap();
+    fs::write(destination.join("unrelated.txt"), b"unrelated").unwrap();
     let outcome = flatten_single_branch_directories(
         &output,
         &work,
         FlattenLeaf::Prepared(&output.join("outer/inner")),
         &destination,
-        || {
-            fs::create_dir(&destination)?;
-            fs::write(destination.join("unrelated.txt"), b"unrelated")
-        },
     );
     assert!(matches!(outcome, FlattenOutcome::Staged(_)), "{outcome:?}");
     assert!(!output.exists());

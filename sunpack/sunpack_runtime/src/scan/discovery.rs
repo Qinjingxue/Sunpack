@@ -21,8 +21,9 @@ use rayon::prelude::*;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use super::dispatch;
 
 pub(crate) enum CandidateProjection<'a> {
     File {
@@ -376,6 +377,7 @@ enum EmbeddedOutcome {
 
 #[derive(Default)]
 pub(crate) struct NativeEmbeddedBatch {
+    scan_history: Option<dispatch::History>,
     relation_cache: RelationCache,
     ids: VecDeque<usize>,
     nominated: usize,
@@ -395,6 +397,24 @@ struct PendingEmbeddedVolume {
 }
 
 impl NativeEmbeddedBatch {
+    /// Whole-file exclusions also cover later nominations from the raw inventory.
+    /// Only a new anchor within an already queued source can reopen its path.
+    pub(crate) fn settled_paths<'a>(&'a self, table: &NativeCandidateTable) -> HashSet<&'a str> {
+        let mut settled: HashSet<_> = self.excluded.iter().map(String::as_str).collect();
+        let mut key = String::new();
+        for row in &table.rows {
+            path_key_into(row.path(), &mut key);
+            settled.remove(key.as_str());
+            if let Candidate::Relation(group) = row {
+                for path in group.related_paths() {
+                    path_key_into(path, &mut key);
+                    settled.remove(key.as_str());
+                }
+            }
+        }
+        settled
+    }
+
     fn claims_offset(&self, key: &str, offset: u64) -> bool {
         self.claimed_ranges.get(key).is_some_and(|ranges| {
             let preceding = ranges.partition_point(|&(start, _)| start <= offset);
@@ -402,160 +422,97 @@ impl NativeEmbeddedBatch {
         })
     }
 
-    fn project_outcomes(
-        &mut self,
-
-        table: &mut NativeCandidateTable,
-        outcomes: impl Iterator<Item = (usize, EmbeddedOutcome)>,
-    ) -> Vec<EmbeddedPageRow> {
-        let mut projected = Vec::new();
-        for (index, outcome) in outcomes {
-            let result = match outcome {
-                EmbeddedOutcome::Residual => {
-                    unreachable!("residuals are filtered before projection")
+    fn record_outcome(&self, table: &NativeCandidateTable, position: usize, index: usize,
+        outcome: EmbeddedOutcome, updates: &std::sync::Mutex<FrontierUpdates>,
+    ) -> Option<EmbeddedPageRow> {
+        let supplemental = self.supplemental.contains(&index);
+        let result = match outcome {
+            EmbeddedOutcome::Residual => return None,
+            EmbeddedOutcome::Failed(error) => Err(error),
+            EmbeddedOutcome::Scan(scan) => {
+                let path = table.rows[index].path();
+                let retain_evidence = !table.read_scopes.is_empty() &&
+                    (supplemental || scan.empty_middle.is_some() || scan.seven_zip_view_evidence.is_some());
+                if !retain_evidence && !scan.has_candidates() { return None; }
+                let key = path_key(path);
+                if retain_evidence {
+                    let mut update = updates.lock().unwrap();
+                    if let Some(proof) = &scan.empty_middle {
+                        update.empty_middles.insert(key.clone(), proof.clone());
+                    }
+                    if let Some(proof) = &scan.seven_zip_view_evidence {
+                        update.view_evidence.insert(path.to_owned(), Arc::clone(proof));
+                    }
+                    if supplemental {
+                        update.peer_scans.insert(key.clone(), scan.has_independent_archive().then(|| Arc::clone(&scan)));
+                    }
                 }
-                EmbeddedOutcome::Failed(error) => Err(error),
-                EmbeddedOutcome::Scan(scan) => {
-                    let path = table.rows[index].path();
-                    let key = path_key(path);
-                    if !table.read_scopes.is_empty() {
-                        if let Some(proof) = &scan.empty_middle {
-                            table.empty_middles.insert(key.clone(), proof.clone());
-                        }
-                        if let Some(proof) = &scan.seven_zip_view_evidence {
-                            table.seven_zip_view_evidence.insert(path.to_owned(), Arc::clone(proof));
-                        }
-                    }
-                    if !table.read_scopes.is_empty() && self.supplemental.contains(&index) {
-                        table.plain_peer_scans.insert(key.clone(),
-                            scan.has_independent_archive().then(|| Arc::clone(&scan)));
-                    }
-                    if !scan.has_candidates() { continue; }
-                    let mut anchors = scan.relation_anchors(path, None);
-                    let has_claims = self.claimed_ranges.contains_key(&key);
-                    let independent = (has_claims || !anchors.is_empty()) && scan.has_independent_archive();
-                    if has_claims {
-                        // Only proven extents (or the identical known anchor)
-                        // exclude another head; an opaque chunk's EOF does not.
-                        // Independent encrypted archives still use the normal
-                        // boundary/password resolution before projection.
-                        anchors.retain(|a| {
-                            a.standalone
-                                || (!a.multivolume && a.needs_password)
-                                || !self.claims_offset(&key, a.structure_offset.unwrap_or(0))
-                        });
-                        if anchors.is_empty() && !independent {
-                            continue;
-                        }
-                    }
-                    if !anchors.is_empty() {
-                        for anchor in anchors {
-                            let retain_scan = anchor.needs_password || independent;
-                            self.pending_volumes.push(PendingEmbeddedVolume {
-                                index,
-                                anchor: Arc::new(anchor),
-                                scan: retain_scan.then(|| Arc::clone(&scan)),
-                            });
-                        }
-                        continue;
-                    }
-                    // A complete peer archive keeps its original ownership.
-                    table.extend_path_keys(index, &mut self.excluded);
-                    Ok(scan)
+                if !scan.has_candidates() { return None; }
+                let mut anchors = scan.relation_anchors(path, None);
+                let has_claims = self.claimed_ranges.contains_key(&key);
+                let independent = (has_claims || !anchors.is_empty()) && scan.has_independent_archive();
+                if has_claims {
+                    anchors.retain(|a| a.standalone || (!a.multivolume && a.needs_password)
+                        || !self.claims_offset(&key, a.structure_offset.unwrap_or(0)));
+                    if anchors.is_empty() && !independent { return None; }
                 }
-            };
-            // Supplemental rows supply relation facts for the original targets.
-            if !self.supplemental.contains(&index) {
-                projected.push(EmbeddedPageRow { index, result });
+                if !anchors.is_empty() {
+                    let mut update = updates.lock().unwrap();
+                    for anchor in anchors {
+                        let retain_scan = anchor.needs_password || independent;
+                        update.volumes.push((position, PendingEmbeddedVolume {
+                            index, anchor: Arc::new(anchor), scan: retain_scan.then(|| Arc::clone(&scan)),
+                        }));
+                    }
+                    return None;
+                }
+                table.extend_path_keys(index, &mut updates.lock().unwrap().excluded, Some(key));
+                Ok(scan)
             }
-        }
-        projected
+        };
+        (!supplemental).then_some(EmbeddedPageRow { index, result })
     }
 }
 
-fn scan_embedded_jobs(
-    groups: &[(&NativeCandidateTable, &NativeEmbeddedBatch)],
-    jobs: &[(usize, usize)],
-) -> std::io::Result<Vec<(usize, EmbeddedOutcome)>> {
+#[derive(Default)]
+struct FrontierUpdates {
+    empty_middles: HashMap<String, (crate::io::reader::PhysicalFileGeneration, std::ops::Range<u64>)>,
+    view_evidence: HashMap<String, Arc<SevenZipViewEvidence>>,
+    peer_scans: HashMap<String, Option<Arc<NativeScanResult>>>,
+    volumes: Vec<(usize, PendingEmbeddedVolume)>,
+    excluded: HashSet<String>,
+}
+
+fn scan_embedded_jobs<R: Send>(
+    table: &NativeCandidateTable, batch: &NativeEmbeddedBatch,
+    history: &mut Option<dispatch::History>,
+    project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
+    updates: &std::sync::Mutex<FrontierUpdates>,
+) -> std::io::Result<Vec<R>> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
-    if jobs.is_empty() { return Ok(Vec::new()); }
-    let outcomes = (|| {
-        // File producers also own per-file validation state. Matching jobs
-        // continue to share the existing eight-thread IOCP scan pool.
-        let parallel_jobs = jobs.len().min(rayon::current_num_threads()).clamp(1, 2);
-        let parallel_files = jobs
-            .iter()
-            .filter(|&&(group, index)| {
-                let (table, batch) = groups[group];
-                let (path, pe) = table.rows[index].embedded_source();
-                !path.is_empty() && (batch.force_scan || pe != Some(PeState::Confirmed))
-            })
-            .take(parallel_jobs)
-            .count()
-            .max(1);
-        let mut order = Vec::new();
-        if parallel_files > 1 && jobs.len() > parallel_jobs {
-            // Start the largest physical scans while both producers are
-            // still busy. Keep the original positions for result projection.
-            order.extend(0..jobs.len());
-            order.sort_by_cached_key(|&position| {
-                let (group, index) = jobs[position];
-                let (table, _) = groups[group];
-                std::cmp::Reverse(table.embedded_size(index))
-            });
-        }
-        let next = AtomicUsize::new(0);
-        // A fixed number of producers draw from one work list. A large file
-        // cannot pin unrelated jobs behind its original root or candidate page.
-        // scan_embedded_path divides the IOCP byte budget by parallel_files.
-        let mut outcomes: Vec<_> = (0..parallel_jobs)
-            .into_par_iter()
-            .map(|_| {
-                cancellation.run(|| {
-                    let mut completed = Vec::new();
-                    while !cancellation.cancelled() {
-                        let slot = next.fetch_add(1, Ordering::Relaxed);
-                        let position = order.get(slot).copied().unwrap_or(slot);
-                        let Some(&(group, index)) = jobs.get(position) else {
-                            break;
-                        };
-                        let (table, batch) = groups[group];
-                        let (path, pe) = table.rows[index].embedded_source();
-                        let retention = match table.read_scopes.first() {
-                            None => ScanRetention::Archives,
-                            Some(_) if batch.supplemental.contains(&index) => ScanRetention::Peer,
-                            Some(scope) => match &table.rows[index] {
-                                Candidate::File(facts, row) if !facts.could_derive_view(*row, scope.probes) => ScanRetention::Archives,
-                                _ => ScanRetention::ViewEvidence,
-                            },
-                        };
-                        let outcome = scan_embedded_candidate(
-                            path, batch.force_scan, pe, parallel_files, table.prepared_zip_scan.as_ref(),
-                            retention,
-                        );
-                        if !matches!(outcome, EmbeddedOutcome::Residual) {
-                            completed.push((position, outcome));
-                        }
-                    }
-                    completed
-                })
-            })
-            .reduce_with(|mut first, mut second| {
-                if first.capacity() < second.capacity() {
-                    std::mem::swap(&mut first, &mut second);
-                }
-                first.append(&mut second);
-                first
-            })
-            .unwrap();
-        if parallel_jobs > 1 {
-            outcomes.sort_unstable_by_key(|(position, _)| *position);
-        }
-        outcomes
-    })();
+    let jobs = &batch.ids;
+    let run = |position: usize, read_ahead: bool| {
+        let index = jobs[position];
+        let (path, pe) = table.rows[index].embedded_source();
+        let retention = match table.read_scopes.first() {
+            None => ScanRetention::Archives,
+            Some(_) if batch.supplemental.contains(&index) => ScanRetention::Peer,
+            Some(scope) => match &table.rows[index] {
+                Candidate::File(facts, row) if !facts.could_derive_view(*row, scope.probes) => ScanRetention::Archives,
+                _ => ScanRetention::ViewEvidence,
+            },
+        };
+        let outcome = scan_embedded_candidate(path, batch.force_scan, pe, read_ahead,
+            table.prepared_zip_scan.as_ref(), retention);
+        batch.record_outcome(table, position, index, outcome, updates)
+            .map(|row| project(table, row))
+    };
+    let outcomes = dispatch::scan(0..jobs.len(), |&position| {
+        table.embedded_size(jobs[position])
+    }, &cancellation, history, run);
     cancellation.check_io()?;
-    Ok(outcomes)
+    outcomes.into_iter().map(|(_, result)| result).collect()
 }
 
 impl EmbeddedOutcome {
@@ -582,50 +539,33 @@ impl NativeEmbeddedBatch {
         self.ids.len()
     }
 
-    /// Process selected jobs across roots.
-    /// Root-local policy, relation ownership and password evidence stay in each batch.
-    pub(crate) fn scan_pages(
-        mut groups: Vec<(&mut NativeCandidateTable, &mut NativeEmbeddedBatch)>,
-        limit: usize,
-    ) -> io::Result<Vec<(usize, Vec<EmbeddedPageRow>)>> {
-        let mut jobs = Vec::new();
-        for (group, (table, batch)) in groups.iter_mut().enumerate() {
-            batch.enqueue_volume_peers(table);
-            let take = (limit - jobs.len()).min(batch.len());
-            jobs.extend(batch.ids.drain(..take).map(|index| (group, index)));
-            if jobs.len() == limit { break; }
+    /// Completing these scans can nominate more peers in this root.
+    pub(crate) fn scan_frontier<R: Send>(
+        &mut self, table: &mut NativeCandidateTable,
+        project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
+    ) -> io::Result<Vec<R>> {
+        self.enqueue_volume_peers(table);
+        let mut history = self.scan_history;
+        let updates = std::sync::Mutex::new(FrontierUpdates::default());
+        let results = scan_embedded_jobs(table, self, &mut history, project, &updates)?;
+        self.scan_history = history;
+        self.ids.clear();
+        let mut updates = updates.into_inner().unwrap();
+        table.empty_middles.extend(updates.empty_middles);
+        table.seven_zip_view_evidence.extend(updates.view_evidence);
+        table.plain_peer_scans.extend(updates.peer_scans);
+        self.excluded.extend(updates.excluded);
+        // Preserve the order of multiple anchors from the same carrier.
+        updates.volumes.sort_by_key(|(position, _)| *position);
+        self.pending_volumes.extend(updates.volumes.into_iter().map(|(_, volume)| volume));
+        self.enqueue_volume_peers(table);
+        crate::collections::trim_deque(&mut self.ids);
+        if self.ids.is_empty() {
+            self.peer_rows = None;
+            self.seen_paths = HashSet::new();
+            table.prepared_zip_scan = None;
         }
-        let borrowed: Vec<_> = groups.iter().map(|(table, batch)| (&**table, &**batch)).collect();
-        let outcomes = scan_embedded_jobs(&borrowed, &jobs)?;
-        // Results follow job order, where each group's rows are contiguous.
-        let mut outcomes = outcomes.into_iter().map(|(position, outcome)| {
-            let (group, index) = jobs[position];
-            (group, index, outcome)
-        }).peekable();
-        let mut projected = Vec::new();
-        for (group, (table, batch)) in groups.into_iter().enumerate() {
-            if outcomes.peek().is_some_and(|(selected, _, _)| *selected == group) {
-                let ready = std::iter::from_fn(|| {
-                    outcomes.next_if(|(selected, _, _)| *selected == group)
-                })
-                .map(|(_, index, outcome)| (index, outcome));
-                let rows = batch.project_outcomes(table, ready);
-                batch.enqueue_volume_peers(table);
-                if !rows.is_empty() {
-                    projected.push((group, rows));
-                }
-            }
-            crate::collections::trim_deque(&mut batch.ids);
-            if batch.ids.is_empty() {
-                // All eligible peers have been enqueued, including any added
-                // by this page. Other scopes may still have many pages to scan.
-                batch.peer_rows = None;
-                batch.seen_paths = HashSet::new();
-                table.prepared_zip_scan = None;
-            }
-        }
-        debug_assert!(outcomes.next().is_none());
-        Ok(projected)
+        Ok(results)
     }
 
     // Volume evidence extends the same physical discovery frontier. Index raw
@@ -1287,16 +1227,16 @@ impl NativeCandidateTable {
         (row.path(), format)
     }
 
-    pub(crate) fn extend_path_keys(&self, index: usize, paths: &mut HashSet<String>) {
+    pub(crate) fn extend_path_keys(&self, index: usize, paths: &mut HashSet<String>, file_key: Option<String>) {
         match &self.rows[index] {
             Candidate::File(table, index) => {
-                paths.insert(path_key(&table.paths[*index]));
+                paths.insert(file_key.unwrap_or_else(|| path_key(&table.paths[*index])));
             }
             Candidate::Relation(group) => paths.extend(group.related_paths().map(path_key)),
         }
     }
 
-    pub(crate) fn resolve(&self) -> std::io::Result<NativeDiscoveryRoutes> {
+    pub(crate) fn resolve(&self, include_embedded: bool) -> std::io::Result<NativeDiscoveryRoutes> {
         let cancellation = crate::io::cancellation::Cancellation::current();
         cancellation.check_io()?;
         let mut routes = NativeDiscoveryRoutes::default();
@@ -1313,10 +1253,10 @@ impl NativeCandidateTable {
                 routes.relations.push((index, false));
             } else if data.relation_confirmed && crate::formats::supports_volume_relations(data.format_hint) {
                 routes.relations.push((index, true));
-                if group.entry_anchor().is_some_and(super::root::RootRoute::zip_directory_belongs_to_later_archive) {
+                if include_embedded && group.entry_anchor().is_some_and(super::root::RootRoute::zip_directory_belongs_to_later_archive) {
                     routes.embedded.push(index);
                 }
-            } else if super::root::RootRoute::from_facts(group.entry_anchor(), None) != super::root::RootRoute::PeImage {
+            } else if include_embedded && super::root::RootRoute::from_facts(group.entry_anchor(), None) != super::root::RootRoute::PeImage {
                 relation_residual.push(index);
             }
         }
@@ -1336,11 +1276,10 @@ impl NativeCandidateTable {
             };
             if confirmed {
                 claimed.extend(group.owned_paths().map(path_key));
-                speculative.extend(
-                    group.speculative_paths()
-                        .filter(|path| *path != group.entry_path())
-                        .map(path_key),
-                );
+                if include_embedded {
+                    speculative.extend(group.speculative_paths()
+                        .filter(|path| *path != group.entry_path()).map(path_key));
+                }
             } else {
                 blocked.extend(group.related_paths().map(path_key));
             }
@@ -1359,11 +1298,12 @@ impl NativeCandidateTable {
                 if !blocked.contains(&key) && claimed.insert(key) {
                     routes.detected.push(index);
                 }
-            } else {
+            } else if include_embedded {
                 detection_residual.push(index);
             }
         }
         cancellation.check_io()?;
+        if !include_embedded { return Ok(routes); }
         // Preserve the former stage order: filesystem residuals, Relations
         // residuals, then Detection residuals.
         let has_path_constraints =
@@ -1412,6 +1352,10 @@ impl NativeCandidateTable {
 
     pub(crate) fn deep_routes(&self) -> NativeDiscoveryRoutes {
         NativeDiscoveryRoutes { embedded: (0..self.rows.len()).collect(), ..Default::default() }
+    }
+
+    pub(crate) fn scan_bytes(&self) -> u64 {
+        (0..self.rows.len()).fold(0u64, |sum, index| sum.saturating_add(self.embedded_size(index)))
     }
 
     fn embedded_size(&self, index: usize) -> u64 {
@@ -1475,7 +1419,7 @@ impl NativeCandidateTable {
         for index in routes.resolved_relations().filter(|&index| {
             !matches!(&self.rows[index], Candidate::Relation(group) if group.is_incomplete())
         }).chain(routes.detected.iter().copied()) {
-            self.extend_path_keys(index, &mut excluded);
+            self.extend_path_keys(index, &mut excluded, None);
         }
         // Keep only the evidence used by volume recovery, not resolved groups
         // and their execution metadata from every root. Raw snapshots still
@@ -1543,6 +1487,7 @@ impl NativeCandidateTable {
             pending_volumes.push(PendingEmbeddedVolume { index, anchor, scan: None });
         }
         let mut batch = NativeEmbeddedBatch {
+            scan_history: None,
             relation_cache,
             pending_volumes,
             excluded,
@@ -1573,7 +1518,7 @@ fn scan_embedded_candidate(
     path: &str,
     force_scan: bool,
     pe_state: Option<PeState>,
-    parallel_files: usize,
+    read_ahead: bool,
     prepared_zip_scan: Option<&PreparedZipScan>,
     retention: ScanRetention,
 ) -> EmbeddedOutcome {
@@ -1613,7 +1558,7 @@ fn scan_embedded_candidate(
     }
     #[cfg(test)]
     peer_scan_tests::record_scan(path);
-    let result = if retention != ScanRetention::Archives { super::embedded::scan_physical_for_views(path, parallel_files) } else { scan_embedded_path(path, parallel_files) };
+    let result = if retention != ScanRetention::Archives { super::embedded::scan_physical_for_views(path, read_ahead) } else { scan_embedded_path(path, read_ahead) };
     match result {
         Ok(scan) if keep_scan(&scan) => EmbeddedOutcome::Scan(Arc::new(scan)),
         Ok(_) => EmbeddedOutcome::Residual,

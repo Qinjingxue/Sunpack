@@ -58,7 +58,7 @@ fn inspect(
     prepared: Option<ArchiveRoot>,
     selected: bool,
     embedded: bool,
-    parallel_files: usize,
+    read_ahead: bool,
     request: &Request,
     passwords: &CandidateSet,
     found: &mut Findings,
@@ -117,7 +117,7 @@ fn inspect(
     let scan = if request.deep && embedded {
         Some(scan_embedded_view(
             reader.clone(),
-            parallel_files,
+            read_ahead,
             None,
             shared_empty.as_deref_mut(),
         )?)
@@ -126,7 +126,7 @@ fn inspect(
             Some(scan) if !embedded || route == RootRoute::Complete => Some(scan),
             _ if embedded => Some(scan_embedded_view(
                 reader.clone(),
-                parallel_files,
+                read_ahead,
                 None,
                 shared_empty.as_deref_mut(),
             )?),
@@ -584,10 +584,6 @@ fn read_guard(scope: &ReadScope, rows: &[usize], origin: Origin) -> Option<Nativ
 pub(super) struct RecursiveViews(Vec<(usize, io::Result<FileViews>)>);
 
 impl RecursiveViews {
-    pub(super) fn len(&self) -> usize {
-        self.0.len()
-    }
-
     pub(super) fn prepare(scope: &ReadScope, request: &Request) -> Self {
         let rows: Vec<_> = scope
             .selected
@@ -702,9 +698,7 @@ pub(super) fn discover<'a>(
                     })
         })
         .collect();
-    let pool = cheap_fast_probe_pool();
     let embedded = request.deep || request.config.embedded_scan.enabled;
-    let parallel_files = rows.len().min(pool.current_num_threads());
     // Deep selects starting files before signature scanning. Smaller files of
     // an admitted stem remain supplemental until Relations confirms ownership.
     let deep_filter = request.deep && matches!(admission, EmbeddedAdmission::MinimumBytes(_));
@@ -728,7 +722,7 @@ pub(super) fn discover<'a>(
                 .map(|&r| catalog_stem(&raw.table.paths[r])),
         );
     }
-    let examine = |session: &NativeArchiveSession, row, file: FileViews| {
+    let examine = |session: &NativeArchiveSession, row, file: FileViews, read_ahead| {
         let eligible = admission.accepts(file.masks.generation.len);
         let primary = is_selected(row) && (!request.deep || eligible);
         let full_scan = embedded && (eligible || deep_filter || !is_selected(row));
@@ -794,7 +788,7 @@ pub(super) fn discover<'a>(
                     prepared,
                     primary,
                     full_scan,
-                    parallel_files,
+                    read_ahead,
                     request,
                     passwords,
                     &mut found,
@@ -821,57 +815,38 @@ pub(super) fn discover<'a>(
                 && (!deep_filter || admitted_stems.contains(&catalog_stem(&raw.table.paths[row])))
     };
     let prepared = inventory.is_some();
-    let results = pool.install(|| {
-        // Keep the promotion guard on the probe pool. The waiting caller
-        // can run cleanup on its own Rayon pool.
-        let guard = if prepared && all {
-            None
-        } else {
-            read_guard(read_scope, &rows, request.origin)
-        };
-        let fresh = rows
-            .par_iter()
-            .copied()
-            .filter(|&r| (!prepared || !is_selected(r)) && raw.table.could_derive_view(r, read_scope.probes) && wanted(r))
-            .filter_map(|row| {
-                request
-                    .cancel
-                    .run(|| {
-                        open_views(read_scope, row, guard.as_ref(), request)?
-                            .map(|(session, file)| examine(&session, row, file))
-                            .transpose()
-                    })
-                    .transpose()
-                    .map(|found| (row, found))
-            });
-        let cached = inventory
-            .unwrap_or_default()
-            .0
-            .into_par_iter()
-            .filter_map(|(row, result)| {
-                let file = match result {
-                    Ok(file) if wanted(row) => file,
-                    Ok(_) => return None,
-                    Err(err) => return Some((row, Err(err))),
-                };
-                let result = request.cancel.run(|| {
+    // Only rows with possible views join the long-work queue. A fresh session
+    // registers its own file, so it can neither pin a root-wide promotion guard
+    // during matching nor require a second handle after opening the file.
+    let fresh = rows.iter().copied().filter(|&row| (!prepared || !is_selected(row))
+        && raw.table.could_derive_view(row, read_scope.probes) && wanted(row)).map(|row| (row, None));
+    let cached = inventory.unwrap_or_default().0.into_iter()
+        .filter(|(row, result)| result.is_err() || wanted(*row))
+        .map(|(row, result)| (row, Some(Box::new(result))));
+    let mut scan_history = None;
+    let results = crate::scan::dispatch::scan(fresh.chain(cached), |(row, _)| raw.table.sizes[*row].unwrap_or(0),
+        &request.cancel, &mut scan_history, |(row, cached), read_ahead| {
+            let opened = match cached {
+                None => open_views(read_scope, row, None, request),
+                Some(file) => (*file).and_then(|file| {
                     let session = NativeArchiveSession::new(raw.table.paths[row].clone())?;
                     if session.reader().physical_generation() != Some(&file.masks.generation) {
                         return Err(io::Error::other("file changed during read view discovery"));
                     }
-                    examine(&session, row, file)
-                });
-                Some((row, result))
-            });
-        fresh.chain(cached).collect::<Vec<_>>()
-    });
+                    Ok(Some((session, file)))
+                }),
+            };
+            opened.and_then(|item| item.map(|(session, file)| examine(&session, row, file, read_ahead)).transpose())
+                .transpose().map(|found| (row, found))
+        });
+    request.cancel.check_io()?;
     if results.is_empty() {
         return Ok(false);
     }
     let is_selected = |row| is_selected(row) && (!deep_filter || admitted_rows.contains(&row));
     let needs_peers = |a: &VolumeAnchor| a.is_volume_entry() || a.multivolume || a.needs_password;
     let mut nominated: HashSet<_> = results
-        .iter()
+        .iter().map(|(_, row)| row)
         .filter(|(_, found)| {
             found
                 .as_ref()
@@ -909,7 +884,7 @@ pub(super) fn discover<'a>(
         matches!(admission, EmbeddedAdmission::MinimumBytes(_))
             && !admission.accepts(raw.table.sizes[r].unwrap_or(0))
     };
-    for (row, result) in results {
+    for (_, (row, result)) in results {
         let path = &raw.table.paths[row];
         match result {
             Ok((found, masks)) => {
@@ -1011,13 +986,10 @@ pub(super) fn discover<'a>(
         scope.push(row);
     }
     if !peers.is_empty() {
-        let parallel_files = peers.len().min(pool.current_num_threads());
-        let resolved = pool.install(|| {
-            peers
-                .into_par_iter()
-                .map(|(stem, row, mapped)| {
+        let resolved = crate::scan::dispatch::scan(peers, |(_, row, _)| raw.table.sizes[*row].unwrap_or(0),
+            &request.cancel, &mut scan_history, |(stem, row, mapped), read_ahead| {
                     let path = &raw.table.paths[row];
-                    let result = request.cancel.run(|| {
+                    let result = (|| {
                         let session = NativeArchiveSession::new(path.clone())?;
                         let mut found = Findings::default();
                         let boundaries = mask_ends.get(path.as_str()).filter(|m| {
@@ -1042,7 +1014,7 @@ pub(super) fn discover<'a>(
                                     let reader = view.bind(session.reader())?;
                                     let scan = scan_embedded_view(
                                         reader.clone(),
-                                        parallel_files,
+                                        read_ahead,
                                         None,
                                         Some(&mut empty),
                                     )?;
@@ -1077,7 +1049,7 @@ pub(super) fn discover<'a>(
                                 None,
                                 false,
                                 embedded,
-                                parallel_files,
+                                read_ahead,
                                 request,
                                 passwords,
                                 &mut found,
@@ -1086,12 +1058,11 @@ pub(super) fn discover<'a>(
                             )?;
                         }
                         Ok(found)
-                    });
-                    (stem, row, result)
-                })
-                .collect::<Vec<_>>()
-        });
-        for (stem, row, result) in resolved {
+                    })();
+                    Some((stem, row, result))
+                });
+        request.cancel.check_io()?;
+        for (_, (stem, row, result)) in resolved {
             let path = &raw.table.paths[row];
             match result {
                 Ok(found) => {

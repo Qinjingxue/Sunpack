@@ -74,7 +74,18 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         prepare_flatten(&journal, owner_text, &root, &work, &leaf, &destination, None,
             Some(("crashed", Some(CleanupReceipt { id: 1, sources: &deletes })))).unwrap();
         let phase = std::env::var(PHASE).unwrap();
-        if phase != "prepared" {
+        if phase == "prepared" {
+            // Windows rejects a parent-directory rename while any descendant
+            // file is open, even with delete sharing. Finishing the intact
+            // output must leave both recovery intent and its source intact.
+            let _reader = fs::File::open(&nested).unwrap();
+            assert!(crate::io::atomic_file::rename_no_replace(&root, &work).is_err());
+            finish_flatten(&journal, root.to_str().unwrap(), None).unwrap();
+            recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")), SOURCE_DELETE_PREFIX,
+                std::iter::once(base.as_path()), |_, _| true).unwrap();
+            assert!(owner.exists());
+            assert!(journal.state().runtime_record(&format!("flatten|{}", key(&root))).is_some());
+        } else {
             crate::io::atomic_file::rename_no_replace(&root, &work).unwrap();
         }
         if matches!(phase.as_str(), "published" | "rebased") {
@@ -126,8 +137,8 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         let leaf = root.join("wrapper/inner");
         for reopen in 0..2 {
             let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
-            recover_flattens(&journal, |_| true).unwrap();
-            recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")),
+            recover_flattens(&journal, journal.state().runtime_keys("flatten|"), |_| true, |_, _| {}).unwrap();
+            recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")), SOURCE_DELETE_PREFIX,
                 std::iter::once(base.as_path()), |_, _| true).unwrap();
             assert!(!owner.exists(), "{phase}/{reopen}: committed carrier was not cleaned up");
             assert!(!leaf.join("settled.zip").exists() && !destination.join("settled.zip").exists(),
@@ -188,12 +199,12 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
             claimed: Arc::default(),
         };
         let mut archive = super::tests::completion_archive(path, 1, None);
-        observer.register_output(&archive, &output).unwrap();
+        crate::pipeline::block_on(observer.register_output(&archive, &output, true)).unwrap();
         fs::write(output.join("payload"), b"delivered").unwrap();
         fs::write(base.join("output_identity"), output_identity(target).unwrap()).unwrap();
         archive.output = Some(output);
         let before = journal.frontier_seq_for_test();
-        observer.after_output(&archive, Some(CleanupReceipt { id: 1, sources: &deletes })).unwrap();
+        crate::pipeline::block_on(observer.after_outputs(std::iter::once(&archive), Some(CleanupReceipt { id: 1, sources: &deletes }))).unwrap();
         assert_eq!(journal.frontier_seq_for_test(), before + 1);
         assert!(journal.state().runtime_record(&id).is_some());
         if std::env::var(CASE).unwrap() == "after_delete" {
@@ -249,7 +260,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         {
             let journal = journal::Journal::open(&state_dir, 7).unwrap();
             let before = journal.frontier_seq_for_test();
-            recover_source_cleanup(&journal, &engine, std::iter::once(base.as_path()), |_, _| true).unwrap();
+            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true).unwrap();
             assert_eq!(journal.frontier_seq_for_test(), before, "{case}: replay appended a WAL record");
             assert_eq!(journal.state().runtime_record(&id).is_none(), held.is_none(), "{case}: incorrect receipt status");
             if held.is_some() { assert!(source.exists()); }
@@ -258,7 +269,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         drop(held);
         {
             let journal = journal::Journal::open(&state_dir, 7).unwrap();
-            recover_source_cleanup(&journal, &engine, std::iter::once(base.as_path()), |_, _| true).unwrap();
+            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true).unwrap();
             assert!(journal.state().runtime_record(&id).is_none(), "{case}: did not settle the original receipt");
             if case != "replace_output" {
                 assert_eq!(output_identity(output.to_str().unwrap()).unwrap(),
@@ -325,7 +336,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
                 pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
                 active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, cache_deadline: None, password_reload: PasswordReload::default(),
+                tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
                 external: Arc::default(), broker_lease: None,
             };
 

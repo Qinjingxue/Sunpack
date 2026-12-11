@@ -2030,18 +2030,16 @@ pub(super) struct Builder {
     slots: ChunkSlots,
     chunks: usize,
     chunk: u64,
-    window: usize,
     single: Option<Prepared>,
 }
 impl Builder {
-    pub(super) fn new(size: u64, chunk: usize, window: usize) -> io::Result<Self> {
+    pub(super) fn new(size: u64, chunk: usize) -> io::Result<Self> {
         let chunks = usize::try_from(size.div_ceil(chunk as u64)).map_err(io::Error::other)?;
         Ok(Self {
             arena: Spool::default(),
             slots: ChunkSlots::Sparse(Vec::new()),
             chunks,
             chunk: chunk as u64,
-            window,
             single: None,
         })
     }
@@ -2073,7 +2071,7 @@ impl Builder {
         self.arena.write_all(bytes)?;
         Ok(pos + 1)
     }
-    pub(super) fn push(&mut self, batch: Prepared) -> io::Result<()> {
+    pub(super) fn push(&mut self, batch: Prepared, resident_batches: usize) -> io::Result<()> {
         if self.chunks == 1
             && batch
                 .parts
@@ -2092,10 +2090,10 @@ impl Builder {
             self.single = Some(batch);
             return Ok(());
         }
-        // Charge the bounded matching window before retaining an arena copy.
-        // Compression shrinks completed jobs, but concurrent encoders still
-        // need the original allocation. Spill storage, never throttle workers.
-        let working = batch.working_bytes.saturating_mul(self.window);
+        // Estimate concurrent match storage from this batch and the actual
+        // number of outstanding batches, including this one. Out-of-order
+        // batches enter the ordinal directory immediately; no reorder queue grows.
+        let working = batch.working_bytes.saturating_mul(resident_batches);
         let slots = self.slots.memory_charge(self.chunks);
         if !self.arena.is_spilled()
             && self
@@ -2149,6 +2147,8 @@ impl Builder {
         Ok(())
     }
     pub(super) fn finish(mut self) -> io::Result<HitStorage> {
+        let cancellation = crate::io::cancellation::Cancellation::current();
+        cancellation.check_io()?;
         if let Some(single) = self.single.take() {
             return Ok(HitStorage::single(single));
         }
@@ -2159,6 +2159,7 @@ impl Builder {
         let slots = std::mem::replace(&mut self.slots, ChunkSlots::Sparse(Vec::new()));
         let chunks = self.chunks;
         let mut visit = |ordinal, slots: SlotRow| -> io::Result<()> {
+            cancellation.check_io()?;
             for stream in 0..2 {
                 let row = stream * 3;
                 let pointer = slots[row];
@@ -2279,7 +2280,7 @@ impl HitStorage {
             .map(|h| PackedHit::new((h.offset() - base) as u32, h.pattern))
             .collect::<Vec<_>>();
         packed.sort_unstable_by_key(|h| h.key());
-        let mut builder = Builder::new(1, 65536, 1).unwrap();
+        let mut builder = Builder::new(1, 65536).unwrap();
         let mut dir = Spool::default();
         if let Some(encoded) = encode(packed) {
             let mut segment = builder.write_segment(base, encoded).unwrap();

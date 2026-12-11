@@ -3,6 +3,33 @@ use super::*;
 const STORED_ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00item.txtpayloadPK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00item.txtPK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x006\x00\x00\x00-\x00\x00\x00\x00\x00";
 
 #[test]
+fn settled_input_can_be_consumed_while_carrier_discovery_continues() {
+    let root = std::env::temp_dir().join(format!("sunpack-settled-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&root).unwrap();
+    let bare = root.join("complete.data");
+    let carrier = root.join("carrier.data");
+    std::fs::write(&bare, STORED_ZIP).unwrap();
+    std::fs::write(&carrier, [b"prefix".as_slice(), STORED_ZIP].concat()).unwrap();
+    let request = Request::new(vec![root.clone()], super::super::Mode::Extract);
+    let options = NativeDirectoryScanOptions::new(vec![], vec![], vec![], vec![]).unwrap();
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let mut delivered = false;
+    let rest = discover_ready(&request, &options, &candidates, true, Some(&mut |tasks| {
+        let [task] = tasks.as_slice() else { panic!("expected one settled source"); };
+        assert_eq!(Path::new(&task.entry().entry_path), bare);
+        assert!(task.context.is_some());
+        std::fs::remove_file(&bare).unwrap();
+        delivered = true;
+    })).unwrap();
+    assert!(delivered);
+    assert!(rest.errors.is_empty());
+    let [task] = rest.tasks.as_slice() else { panic!("expected one remaining source"); };
+    assert_eq!(Path::new(&task.entry().entry_path), carrier);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn view_anchor_dedup_preserves_distinct_ends() {
     use crate::analysis_native::volume_anchor::VolumeAnchor;
     use crate::io::view::{ReadView, Span, ViewMethod};
@@ -109,12 +136,12 @@ fn zip_retry_reuses_negative_tail_only_for_the_same_physical_generation() {
     assert!(!has_negative(&current));
     assert!(!rejects_peer(&current));
     let replacement = NativeCandidateTable::from_directory(&current, &filtered, None, false);
-    assert_eq!(replacement.resolve().unwrap().resolved_relations().count(), 1);
+    assert_eq!(replacement.resolve(false).unwrap().resolved_relations().count(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn embedded_pages_cross_scope_boundaries_without_losing_ownership() {
+fn recursive_outputs_keep_their_retry_scope_and_empty_output() {
     let root = std::env::temp_dir().join(format!(
         "sunpack-pages-{}-{}",
         std::process::id(),
@@ -127,8 +154,7 @@ fn embedded_pages_cross_scope_boundaries_without_losing_ownership() {
     carrier.extend_from_slice(STORED_ZIP);
     let mut inputs = Vec::new();
     let mut expected = HashSet::new();
-    // A page crosses roots and then splits inside the last root; the empty
-    // middle root must not shift the group IDs used for result projection.
+    // Empty and multi-frontier outputs keep their own parent and retry scope.
     for (scope, count) in [1, 0, 257].into_iter().enumerate() {
         let directory = root.join(scope.to_string());
         std::fs::create_dir_all(&directory).unwrap();
@@ -152,12 +178,11 @@ fn embedded_pages_cross_scope_boundaries_without_losing_ownership() {
     let config = Arc::make_mut(&mut request.config);
     config.recursive_authorization.enabled = false;
     config.embedded_scan.recursive_candidate_ratio = 0.0;
-    let outputs = request.inputs.iter().map(|path| {
+    let results = request.inputs.iter().map(|path| {
         let inventory = crate::scan::directory::scan_output_stats(&path.to_string_lossy(), true)
             .inventory.unwrap();
-        OutputDiscovery::prepare(inventory, &options).unwrap()
-    }).collect();
-    let results = OutputDiscovery::discover_many(outputs, &candidates, &request).unwrap();
+        OutputDiscovery::prepare(inventory, &options).unwrap().discover(&candidates, &request).unwrap()
+    }).collect::<Vec<_>>();
     assert_eq!(results.len(), request.inputs.len());
     for (result, scope) in results.into_iter().zip(&request.inputs) {
         assert!(result.errors.is_empty());

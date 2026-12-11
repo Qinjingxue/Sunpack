@@ -399,20 +399,22 @@ pub(crate) fn probe_volume_anchor_record_cheap(
     let read = scope
         .map_or_else(|| open_cheap_file(path), |scope| scope.open_reader(path))
         .and_then(|mut file| {
-            file.read_exact(&mut prefix[..read_len])?;
-            Ok(probe_views.probe_evidence(&file, size, &prefix[..read_len]))
-        });
-    let anchor = match read {
-        Ok(mask) => {
-            let mut anchor = probe_volume_anchor_from_head(path, size, &prefix[..read_len]);
+            let prefix = &mut prefix[..read_len];
+            file.read_exact(prefix)?;
+            let mask = probe_views.probe_evidence(&file, size, prefix);
+            // A long header or stream footer belongs to the same opened file.
+            let mut anchor = anchor_from_prefix(path, size, prefix, |offset, len|
+                crate::io::reader::read_file_at(&file, offset, len));
             if mask != 0 {
                 match &mut anchor {
                     CheapAnchor::Negative { evidence, .. } => *evidence |= mask,
                     CheapAnchor::Full(full) => Arc::make_mut(full).probe_evidence |= mask,
                 }
             }
-            anchor
-        }
+            Ok(anchor)
+        });
+    let anchor = match read {
+        Ok(anchor) => anchor,
         Err(error) => CheapAnchor::from_probe(
             path,
             VolumeAnchor {
@@ -429,6 +431,18 @@ pub(crate) fn probe_volume_anchor_record_cheap(
 }
 
 pub(crate) fn probe_volume_anchor_from_head(path: &str, size: u64, head: &[u8]) -> CheapAnchor {
+    let mut reader = None;
+    anchor_from_prefix(path, size, head, |offset, len| {
+        let reader = match &mut reader {
+            Some(reader) => reader,
+            slot => slot.insert(ManagedReader::open(path)?),
+        };
+        reader.read_direct_at(offset, len)
+    })
+}
+
+fn anchor_from_prefix(path: &str, size: u64, head: &[u8],
+    read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>) -> CheapAnchor {
     let prefix_len = head.len().min(size.min(512) as usize);
     let prefix = &head[..prefix_len];
     let result = VolumeAnchor {
@@ -437,19 +451,7 @@ pub(crate) fn probe_volume_anchor_from_head(path: &str, size: u64, head: &[u8]) 
         bytes_read: prefix_len as u64,
         ..VolumeAnchor::default()
     };
-    let mut reader = None;
-    CheapAnchor::from_probe(
-        path,
-        probe_cheap_prefix(result, prefix,
-            |offset, len| {
-                let reader = match &mut reader {
-                    Some(reader) => reader,
-                    slot => slot.insert(ManagedReader::open(path)?),
-                };
-                reader.read_direct_at(offset, len)
-            },
-        ),
-    )
+    CheapAnchor::from_probe(path, probe_cheap_prefix(result, prefix, read))
 }
 
 static CHEAP_PROBE_POOL: IdleRayonPool = IdleRayonPool::new();
@@ -457,7 +459,7 @@ static CHEAP_PROBE_POOL: IdleRayonPool = IdleRayonPool::new();
 pub(crate) fn cheap_fast_probe_pool() -> Arc<rayon::ThreadPool> {
     CHEAP_PROBE_POOL.acquire(|| {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(CHEAP_FAST_PROBE_THREADS)
+            .num_threads(CHEAP_FAST_PROBE_THREADS.min(crate::core::available_parallelism()))
             .build()
             .ok()
     }).expect("cheap volume anchor probe pool must build")

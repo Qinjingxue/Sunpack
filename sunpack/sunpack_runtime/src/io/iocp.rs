@@ -1,40 +1,34 @@
-//! Windows-only overlapped sequential reader used by the embedded scanner.
-//!
-//! This module deliberately owns a scan-local file handle and completion port.
-//! A scan keeps a bounded read window, hands completed buffers to scoped scan
-//! workers, and immediately reissues the next sequential read with a separate
-//! pooled buffer.
+//! Overlapped reads on the Windows default thread pool's shared completion port.
+//! A request owns its file and slots. Completion callbacks optionally match the
+//! bytes in place before returning the slot to the issuing scanner.
 
-use super::cancellation::Cancellation;
-use super::reader::{
-    physical_file_generation, physical_file_generation_from_metadata, PhysicalFileGeneration,
-};
-use super::resource_lifecycle::IdleRayonPool;
+use super::cancellation::{Cancellation, Subscription};
+use super::reader::{physical_file_generation, physical_file_generation_from_metadata, PhysicalFileGeneration};
+use super::resource_lifecycle::TrackedFile;
+use super::scan_capacity::{scan_memory_capacity, AdaptiveWidth};
 use super::ScanBatch;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::{mpsc, Arc};
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::{
+    ReadFile, SetFileCompletionNotificationModes, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
+use windows_sys::Win32::System::IO::GetOverlappedResult;
+use windows_sys::Win32::System::Threading::{
+    CancelThreadpoolIo, CloseThreadpoolIo, CreateThreadpoolIo, StartThreadpoolIo,
+    WaitForThreadpoolIoCallbacks, PTP_CALLBACK_INSTANCE, PTP_IO,
+};
+use windows_sys::Win32::System::WindowsProgramming::FILE_SKIP_COMPLETION_PORT_ON_SUCCESS;
 
-type Handle = *mut c_void;
-
-const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
-const INFINITE: u32 = u32::MAX;
-const ERROR_IO_PENDING: u32 = 997;
-const WORKER_COMPLETION_KEY: usize = usize::MAX;
-
-const GENERIC_READ: u32 = 0x8000_0000;
-const FILE_SHARE_READ: u32 = 0x0000_0001;
-const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-const FILE_SHARE_DELETE: u32 = 0x0000_0004;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-const OPEN_EXISTING: u32 = 3;
-const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
-const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
 
 #[repr(C)]
 #[derive(Default)]
@@ -43,51 +37,17 @@ pub(super) struct Overlapped {
     pub(super) internal_high: usize,
     pub(super) offset: u32,
     pub(super) offset_high: u32,
-    pub(super) event: Handle,
+    pub(super) event: HANDLE,
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn CreateFileW(
-        file_name: *const u16,
-        desired_access: u32,
-        share_mode: u32,
-        security_attributes: *const c_void,
-        creation_disposition: u32,
-        flags_and_attributes: u32,
-        template_file: Handle,
-    ) -> Handle;
-    fn CreateIoCompletionPort(
-        file_handle: Handle,
-        existing_completion_port: Handle,
-        completion_key: usize,
-        number_of_concurrent_threads: u32,
-    ) -> Handle;
-    fn ReadFile(
-        file: Handle,
-        buffer: *mut c_void,
-        bytes_to_read: u32,
-        bytes_read: *mut u32,
-        overlapped: *mut Overlapped,
-    ) -> i32;
-    fn GetQueuedCompletionStatus(
-        completion_port: Handle,
-        bytes_transferred: *mut u32,
-        completion_key: *mut usize,
-        overlapped: *mut *mut Overlapped,
-        milliseconds: u32,
-    ) -> i32;
-    fn PostQueuedCompletionStatus(
-        completion_port: Handle,
-        bytes_transferred: u32,
-        completion_key: usize,
-        overlapped: *mut Overlapped,
-    ) -> i32;
-    pub(super) fn CancelIoEx(file: Handle, overlapped: *mut Overlapped) -> i32;
-    fn CloseHandle(handle: Handle) -> i32;
-    fn GetLastError() -> u32;
+    pub(super) fn CancelIoEx(file: HANDLE, overlapped: *mut Overlapped) -> i32;
 }
 
+// The callback receives a pointer to the first field. The box and its buffer
+// stay allocated from submission until exactly one completion takes them back.
+#[repr(C)]
 struct IocpSlot {
     overlapped: Overlapped,
     buffer: Vec<u8>,
@@ -96,244 +56,180 @@ struct IocpSlot {
     bytes_read: usize,
 }
 
-struct ScanJob {
-    buffer: Vec<u8>,
-    read_start: u64,
-    leading_overlap: usize,
-    bytes_read: usize,
+unsafe impl Send for IocpSlot {}
+
+impl IocpSlot {
+    fn new(capacity: usize) -> io::Result<Self> {
+        Ok(Self {
+            overlapped: Overlapped::default(),
+            buffer: super::resource_error::zeroed_bytes(capacity)?,
+            read_start: 0,
+            leading_overlap: 0,
+            bytes_read: 0,
+        })
+    }
 }
 
-// A slot is moved only after its OVERLAPPED operation has completed.  The
-// completion port never accesses it after the owner removes it from pending.
-unsafe impl Send for IocpSlot {}
+fn configure_slot(
+    slot: &mut IocpSlot, base: u64, file_size: u64, chunk_bytes: usize, overlap: usize,
+) -> io::Result<()> {
+    let end = base.saturating_add(chunk_bytes as u64).min(file_size);
+    let start = base.saturating_sub(overlap as u64);
+    let len = u32::try_from(end - start)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IOCP read exceeds DWORD"))?;
+    slot.overlapped = Overlapped {
+        offset: start as u32,
+        offset_high: (start >> 32) as u32,
+        ..Default::default()
+    };
+    slot.buffer.resize(len as usize, 0);
+    slot.read_start = start;
+    slot.leading_overlap = (base - start) as usize;
+    slot.bytes_read = 0;
+    Ok(())
+}
+
+type Completion<T> = std::thread::Result<io::Result<(Box<IocpSlot>, T)>>;
+
+struct Callbacks<F, T> {
+    process: F,
+    tx: mpsc::Sender<Completion<T>>,
+    cancellation: Cancellation,
+    exact: bool,
+}
+
+impl<F: Fn(&IocpSlot) -> T, T> Callbacks<F, T> {
+    fn complete(&self, mut slot: Box<IocpSlot>, bytes: usize, status: u32) -> Completion<T> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.cancellation.check_io()?;
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            if self.exact && bytes != slot.buffer.len() {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short overlapped read"));
+            }
+            slot.bytes_read = bytes.min(slot.buffer.len());
+            let result = self.cancellation.run(|| (self.process)(&slot));
+            Ok((slot, result))
+        }))
+    }
+}
+
+unsafe extern "system" fn complete_read<F, T>(
+    _: PTP_CALLBACK_INSTANCE, context: *mut c_void, operation: *mut c_void,
+    status: u32, bytes: usize, _: PTP_IO,
+) where F: Fn(&IocpSlot) -> T + Sync, T: Send {
+    // FileReads::drop joins all callbacks before this borrowed context expires.
+    let callbacks = unsafe { &*context.cast::<Callbacks<F, T>>() };
+    let slot = unsafe { Box::from_raw(operation.cast::<IocpSlot>()) };
+    let _ = callbacks.tx.send(callbacks.complete(slot, bytes, status));
+}
+
+struct Binding(PTP_IO);
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        unsafe { CloseThreadpoolIo(self.0); }
+    }
+}
+
+struct FileReads<F, T> {
+    // Drop subscription and handle before closing the threadpool binding.
+    _subscription: Option<Subscription>,
+    file: Arc<TrackedFile>,
+    binding: Binding,
+    callbacks: Box<Callbacks<F, T>>,
+    rx: mpsc::Receiver<Completion<T>>,
+    immediate: VecDeque<Completion<T>>,
+    pending: usize,
+    skip_sync: bool,
+}
+
+impl<F: Fn(&IocpSlot) -> T + Sync, T: Send> FileReads<F, T> {
+    fn open(path: &Path, share: u32, exact: bool, inline: bool, process: F) -> io::Result<Self> {
+        let cancellation = Cancellation::current();
+        cancellation.check_io()?;
+        let file = Arc::new(TrackedFile::open_with(path, |options| {
+            options.read(true).share_mode(share).custom_flags(FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN);
+        })?);
+        let (tx, rx) = mpsc::channel();
+        let mut callbacks = Box::new(Callbacks { process, tx, cancellation: cancellation.clone(), exact });
+        let io = unsafe { CreateThreadpoolIo(file.as_raw_handle(), Some(complete_read::<F, T>),
+            (&raw mut *callbacks).cast(), null()) };
+        if io == 0 { return Err(io::Error::last_os_error()); }
+
+        // For one-buffer work and ordered consumers, bypass the callback on a
+        // cached synchronous hit if the filesystem supports this handle mode.
+        // Parallel matchers instead run on Windows' I/O completion callbacks.
+        let skip_sync = inline && unsafe { SetFileCompletionNotificationModes(file.as_raw_handle(),
+            FILE_SKIP_COMPLETION_PORT_ON_SUCCESS as u8) } != 0;
+        let wake_file = Arc::clone(&file);
+        let subscription = cancellation.subscribe(move || unsafe {
+            CancelIoEx(wake_file.as_raw_handle(), null_mut());
+        });
+        Ok(Self {
+            _subscription: subscription, file, binding: Binding(io), callbacks, rx,
+            immediate: VecDeque::new(), pending: 0, skip_sync,
+        })
+    }
+
+    fn submit(&mut self, mut slot: Box<IocpSlot>) -> io::Result<()> {
+        self.callbacks.cancellation.check_io()?;
+        let len = slot.buffer.len() as u32;
+        let data = slot.buffer.as_mut_ptr();
+        let owned = Box::into_raw(slot);
+        let operation = owned.cast();
+        let file = self.file.as_raw_handle();
+        unsafe { StartThreadpoolIo(self.binding.0); }
+        let ok = unsafe { ReadFile(file, data, len, null_mut(), operation) };
+        if ok == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                // No kernel completion will be queued for a submission error.
+                unsafe { CancelThreadpoolIo(self.binding.0); drop(Box::from_raw(owned)); }
+                return Err(error);
+            }
+        } else if self.skip_sync {
+            unsafe { CancelThreadpoolIo(self.binding.0); }
+            let mut bytes = 0;
+            let ok = unsafe { GetOverlappedResult(file, operation, &mut bytes, 0) };
+            let slot = unsafe { Box::from_raw(owned) };
+            if ok == 0 { return Err(io::Error::last_os_error()); }
+            self.immediate.push_back(self.callbacks.complete(slot, bytes as usize, 0));
+        }
+        self.pending += 1;
+        // A caller may have cancelled between the check and ReadFile. Drop
+        // cancels again after the last submission, then joins its completions.
+        self.callbacks.cancellation.check_io()
+    }
+
+    fn next(&mut self) -> io::Result<(Box<IocpSlot>, T)> {
+        self.callbacks.cancellation.check_io()?;
+        let result = match self.immediate.pop_front() {
+            Some(result) => result,
+            None => self.rx.recv().expect("file I/O callback sender is alive"),
+        };
+        self.pending -= 1;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+impl<F, T> Drop for FileReads<F, T> {
+    fn drop(&mut self) {
+        if self.pending != 0 {
+            unsafe { CancelIoEx(self.file.as_raw_handle(), null_mut()); }
+        }
+        // Never discard queued callbacks: each owns a still-allocated slot.
+        // This fence also covers a callback returning after its last send.
+        unsafe { WaitForThreadpoolIoCallbacks(self.binding.0, 0); }
+    }
+}
 
 pub(crate) struct IocpScanOutput {
     #[cfg(test)]
     pub(crate) discarded_results: usize,
     #[cfg(test)]
     pub(crate) read_operations: u64,
-}
-
-static SCAN_POOL: IdleRayonPool = IdleRayonPool::new();
-
-pub(crate) fn clear_scan_pool() {
-    SCAN_POOL.clear();
-}
-
-fn scan_pool() -> Arc<rayon::ThreadPool> {
-    SCAN_POOL.acquire(|| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(rayon::current_num_threads().clamp(1, 8))
-            .thread_name(|index| format!("sunpack-embedded-scan-{index}"))
-            .build()
-            .ok()
-    }).expect("embedded scan thread pool can start")
-}
-
-impl IocpSlot {
-    fn new(capacity: usize) -> Self {
-        Self {
-            overlapped: Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                event: null_mut(),
-            },
-            buffer: vec![0; capacity],
-            read_start: 0,
-            leading_overlap: 0,
-            bytes_read: 0,
-        }
-    }
-
-    fn key(&mut self) -> usize {
-        (&mut self.overlapped as *mut Overlapped).cast::<c_void>() as usize
-    }
-}
-
-struct IocpHandles {
-    file: Handle,
-    port: Handle,
-    _resource: crate::io::resource_lifecycle::NativeResourceGuard,
-}
-
-// Windows kernel handles are process-wide synchronization objects. The
-// handle values are shared read-only by the producer and are closed only after
-// the scan workers have joined and all pending operations have been drained.
-unsafe impl Send for IocpHandles {}
-unsafe impl Sync for IocpHandles {}
-
-impl Drop for IocpHandles {
-    fn drop(&mut self) {
-        if !self.file.is_null() && self.file != INVALID_HANDLE_VALUE {
-            // PendingReads drains operations before buffers or handles can
-            // be released, including error and panic unwinding paths.
-            unsafe {
-                let _ = CloseHandle(self.file);
-            }
-        }
-        if !self.port.is_null() && self.port != INVALID_HANDLE_VALUE {
-            unsafe {
-                let _ = CloseHandle(self.port);
-            }
-        }
-    }
-}
-
-fn last_error() -> io::Error {
-    io::Error::from_raw_os_error(unsafe { GetLastError() } as i32)
-}
-
-fn open_handles(path: &Path, share_mode: u32) -> io::Result<IocpHandles> {
-    let resource = crate::io::resource_lifecycle::NativeResourceGuard::register(
-        [path.to_path_buf()],
-    )?;
-    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    wide.push(0);
-    let file = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            GENERIC_READ,
-            share_mode,
-            null_mut(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN,
-            null_mut(),
-        )
-    };
-    if file == INVALID_HANDLE_VALUE {
-        return Err(last_error());
-    }
-
-    let port = unsafe { CreateIoCompletionPort(file, null_mut(), 0, 0) };
-    if port.is_null() || port == INVALID_HANDLE_VALUE {
-        let error = last_error();
-        unsafe {
-            let _ = CloseHandle(file);
-        }
-        return Err(error);
-    }
-
-    Ok(IocpHandles {
-        file,
-        port,
-        _resource: resource,
-    })
-}
-
-fn configure_slot(
-    slot: &mut IocpSlot,
-    base: u64,
-    file_size: u64,
-    chunk_bytes: usize,
-    overlap: usize,
-) -> io::Result<()> {
-    let visible_end = base.saturating_add(chunk_bytes as u64).min(file_size);
-    let read_start = base.saturating_sub(overlap as u64);
-    let read_len = usize::try_from(visible_end.saturating_sub(read_start))
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IOCP read is too large"))?;
-    let bytes_to_read = u32::try_from(read_len).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "IOCP read length exceeds ReadFile's DWORD limit",
-        )
-    })?;
-
-    slot.overlapped = Overlapped {
-        internal: 0,
-        internal_high: 0,
-        offset: read_start as u32,
-        offset_high: (read_start >> 32) as u32,
-        event: null_mut(),
-    };
-    slot.buffer.resize(read_len, 0);
-    slot.read_start = read_start;
-    slot.leading_overlap = (base - read_start) as usize;
-    slot.bytes_read = 0;
-    // Keep the requested length in the buffer itself; the caller passes it to
-    // ReadFile immediately while the slot remains in the pending map.
-    debug_assert_eq!(slot.buffer.len(), bytes_to_read as usize);
-    Ok(())
-}
-
-fn submit_slot(handles: &IocpHandles, slot: &mut IocpSlot) -> io::Result<()> {
-    let bytes_to_read = u32::try_from(slot.buffer.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "IOCP buffer is too large"))?;
-    let completed_synchronously = unsafe {
-        ReadFile(
-            handles.file,
-            slot.buffer.as_mut_ptr().cast::<c_void>(),
-            bytes_to_read,
-            null_mut(),
-            &mut slot.overlapped,
-        )
-    };
-    if completed_synchronously != 0 {
-        return Ok(());
-    }
-    let error = unsafe { GetLastError() };
-    if error == ERROR_IO_PENDING {
-        Ok(())
-    } else {
-        Err(io::Error::from_raw_os_error(error as i32))
-    }
-}
-
-fn submit_next_slot(
-    pending: &mut PendingReads<'_>,
-    next_base: &mut u64,
-    file_size: u64,
-    chunk_bytes: usize,
-    overlap: usize,
-    mut slot: Box<IocpSlot>,
-) -> io::Result<bool> {
-    if *next_base >= file_size {
-        return Ok(false);
-    }
-    let base = *next_base;
-    let visible_end = base.saturating_add(chunk_bytes as u64).min(file_size);
-    *next_base = visible_end;
-    configure_slot(&mut slot, base, file_size, chunk_bytes, overlap)?;
-    let key = slot.key();
-    submit_slot(pending.handles, &mut slot)?;
-    pending.slots.insert(key, slot);
-    Ok(true)
-}
-
-// Cancellation alone does not release OVERLAPPED storage: Windows may still
-// write into the buffers until each completion has been dequeued.
-struct PendingReads<'a> {
-    handles: &'a IocpHandles,
-    slots: HashMap<usize, Box<IocpSlot>>,
-}
-
-impl Drop for PendingReads<'_> {
-    fn drop(&mut self) {
-        for slot in self.slots.values_mut() {
-            unsafe {
-                let _ = CancelIoEx(self.handles.file, &mut slot.overlapped);
-            }
-        }
-
-        while !self.slots.is_empty() {
-            let mut bytes = 0u32;
-            let mut key = 0usize;
-            let mut overlapped = null_mut();
-            let _ = unsafe {
-                GetQueuedCompletionStatus(
-                    self.handles.port,
-                    &mut bytes,
-                    &mut key,
-                    &mut overlapped,
-                    INFINITE,
-                )
-            };
-            if !overlapped.is_null() {
-                self.slots.remove(&(overlapped as usize));
-            }
-        }
-    }
 }
 
 // Read-ahead has two slots. Hold completed buffers inline until the
@@ -367,10 +263,7 @@ impl OrderedReads {
 
 pub(crate) const ORDERED_READ_CHUNK: usize = 256 * 1024;
 
-/// Stream one exact range of the observed file in offset order.
-/// The callback runs on the caller's admitted worker; no per-file thread or
-/// unbounded completion queue is created. The caller revalidates the path and
-/// its USN before publishing any result derived from this handle.
+/// Stream one exact range of the observed file in logical offset order.
 pub(crate) fn read_range_ordered(
     path: &Path,
     offset: u64,
@@ -379,410 +272,134 @@ pub(crate) fn read_range_ordered(
     validate_generation: impl FnOnce(&PhysicalFileGeneration) -> io::Result<()>,
     mut consume: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::windows::io::FromRawHandle;
     const CHUNK: usize = ORDERED_READ_CHUNK;
-    let end = offset.checked_add(len).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "IOCP range overflows")
-    })?;
-    let cancellation = Cancellation::current();
-    cancellation.check_io()?;
-    // For a single buffer, confirm readiness with the read handle itself.
-    // Keep sharing enabled during long reads so writers and renames can proceed.
-    let share_mode = if len <= CHUNK as u64 {
-        FILE_SHARE_READ
-    } else {
-        SHARE_ALL
-    };
-    let handles = Arc::new(open_handles(path, share_mode)?);
-    // Borrow the very same handle used by overlapped reads, without closing it.
-    let file = std::mem::ManuallyDrop::new(unsafe {
-        std::fs::File::from_raw_handle(handles.file)
-    });
-    let metadata = file.metadata()?;
-    let before = physical_file_generation_from_metadata(&file, &metadata)?;
+    let end = offset.checked_add(len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "IOCP range overflows"))?;
+    let share = if len <= CHUNK as u64 { FILE_SHARE_READ } else { SHARE_ALL };
+    let mut reads = FileReads::open(path, share, true, true, |_| ())?;
+    let metadata = reads.file.metadata()?;
+    let before = physical_file_generation_from_metadata(&reads.file, &metadata)?;
     validate_generation(&before)?;
     if end > metadata.len() {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "IOCP range exceeds file"));
     }
-    let wake_handles = Arc::clone(&handles);
-    let _subscription = cancellation.subscribe(move || unsafe {
-        CancelIoEx(wake_handles.file, null_mut());
-        PostQueuedCompletionStatus(wake_handles.port, 0, WORKER_COMPLETION_KEY, null_mut());
-    });
-    let mut pending = PendingReads { handles: &handles, slots: HashMap::with_capacity(2) };
     let (first, last) = if reversed { (end, offset) } else { (offset, end) };
-    let mut next_read = first;
-    let mut submit = |pending: &mut PendingReads<'_>, slot| {
-        if reversed {
-            let stop = next_read;
-            let mut start = stop.saturating_sub(CHUNK as u64).max(offset);
-            next_read = start;
-            submit_next_slot(pending, &mut start, stop, CHUNK, 0, slot)
+    let mut cursor = first;
+    let mut submit = |reads: &mut FileReads<_, ()>, mut slot: Box<IocpSlot>| -> io::Result<()> {
+        if cursor == last { return Ok(()); }
+        let (start, stop) = if reversed {
+            (cursor.saturating_sub(CHUNK as u64).max(offset), cursor)
         } else {
-            submit_next_slot(pending, &mut next_read, end, CHUNK, 0, slot)
-        }
+            (cursor, cursor.saturating_add(CHUNK as u64).min(end))
+        };
+        cursor = if reversed { start } else { stop };
+        configure_slot(&mut slot, start, stop, CHUNK, 0)?;
+        reads.submit(slot)
     };
-    for _ in 0..len.div_ceil(CHUNK as u64).min(2) {
-        submit(&mut pending, Box::new(IocpSlot::new(CHUNK.min(len as usize))))?;
-    }
     let mut ordered = OrderedReads::new(first, reversed);
+    for _ in 0..len.div_ceil(CHUNK as u64).min(2) {
+        submit(&mut reads, Box::new(IocpSlot::new(CHUNK.min(usize::try_from(len).unwrap_or(usize::MAX)))?))?;
+    }
     while ordered.next_offset != last {
-        cancellation.check_io()?;
-        let mut bytes = 0;
-        let mut key = 0;
-        let mut overlapped = null_mut();
-        let ok = unsafe { GetQueuedCompletionStatus(handles.port, &mut bytes,
-            &mut key, &mut overlapped, INFINITE) };
-        if overlapped.is_null() {
-            cancellation.check_io()?;
-            if ok == 0 { return Err(last_error()); }
-            continue;
-        }
-        let mut slot = pending.slots.remove(&(overlapped as usize))
-            .ok_or_else(|| io::Error::other("unexpected IOCP range completion"))?;
-        if ok == 0 { return Err(last_error()); }
-        cancellation.check_io()?;
-        if bytes as usize != slot.buffer.len() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short IOCP range read"));
-        }
-        slot.bytes_read = bytes as usize;
+        let (slot, ()) = reads.next()?;
         ordered.completed(slot);
         while let Some(mut slot) = ordered.next() {
             let bytes = &mut slot.buffer[..slot.bytes_read];
             if reversed { bytes.reverse(); }
             consume(bytes)?;
-            cancellation.check_io()?;
-            submit(&mut pending, slot)?;
+            submit(&mut reads, slot)?;
         }
     }
-    if before != physical_file_generation(&file)? {
+    reads.callbacks.cancellation.check_io()?;
+    if before != physical_file_generation(&reads.file)? {
         return Err(io::Error::other("file changed while streaming range"));
     }
     Ok(())
 }
 
-/// Run a bounded overlapped sequential scan, handing each completed batch to
-/// the caller before recycling its buffer. Result storage belongs to the sink.
-///
-/// `scan` receives a buffer containing `leading_overlap` bytes before the
-/// visible chunk.  It may return results in any order; the caller is expected
-/// to sort offsets after this function returns.
+/// Maximum simultaneous read/match slots for this file. Unused slots do not
+/// allocate a buffer, and the hit index can budget for this same bound.
+pub(crate) fn scan_window(chunks: u64, read_ahead: usize, matching: usize) -> usize {
+    // A slot goes straight from a read to its matching callback. The same
+    // allocation serves both, so the two demands share their capacity.
+    read_ahead.max(matching).max(1)
+        .min(usize::try_from(chunks).unwrap_or(usize::MAX))
+}
+
+/// Match independent chunks in the completion callbacks. Each slot carries
+/// its own overlap so the sink can accept chunks in any completion order.
 pub(crate) fn scan_file<T, F, C>(
-    path: &Path,
-    file_size: u64,
-    chunk_bytes: usize,
-    buffer_count: usize,
-    requested_worker_count: usize,
-    overlap: usize,
-    generation: Option<&PhysicalFileGeneration>,
-    scan: F,
-    mut collect: C,
+    path: &Path, file_size: u64, chunk_bytes: usize, buffer_count: usize,
+    requested_worker_count: usize, overlap: usize, generation: Option<&PhysicalFileGeneration>,
+    scan: F, mut collect: C,
 ) -> io::Result<IocpScanOutput>
 where
     T: Send,
     F: Fn(&[u8], usize, u64) -> ScanBatch<T> + Send + Sync,
-    C: FnMut(T) -> io::Result<()> + Send,
+    C: FnMut(T, usize) -> io::Result<()> + Send,
 {
-    use std::os::windows::io::FromRawHandle;
-
-    let cancellation = Cancellation::current();
-    cancellation.check_io()?;
-    if file_size == 0 {
-        return Ok(IocpScanOutput {
-            #[cfg(test)]
-            discarded_results: 0,
-            #[cfg(test)]
-            read_operations: 0,
-        });
-    }
+    Cancellation::check_current_io()?;
     let chunk_bytes = chunk_bytes.max(64 * 1024);
-    let buffer_count = buffer_count.clamp(2, 64);
-    let worker_count = requested_worker_count
-        .clamp(1, 8)
-        .min(rayon::current_num_threads().clamp(1, 8));
-    let expected_read_operations = file_size.div_ceil(chunk_bytes as u64);
-    let handles = Arc::new(open_handles(path, SHARE_ALL)?);
-    let file = generation.map(|_| std::mem::ManuallyDrop::new(unsafe {
-        std::fs::File::from_raw_handle(handles.file)
-    }));
-    let check_generation = || -> io::Result<()> {
-        if let Some((file, expected)) = file.as_ref().zip(generation) {
+    let chunks = file_size.div_ceil(chunk_bytes as u64);
+    #[allow(unused_mut)]
+    let mut output = IocpScanOutput {
+        #[cfg(test)]
+        discarded_results: 0,
+        #[cfg(test)]
+        read_operations: chunks,
+    };
+    if chunks == 0 { return Ok(output); }
+    let window = scan_window(chunks, buffer_count, requested_worker_count);
+    let mut reads = FileReads::open(path, SHARE_ALL, generation.is_some(), window == 1,
+        |slot| (slot.bytes_read != 0).then(|| scan(
+            &slot.buffer[..slot.bytes_read], slot.leading_overlap, slot.read_start)))?;
+    let check_generation = |file: &File| -> io::Result<()> {
+        if let Some(expected) = generation {
             if physical_file_generation(file)? != *expected {
                 return Err(io::Error::other("file changed during embedded scan"));
             }
         }
         Ok(())
     };
-    check_generation()?;
-    let wake_handles = Arc::clone(&handles);
-    let _subscription = cancellation.subscribe(move || unsafe {
-        CancelIoEx(wake_handles.file, null_mut());
-        PostQueuedCompletionStatus(wake_handles.port, 0, WORKER_COMPLETION_KEY, null_mut());
-    });
-    let scan = &scan;
-
-    // Producers stay on their calling threads. A separate shared pool runs
-    // finite matching jobs, so concurrent Rayon producers cannot starve them.
-    let result = scan_pool().in_place_scope(|scope| -> io::Result<IocpScanOutput> {
-        // Read slots stay owned by the IOCP producer. Completed bytes move to
-        // independent scan jobs, so the slot can issue its next predicted
-        // sequential read without waiting for matching to finish.
-        // Every allocation must be able to own a distinct real read job. Short
-        // streams cannot use the full configured pool; long streams retain the
-        // original IO depth and matching concurrency.
-        let jobs = usize::try_from(expected_read_operations).unwrap_or(usize::MAX);
-        let read_slots = buffer_count.min(jobs);
-        let job_capacity = buffer_count
-            .saturating_add(worker_count)
-            .min(jobs - read_slots);
-        let slot_capacity = chunk_bytes.saturating_add(overlap).min(file_size as usize);
-        let (done_tx, done_rx) = mpsc::channel::<(Vec<u8>, std::thread::Result<ScanBatch<T>>)>();
-
-        let mut pending = PendingReads {
-            handles: &handles,
-            slots: HashMap::new(),
-        };
-        let mut completed_slots = VecDeque::<Box<IocpSlot>>::new();
-        let mut ready_jobs = VecDeque::<ScanJob>::new();
-        let mut available_buffers = (0..job_capacity)
-            .map(|_| Vec::with_capacity(slot_capacity))
-            .collect::<Vec<_>>();
-        let mut next_base = 0u64;
-        let mut scan_jobs = 0usize;
-        #[cfg(test)]
-        let mut discarded_results = 0;
-        let mut initial_error = None;
-        for _ in 0..read_slots {
-            if let Err(error) = cancellation.check_io() {
-                initial_error = Some(error);
-                break;
-            }
-            match submit_next_slot(
-                &mut pending,
-                &mut next_base,
-                file_size,
-                chunk_bytes,
-                overlap,
-                Box::new(IocpSlot::new(slot_capacity)),
-            ) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(error) => {
-                    initial_error = Some(error);
-                    break;
-                }
-            }
-        }
-        if let Some(error) = initial_error {
-            return Err(error);
-        }
-
-        let mut fatal_error = None;
-        while !pending.slots.is_empty()
-            || !completed_slots.is_empty()
-            || !ready_jobs.is_empty()
-            || scan_jobs > 0
-        {
-            if let Err(error) = cancellation.check_io() {
-                fatal_error = Some(error);
-                break;
-            }
-            loop {
-                match done_rx.try_recv() {
-                    Ok((buffer, hits)) => {
-                        scan_jobs = scan_jobs.saturating_sub(1);
-                        let hits = hits.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                        #[cfg(test)]
-                        {
-                            discarded_results += hits.discarded_results;
-                        }
-                        if let Err(error) = collect(hits.results) {
-                            fatal_error = Some(error);
-                            break;
-                        }
-                        available_buffers.push(buffer);
-                    }
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => {
-                        fatal_error = Some(io::Error::other("IOCP scanner workers stopped"));
-                        break;
-                    }
-                }
-            }
-            if fatal_error.is_some() {
-                break;
-            }
-
-            // Preserve the configured IO depth whenever there is a recycled
-            // buffer. A full CPU queue only consumes the separate job pool.
-            while let Some(mut slot) = completed_slots.pop_front() {
-                if let Err(error) = cancellation.check_io() {
-                    fatal_error = Some(error);
-                    break;
-                }
-                if next_base >= file_size {
-                    ready_jobs.push_back(ScanJob {
-                        buffer: slot.buffer,
-                        read_start: slot.read_start,
-                        leading_overlap: slot.leading_overlap,
-                        bytes_read: slot.bytes_read,
-                    });
-                    continue;
-                }
-                let Some(replacement_buffer) = available_buffers.pop() else {
-                    completed_slots.push_front(slot);
-                    break;
-                };
-                let job = ScanJob {
-                    buffer: std::mem::replace(&mut slot.buffer, replacement_buffer),
-                    read_start: slot.read_start,
-                    leading_overlap: slot.leading_overlap,
-                    bytes_read: slot.bytes_read,
-                };
-                match submit_next_slot(
-                    &mut pending,
-                    &mut next_base,
-                    file_size,
-                    chunk_bytes,
-                    overlap,
-                    slot,
-                ) {
-                    Ok(true) => ready_jobs.push_back(job),
-                    Ok(false) => {
-                        fatal_error = Some(io::Error::other("IOCP slot ended unexpectedly"));
-                        break;
-                    }
-                    Err(error) => {
-                        available_buffers.push(job.buffer);
-                        fatal_error = Some(error);
-                        break;
-                    }
-                }
-            }
-            if fatal_error.is_some() {
-                break;
-            }
-
-            while let Some(job) = ready_jobs.pop_front() {
-                if let Err(error) = cancellation.check_io() {
-                    fatal_error = Some(error);
-                    break;
-                }
-                // One-chunk files already run on the batch's Rayon workers;
-                // matching inline avoids a second scheduling round entirely.
-                if expected_read_operations == 1 {
-                    let hits = scan(
-                        &job.buffer[..job.bytes_read],
-                        job.leading_overlap,
-                        job.read_start,
-                    );
-                    #[cfg(test)]
-                    {
-                        discarded_results += hits.discarded_results;
-                    }
-                    if let Err(error) = collect(hits.results) {
-                        fatal_error = Some(error);
-                        break;
-                    }
-                    available_buffers.push(job.buffer);
-                    continue;
-                }
-                let done_tx = done_tx.clone();
-                let worker_handles = Arc::clone(&handles);
-                let worker_cancellation = cancellation.clone();
-                scan_jobs += 1;
-                scope.spawn(move |_| {
-                    // Always deliver a completion, including a callback panic.
-                    // Rayon cannot propagate it while the producer still waits
-                    // for scan_jobs to reach zero inside this scope.
-                    let hits = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        worker_cancellation.run(|| {
-                            scan(
-                                &job.buffer[..job.bytes_read],
-                                job.leading_overlap,
-                                job.read_start,
-                            )
-                        })
-                    }));
-                    let _ = done_tx.send((job.buffer, hits));
-                    unsafe {
-                        let _ = PostQueuedCompletionStatus(
-                            worker_handles.port,
-                            0,
-                            WORKER_COMPLETION_KEY,
-                            null_mut(),
-                        );
-                    }
-                });
-            }
-            if fatal_error.is_some() {
-                break;
-            }
-
-            if pending.slots.is_empty() && scan_jobs == 0 {
-                if completed_slots.is_empty() && ready_jobs.is_empty() {
-                    break;
-                }
-                fatal_error = Some(io::Error::other("IOCP scanner pipeline stalled"));
-                break;
-            }
-            let mut bytes = 0u32;
-            let mut completion_key = 0usize;
-            let mut overlapped = null_mut();
-            let completed = unsafe {
-                GetQueuedCompletionStatus(
-                    handles.port,
-                    &mut bytes,
-                    &mut completion_key,
-                    &mut overlapped,
-                    INFINITE,
-                )
+    check_generation(&reads.file)?;
+    let capacity = chunk_bytes.saturating_add(overlap).min(usize::try_from(file_size).unwrap_or(usize::MAX));
+    let mut width = AdaptiveWidth::new(buffer_count.max(1).min(scan_memory_capacity(window, capacity)));
+    let mut next = 0u64;
+    let mut recycled = None;
+    let mut completed: Option<ScanBatch<T>> = None;
+    loop {
+        while next < file_size && reads.pending < width.goal() {
+            let mut slot = match recycled.take() {
+                Some(slot) => slot,
+                None => match IocpSlot::new(capacity) {
+                    Ok(slot) => Box::new(slot),
+                    Err(_) if reads.pending != 0 => break,
+                    Err(error) => return Err(error),
+                },
             };
-            if completion_key == WORKER_COMPLETION_KEY && overlapped.is_null() {
-                continue;
-            }
-            if overlapped.is_null() {
-                fatal_error = Some(last_error());
-                break;
-            }
-            let Some(mut slot) = pending.slots.remove(&(overlapped as usize)) else {
-                fatal_error = Some(io::Error::other("unknown IOCP completion context"));
-                break;
-            };
-            if completed == 0 {
-                let error = unsafe { GetLastError() };
-                fatal_error = Some(io::Error::from_raw_os_error(error as i32));
-                break;
-            }
-            if generation.is_some() && bytes as usize != slot.buffer.len() {
-                fatal_error = Some(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "short IOCP embedded scan read",
-                ));
-                break;
-            }
-            slot.bytes_read = (bytes as usize).min(slot.buffer.len());
-            if slot.bytes_read > 0 {
-                completed_slots.push_back(slot);
-            } else {
-                available_buffers.push(slot.buffer);
-            }
+            configure_slot(&mut slot, next, file_size, chunk_bytes, overlap)?;
+            next = next.saturating_add(chunk_bytes as u64);
+            reads.submit(slot)?;
         }
-
-        if fatal_error.is_some() {
-            return Err(fatal_error.expect("IOCP fatal error should be present"));
+        // Shrinking the window releases completed buffers without cancelling
+        // already submitted work. Refill before invoking the result consumer.
+        drop(recycled.take());
+        if let Some(batch) = completed.take() {
+            #[cfg(test)]
+            { output.discarded_results += batch.discarded_results; }
+            // Includes callbacks that already sent their result but whose
+            // slot has not yet been received, even after a window reduction.
+            collect(batch.results, reads.pending + 1)?;
         }
-
-        Ok(IocpScanOutput {
-            #[cfg(test)]
-            discarded_results,
-            #[cfg(test)]
-            read_operations: expected_read_operations,
-        })
-    });
-
-    let output = result?;
-    check_generation()?;
+        if reads.pending == 0 { break; }
+        let (slot, batch) = reads.next()?;
+        let bytes = slot.bytes_read.saturating_sub(slot.leading_overlap) as u64;
+        width.record(bytes, reads.pending + 1, || scan_memory_capacity(window, capacity));
+        recycled = Some(slot);
+        completed = batch;
+    }
+    reads.callbacks.cancellation.check_io()?;
+    check_generation(&reads.file)?;
     Ok(output)
 }
 

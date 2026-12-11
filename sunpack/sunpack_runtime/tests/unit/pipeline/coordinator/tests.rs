@@ -17,6 +17,18 @@ fn shared_cleanup_waits_for_every_owner_and_preserves_failed_sources() {
     let key = |path: &str| namespace_key(Path::new(path));
     let mut first = CleanupOwner::new(&registry, &paths(&["a.001", "tail.002"]));
     let mut second = CleanupOwner::new(&registry, &paths(&["b.001", "tail.002"]));
+    {
+        use std::future::Future;
+        let mut cx = std::task::Context::from_waker(Waker::noop());
+        let first_commit = super::super::scheduling::block_on(first.publication()).unwrap();
+        let mut waiting = Box::pin(second.publication());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let separate = CleanupOwner::new(&registry, &paths(&["other.zip"]));
+        let peer = CleanupOwner::new(&registry, &paths(&["other.zip"]));
+        assert!(matches!(Box::pin(separate.publication()).as_mut().poll(&mut cx), Poll::Ready(Ok(Some(_)))));
+        drop((first_commit, peer));
+        assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(_)))));
+    }
     assert_eq!(first.allowed(), HashSet::from(["a.001"]));
     first.release(true);
     assert_eq!(second.allowed(), HashSet::from(["b.001", "tail.002"]));
@@ -594,7 +606,7 @@ fn preflight_damage_keeps_a_proven_password_in_scan_and_extract() {
         let mut shell = engine.shell.branch();
         let mut outcome = Outcome::default();
         let mut future = Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, &run.candidates, &mut shell, &mut outcome));
+            1, None, None, &run.candidates, |path| shell.output(path), &mut outcome));
         let waker = Waker::from(Arc::new(NoWake));
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             panic!("preflight failure started worker execution");
@@ -645,7 +657,7 @@ fn verified_scan_finishes_without_starting_worker() {
         let mut outcome = Outcome::default();
         let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Detection,
-                1, None, None, &run.candidates, &mut shell, &mut outcome))
+                1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
         }).unwrap();
         assert!(executed.result.failure.is_none(), "{:?}", executed.result.failure);
         assert_eq!(executed.result.encrypted, Some(true));
@@ -705,7 +717,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let mut outcome = Outcome::default();
         let result = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-                1, None, None, &run.candidates, &mut shell, &mut outcome))
+                1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
         }).unwrap().result;
         let submitted = responder.join().unwrap();
         assert_eq!(submitted["password"], "secret");
@@ -812,7 +824,7 @@ fn password_failure_keeps_real_planned_output_after_cleanup() {
     let mut outcome = Outcome::default();
     let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
         Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, &run.candidates, &mut shell, &mut outcome))
+            1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
     }).unwrap();
     assert!(matches!(executed.result.failure.as_ref().unwrap().context.as_deref(),
         Some(super::super::FailureContext::PasswordResolution)));
@@ -891,7 +903,7 @@ fn test_run<'a, O: Observer>(
         scan_errors: Mutex::new(DirectoryReadErrors::report()),
         cleanup_tasks: Mutex::default(),
         cleanup_refs: Arc::default(),
-        shared_source_publication: Mutex::default(),
+        initial_owners: OnceLock::new(),
         completed_passwords: Mutex::default(),
     })
 }
@@ -919,7 +931,7 @@ fn replacement_worker_spawn_failure_preserves_start_classification() {
             let started = engine.worker(&request.config.performance.worker, &request.cancel).await.unwrap();
             assert!(Arc::ptr_eq(&started, &initial));
             run.execute_input(logical, 1, DiscoverySource::Embedded, 1, None, None,
-                &run.candidates, &mut shell, &mut outcome).await
+                &run.candidates, |path| shell.output(path), &mut outcome).await
         })
     }).unwrap().result;
     let failure = result.failure.unwrap();
@@ -1042,13 +1054,10 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
             self.queries.fetch_add(1, Ordering::SeqCst);
             Ok((self.layout.get() == Some(&layout)).then(|| self.output.clone()))
         }
-        fn register_output(&self, _: &ArchiveResult, _: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, _: &Path, _: bool) -> io::Result<()> {
             panic!("completed output must not be created again")
         }
-        fn reuse_output(&self, _: &ArchiveResult, _: &Path) -> io::Result<()> {
-            panic!("completed output must not acquire a second durable owner")
-        }
-        fn after_output(&self, _: &ArchiveResult, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        async fn after_outputs<'a>(&self, _: impl Iterator<Item = &'a ArchiveResult> + Send, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
             panic!("completed output must not be republished")
         }
     }
@@ -1628,9 +1637,9 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
             // marker or old success, even when best-effort cleanup failed.
             let current = receipt(&changed, DiscoverySource::Embedded, 1);
             if cleared {
-                assert_eq!(run.recreate_reserved_output(&slot, &current).unwrap().unwrap(), slot);
+                assert_eq!(crate::pipeline::block_on(run.recreate_reserved_output(&slot, &current)).unwrap().unwrap(), slot);
             } else {
-                observer.reuse_output(&current, &slot).unwrap();
+                crate::pipeline::block_on(observer.register_output(&current, &slot, false)).unwrap();
             }
             fs::write(slot.join("new"), b"current attempt").unwrap();
             assert_eq!(slot.join("old").exists(), cleanup_locked);
@@ -1792,22 +1801,26 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
         Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
             Arc::from([Arc::from("secret")]), None, None);
         let mut inventories = Vec::new();
-        let mut manifests = Vec::new();
         for index in [3, 7, 15] {
             let output = root.join(index.to_string()); fs::create_dir_all(&output).unwrap();
             fs::write(output.join("encrypted.bin"), &rar).unwrap();
             let manifest = output_manifest(&[("encrypted.bin", &rar)]);
-            manifests.push(Arc::downgrade(manifest.records().unwrap()));
             inventories.push((index, manifest.into_output_stats(&output.to_string_lossy(), true).unwrap().inventory.unwrap()));
         }
         let scheduler = Scheduler::new();
-        let results = run.recursion.serve(&request.cancel, |depth, _| {
+        let recursion = Arc::clone(&run);
+        let results = recursion.recursion.serve(&request.cancel, |depth, _| {
             assert_eq!(depth, 2);
-            assert!(manifests.iter().all(|manifest| manifest.upgrade().is_none()));
             answer
-        }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
-            Box::pin(run.discover_children_many(inventories.into_iter(), 1, &run.candidates))
-        })).unwrap();
+        }, || scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
+            spawner.bounded_map(inventories.into_iter(), move |(index, inventory)| {
+                let run = Arc::clone(&run);
+                Box::pin(async move {
+                    let (nested, scanned) = run.discover_children(inventory, 1, &run.candidates).await.unwrap();
+                    (index, nested, scanned)
+                })
+            })
+        }));
         assert_eq!(results.len(), 3);
         for (expected, (index, nested, scanned)) in [3, 7, 15].into_iter().zip(results) {
             assert_eq!(index, expected);
@@ -2170,7 +2183,7 @@ fn cancelled_batch_does_not_swallow_unrelated_journal_io_errors() {
             blocked_paths: HashSet::new(),
         };
         let error = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
-            Box::pin(run.execute_batch(batch, 2, None, None, spawner, None))
+            Box::pin(run.execute_batch(batch, 2, None, None, spawner, None, None))
         }).unwrap_err();
         assert!(request.cancel.cancelled());
         assert_eq!(error.kind(), kind);
@@ -2487,7 +2500,7 @@ fn output_registration_does_not_hold_naming_gate_and_failure_releases_only_its_c
     struct Register<'a>(&'a Mutex<OutputNames>);
     impl Observer for Register<'_> {
         fn notify(&self, _: Event) {}
-        fn register_output(&self, result: &ArchiveResult, path: &Path) -> io::Result<()> {
+        async fn register_output(&self, result: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
             drop(self.0.try_lock().expect("registration held the global naming gate"));
             // Simulate a peer selecting the same tree during publication.
             let peer = OutputNames::plan(self.0, path.to_owned(), &result.path, 2, None)?.unwrap();
@@ -2500,7 +2513,7 @@ fn output_registration_does_not_hold_naming_gate_and_failure_releases_only_its_c
     let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "a".into());
     let result = receipt(&input, DiscoverySource::Embedded, 1);
     let names = Mutex::new(OutputNames::default());
-    let failure = OutputNames::reserve(&names, preferred.clone(), &result, &Register(&names), 1, None)
+    let failure = crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Register(&names), 1, None))
         .unwrap().unwrap_err();
     assert!(matches!(failure.context.as_deref(),
         Some(super::super::FailureContext::OutputCreate { path: Some(path), .. }) if path == &preferred));
@@ -2518,7 +2531,7 @@ fn output_creation_collision_retries_without_reusing_external_directory() {
     struct Collision(PathBuf);
     impl Observer for Collision {
         fn notify(&self, _: Event) {}
-        fn register_output(&self, _: &ArchiveResult, path: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
             if path == self.0 {
                 fs::create_dir(path)?;
                 fs::write(path.join("user-file"), b"keep")?;
@@ -2532,8 +2545,8 @@ fn output_creation_collision_retries_without_reusing_external_directory() {
     let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "a".into());
     let result = receipt(&input, DiscoverySource::Embedded, 1);
     let names = Mutex::new(OutputNames::default());
-    let output = OutputNames::reserve(&names, preferred.clone(), &result,
-        &Collision(preferred.clone()), 1, None).unwrap().unwrap();
+    let output = crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result,
+        &Collision(preferred.clone()), 1, None)).unwrap().unwrap();
     assert_eq!(output, numbered(&preferred, 1));
     assert_eq!(fs::read(preferred.join("user-file")).unwrap(), b"keep");
     assert_eq!(names.lock().unwrap().claimed.len(), 1);
@@ -2547,8 +2560,8 @@ fn output_creation_collision_retries_without_reusing_external_directory() {
         .args(["/d", "/c", "mklink", "/J"]).arg(&preferred).arg(&target).output().unwrap();
     assert!(junction.status.success(), "{}", String::from_utf8_lossy(&junction.stdout));
     fs::remove_dir(&target).unwrap();
-    let failure = OutputNames::reserve(&names, preferred.clone(), &result,
-        &|_: Event| {}, 2, None).unwrap().unwrap_err();
+    let failure = crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result,
+        &|_: Event| {}, 2, None)).unwrap().unwrap_err();
     assert_eq!(failure.kind, FailureKind::FilesystemError);
     assert!(!names.lock().unwrap().owners.contains_key(&2));
     fs::remove_dir(&preferred).unwrap();
@@ -2560,7 +2573,7 @@ fn independent_output_trees_survive_peer_cleanup_and_creation_failure() {
     struct ObserverWithFailure;
     impl Observer for ObserverWithFailure {
         fn notify(&self, _: Event) {}
-        fn register_output(&self, _: &ArchiveResult, path: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
             if path.file_name().is_some_and(|name| name == "denied") {
                 return Err(super::super::OutputCreateError::wrap(
                     io::ErrorKind::PermissionDenied.into(),
@@ -2588,33 +2601,33 @@ fn independent_output_trees_survive_peer_cleanup_and_creation_failure() {
         let preferred = root.join("a");
         let descendant = preferred.join("sub").join("b");
         let (failed, successful) = if descendant_first {
-            let successful = OutputNames::reserve(&registry, descendant.clone(), &result, &ObserverWithFailure, owner, None).unwrap().unwrap();
-            (OutputNames::reserve(&registry, preferred.clone(), &result, &ObserverWithFailure, 1, None).unwrap().unwrap(), successful)
+            let successful = crate::pipeline::block_on(OutputNames::reserve(&registry, descendant.clone(), &result, &ObserverWithFailure, owner, None)).unwrap().unwrap();
+            (crate::pipeline::block_on(OutputNames::reserve(&registry, preferred.clone(), &result, &ObserverWithFailure, 1, None)).unwrap().unwrap(), successful)
         } else {
-            let failed = OutputNames::reserve(&registry, preferred.clone(), &result, &ObserverWithFailure, 1, None).unwrap().unwrap();
-            (failed, OutputNames::reserve(&registry, descendant.clone(), &result, &ObserverWithFailure, owner, None).unwrap().unwrap())
+            let failed = crate::pipeline::block_on(OutputNames::reserve(&registry, preferred.clone(), &result, &ObserverWithFailure, 1, None)).unwrap().unwrap();
+            (failed, crate::pipeline::block_on(OutputNames::reserve(&registry, descendant.clone(), &result, &ObserverWithFailure, owner, None)).unwrap().unwrap())
         };
         assert!(!successful.starts_with(&failed) && !failed.starts_with(&successful));
         fs::write(successful.join("payload"), b"keep").unwrap();
         let generated = successful.join("nested.zip");
         let nested = successful.join("nested");
-        assert_eq!(OutputNames::reserve(&registry, nested.clone(), &result, &ObserverWithFailure, owner, Some(&generated))
+        assert_eq!(crate::pipeline::block_on(OutputNames::reserve(&registry, nested.clone(), &result, &ObserverWithFailure, owner, Some(&generated)))
             .unwrap().unwrap(), nested);
-        let foreign = OutputNames::reserve(&registry, successful.join("foreign"), &result, &ObserverWithFailure, 3, Some(&generated))
+        let foreign = crate::pipeline::block_on(OutputNames::reserve(&registry, successful.join("foreign"), &result, &ObserverWithFailure, 3, Some(&generated)))
             .unwrap().unwrap();
         assert!(!foreign.starts_with(&successful));
         assert!(!OutputNames::retain(&registry, &successful.join("continued"), 3, &result.path, None));
         cleanup_owned_output(&failed).unwrap();
         assert_eq!(fs::read(successful.join("payload")).unwrap(), b"keep");
-        assert_eq!(OutputNames::reserve(&registry, root.join("denied"), &result, &ObserverWithFailure, owner, None)
+        assert_eq!(crate::pipeline::block_on(OutputNames::reserve(&registry, root.join("denied"), &result, &ObserverWithFailure, owner, None))
             .unwrap().unwrap_err().kind, FailureKind::FilesystemError);
-        assert!(OutputNames::reserve(&registry, root.join("journal"), &result, &ObserverWithFailure, owner, None).is_err());
+        assert!(crate::pipeline::block_on(OutputNames::reserve(&registry, root.join("journal"), &result, &ObserverWithFailure, owner, None)).is_err());
         // Released owners leave bounded family history, not ownership.
         // More families evict history without affecting live claims.
         for short_owner in 10..42 {
             let family = root.join(format!("family-{short_owner}"));
             fs::create_dir(&family).unwrap();
-            OutputNames::reserve(&registry, family.clone(), &result, &ObserverWithFailure, short_owner, None)
+            crate::pipeline::block_on(OutputNames::reserve(&registry, family.clone(), &result, &ObserverWithFailure, short_owner, None))
                 .unwrap().unwrap();
             assert!(registry.lock().unwrap().indices.peek(output_key(&family).as_str()).is_some());
             registry.lock().unwrap().release(short_owner);
@@ -2660,7 +2673,7 @@ fn output_history_survives_requests_rechecks_released_slots_and_stays_bounded() 
     struct Create;
     impl Observer for Create {
         fn notify(&self, _: Event) {}
-        fn register_output(&self, _: &ArchiveResult, path: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
             crate::scan::scope::create_output_root_exclusive(path)
                 .map_err(super::super::OutputCreateError::wrap)
         }
@@ -2675,7 +2688,7 @@ fn output_history_survives_requests_rechecks_released_slots_and_stays_bounded() 
     let names = Mutex::new(OutputNames::default());
     let family = output_key(&preferred);
     for owner in 1..=32 {
-        let output = OutputNames::reserve(&names, preferred.clone(), &result, &Create, owner, None).unwrap().unwrap();
+        let output = crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Create, owner, None)).unwrap().unwrap();
         assert_eq!(output, numbered(&preferred, owner as usize));
         names.lock().unwrap().release(owner);
         let guard = names.lock().unwrap();
@@ -2686,20 +2699,20 @@ fn output_history_survives_requests_rechecks_released_slots_and_stays_bounded() 
     // Released reservations remain reusable if their actual output is
     // removed, rather than blindly allocating ever increasing numbers.
     fs::remove_dir(numbered(&preferred, 32)).unwrap();
-    assert_eq!(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 33, None).unwrap().unwrap(), numbered(&preferred, 32));
+    assert_eq!(crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 33, None)).unwrap().unwrap(), numbered(&preferred, 32));
     names.lock().unwrap().release(33);
     fs::remove_dir(&preferred).unwrap();
-    assert_eq!(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 34, None).unwrap().unwrap(), preferred);
+    assert_eq!(crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 34, None)).unwrap().unwrap(), preferred);
     names.lock().unwrap().release(34);
     struct Fail;
     impl Observer for Fail {
         fn notify(&self, _: Event) {}
-        fn register_output(&self, _: &ArchiveResult, _: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, _: &Path, _: bool) -> io::Result<()> {
             Err(super::super::OutputCreateError::wrap(io::ErrorKind::PermissionDenied.into()))
         }
     }
-    assert!(OutputNames::reserve(&names, preferred.clone(), &result, &Fail, 35, None).unwrap().is_err());
-    assert_eq!(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 36, None).unwrap().unwrap(), numbered(&preferred, 33));
+    assert!(crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Fail, 35, None)).unwrap().is_err());
+    assert_eq!(crate::pipeline::block_on(OutputNames::reserve(&names, preferred.clone(), &result, &Create, 36, None)).unwrap().unwrap(), numbered(&preferred, 33));
     names.lock().unwrap().release(36);
     for index in 0..(OUTPUT_HISTORY_LIMIT + 1) { names.lock().unwrap().next_index(&Arc::from(format!("family-{index}"))); }
     assert_eq!(names.lock().unwrap().indices.len(), OUTPUT_HISTORY_LIMIT);
@@ -3020,11 +3033,11 @@ fn replacement_recreates_the_original_numbered_reservation() {
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let observer = |_: Event| {};
     let run = test_run(&engine, &request, &observer);
-    let output = run.reserve_output(preferred.clone(), &result, None).unwrap().unwrap();
+    let output = crate::pipeline::block_on(run.reserve_output(preferred.clone(), &result, None)).unwrap().unwrap();
     assert_ne!(output, preferred);
     fs::write(output.join("old"), b"payload").unwrap();
     assert!(run.discard_failed_output(&result, &output, &mut Outcome::default()).unwrap());
-    let recreated = run.recreate_reserved_output(&output, &result).unwrap().unwrap();
+    let recreated = crate::pipeline::block_on(run.recreate_reserved_output(&output, &result)).unwrap().unwrap();
     assert_eq!(recreated, output);
     assert!(output.is_dir());
     assert!(!output.join("old").exists());
@@ -3074,7 +3087,7 @@ fn failed_carrier_recovery_counts_choose_only_eligible_output_roots() {
         let run = test_run(&engine, &request, &observer);
         let selected = match retained {
             Some(root) => root.to_path_buf(),
-            None => run.reserve_output(container.clone(), &receipt(&inputs[1], DiscoverySource::Embedded, 1), None).unwrap().unwrap(),
+            None => crate::pipeline::block_on(run.reserve_output(container.clone(), &receipt(&inputs[1], DiscoverySource::Embedded, 1), None)).unwrap().unwrap(),
         };
         assert_eq!(selected == container, eligible);
         let recovery = InputRecovery::capture(&checkpoints, &source, Some(&container), None, 2, true, eligible).unwrap();
@@ -3336,6 +3349,136 @@ fn cancellation_joins_nested_writer_then_rolls_back_only_uncommitted_trees() {
     fs::remove_file(source).unwrap();
 }
 
+#[cfg(windows)]
+fn stored_zip(files: &[(&[u8], &[u8])], bad_crc: Option<usize>) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut directory = Vec::new();
+    for (index, &(name, data)) in files.iter().enumerate() {
+        let crc = crc32fast::hash(data) ^ u32::from(bad_crc == Some(index));
+        let offset = bytes.len() as u32;
+        bytes.extend(0x04034b50u32.to_le_bytes());
+        for value in [20u16, 0, 0, 0, 0] { bytes.extend(value.to_le_bytes()); }
+        for value in [crc, data.len() as u32, data.len() as u32] { bytes.extend(value.to_le_bytes()); }
+        bytes.extend((name.len() as u16).to_le_bytes()); bytes.extend(0u16.to_le_bytes());
+        bytes.extend(name); bytes.extend(data);
+        directory.extend(0x02014b50u32.to_le_bytes());
+        for value in [20u16, 20, 0, 0, 0, 0] { directory.extend(value.to_le_bytes()); }
+        for value in [crc, data.len() as u32, data.len() as u32] { directory.extend(value.to_le_bytes()); }
+        for value in [name.len() as u16, 0, 0, 0, 0] { directory.extend(value.to_le_bytes()); }
+        directory.extend(0u32.to_le_bytes()); directory.extend(offset.to_le_bytes()); directory.extend(name);
+    }
+    let offset = bytes.len() as u32;
+    let size = directory.len() as u32;
+    bytes.extend(directory); bytes.extend(0x06054b50u32.to_le_bytes());
+    for value in [0u16, 0, files.len() as u16, files.len() as u16] { bytes.extend(value.to_le_bytes()); }
+    bytes.extend(size.to_le_bytes()); bytes.extend(offset.to_le_bytes()); bytes.extend(0u16.to_le_bytes());
+    bytes
+}
+
+#[test]
+#[cfg(windows)]
+fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling() {
+    // Hold the first segment before its output reservation exists. CLI must
+    // deliver the second segment's recursive child in this window. Watch may
+    // discover it, but a failed reservation must leave the carrier replayable.
+    let Ok(worker) = crate::test_support::built_worker() else { return; };
+    struct Boundary {
+        origin: Origin,
+        base: PathBuf,
+        gate: RequestDecision,
+        ready: mpsc::Sender<()>,
+        published: Mutex<Vec<(usize, u64)>>,
+    }
+    impl Observer for Boundary {
+        fn notify(&self, _: Event) {}
+        async fn register_output(&self, archive: &ArchiveResult, output: &Path, exclusive: bool) -> io::Result<()> {
+            if archive.depth == 1 && archive.offset == 0
+                && output.strip_prefix(&self.base).is_ok_and(|path| path.components().count() == 2)
+            {
+                self.gate.wait(&Cancellation::default()).await;
+                if self.origin == Origin::Watch { return Err(io::Error::other("interrupted carrier registration")); }
+            }
+            crate::scan::scope::OutputRootCreation::create(output, exclusive)
+                .map(crate::scan::scope::OutputRootCreation::commit)
+                .map_err(super::super::OutputCreateError::wrap)
+        }
+        async fn after_outputs<'a>(&self, archives: impl Iterator<Item = &'a ArchiveResult> + Send,
+            _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+            let mut events = self.published.lock().unwrap();
+            for archive in archives {
+                events.push((archive.depth, archive.offset));
+                if self.origin == Origin::Foreground && archive.depth == 1 && archive.offset != 0
+                    && events.iter().any(|(depth, _)| *depth == 2)
+                {
+                    let _ = self.ready.send(());
+                }
+            }
+            Ok(())
+        }
+    }
+    for origin in [Origin::Foreground, Origin::Watch] {
+        let slow = stored_zip(&[(b"slow.txt", b"slow")], None);
+        let inner = stored_zip(&[(b"proof.txt", b"nested delivery")], None);
+        let fast = stored_zip(&[(b"nested.zip", &inner)], None);
+        let split = slow.len() as u64;
+        let bytes = [slow, fast].concat();
+        let source = crate::test_support::temp_file("segment_overlap", &bytes);
+        let base = source.with_extension("outputs");
+        fs::create_dir(&base).unwrap();
+        let mut request = Request::new(vec![source.clone()], Mode::Extract);
+        request.origin = origin;
+        request.output_root = Some(base.clone());
+        request.max_depth = 1;
+        let config = Arc::make_mut(&mut request.config);
+        config.recursive_extract = Recursion::Prompt;
+        config.recursive_authorization.enabled = false;
+        config.post_extract.flatten_single_directory = false;
+        config.post_extract.archive_cleanup_mode = CleanupMode::Keep;
+        let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "carrier".into());
+        let (slices, _) = archive_input_slices(&input,
+            &[("zip", 0, Some(split)), ("zip", split, Some(bytes.len() as u64))]).unwrap();
+        let task = Task {
+            primary: None, source: DiscoverySource::Embedded, context: None,
+            owned_paths: vec![input.entry_path],
+            inputs: slices.into_iter().map(|input| LogicalInput { input: input.unwrap(), password: None, failure: None }).collect(),
+        };
+        let (ready, signal) = mpsc::channel();
+        let observer = Boundary { origin, base: base.clone(), gate: Default::default(), ready, published: Default::default() };
+        let engine = Engine::new(worker.clone());
+        let run = test_run(&engine, &request, &observer);
+        let result = std::thread::scope(|scope| {
+            let job = scope.spawn(|| run.recursion.serve(&request.cancel, |depth, _| {
+                assert_eq!(depth, 2);
+                if origin == Origin::Watch { let _ = observer.ready.send(()); }
+                true
+            }, || Scheduler::new().run(1, origin, &request.cancel, |spawner|
+                run.execute_task(run.register_task(task), 1000, 1, None, spawner))));
+            let reached = signal.recv_timeout(std::time::Duration::from_secs(10));
+            observer.gate.complete(true);
+            let result = job.join().unwrap();
+            reached.expect("the ready segment did not progress with its sibling held");
+            result
+        });
+        if origin == Origin::Watch {
+            assert_eq!(result.unwrap_err().to_string(), "interrupted carrier registration");
+            assert!(observer.published.lock().unwrap().is_empty(), "premature Watch publication");
+        } else {
+            let result = result.unwrap();
+            assert_eq!(result.archives.len(), 3);
+            assert_eq!(result.archives[0].offset, 0);
+            assert_eq!(result.archives[1].offset, split);
+            let child = &result.archives[2];
+            assert_eq!(child.depth, 2);
+            assert_eq!(fs::read(child.output.as_ref().unwrap().join("proof.txt")).unwrap(), b"nested delivery");
+        }
+        drop(run);
+        drop(engine);
+        release_reader_resources_under_roots(vec![base.to_string_lossy().into_owned(), source.to_string_lossy().into_owned()]).unwrap();
+        fs::remove_dir_all(base).unwrap();
+        fs::remove_file(source).unwrap();
+    }
+}
+
 #[test]
 #[cfg(windows)]
 fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs() {
@@ -3343,31 +3486,10 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
     // rollback. Cancel after the task finishes but before the request does;
     // this is the ownership window exposed by a later sibling cancellation.
     let Ok(worker) = crate::test_support::built_worker() else { return; };
-    fn zip(damaged: bool) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        let mut directory = Vec::new();
-        for (index, name) in [b"good.txt", b"late.txt"].into_iter().enumerate() {
-            let data = b"verified complete member";
-            let crc = crc32fast::hash(data) ^ u32::from(damaged && index == 1);
-            let offset = bytes.len() as u32;
-            bytes.extend(0x04034b50u32.to_le_bytes());
-            for value in [20u16, 0, 0, 0, 0] { bytes.extend(value.to_le_bytes()); }
-            for value in [crc, data.len() as u32, data.len() as u32] { bytes.extend(value.to_le_bytes()); }
-            bytes.extend((name.len() as u16).to_le_bytes()); bytes.extend(0u16.to_le_bytes());
-            bytes.extend(name); bytes.extend(data);
-            directory.extend(0x02014b50u32.to_le_bytes());
-            for value in [20u16, 20, 0, 0, 0, 0] { directory.extend(value.to_le_bytes()); }
-            for value in [crc, data.len() as u32, data.len() as u32] { directory.extend(value.to_le_bytes()); }
-            for value in [name.len() as u16, 0, 0, 0, 0] { directory.extend(value.to_le_bytes()); }
-            directory.extend(0u32.to_le_bytes()); directory.extend(offset.to_le_bytes()); directory.extend(name);
-        }
-        let offset = bytes.len() as u32;
-        let size = directory.len() as u32;
-        bytes.extend(directory); bytes.extend(0x06054b50u32.to_le_bytes());
-        for value in [0u16, 0, 2, 2] { bytes.extend(value.to_le_bytes()); }
-        bytes.extend(size.to_le_bytes()); bytes.extend(offset.to_le_bytes()); bytes.extend(0u16.to_le_bytes());
-        bytes
-    }
+    let zip = |damaged: bool| stored_zip(
+        &[(b"good.txt", b"verified complete member"), (b"late.txt", b"verified complete member")],
+        damaged.then_some(1),
+    );
     // Root ID must not collide with the engine-assigned carrier segment
     // IDs: input_finished precedes the physical task commit boundary.
     struct CancelAfterTask { cancel: Cancellation, enabled: bool }
@@ -3538,7 +3660,7 @@ fn cancelled_recursive_batch_returns_incomplete_outcome_not_parent_unwind() {
         blocked_paths: HashSet::new(),
     };
     let outcome = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
-        Box::pin(run.execute_batch(batch, 2, None, Some(1), spawner, None))
+        Box::pin(run.execute_batch(batch, 2, None, Some(1), spawner, None, None))
     }).expect("cancellation must not bypass the parent's output commit");
     assert_eq!(outcome.archives.len(), 1);
     assert_eq!(outcome.archives[0].failure.as_ref().unwrap().kind, FailureKind::Cancelled);
@@ -3556,7 +3678,7 @@ fn cancelled_recursive_batch_returns_incomplete_outcome_not_parent_unwind() {
         errors: Vec::new(), scan_errors: DirectoryReadErrors::report(), blocked_paths: HashSet::new(),
     };
     let outcome = Scheduler::new().run(2, Origin::Foreground, &request.cancel, |spawner| {
-        Box::pin(run.execute_batch(batch, 2, None, Some(1), spawner, None))
+        Box::pin(run.execute_batch(batch, 2, None, Some(1), spawner, None, None))
     }).unwrap();
     assert!(outcome.archives.is_empty());
     assert!(outcome.uncommitted);
@@ -3580,7 +3702,7 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     struct Work(Mutex<Option<PathBuf>>);
     impl Observer for Work {
         fn notify(&self, _: Event) {}
-        fn before_flatten(&self, _: &Path, work: &Path, _: &Path, _: &Path, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        async fn before_flatten(&self, _: &Path, work: &Path, _: &Path, _: &Path, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
             *self.0.lock().unwrap() = Some(work.to_owned());
             Ok(())
         }
@@ -3601,7 +3723,7 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     assert!(!reserved.exists()); // Peer has claimed but not created its output.
     let observer = Work(Mutex::default());
     let mut outcome = Outcome::default();
-    flatten_result(&observer, 1, &mut archive, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None)).unwrap();
     let staging = observer.0.lock().unwrap().clone().unwrap();
     assert_ne!(staging, reserved);
     assert!(outcome.cleanup_results.is_empty());
@@ -3649,7 +3771,7 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     children.archives.push(nested);
     let observer = Discards(Mutex::default());
     let names = OutputReservationGuard { registry: Arc::default(), owner: 1 };
-    flatten_result(&observer, 1, &mut archive, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
     let destination = numbered(&occupied, 1);
     assert_eq!(archive.output.as_ref(), Some(&destination));
     assert!(names.registry.lock().unwrap().claimed.contains_key(&output_key(&destination)));
@@ -3691,13 +3813,13 @@ fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     // failure, distinct from ordinary source-cleanup warnings.
     let held = fs::OpenOptions::new().access_mode(0x1).share_mode(3)
         .custom_flags(0x0200_0000).open(&output).unwrap();
-    let result = flatten_result(&|_: Event| {}, 1, &mut archive, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None);
+    let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &mut archive, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
     let payload = fs::read(wrapper.join("payload.txt"));
     drop(held);
     fs::remove_dir_all(&output).unwrap();
     fs::remove_file(&source).unwrap();
 
-    result.unwrap();
+    assert!(!result.unwrap(), "a failed promotion must withhold source cleanup");
     outcome.archives.push(archive);
     assert_eq!(outcome.succeeded(), 1);
     assert_eq!(outcome.failed(), 0);
@@ -3857,7 +3979,7 @@ fn declined_watch_input_retires_without_worker_success_or_cleanup() {
             assert_eq!(members, &[inputs[0].entry_path.clone()]);
             Ok(false)
         }
-        fn register_output(&self, _: &ArchiveResult, _: &Path) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, _: &Path, _: bool) -> io::Result<()> {
             panic!("declined input cannot reserve output")
         }
     }
@@ -3909,4 +4031,98 @@ fn discovery_baseline_visits_archive_without_starting_worker() {
     assert!(engine.worker.lock().unwrap().process.is_none());
     assert!(source.is_file());
     fs::remove_file(source).unwrap();
+}
+#[test]
+fn streaming_discovery_reenters_stage_after_cold_start_before_planning() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Planning(AtomicBool);
+    impl Observer for Planning {
+        fn notify(&self, _: Event) {}
+        fn roots_planned<'a>(&self, _: impl Iterator<Item = (&'a str, &'a [String])>) {
+            assert!(super::super::scheduling::in_stage());
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    let request = Request::new(Vec::new(), Mode::Scan);
+    let engine = Engine::new(PathBuf::from("unused-worker"));
+    let observer = Planning(AtomicBool::new(false));
+    let run = test_run(&engine, &request, &observer);
+    let process = Process::with_test_input(Vec::new());
+    Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| Box::pin(async {
+        stage("discovery", &request.cancel).await?;
+        let mut root = Box::pin(run.execute_request(spawner));
+        let mut cold = Some(process);
+        poll_fn(|cx| {
+            if let Some(worker) = cold.take() {
+                // Hold the engine slot until discovery has actually parked on
+                // the handshake. The subsequent wake resumes on the driver.
+                let mut slot = engine.worker.lock().unwrap();
+                let result = root.as_mut().poll(cx);
+                assert!(result.is_pending());
+                slot.process = Some(worker);
+                result
+            } else {
+                root.as_mut().poll(cx)
+            }
+        }).await
+    })).unwrap();
+    assert!(observer.0.load(Ordering::Relaxed));
+}
+
+#[test]
+fn streaming_discovery_retry_waits_for_all_initial_cleanup_owners() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let root = crate::test_support::temp_file("streaming_retry", b"");
+    fs::remove_file(&root).unwrap();
+    fs::create_dir(&root).unwrap();
+    let mut start = [0u8; 20];
+    start[..8].copy_from_slice(&45_u64.to_le_bytes());
+    start[8..16].copy_from_slice(&3_u64.to_le_bytes());
+    start[16..].copy_from_slice(&crc32fast::hash(&[1, 0, 0]).to_le_bytes());
+    let mut head = b"\x37\x7a\xbc\xaf\x27\x1c\x00\x04".to_vec();
+    head.extend(crc32fast::hash(&start).to_le_bytes());
+    head.extend(start);
+    head.resize(64, 0);
+    let source = root.join("split.7z.001");
+    fs::write(&source, head).unwrap();
+    for success in [false, true] {
+        let engine = Engine::new(PathBuf::from("unused-worker"));
+        let request = Request::new(vec![source.clone()], Mode::Extract);
+        let ready = AtomicBool::new(false);
+        let retried = AtomicBool::new(false);
+        let observer = |event| {
+            if let Event::ResolvingVolumes { .. } = event {
+                assert!(ready.load(Ordering::Relaxed));
+                retried.store(true, Ordering::Relaxed);
+            }
+        };
+        let run = test_run(&engine, &request, &observer);
+        let mut discovery = discovery::discover(&request, run.options_at(1).unwrap(), &run.candidates, true).unwrap();
+        let task = discovery.tasks.pop().unwrap();
+        assert_eq!(task.inputs[0].failure.as_ref().unwrap().kind, FailureKind::MissingVolume);
+        let signal = run.initial_owners.get_or_init(Arc::default);
+        let mut registration = Some(InitialOwners(signal));
+        let task = run.register_task(task);
+        Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
+            let mut execute = run.execute_task(task, 1, request.start_depth, None, spawner);
+            let ready = &ready;
+            Box::pin(poll_fn(move |cx| {
+                let result = execute.as_mut().poll(cx);
+                if registration.is_some() && !signal.0.lock().unwrap().waiters.is_empty() {
+                    assert!(result.is_pending());
+                    ready.store(true, Ordering::Relaxed);
+                    if success { signal.complete(true); }
+                    drop(registration.take());
+                }
+                result
+            }))
+        }).unwrap();
+        assert!(ready.load(Ordering::Relaxed));
+        assert_eq!(retried.load(Ordering::Relaxed), success);
+    }
+    fs::remove_dir_all(root).unwrap();
 }

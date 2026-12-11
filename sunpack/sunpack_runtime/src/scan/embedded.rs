@@ -91,12 +91,8 @@ const fn simd_prefix_tables() -> [[u8; 32]; 6] {
 static EMBEDDED_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
 static EMBEDDED_PACKED_MATCHER: OnceLock<Option<packed::Searcher>> = OnceLock::new();
 
-// Discovery shares one byte budget over all file producers, independent of
-// root count. Account for both read slots and outstanding matching jobs.
-const DISCOVERY_IOCP_BYTE_BUDGET: usize = 4 * 1024 * 1024;
-const MAX_DISCOVERY_IOCP_CHUNK_SIZE: usize = 512 * 1024;
+pub(super) const MAX_DISCOVERY_IOCP_CHUNK_SIZE: usize = 512 * 1024;
 const DEFAULT_IOCP_BUFFERS: usize = 2;
-const DEFAULT_IOCP_WORKERS: usize = 4;
 #[cfg(test)]
 const TEST_IOCP_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -344,16 +340,16 @@ impl NativeScanResult {
 /// Scan one physical byte stream and validate each supported archive signature.
 pub(crate) fn scan_embedded_path(
     path: &str,
-    parallel_files: usize,
+    read_ahead: bool,
 ) -> io::Result<NativeScanResult> {
-    scan_embedded_path_with_generation(path, parallel_files, None)
+    scan_embedded_path_with_generation(path, read_ahead, None)
 }
 
 /// Pin the IOCP read and its negative evidence to the same generation.
-pub(crate) fn scan_physical_for_views(path: &str, parallel_files: usize) -> io::Result<NativeScanResult> {
+pub(crate) fn scan_physical_for_views(path: &str, read_ahead: bool) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
     let generation = reader.physical_generation().cloned();
-    scan_embedded_view(reader, parallel_files, generation.as_ref(), None)
+    scan_embedded_view(reader, read_ahead, generation.as_ref(), None)
 }
 
 /// Scope-local carrier evidence, usable only while this path names the scanned file.
@@ -365,7 +361,7 @@ pub(crate) struct PreparedZipScan {
 
 impl PreparedZipScan {
     pub(crate) fn scan(path: &str, generation: PhysicalFileGeneration) -> io::Result<Self> {
-        let scan = scan_embedded_path_with_generation(path, 1, Some(&generation))?;
+        let scan = scan_embedded_path_with_generation(path, true, Some(&generation))?;
         if capture_file_generation(Path::new(path))? != generation {
             return Err(io::Error::other("file changed after embedded scan"));
         }
@@ -393,14 +389,14 @@ impl PreparedZipScan {
 
 fn scan_embedded_path_with_generation(
     path: &str,
-    parallel_files: usize,
+    read_ahead: bool,
     generation: Option<&PhysicalFileGeneration>,
 ) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
     if generation.is_some() && reader.physical_generation() != generation {
         return Err(io::Error::other("file changed before embedded scan"));
     }
-    scan_embedded_view(reader, parallel_files, generation, None)
+    scan_embedded_view(reader, read_ahead, generation, None)
 }
 
 pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Option<&mut VolumeAnchor>) -> io::Result<NativeScanResult> {
@@ -430,27 +426,19 @@ pub(crate) fn bounded_candidate(
     validate_candidate(reader, end, kind, offset, &mut suffix)
 }
 
-pub(crate) fn scan_embedded_view(reader: ManagedReader, parallel_files: usize,
+pub(crate) fn scan_embedded_view(reader: ManagedReader, read_ahead: bool,
     generation: Option<&PhysicalFileGeneration>, shared_empty: Option<&mut std::ops::Range<u64>>,
 ) -> io::Result<NativeScanResult> {
-    if reader.read_view().is_some() {
-        // A mapped view needs just one sequential buffer per producer.
-        // All chunks use that view over the same open physical generation.
-        let owned_generation = reader.physical_generation().cloned();
-        return scan_embedded_archives_native_with_iocp(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE,
-            DEFAULT_IOCP_BUFFERS, 1, generation.or(owned_generation.as_ref()), shared_empty);
-    }
-    let parallel_files = parallel_files.clamp(1, 8);
-    let workers = (DEFAULT_IOCP_WORKERS / parallel_files).max(1);
-    // scan_file owns buffer_count read slots and buffer_count + workers jobs.
-    let slots = 2 * DEFAULT_IOCP_BUFFERS + workers;
-    let chunk_bytes = if parallel_files == 1 {
-        MAX_DISCOVERY_IOCP_CHUNK_SIZE
-    } else {
-        // Reserve room for the additional producers' readers and validators.
-        DISCOVERY_IOCP_BYTE_BUDGET / (parallel_files * slots)
-    };
-    scan_embedded_archives_native_with_iocp(reader, chunk_bytes, DEFAULT_IOCP_BUFFERS, workers, generation, None)
+    // Each active stream owns its read buffer. More independent files must
+    // never fragment the reads of an existing stream into smaller operations.
+    let mapped = reader.read_view().is_some();
+    let owned_generation = mapped.then(|| reader.physical_generation().cloned()).flatten();
+    let workers = if !mapped && reader.len() > MAX_DISCOVERY_IOCP_CHUNK_SIZE as u64 && read_ahead {
+        super::dispatch::matching_capacity()
+    } else { 1 };
+    scan_embedded_archives_native_with_iocp(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE,
+        DEFAULT_IOCP_BUFFERS, if workers > 1 { workers } else { 0 },
+        generation.or(owned_generation.as_ref()), shared_empty)
 }
 
 fn embedded_matcher() -> &'static AhoCorasick {
@@ -488,17 +476,18 @@ fn scan_embedded_archives_native_with_iocp(
     let chunk_bytes = iocp_chunk_bytes
         .min((HIT_OFFSET_MASK - HIT_LOOKBEHIND) as usize - embedded_overlap())
         .max(64 * 1024);
-    let matching_window = if file_size <= chunk_bytes as u64 {
+    #[cfg(all(test, windows))]
+    let matching_window = if iocp_workers == 0 || reader.iocp_path().is_none() || file_size <= chunk_bytes as u64 {
         1
     } else {
-        iocp_buffers.clamp(2, 64) + iocp_workers.clamp(1, 8)
+        iocp::scan_window(file_size.div_ceil(chunk_bytes as u64), iocp_buffers, iocp_workers)
     };
     #[cfg(all(test, windows))]
     let capture = benchmark_capture::Capture::open(file_size, chunk_bytes, matching_window)?;
-    let mut builder = HitBuilder::new(file_size, chunk_bytes, matching_window)?;
+    let mut builder = HitBuilder::new(file_size, chunk_bytes)?;
     #[cfg(test)]
     let mut raw_hit_count = 0;
-    let mut collect = |batch: Option<hit_storage::Prepared>| -> io::Result<()> {
+    let mut collect = |batch: Option<hit_storage::Prepared>, resident: usize| -> io::Result<()> {
         let Some(batch) = batch else {
             return Ok(());
         };
@@ -506,7 +495,7 @@ fn scan_embedded_archives_native_with_iocp(
         {
             raw_hit_count += batch.raw_count;
         }
-        builder.push(batch)
+        builder.push(batch, resident)
     };
     // Zero is absent. A definite single signature stores its offset plus one.
     // Multiple or untracked signatures keep the legacy relation tail search.
@@ -516,6 +505,7 @@ fn scan_embedded_archives_native_with_iocp(
     let clean_start = AtomicU64::new(0);
     let clean_end = AtomicU64::new(file_size);
     let leading_legacy_tar = AtomicBool::new(false);
+    let physical_evidence = generation.is_some() && reader.iocp_path().is_some();
     let scan = |sample: &[u8], carry: usize, base: u64| {
         if base == 0 && crate::formats::tar::possible_legacy_header(sample, file_size) {
             leading_legacy_tar.store(true, Ordering::Relaxed);
@@ -543,6 +533,11 @@ fn scan_embedded_archives_native_with_iocp(
             }
         }
         let no_signatures = batch.results.is_empty() && first == u64::MAX;
+        if !no_signatures && physical_evidence {
+            let stop = base + sample.len() as u64;
+            if base <= file_size / 2 { clean_start.fetch_max(stop, Ordering::Relaxed); }
+            if stop >= file_size / 2 { clean_end.fetch_min(base, Ordering::Relaxed); }
+        }
         (ScanBatch {
             results: (!batch.results.is_empty()).then(|| {
                 hit_storage::prepare(batch.results, base + sample.len() as u64 == file_size)
@@ -573,14 +568,14 @@ fn scan_embedded_archives_native_with_iocp(
                         || reader.physical_generation().is_some_and(|expected| {
                             path.is_some_and(|path| capture_file_generation(path).is_ok_and(|current| &current == expected)) || reader.read_view().is_some()
                         }));
-                collect(hits.results)?;
+                collect(hits.results, 1)?;
                 (iocp::IocpScanOutput {
                     #[cfg(test)]
                     discarded_results: hits.discarded_results,
                     #[cfg(test)]
                     read_operations: u64::from(file_size != 0),
                 }, reuse.then_some(data))
-            } else if let Some(path) = path {
+            } else if let Some(path) = path.filter(|_| iocp_workers != 0) {
                 (iocp::scan_file(
                     path,
                     file_size,
@@ -590,12 +585,7 @@ fn scan_embedded_archives_native_with_iocp(
                     embedded_overlap(),
                     generation,
                     |sample, carry, base| {
-                        let (batch, empty) = scan(sample, carry, base);
-                        if !empty && generation.is_some() {
-                            let stop = base + sample.len() as u64;
-                            if base <= file_size / 2 { clean_start.fetch_max(stop, Ordering::Relaxed); }
-                            if stop >= file_size / 2 { clean_end.fetch_min(base, Ordering::Relaxed); }
-                        }
+                        let (batch, _) = scan(sample, carry, base);
                         ScanBatch {
                             // Empty read jobs send only a pointer-sized None.
                             // Keep encoded metadata off the IOCP channel's hot
@@ -605,7 +595,7 @@ fn scan_embedded_archives_native_with_iocp(
                             discarded_results: batch.discarded_results,
                         }
                     },
-                    |batch| collect(batch.map(|batch| *batch)),
+                    |batch, resident| collect(batch.map(|batch| *batch), resident),
                 )?, None)
             } else {
                 let overlap = embedded_overlap();
@@ -647,7 +637,7 @@ fn scan_embedded_archives_native_with_iocp(
                         let (batch, empty) = scan(&buffer[..end], carry, base);
                         #[cfg(test)]
                         { discarded_results += batch.discarded_results; read_operations += 1; }
-                        collect(batch.results)?;
+                        collect(batch.results, 1)?;
                         if reusable && empty {
                             if run.end != offset { run.start = base; }
                             run.end = stop;
@@ -658,6 +648,11 @@ fn scan_embedded_archives_native_with_iocp(
                         reload_carry = false;
                     }
                     offset = stop;
+                }
+                if let Some((path, expected)) = path.zip(generation) {
+                    if capture_file_generation(path)? != *expected {
+                        return Err(io::Error::other("file changed during embedded scan"));
+                    }
                 }
                 if let Some(saved) = shared_empty { *saved = best; }
                 (iocp::IocpScanOutput {

@@ -65,7 +65,7 @@ fn queued_relation_probe_does_not_block_same_root_promotion() {
     let root_path = root.to_str().unwrap().to_owned();
     let source_path = source.to_str().unwrap().to_owned();
     caller.spawn(move || {
-        let mut record = DirectoryEntryRecord {
+        let record = DirectoryEntryRecord {
             path: source_path,
             is_dir: false,
             size: Some(12),
@@ -73,9 +73,12 @@ fn queued_relation_probe_does_not_block_same_root_promotion() {
             relation_member_eligible: true,
             relation_anchor: None,
         };
+        // Two rows exercise the cross-pool batch; a singleton probes inline.
+        let mut records = [record.clone(), record];
         started.send(()).unwrap();
-        populate_relation_anchors_cached(std::slice::from_mut(&mut record), &[], Some(&root_path), Default::default());
-        probe_done.send(record.relation_anchor.is_some()).unwrap();
+        DirectoryProbes { views: Some(Default::default()), target: None }
+            .populate(&mut records, &[], &root_path);
+        probe_done.send(records.iter().all(|record| record.relation_anchor.is_some())).unwrap();
     });
     starting.recv().unwrap();
 
@@ -209,4 +212,42 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
         &adopted.file_id(), adopted.change_usn, &current));
     fs::remove_file(&file).unwrap();
     fs::remove_dir(&root).unwrap();
+}
+
+#[test]
+fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() {
+    use super::*;
+    use crate::scan::scope::NativeDiscoveryScope;
+
+    let directory = crate::test_support::temp_file("directory_probe_projection", b"");
+    fs::remove_file(&directory).unwrap();
+    fs::create_dir(&directory).unwrap();
+    let mut expected = HashSet::new();
+    let empty_zip = [b"PK\x05\x06".as_slice(), &[0; 18]].concat();
+    for branch in ["a", "b", "c"] {
+        let child = directory.join(branch);
+        fs::create_dir(&child).unwrap();
+        for index in 0..23 {
+            let path = child.join(format!("{index}.opaque"));
+            if index % 2 == 0 {
+                fs::write(&path, &empty_zip).unwrap();
+                expected.insert(path);
+            } else {
+                fs::write(path, b"other").unwrap();
+            }
+        }
+    }
+    let scope = NativeDiscoveryScope::new(directory.to_string_lossy().into_owned(), None, Vec::new());
+    let options = NativeDirectoryScanOptions::new(Vec::new(),
+        vec![(None, None, None, None, Some(empty_zip.len() as u64))], Vec::new(), Vec::new()).unwrap();
+    let (filtered, raw) = options.scan_scope(&scope, None, true).unwrap();
+    assert_eq!(raw.rows().len(), 72);
+    for row in filtered.rows().filter(|&row| !filtered.table.is_dir(row)) {
+        let path = Path::new(&filtered.table.paths[row]);
+        assert!(expected.remove(path), "{path:?}");
+        assert!(filtered.table.relation_anchors[row].as_ref().and_then(CheapAnchor::anchor)
+            .is_some_and(|anchor| anchor.format == "zip"), "{path:?}");
+    }
+    assert!(expected.is_empty());
+    fs::remove_dir_all(directory).unwrap();
 }

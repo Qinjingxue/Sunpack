@@ -730,7 +730,7 @@ fn cancelling_password_prompt_returns_interrupted_not_usage() {
     let host = Host::new();
     // Prompt cancellation must finish before any worker can be started.
     assert!(host.engine.set(Arc::new(Engine::with_scheduler(
-        PathBuf::from("missing-worker-for-cancelled-prompt.exe"), Arc::clone(&host.scheduler),
+        PathBuf::from("missing-worker-for-cancelled-prompt.exe"), Arc::clone(host.scheduler()),
     ))).is_ok());
     let input = Arc::new(Input { cancel_input: true, ..Input::default() });
     let cwd = std::env::current_dir().unwrap();

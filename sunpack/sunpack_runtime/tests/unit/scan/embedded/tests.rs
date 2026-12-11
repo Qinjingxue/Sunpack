@@ -36,24 +36,22 @@ fn zip_terminal_absence_preserves_split_headers_and_chunk_edges() {
         let path = temp_file("zip_terminal_proof", &data);
         let reader = ManagedReader::open(&path).unwrap();
         let generation = reader.physical_generation().cloned().unwrap();
-        let scan = scan_embedded_archives_native_with_iocp(
-            reader,
-            64 * 1024,
-            2,
-            2,
-            Some(&generation),
-            None,
-        )
-        .unwrap();
-        let anchors = scan.relation_anchors("", None);
-        assert!(!anchors.is_empty());
-        let absent = terminals.iter().all(|offset| data.len() - offset < 22);
-        assert_eq!(scan.zip_eocd_absent, absent);
-        assert_eq!(scan.unique_zip_eocd.as_ref().and_then(|search| search.unique_offset),
-            unique.map(|offset| offset as u64));
-        assert!(anchors
-            .iter()
-            .all(|a| a.has_any(ZIP_CARRIER_CHECKED) == absent));
+        // A crossing signature has one owner in both the contiguous carry
+        // buffer and independently completed overlapped chunks.
+        for workers in [0, 2] {
+            let scan = scan_embedded_archives_native_with_iocp(reader.clone(), 64 * 1024, 2, workers,
+                Some(&generation), None).unwrap();
+            let anchors = scan.relation_anchors("", None);
+            assert!(!anchors.is_empty());
+            let absent = terminals.iter().all(|offset| data.len() - offset < 22);
+            assert_eq!(scan.zip_eocd_absent, absent);
+            assert_eq!(scan.unique_zip_eocd.as_ref().and_then(|search| search.unique_offset),
+                unique.map(|offset| offset as u64));
+            assert!(anchors.iter().all(|a| a.has_any(ZIP_CARRIER_CHECKED) == absent));
+            if let Some((_, clean)) = scan.empty_middle {
+                assert!(!clean.contains(&37), "physical read lost the leading ZIP anchor");
+            }
+        }
         let _ = fs::remove_file(path);
     }
 }
@@ -83,12 +81,12 @@ fn opaque_root_reuses_eocd_evidence_from_its_complete_view() {
     let mut opaque = root.clone();
     scan_view_root(&mapped, &[b'x'; 512], None).unwrap().apply_zip_eocd_evidence(&mut opaque);
     assert!(!opaque.has_any(ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED));
-    let scan = scan_embedded_view(mapped, 1, None, None).unwrap();
+    let scan = scan_embedded_view(mapped, true, None, None).unwrap();
     scan.apply_zip_eocd_evidence(&mut opaque);
     assert_eq!(opaque.zip_eocd_search.as_ref().and_then(|search| search.unique_offset), Some(terminal as u64));
 
     let mut plain = VolumeAnchor { size, ..Default::default() };
-    scan_embedded_view(physical, 1, None, None).unwrap().apply_zip_eocd_evidence(&mut plain);
+    scan_embedded_view(physical, true, None, None).unwrap().apply_zip_eocd_evidence(&mut plain);
     assert!(plain.has_any(ZIP_TAIL_CHECKED) && plain.has_any(ZIP_CARRIER_CHECKED));
     let _ = fs::remove_file(path);
 }
@@ -106,7 +104,7 @@ fn short_scan_does_not_prove_an_opaque_root_lacks_a_zip_terminal() {
     }
     let reader = ManagedReader::new(Arc::new(ShortRead));
     let mut root = VolumeAnchor { size: reader.len(), ..Default::default() };
-    scan_embedded_view(reader, 1, None, None).unwrap().apply_zip_eocd_evidence(&mut root);
+    scan_embedded_view(reader, true, None, None).unwrap().apply_zip_eocd_evidence(&mut root);
     assert!(!root.has_any(ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED));
 }
 
@@ -725,7 +723,7 @@ fn keeps_crc_valid_truncated_7z_unresolved_and_unextractable() {
     data.extend_from_slice(&start_header);
     let path = temp_file("embedded_truncated_7z", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let seven = result
         .candidates
         .iter()
@@ -762,7 +760,7 @@ fn exact_7z_range_suppresses_valid_inner_stream_before_validation() {
     let end = data.len() as u64;
     let path = temp_file("embedded_7z_owns_inner_stream", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let logical = result
         .candidates
         .iter()
@@ -786,7 +784,7 @@ fn aggregates_embedded_zip64_from_locator_eocd_and_local_links() {
     let (start, end) = append_zip64_archive(&mut data);
     let path = temp_file("embedded_zip64", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let zip = result
         .candidates
         .iter()
@@ -809,7 +807,7 @@ fn aggregates_many_tar_member_anchors_into_one_logical_archive() {
     let end = data.len() as u64;
     let path = temp_file("embedded_tar_members", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let tar = result
         .candidates
         .iter()
@@ -838,7 +836,7 @@ fn leading_v7_tar_owns_member_archives_and_keeps_an_appended_peer() {
     let end = data.len() as u64;
     data.extend_from_slice(&gzip);
     let path = temp_file("leading_v7_tar_and_peer", &data);
-    let scan = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let scan = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     assert_eq!(
         scan.candidates
             .iter()
@@ -850,7 +848,7 @@ fn leading_v7_tar_owns_member_archives_and_keeps_an_appended_peer() {
     // A valid first header alone cannot hide a peer when the walk fails.
     data[end as usize - 1] = 1;
     fs::write(&path, &data).unwrap();
-    let scan = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let scan = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let _ = fs::remove_file(path);
     assert_eq!(
         scan.candidates
@@ -874,7 +872,7 @@ fn aggregates_concatenated_bzip2_streams_into_one_logical_archive() {
     let end = data.len() as u64;
     let path = temp_file("embedded_concatenated_bzip2", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let bzip2 = result
         .candidates
         .iter()
@@ -899,7 +897,7 @@ fn keeps_bzip2_streams_separate_across_invalid_gap() {
     data.extend_from_slice(&second.finish().unwrap());
     let path = temp_file("embedded_gapped_bzip2", &data);
 
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let bzip2_offsets = result
         .candidates
         .iter()
@@ -943,7 +941,7 @@ fn zip_bzip2_ownership_preserves_independent_streams() {
     data.extend_from_slice(&peer);
     let scan = |data: &[u8]| {
         let path = temp_file("embedded_zip_method_bzip2", data);
-        let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+        let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
         let _ = fs::remove_file(path);
         assert!(result.candidates.iter().any(|item| item.format == "zip"));
         result
@@ -1026,7 +1024,7 @@ fn finds_multiple_structurally_valid_embedded_streams() {
     gzip.write_all(b"payload").unwrap();
     data.extend_from_slice(&gzip.finish().unwrap());
     let path = temp_file("embedded_multi", &data);
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let rows = result.candidates();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].offset, zip_offset);
@@ -1048,7 +1046,7 @@ fn finds_primary_and_later_stream_across_invalid_gap() {
     data.extend_from_slice(gap);
     data.extend_from_slice(&second.finish().unwrap());
     let path = temp_file("embedded_primary_gap_stream", &data);
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     let gzip_offsets = result
         .candidates
         .iter()
@@ -1157,7 +1155,7 @@ fn finds_signature_split_across_reused_buffer_boundary() {
     let mut data = vec![b'x'; gzip_offset];
     data.extend_from_slice(&gzip_bytes);
     let path = temp_file("embedded_cross_boundary", &data);
-    let result = scan_embedded_path(path.to_str().unwrap(), 1).unwrap();
+    let result = scan_embedded_path(path.to_str().unwrap(), true).unwrap();
     assert_eq!(result.candidates().len(), 1);
     assert_eq!(result.candidates()[0].offset, gzip_offset as u64);
     let _ = fs::remove_file(path);
@@ -1184,7 +1182,7 @@ fn iocp_matches_reference_scan_across_chunk_boundaries() {
         embedded_overlap(),
         None,
         scan_sample_batch,
-        |batch| {
+        |batch, _| {
             results.extend(batch.iter());
             Ok(())
         },

@@ -34,21 +34,38 @@ fn journal_frontiers_do_not_revive_closed_streams() {
 
 #[test]
 fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
+    use std::future::Future;
+    use std::task::{Context, Wake};
+    struct Notify(mpsc::Sender<()>);
+    impl Wake for Notify { fn wake(self: Arc<Self>) { self.0.send(()).unwrap(); } }
     for failed in [false, true] {
         let shared = Arc::new(Shared::new());
         let key: Arc<str> = "stream".into();
         let mut old = StreamState::new(Arc::clone(&key));
-        let ticket = NativeJournalTicket::new(Arc::clone(&shared), Arc::clone(&old.id), 1, TicketGoal::Durable);
+        let mut ticket = NativeJournalTicket::new(Arc::clone(&shared), Arc::clone(&old.id), 1, TicketGoal::Durable);
         old.frontier = StreamFrontier {
             written_seq: 1,
             written_bytes: 37,
-            durable_seq: u64::from(!failed),
-            error: failed.then(|| "old stream failed".into()),
             ..Default::default()
         };
+        let mut abandoned = NativeJournalTicket::new(Arc::clone(&shared), Arc::clone(&old.id), 2, TicketGoal::Durable);
+        let (tx, rx) = mpsc::channel();
+        let wake = Waker::from(Arc::new(Notify(tx)));
+        let mut cx = Context::from_waker(&wake);
         let mut state = lock_state(&shared);
         state.streams.insert(Arc::clone(&key), old);
-        retire_closed_stream(&mut state, &key);
+        drop(state);
+        let mut pending = Box::pin(ticket.wait_durable_append());
+        assert!(pending.as_mut().poll(&mut cx).is_pending());
+        assert!(Box::pin(abandoned.wait_durable_append()).as_mut().poll(&mut cx).is_pending());
+        let mut state = lock_state(&shared);
+        let old = state.streams.get_mut(&key).unwrap();
+        assert_eq!(old.durable_waiters.len(), 1);
+        old.frontier.durable_seq = u64::from(!failed);
+        old.frontier.error = failed.then(|| "old stream failed".into());
+        publish_frontier(&shared, state, &key);
+        rx.try_recv().expect("flush or failure wakes its pending append");
+        let mut state = lock_state(&shared);
         let mut next = StreamState::new(Arc::clone(&key));
         next.frontier = StreamFrontier {
             written_seq: 1,
@@ -59,6 +76,8 @@ fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
         };
         state.streams.insert(key, next);
         drop(state);
+        assert_eq!(crate::pipeline::block_on(pending).map_err(|e| e.to_string()),
+            if failed { Err("old stream failed".into()) } else { Ok(37) });
         assert_eq!(ticket.wait_for(TicketGoal::Durable),
             if failed { Err("old stream failed".into()) } else { Ok(37) });
     }

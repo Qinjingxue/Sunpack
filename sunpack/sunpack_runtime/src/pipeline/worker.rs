@@ -361,6 +361,7 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .env("SUNPACK_NATIVE_CPU_CAPACITY", crate::core::available_parallelism().to_string())
             .env("SUNPACK_NATIVE_PROCESS_MODE", mode_name(mode));
         if let Some(interval) = config.space_poll_interval_ms {
             command.env("SUNPACK_VOLUME_SPACE_POLL_MS", interval.to_string());

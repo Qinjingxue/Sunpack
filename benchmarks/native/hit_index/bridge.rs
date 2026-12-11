@@ -107,7 +107,7 @@ fn builder_probe(
     if order == 1 {
         ranges.reverse();
     }
-    let mut builder = Builder::new(size, chunk, window)?;
+    let mut builder = Builder::new(size, chunk)?;
     let mut stats = ProbeStats::default();
     for group in ranges.chunks(window.max(1)) {
         let start = Instant::now();
@@ -129,8 +129,9 @@ fn builder_probe(
             prepared.reverse();
         }
         let start = Instant::now();
-        for batch in prepared {
-            builder.push(batch)?;
+        let mut pending = prepared.into_iter();
+        while let Some(batch) = pending.next() {
+            builder.push(batch, pending.len() + 1)?;
         }
         stats.collect_ns += start.elapsed().as_nanos() as u64;
     }
