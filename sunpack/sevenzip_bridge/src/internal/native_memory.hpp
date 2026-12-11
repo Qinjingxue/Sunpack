@@ -74,6 +74,9 @@ public:
     static std::int64_t query_windows(std::uint64_t reserve_bytes) noexcept;
 
 private:
+#ifdef SUP7Z_DEBUG
+    static std::int64_t debug_process_commit_headroom(std::int64_t windows_headroom) noexcept;
+#endif
     std::int64_t sample_locked(bool fresh = false);
     void add_job_locked(NativeMemoryJob &job);
     void set_admission_locked(NativeMemoryJob &job, std::uint64_t bytes) noexcept;

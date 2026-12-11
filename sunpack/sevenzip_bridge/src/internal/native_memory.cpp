@@ -54,10 +54,12 @@ std::int64_t NativeMemoryManager::query_windows(std::uint64_t reserve) noexcept 
     // also covers this conservative fallback's small accounting uncertainty.
     const auto resident = counters.private_working_set ? counters.private_working_set : process.WorkingSetSize;
     const auto debt = process.PrivateUsage > resident ? process.PrivateUsage - resident : 0;
-    auto room = (std::min)(difference(memory.ullAvailPhys, reserve + debt),
-                          difference(memory.ullAvailPageFile, 0));
-    // Keep the same reserve against system commit, too. AvailPageFile remains
-    // process-specific; host/test Job limits need no separate policy here.
+    auto process_headroom = difference(memory.ullAvailPageFile, 0);
+#ifdef SUP7Z_DEBUG
+    process_headroom = debug_process_commit_headroom(process_headroom);
+#endif
+    auto room = (std::min)(difference(memory.ullAvailPhys, reserve + debt), process_headroom);
+    // Keep the same reserve against system commit, too.
     PERFORMANCE_INFORMATION system{sizeof(system)};
     if (GetPerformanceInfo(&system, sizeof(system)))
         room = (std::min)(room, difference(system.CommitLimit * system.PageSize,

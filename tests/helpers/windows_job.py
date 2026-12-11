@@ -91,12 +91,13 @@ def _check(result):
 
 
 class WindowsJob:
-    def __init__(self, memory_limit=None, *, affinity_mask=None):
+    def __init__(self, memory_limit=None, *, affinity_mask=None, name=None):
         self.memory_limit = memory_limit
         self.affinity_mask = affinity_mask
+        self.name = name
 
     def __enter__(self):
-        self.handle = _create_job(None, None)
+        self.handle = _create_job(None, self.name)
         _check(self.handle)
         limits = _ExtendedLimits()
         limits.basic.flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE

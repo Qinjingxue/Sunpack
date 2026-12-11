@@ -387,7 +387,9 @@ if(WIN32)
 endif()
 target_link_libraries(sunpack_sevenzip_core PUBLIC sunpack_lz4 PRIVATE zlib-ng::zlibstatic)
 if(SUP7Z_DEBUG)
-    target_sources(sunpack_sevenzip_core PRIVATE src/worker_pipeline_timing.cpp)
+    target_sources(sunpack_sevenzip_core PRIVATE
+        src/internal/native_memory_debug.cpp
+        src/worker_pipeline_timing.cpp)
     target_compile_definitions(sunpack_sevenzip_core PUBLIC SUP7Z_DEBUG=1)
 endif()
 
