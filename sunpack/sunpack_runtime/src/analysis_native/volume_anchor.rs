@@ -48,6 +48,9 @@ pub(crate) const ZIP_AWAITING_TAIL: u32 = 1 << 24;
 pub(crate) const STANDALONE_TRUNCATED: u32 = 1 << 25;
 pub(crate) const BOUNDED_SOURCE: u32 = 1 << 26;
 pub(crate) const PROBE_FAILED: u32 = 1 << 27;
+// A local member wholly inside the carrier is useful for pairing, but does
+// not itself show that the stream continues on another disk.
+pub(crate) const ZIP_LOCAL_INTERIOR: u32 = 1 << 28;
 // View probe evidence uses bits 15 and above.
 const TAR_HEADER: u32 = 1;
 
@@ -191,6 +194,11 @@ impl VolumeAnchor {
 
     pub(crate) fn is_stream_format(format: &str) -> bool {
         crate::formats::StreamFormat::from_name(format).is_some()
+    }
+
+    pub(crate) fn unpaired_zip_interior(&self) -> bool {
+        self.has_any(ZIP_LOCAL_INTERIOR) && !self.standalone && !self.multivolume
+            && !self.has_any(TERMINAL | ZIP_DIRECTORY_MEMBER | ZIP_SPLIT_START)
     }
 
     pub(crate) fn standalone_truncated(&self) -> bool {

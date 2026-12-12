@@ -785,7 +785,7 @@ fn resolve_shared_carrier_volumes(
     let mut covered = HashSet::new();
     let mut output = Vec::new();
     let weak_zip = |a: &VolumeAnchor| a.view.is_some() && a.has_any(EMBEDDED_VOLUME)
-        && a.has_any(ZIP_LOCAL_HEADER) && !a.standalone;
+        && a.has_any(ZIP_LOCAL_HEADER) && !a.standalone && !a.unpaired_zip_interior();
     let has_weak_zip = anchors.iter().any(|a| weak_zip(a));
     let mut zip_disks = HashMap::<String, HashSet<_>>::new();
     for validation in proposals {
@@ -820,8 +820,8 @@ fn resolve_shared_carrier_volumes(
         if covered.contains(&(key.clone(), anchor.structure_offset, anchor.view.clone())) {
             continue;
         }
-        // A validated local record with no directory is also an admitted
-        // incomplete ZIP. Keep its unknown slot out of numbered assignments.
+        // Only an unresolved local with possible continuation can stand alone.
+        // Keep its unknown slot out of numbered assignments.
         let local = weak_zip(&anchor) && anchor.structure_offset.is_some_and(|start| {
                 // A recognized ZIP disk can contain a later local member. Its
                 // missing marker must refer to the same physical header bytes.
@@ -1016,8 +1016,8 @@ fn build_candidate_groups(
             && !claimed_paths.contains(row.path_key.as_str())
             && !password_paths.contains(row.path_key.as_str())
             && !row.anchor.as_ref().is_some_and(|a| {
-                !a.standalone && !a.is_volume_entry()
-                    && (a.multivolume || a.continuation_from_previous)
+                a.unpaired_zip_interior() || (!a.standalone && !a.is_volume_entry()
+                    && (a.multivolume || a.continuation_from_previous))
             })
     }) {
         let confirmed = row.anchor.as_deref().is_some_and(anchor_is_relation_archive);

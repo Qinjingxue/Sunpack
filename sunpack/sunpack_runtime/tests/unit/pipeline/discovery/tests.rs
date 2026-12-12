@@ -3,6 +3,46 @@ use super::*;
 const STORED_ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00item.txtpayloadPK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00item.txtPK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x006\x00\x00\x00-\x00\x00\x00\x00\x00";
 
 #[test]
+fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
+    let mut bytes = b"prefix".to_vec();
+    bytes.extend_from_slice(&STORED_ZIP[..STORED_ZIP.len() - 12]);
+    bytes.extend_from_slice(b"gap");
+    let offset = bytes.len() as u64;
+    bytes.extend_from_slice(STORED_ZIP);
+    let mut cut = b"prefix".to_vec();
+    // One full local record followed by a second cut inside its payload.
+    cut.extend_from_slice(&STORED_ZIP[..45]);
+    cut.extend_from_slice(&STORED_ZIP[..42]);
+    let root = crate::test_support::temp_file("zip_locals", &[]);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let mut request = Request::new(vec![root.clone()], super::super::Mode::Scan);
+    request.deep = true;
+    for view in ["plain", "apate:1"] {
+        Arc::make_mut(&mut request.config).filesystem.read_views =
+            crate::io::view::ConfiguredViews::parse([Some(view)].into_iter()).unwrap();
+        for (name, data) in [("mixed.001", &bytes), ("cut.001", &cut)] {
+            let mut physical = data.clone();
+            if view != "plain" {
+                physical[..32].fill(b'X');
+                physical.extend(data[..32].iter().rev());
+                physical.extend(32u32.to_le_bytes());
+            }
+            std::fs::write(root.join(name), physical).unwrap();
+        }
+        let options = scan_options(&request.config, true).unwrap();
+        let result = discover(&request, &options, &candidates, false).unwrap();
+        assert!(result.errors.is_empty());
+        let mut hits: Vec<_> = result.tasks.iter().flat_map(|task| &task.inputs)
+            .map(|i| (i.input.parts[0].extent.start, i.failure.as_ref().map(|f| f.kind))).collect();
+        hits.sort_by_key(|hit| hit.0);
+        assert_eq!(hits, [(6, Some(FailureKind::MissingVolume)), (offset, None)], "{view}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn settled_input_can_be_consumed_while_carrier_discovery_continues() {
     let root = std::env::temp_dir().join(format!("sunpack-settled-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

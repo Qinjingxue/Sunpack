@@ -3,7 +3,7 @@ use crate::formats::signatures::{validate_archive_candidate, Signature, StreamVa
 use crate::analysis_native::volume_anchor::{
     probe_volume_anchor_reader_at_offset, upgrade_relation_rar_end_reader, VolumeAnchor,
     ZipEocdSearch, FIRST,
-    SEVEN_ZIP_CARRIER_INTERRUPTED, ZIP_CARRIER_CHECKED, ZIP_LOCAL_HEADER, ZIP_SPLIT_START,
+    SEVEN_ZIP_CARRIER_INTERRUPTED, ZIP_CARRIER_CHECKED, ZIP_LOCAL_HEADER, ZIP_LOCAL_INTERIOR, ZIP_SPLIT_START,
     ZIP_TAIL_CHECKED,
 };
 use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible};
@@ -100,6 +100,7 @@ const TEST_IOCP_CHUNK_SIZE: usize = 1024 * 1024;
 enum CandidateKind {
     Archive,
     Anchor,
+    InteriorZipLocal,
     SplitZipLocal,
     ZipAwaitingTail,
     EncryptedRar,
@@ -303,7 +304,11 @@ impl NativeScanResult {
                             continuation_to_next: split,
                             internal_volume_number: split.then_some(1),
                             structure_offset: Some(first.offset),
-                            flags: ZIP_LOCAL_HEADER | if split { FIRST | ZIP_SPLIT_START } else { 0 },
+                            flags: ZIP_LOCAL_HEADER | match first.kind {
+                                CandidateKind::SplitZipLocal => FIRST | ZIP_SPLIT_START,
+                                CandidateKind::InteriorZipLocal => ZIP_LOCAL_INTERIOR,
+                                _ => 0,
+                            },
                             ..VolumeAnchor::default()
                         });
                 while boundaries.peek().is_some_and(|c| c.offset <= first.offset) {
@@ -903,6 +908,9 @@ fn validate_raw_hits(
     let mut covered_until = leading_end;
     candidates.extend(leading_tar);
     let mut previous_xz: Option<usize> = None;
+    // Only the first unmarked ZIP local nominates a volume. Carry the end
+    // along contiguous members so a later cut still belongs to that head.
+    let mut zip_chain: Option<(usize, u64)> = None;
     let mut zip_bzip2_ends = BTreeMap::new();
     let mut cursor = raw_hits.iter_mask(!((1 << Signature::ZipEocd as u8) | (1 << Signature::Zip64Eocd as u8)));
     if covered_until != 0 {
@@ -940,7 +948,18 @@ fn validate_raw_hits(
         let resolved = if HAS_EXTENDED && hit.pattern as usize == EXTENDED_TAG {
             validate_extended_candidate(reader, file_size, hit.offset(), &PATTERNS[EXTENDED_TAG..], &mut suffixes)?
         } else if kind == "zip" {
-            validate_zip(reader, file_size, hit.offset(), &mut zip_bzip2_ends)?
+            let Some((local, end)) = validate_zip(reader, file_size, hit.offset(), &mut zip_bzip2_ends)? else {
+                continue;
+            };
+            let (head, next) = zip_chain.get_or_insert((candidates.len(), local.offset));
+            if local.offset == *next {
+                if local.kind == CandidateKind::InteriorZipLocal {
+                    *next = end;
+                } else if *head < candidates.len() && local.kind == CandidateKind::Anchor {
+                    candidates[*head].kind = CandidateKind::Anchor;
+                }
+            }
+            Some(local)
         } else if kind == "xz" {
             validate_xz(reader, file_size, hit.offset(), &mut xz_footers)?
         } else if kind == "bzip2" {
@@ -1852,7 +1871,7 @@ fn validate_zip(
     size: u64,
     offset: u64,
     bzip2_ends: &mut BTreeMap<u64, u64>,
-) -> std::io::Result<Option<EmbeddedCandidate>> {
+) -> std::io::Result<Option<(EmbeddedCandidate, u64)>> {
     let header = read_at(file, offset, 30)?;
     let Some(member) = read_zip_local_member(&header, offset, size, |start, len| {
         read_at(file, start, len)
@@ -1870,16 +1889,19 @@ fn validate_zip(
     }
     let split = offset >= 4 && read_at(file, offset - 4, 4)?.as_slice() == b"PK\x07\x08";
     let root = if split { offset - 4 } else { offset };
-    Ok(Some(candidate(
+    let local = candidate(
         "zip",
         root,
         None,
         if split {
             CandidateKind::SplitZipLocal
+        } else if member.flags & 0x2008 == 0 && member.data_end < size {
+            CandidateKind::InteriorZipLocal
         } else {
             CandidateKind::Anchor
         },
-    )))
+    );
+    Ok(Some((local, member.data_end)))
 }
 
 pub(crate) fn validate_seven_zip(

@@ -33,7 +33,17 @@ impl BucketIndex {
         }
         if let Some(keys) = filtered_keys {
             out.rows_by_stem.retain(|_, bucket| {
-                bucket.iter().any(|&row| keys.contains(&rows[row].path_key))
+                let Some(&i) = bucket.iter().find(|&&row| keys.contains(&rows[row].path_key)) else {
+                    return false;
+                };
+                // An interior local and its own stream's root are not two
+                // disks. Skip tail probing and filename inference for this
+                // isolated hypothesis. Other files and views can still pair.
+                let Some(local) = rows[i].anchor.as_deref().filter(|a| a.unpaired_zip_interior()) else {
+                    return true;
+                };
+                bucket.iter().any(|&j| j != i && (rows[j].path_key != rows[i].path_key
+                    || rows[j].anchor.as_ref().is_some_and(|a| a.view != local.view || !a.format.is_empty())))
             });
         }
         out
