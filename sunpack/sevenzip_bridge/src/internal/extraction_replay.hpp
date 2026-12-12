@@ -58,6 +58,7 @@ struct ReplayFile {
     WrittenRanges written;
     bool created = false, complete = false, has_mtime = false;
     std::uint64_t mtime = 0;
+    std::uint64_t padded_eof = 0;
 };
 using DirectoryReservations = std::unordered_map<std::wstring, std::filesystem::path>;
 

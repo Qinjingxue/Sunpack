@@ -8,7 +8,8 @@ use std::ops::ControlFlow::{self, Break, Continue};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -22,6 +23,7 @@ const ALL_USN_REASONS: u32 = 0xffff_ffff;
 #[cfg(test)]
 const USN_REASON_CLOSE: u32 = 0x8000_0000;
 const JOURNAL_BUFFER_BYTES: usize = 64 * 1024;
+const JOURNAL_PROBE_BYTES: usize = 1024;
 
 pub struct DirectoryChangesPage {
     pub payload: Vec<u8>,
@@ -29,6 +31,71 @@ pub struct DirectoryChangesPage {
     pub next_usn: i64,
     pub journal_id: u64,
 }
+
+#[derive(Default)]
+pub struct DirectoryParents {
+    short: HashMap<[u8; 8], u16>,
+    wide: HashMap<[u8; FILE_ID_BYTES], u16>,
+}
+
+impl DirectoryParents {
+    pub fn with_capacity(first_id: &[u8; FILE_ID_BYTES], capacity: usize) -> Self {
+        let mut parents = Self::default();
+        if short_directory_id(first_id).is_some() {
+            parents.short.reserve(capacity);
+        } else {
+            parents.wide.reserve(capacity);
+        }
+        parents
+    }
+
+    pub fn insert(&mut self, id: [u8; FILE_ID_BYTES], index: u16) {
+        if let Some(short) = short_directory_id(&id) {
+            self.short.insert(*short, index);
+        } else {
+            self.wide.insert(id, index);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.short.len() + self.wide.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.short.is_empty() && self.wide.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.short.capacity() + self.wide.capacity()
+    }
+
+    // Extend the reservation only when both observed fragments use one ID width.
+    pub fn reserve_uniform(&mut self, additional: usize) {
+        if self.wide.is_empty() {
+            self.short.reserve(additional);
+        } else if self.short.is_empty() {
+            self.wide.reserve(additional);
+        }
+    }
+
+    pub fn get(&self, id: &[u8]) -> Option<u16> {
+        if let Ok(short) = <&[u8; 8]>::try_from(id) {
+            return self.short.get(short).copied();
+        }
+        let wide = id.try_into().ok()?;
+        if let Some(short) = short_directory_id(wide) {
+            self.short.get(short).copied()
+        } else {
+            self.wide.get(wide).copied()
+        }
+    }
+}
+
+fn short_directory_id(id: &[u8; FILE_ID_BYTES]) -> Option<&[u8; 8]> {
+    // NTFS pads the same 64-bit ID in a V3 record and in FILE_ID_INFO.
+    (id[8..] == [0; 8]).then(|| id[..8].try_into().unwrap())
+}
+
 const ERROR_INVALID_HANDLE: i32 = 6;
 const ERROR_NOT_READY: i32 = 21;
 const ERROR_DEVICE_NOT_CONNECTED: i32 = 1167;
@@ -105,9 +172,21 @@ impl JournalReader {
         self.with_volume(|volume, volume_guid| {
             let (journal_id, next_usn) =
                 query_or_create_journal(|| query_journal(volume), || create_journal(volume_guid))?;
-            let mut output = vec![0u8; JOURNAL_BUFFER_BYTES];
-            let bytes_returned = read_journal_page(volume, journal_id, next_usn, &mut output)?;
-            split_journal_reply(&output, bytes_returned)?;
+            let check_reply = |output: &mut [u8]| {
+                let bytes_returned = read_journal_page(volume, journal_id, next_usn, output)?;
+                split_journal_reply(output, bytes_returned).map(|_| ())
+            };
+            // At the journal head, the probe only needs to confirm read access.
+            // Concurrent writes may place new records there before the read.
+            if let Err(error) = check_reply(&mut [0; JOURNAL_PROBE_BYTES]) {
+                if !matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
+                ) {
+                    return Err(error);
+                }
+                check_reply(&mut vec![0; JOURNAL_BUFFER_BYTES])?;
+            }
             Ok((journal_id, next_usn))
         })
     }
@@ -143,7 +222,7 @@ impl JournalReader {
     pub fn read_directories_changes(
         &mut self,
         expected_journal: u64,
-        parents: &HashMap<[u8; FILE_ID_BYTES], u16>,
+        parents: &DirectoryParents,
         start_usn: i64,
         end_usn: i64,
     ) -> io::Result<DirectoryChangesPage> {
@@ -437,7 +516,7 @@ impl DirectoryPageBuilder {
 // A record may yield both a directory change and a child name; keep it atomic.
 fn scan_directories_page(
     journal_id: u64,
-    parents: &HashMap<[u8; FILE_ID_BYTES], u16>,
+    parents: &DirectoryParents,
     start_usn: i64,
     end_usn: i64,
     mut read: impl FnMut(i64, &mut [u8]) -> io::Result<usize>,
@@ -505,7 +584,7 @@ struct DirectoryRecord<'a> {
 
 fn record_directory_changes<'a>(
     record: &[u8],
-    parents: &HashMap<[u8; FILE_ID_BYTES], u16>,
+    parents: &DirectoryParents,
     start_usn: i64,
     end_usn: i64,
     name: &'a mut String,
@@ -536,12 +615,12 @@ fn record_directory_changes<'a>(
     if usn < start_usn || usn >= end_usn {
         return Ok(result);
     }
-    let file = file_id_value(&record[8..8 + id_width]).to_le_bytes();
-    let parent = file_id_value(&record[8 + id_width..8 + 2 * id_width]).to_le_bytes();
-    if let Some(index) = parents.get(&file) {
-        result.changes[0] = Some((u32::from(*index), ""));
+    let file = &record[8..8 + id_width];
+    let parent = &record[8 + id_width..8 + 2 * id_width];
+    if let Some(index) = parents.get(file) {
+        result.changes[0] = Some((u32::from(index), ""));
     }
-    if let Some(index) = parents.get(&parent) {
+    if let Some(index) = parents.get(parent) {
         let Some(length_offset) = name_length else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -590,7 +669,7 @@ fn record_directory_changes<'a>(
                 "invalid USN child name",
             ));
         }
-        result.changes[1] = Some((u32::from(*index), name));
+        result.changes[1] = Some((u32::from(index), name));
     }
     Ok(result)
 }

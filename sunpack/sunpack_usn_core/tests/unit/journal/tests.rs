@@ -1,6 +1,14 @@
 use super::*;
 use std::collections::HashSet;
 
+fn directory_parents(ids: impl IntoIterator<Item = (u128, u16)>) -> DirectoryParents {
+    let mut parents = DirectoryParents::default();
+    for (id, index) in ids {
+        parents.insert(id.to_le_bytes(), index);
+    }
+    parents
+}
+
 fn record(major: u16, file_id: u128, usn: i64, reason: u32) -> Vec<u8> {
     let (length, file_id_end, usn_offset, reason_offset) = match major {
         2 => (60usize, 16usize, 24usize, 40usize),
@@ -133,9 +141,9 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
     // Reason parsing tests never exercise parent dispatch, both rename names,
     // or nameless/unknown records. This one in-memory case covers that gap.
     let mut scratch = Default::default();
-    for major in [2, 3] {
-        let high = if major == 2 { 0 } else { 7u128 << 64 };
-        let parents = HashMap::from([((high | 11).to_le_bytes(), 0), ((high | 22).to_le_bytes(), 1)]);
+    for (major, high) in [(2, 0), (3, 0), (3, 7u128 << 64)] {
+        let other_width = if high == 0 { 7u128 << 64 } else { 0 };
+        let parents = directory_parents([(high | 11, 0), (high | 22, 1), (other_width | 11, 2)]);
         let width = if major == 2 { 8 } else { 16 };
         let base = if major == 2 { 60 } else { 76 };
         let length_offset = if major == 2 { 56 } else { 72 };
@@ -175,7 +183,7 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
             .is_err());
         }
     }
-    let parents = HashMap::from([(11u128.to_le_bytes(), 0)]);
+    let parents = directory_parents([(11, 0)]);
     let mut nameless = record(4, 33, 100, 1);
     nameless[24..40].copy_from_slice(&11u128.to_le_bytes());
     assert!(record_directory_changes(
@@ -224,7 +232,7 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
     let mut cursor = 0;
     let mut actual = HashSet::new();
     let mut pages = 0;
-    let parents = HashMap::from([(11u128.to_le_bytes(), 0), (22u128.to_le_bytes(), 1)]);
+    let parents = directory_parents([(11, 0), (22, 1)]);
     while cursor < end_usn {
         let page = scan_directories_page(
             42,

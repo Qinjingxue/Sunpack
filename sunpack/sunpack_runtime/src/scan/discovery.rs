@@ -946,16 +946,16 @@ impl NativeEmbeddedBatch {
 }
 
 impl NativeCandidateTable {
-    pub(crate) fn extend(&mut self, other: &mut Self) {
-        self.rows.append(&mut other.rows);
-        self.read_scopes.append(&mut other.read_scopes);
-        for snapshot in other.relation_sources.drain(..) {
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.rows.extend(other.rows);
+        self.read_scopes.extend(other.read_scopes);
+        for snapshot in other.relation_sources {
             if self.relation_sources.last().is_none_or(|last| !last.same_view(&snapshot)) {
                 self.relation_sources.push(snapshot);
             }
         }
-        self.volume_seeds.append(&mut other.volume_seeds);
-        self.volume_entry_peers.append(&mut other.volume_entry_peers);
+        self.volume_seeds.extend(other.volume_seeds);
+        self.volume_entry_peers.extend(other.volume_entry_peers);
     }
 
     #[cfg(test)]

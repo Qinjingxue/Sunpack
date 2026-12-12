@@ -17,7 +17,7 @@ use sunpack_usn_core::protocol::{
     DirectoryQueryHeader, Opcode, Request, Response, Status, DIRECTORY_QUERY_HEADER_BYTES,
     FILE_ID_BYTES, MAX_DIRECTORY_QUERY_BYTES, MAX_VOLUME_GUID_BYTES, REQUEST_BYTES, RESPONSE_BYTES,
 };
-use sunpack_usn_core::{JournalReader, PIPE_NAME, SERVICE_NAME};
+use sunpack_usn_core::{DirectoryParents, JournalReader, PIPE_NAME, SERVICE_NAME};
 use windows_service::{
     define_windows_service,
     service::{
@@ -39,9 +39,13 @@ use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_READMODE_MESSAGE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::SystemServices::{
+    HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE,
@@ -316,7 +320,7 @@ fn serve_client(
 
 struct DirectoryQuery {
     journal: u64,
-    parents: HashMap<[u8; FILE_ID_BYTES], u16>,
+    parents: DirectoryParents,
 }
 
 fn read_directory_query(
@@ -357,16 +361,26 @@ fn read_directory_query(
         .chunk_by(same_id)
         .peekable();
     let first_group = first_groups.next().expect("validated query is nonempty");
-    // Size the initial table from the prefix already grouped, so one other
-    // ID alongside a long run does not reserve space for a dense fragment.
+    // Keep a two-ID fragment small even when its IDs alternate. A dense
+    // fragment stops this check as soon as a third ID appears.
     let first_ids = first / FILE_ID_BYTES;
     let capacity = first_groups.peek().map_or(1, |second_group| {
-        let observed = first_ids - (first_group.len() - 1) - (second_group.len() - 1);
+        let grouped = first_group.len() + second_group.len();
+        let tail = &buffer[grouped * FILE_ID_BYTES..first];
+        if tail
+            .as_chunks::<FILE_ID_BYTES>()
+            .0
+            .iter()
+            .all(|id| *id == first_group[0] || *id == second_group[0])
+        {
+            return 2;
+        }
+        let observed = first_ids - grouped + 2;
         observed * sampled_bytes / first
     });
-    let mut parents = HashMap::with_capacity(capacity);
+    let mut parents = DirectoryParents::with_capacity(&first_group[0], capacity);
     let mut next_index = 0usize;
-    let mut insert = |parents: &mut HashMap<_, _>, group: &[[u8; FILE_ID_BYTES]]| {
+    let mut insert = |parents: &mut DirectoryParents, group: &[[u8; FILE_ID_BYTES]]| {
         next_index += group.len();
         parents.insert(group[0], (next_index - 1) as u16);
     };
@@ -385,7 +399,7 @@ fn read_directory_query(
         // A single distinct prefix can precede runs of the same directory.
         // Reserve for the rest only after two fragments confirm distinct IDs.
         if remaining == id_bytes - first && parents.len() == sampled_bytes / FILE_ID_BYTES {
-            parents.reserve((remaining - size) / FILE_ID_BYTES);
+            parents.reserve_uniform((remaining - size) / FILE_ID_BYTES);
         }
         remaining -= size;
     }
@@ -485,8 +499,27 @@ impl JournalDispatcher {
             trim_volume_table(entries);
         }
         *next_reap = next_deadline;
+        let all_contexts_idle = next_deadline.is_none()
+            && !retired.is_empty()
+            && retired.iter().all(|reader| Arc::strong_count(reader) == 1);
         drop(volumes);
         drop(retired);
+        if all_contexts_idle {
+            // Request buffers already dropped. Let Windows decommit free
+            // heap pages at the existing idle boundary outside the table lock.
+            let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+                Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+                Flags: 0,
+            };
+            unsafe {
+                HeapSetInformation(
+                    GetProcessHeap(),
+                    HeapOptimizeResources,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of_val(&info),
+                );
+            }
+        }
         Ok(next_deadline)
     }
 

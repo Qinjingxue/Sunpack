@@ -24,6 +24,8 @@ use windows_sys::Win32::{
             SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
+        Memory::{HeapOptimizeResources, HeapSetInformation},
+        SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION},
         Threading::{
             CreateProcessWithTokenW, GetCurrentProcess, OpenProcess, OpenProcessToken,
             SetPriorityClass, BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
@@ -34,6 +36,21 @@ use windows_sys::Win32::{
     },
     UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId},
 };
+
+pub(crate) fn release_idle_heap_pages() {
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION {
+        Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION,
+        Flags: 0,
+    };
+    // The heap owns the freed pages. Decommit what Windows can reclaim now
+    // that the idle caches and their allocations have been released.
+    unsafe {
+        HeapSetInformation(
+            null_mut(), HeapOptimizeResources,
+            std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info),
+        );
+    }
+}
 
 pub(crate) struct KillOnCloseJob {
     _handle: OwnedHandle,

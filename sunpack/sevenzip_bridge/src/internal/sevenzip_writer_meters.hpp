@@ -19,6 +19,9 @@ namespace sunpack::sevenzip
 
         std::chrono::milliseconds space_poll_interval{1000};
         std::chrono::milliseconds space_status_report_interval{15000};
+#ifdef SUP7Z_DEBUG
+        bool buffered_output = false;
+#endif
     };
 
     AsyncWriterConfig configured_async_writer_config() noexcept;

@@ -123,7 +123,7 @@ namespace sunpack::sevenzip
     }
 
     std::optional<std::chrono::steady_clock::time_point>
-    VolumeWriterRegistry::reap_idle(std::chrono::steady_clock::time_point now)
+    VolumeWriterRegistry::reap_idle(std::chrono::steady_clock::time_point now, bool *reclaimed)
     {
         std::vector<std::shared_ptr<AsyncFileWriter>> retired;
         std::optional<std::chrono::steady_clock::time_point> earliest;
@@ -192,6 +192,7 @@ namespace sunpack::sevenzip
             }
         }
 
+        if (reclaimed) *reclaimed = !retired.empty();
         return earliest;
     }
 

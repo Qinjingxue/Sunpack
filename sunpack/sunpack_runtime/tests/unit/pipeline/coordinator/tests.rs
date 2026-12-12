@@ -2384,7 +2384,8 @@ fn ancestor_rebases_share_number_history_and_reuse_released_slots() {
     let result = receipt(&input, DiscoverySource::Embedded, 1);
     let names = Mutex::new(OutputNames::default());
     assert_eq!(OutputNames::plan(&names, base.clone(), &result.path, 1, None).unwrap().unwrap(), base);
-    for index in 1..=32 {
+    let count = 384;
+    for index in 1..=count {
         let wanted = base.join(format!("child-{index}"));
         assert_eq!(OutputNames::plan(&names, wanted, &result.path, index as u64 + 1, None).unwrap().unwrap(),
             numbered(&base, index).join(format!("child-{index}")));
@@ -2392,13 +2393,18 @@ fn ancestor_rebases_share_number_history_and_reuse_released_slots() {
     let family = output_key(&base);
     let guard = names.lock().unwrap();
     let history = guard.indices.peek(family.as_str()).unwrap();
-    assert_eq!(history.next, 33);
-    assert_eq!(history.observed.len(), 32);
+    assert_eq!(history.next, count + 1);
+    assert_eq!(history.observed.len(), count);
     drop(guard);
     names.lock().unwrap().release(2);
-    assert_eq!(OutputNames::plan(&names, base.join("replacement"), &result.path, 99, None).unwrap().unwrap(),
+    assert_eq!(OutputNames::plan(&names, base.join("replacement"), &result.path, count as u64 + 2, None).unwrap().unwrap(),
         numbered(&base, 1).join("replacement"));
-    assert_eq!(names.lock().unwrap().indices.peek(family.as_str()).unwrap().next, 33);
+    let mut names = names.lock().unwrap();
+    assert_eq!(names.indices.peek(family.as_str()).unwrap().next, count + 1);
+    for owner in 3..=count as u64 + 1 { names.release(owner); }
+    let history = names.indices.peek(family.as_str()).unwrap();
+    assert_eq!(history.observed.len(), 1);
+    assert!(history.observed.capacity() <= OUTPUT_HISTORY_LIMIT);
     fs::remove_file(source).unwrap();
 }
 
@@ -2998,13 +3004,13 @@ fn changed_id_replacement_without_output_clears_rejected_recovery() {
         .with_context(super::super::FailureContext::PasswordResolution));
     let mut states = vec![InputCheckpoint::report_state(&replacement, &second,
         Some(&output), None, 1, 1)];
-    let mut parent_outputs = vec![(second, None, Arc::new(replacement), 1)];
+    let mut parent_outputs = vec![(second, None, Some(Arc::new(replacement)), 1)];
     run.apply_complete_content_policy(&mut parent_outputs, &mut states, Some(&mut checkpoint), &mut outcome).unwrap();
     assert!(!checkpoint.has_recovered_members());
     assert!(!checkpoint.has_output());
     outcome.checkpoints.push(checkpoint);
     let (second, _, input, ..) = &parent_outputs[0];
-    let mut checkpoint = InputCheckpoint::create(&source, Arc::clone(input), second, &generations, None).unwrap();
+    let mut checkpoint = InputCheckpoint::create(&source, Arc::clone(input.as_ref().unwrap()), second, &generations, None).unwrap();
     checkpoint.install_report(states[0].take());
     outcome.checkpoints.push(checkpoint);
     let recovery = InputRecovery::capture(&outcome.checkpoints, &source, None,
@@ -3039,7 +3045,7 @@ fn replacement_recreates_the_original_numbered_reservation() {
     assert_eq!(recreated, output);
     assert!(output.is_dir());
     assert!(!output.join("old").exists());
-    assert!(run.output_names.registry.lock().unwrap().claimed.contains_key(&output_key(&output)));
+    assert!(run.output_names.registry.lock().unwrap().claimed.contains_key(output_key(&output).as_str()));
     fs::remove_dir(output).unwrap();
     fs::remove_dir(preferred).unwrap();
     fs::remove_file(source).unwrap();
@@ -3727,8 +3733,8 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     assert!(outcome.cleanup_results.is_empty());
     assert_eq!(fs::read(output.join("payload.txt")).unwrap(), b"payload");
     let registry = names.registry.lock().unwrap();
-    assert!(registry.claimed.contains_key(&output_key(&reserved)));
-    assert!(!registry.claimed.contains_key(&output_key(&staging)));
+    assert!(registry.claimed.contains_key(output_key(&reserved).as_str()));
+    assert!(!registry.claimed.contains_key(output_key(&staging).as_str()));
     drop(registry);
     fs::remove_dir_all(output).unwrap();
     fs::remove_file(source).unwrap();
@@ -3772,7 +3778,7 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
     let destination = numbered(&occupied, 1);
     assert_eq!(archive.output.as_ref(), Some(&destination));
-    assert!(names.registry.lock().unwrap().claimed.contains_key(&output_key(&destination)));
+    assert!(names.registry.lock().unwrap().claimed.contains_key(output_key(&destination).as_str()));
     assert_eq!(created.lock().unwrap().0.get(&output_key(&destination)).unwrap().archive, source);
     let published_child = destination.join("child");
     assert_eq!(children.archives[0].output.as_ref(), Some(&published_child));

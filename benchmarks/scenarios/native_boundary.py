@@ -130,7 +130,7 @@ def _watch_arrivals(app, workspace, args, corpus, skipped):
     staging = workspace.work / "arrival-staging"
     staging.mkdir()
     _configure_watch(app, args, inputs, workspace.outputs, live=True)
-    app.run("watch", "start", "-nt", require_broker=True)
+    app.run("daemon", "start", "-nt", require_broker=True)
     rows = []
     sampler = app.sampler()
     with _directory_changes(inputs) as wait, sampler:
@@ -190,7 +190,7 @@ def _watch_arrivals(app, workspace, args, corpus, skipped):
                 if source.parent != staging:
                     source.parent.rmdir()
             print(f"Watch wave {run + 1}: {len(arrivals)} arrivals in {elapsed:.3f}s", flush=True)
-    app.run("watch", "stop")
+    app.run("daemon", "stop")
     return rows, [sample.to_dict() for sample in sampler.samples]
 
 
@@ -202,7 +202,7 @@ def _watch_persistence(app):
     # drains the admitted requests and flushes the completed state for restart.
     with _directory_changes(state, 0x13) as wait, sampler:
         started = time.perf_counter()
-        start = app.run("watch", "start", "-nt", require_broker=True)
+        start = app.run("daemon", "start", "-nt", require_broker=True)
         try:
             while True:
                 status = app.run("watch", "status")["response"]["summary"]
@@ -212,7 +212,7 @@ def _watch_persistence(app):
                     break
                 wait()
         finally:
-            stop = app.run("watch", "stop")
+            stop = app.run("daemon", "stop")
         seconds = time.perf_counter() - started
     return {
         "seconds": seconds,

@@ -323,6 +323,48 @@ void sparse_replay(const std::filesystem::path &directory) {
     require(receipt.complete && receipt.written.bytes() == expected.size(), "replay receipt lost a completed interval");
 }
 
+void replay_trims_already_written_tail(const std::filesystem::path &directory) {
+    // Model a withdrawn attempt after its padded data write and before its EOF
+    // update. Every decoded byte is confirmed, so replay only needs to close.
+    std::vector<unsigned char> expected(4099);
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        expected[index] = static_cast<unsigned char>(1 + index % 251);
+    }
+    auto padded = expected;
+    padded.resize(8192, 0xCC);
+    ExtractionReplay replay;
+    auto &receipt = replay.files[0];
+    receipt.path = (directory / L"padded-replay.bin").native();
+    receipt.created = true;
+    receipt.written.add(0, expected.size());
+    receipt.padded_eof = expected.size();
+    {
+        std::ofstream output(receipt.path, std::ios::binary);
+        output.write(reinterpret_cast<const char *>(padded.data()), padded.size());
+        require(static_cast<bool>(output), "creating the padded replay fixture failed");
+    }
+
+    auto writer = std::make_shared<AsyncFileWriter>();
+    const auto job = writer->make_job();
+    const auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
+    {
+        CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
+        const auto size = static_cast<UInt32>(expected.size());
+        UInt32 done = 0;
+        require(stream->Write(expected.data(), size, &done) == S_OK && done == size, "tail replay rejected confirmed bytes");
+        writer->record_operation_result(file, 0);
+    }
+    require(writer->finish_job(job) == S_OK, "tail replay could not finalize EOF");
+    AsyncFileWriter::save_drained_receipt(*file, replay);
+    require(writer->snapshot_meters().written_bytes == 0, "tail replay rewrote confirmed bytes");
+    require(receipt.complete && receipt.written.bytes() == expected.size() && receipt.padded_eof == 0,
+        "tail replay published an incomplete receipt");
+
+    std::ifstream input(receipt.path, std::ios::binary);
+    const std::vector<unsigned char> actual((std::istreambuf_iterator<char>(input)), {});
+    require(actual == expected, "tail replay changed payload or kept padding at EOF");
+}
+
 void disk_and_memory(const std::filesystem::path &directory, bool memory_first) {
     std::atomic<std::int64_t> capacity{64 * MiB};
     NativeMemoryJob *active = nullptr;
@@ -468,6 +510,7 @@ int main() {
     restart_working_set();
     bzip2_optional_workspace();
     sparse_replay(directory);
+    replay_trims_already_written_tail(directory);
     disk_and_memory(directory, true);
     disk_and_memory(directory, false);
     std::filesystem::remove_all(directory);

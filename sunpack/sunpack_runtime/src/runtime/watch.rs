@@ -1315,7 +1315,7 @@ type CompletedGenerations = Arc<[(Arc<str>, PhysicalFileGeneration)]>;
 type CompletedReceipt = (CompletedGenerations, Arc<Path>, Option<Arc<[CompletedHead]>>);
 
 struct CompletedHead {
-    member: CompletedMember,
+    member_index: usize,
     format: String,
     start: u64,
     end: Option<u64>,
@@ -1324,16 +1324,16 @@ struct CompletedHead {
 }
 
 impl CompletedHead {
-    fn new(member: CompletedMember, archive: &ArchiveResult) -> Self {
+    fn new(member_index: usize, archive: &ArchiveResult) -> Self {
         Self {
-            member, format: archive.format.clone(), start: archive.offset,
+            member_index, format: archive.format.clone(), start: archive.offset,
             end: archive.end_offset.filter(|_| archive.scan_layout.distinguish_end),
             view: archive.scan_layout.head_view, directory: archive.scan_layout.zip_directory_id.clone(),
         }
     }
 
-    fn covers(&self, member: &CompletedMember, archive: &ArchiveResult) -> bool {
-        &self.member == member && self.format == archive.format && self.start == archive.offset
+    fn covers(&self, members: &[CompletedMember], member: &CompletedMember, archive: &ArchiveResult) -> bool {
+        &members[self.member_index] == member && self.format == archive.format && self.start == archive.offset
             && self.view == archive.scan_layout.head_view
             && self.end == archive.end_offset.filter(|_| archive.scan_layout.distinguish_end)
             && archive.scan_layout.zip_directory_id.as_ref().is_none_or(|id| self.directory.as_ref() == Some(id))
@@ -1399,18 +1399,22 @@ impl CompletedFamilyCache {
 }
 
 impl CompletedFamilies {
-    fn remember(&self, generations: SourceGenerations, deep: bool, layout: u128, output: &Path,
+    fn remember(&self, sources: SourceGenerations, deep: bool, layout: u128, output: &Path,
         archives: Option<&[ArchiveResult]>) {
-        if generations.is_empty() { return; }
+        if sources.is_empty() { return; }
+        let mut ordered: Vec<_> = sources.iter().map(|(path, generation)|
+            (CompletedMember::new(path, generation), (path, generation))).collect();
+        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         let heads = archives.map(|archives| archives.iter().filter_map(|archive| {
             let path = key(&archive.path);
-            let member = CompletedMember::new(&path, generations.get(&path)?);
-            Some(CompletedHead::new(member, archive))
+            let member = CompletedMember::new(&path, sources.get(&path)?);
+            let index = ordered.binary_search_by(|(stored, _)| stored.cmp(&member)).unwrap();
+            Some(CompletedHead::new(index, archive))
         }).collect());
-        let mut ordered: Vec<_> = generations.into_iter().map(|(path, generation)|
-            (CompletedMember::new(&path, &generation), (Arc::<str>::from(path), generation))).collect();
-        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let (members, generations): (Vec<_>, Vec<_>) = ordered.into_iter().unzip();
+        let (members, generations): (Vec<_>, Vec<_>) = ordered.into_iter().map(|(member, (path, generation))| {
+            (member, (Arc::<str>::from(path.as_str()), generation.clone()))
+        }).unzip();
+        drop(sources);
         let family = (Arc::from(members), deep, layout);
         let generations = Arc::from(generations);
         let output = Arc::from(output);
@@ -1470,7 +1474,7 @@ impl CompletedFamilies {
                     || failure.is_none_or(|archive| !archive.scan_layout.observed),
                     |heads| failure.zip(failure_path.as_deref()).is_some_and(|(archive, path)| {
                         generations.iter().zip(family.0.iter()).find(|((stored, _), _)| stored.as_ref() == path)
-                            .is_some_and(|(_, member)| heads.iter().any(|head| head.covers(member, archive)))
+                            .is_some_and(|(_, member)| heads.iter().any(|head| head.covers(&family.0, member, archive)))
                     }),
                 );
                 covered.then(|| (family.clone(), Arc::clone(generations), Arc::clone(output)))

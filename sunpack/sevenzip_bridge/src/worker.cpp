@@ -2315,15 +2315,22 @@ public:
 private:
     struct JobExecution {
         struct InputStamp {
-            std::wstring path;
+            // Vector elements keep their addresses when the request moves
+            // between the executor and its queues. The inline entry path
+            // moves with the request object and is read from it on replay.
+            const std::wstring* part_path = nullptr;
             WIN32_FILE_ATTRIBUTE_DATA data{};
             bool present = false;
         };
+        static bool read_stamp(const std::wstring& path, WIN32_FILE_ATTRIBUTE_DATA& data) {
+            const auto native_path = sunpack::sevenzip::win32_extended_path(path);
+            return GetFileAttributesExW(native_path.c_str(), GetFileExInfoStandard, &data) != FALSE;
+        }
         JobExecution(sunpack::sevenzip::NativeMemoryManager &manager, const WorkerRequest &request) : memory(manager) {
             if (!request.scan_only) replay.emplace();
             std::wstring_view first_path;
             std::optional<std::unordered_set<std::wstring_view>> additional_paths;
-            const auto remember = [&](const std::wstring &path) {
+            const auto remember = [&](const std::wstring &path, const std::wstring* part_path) {
                 if (path.empty() || path == first_path) return;
                 if (first_path.empty()) {
                     first_path = path;
@@ -2332,19 +2339,19 @@ private:
                     if (!additional_paths->insert(path).second) return;
                 }
                 InputStamp stamp;
-                stamp.path = sunpack::sevenzip::win32_extended_path(path);
-                stamp.present = GetFileAttributesExW(stamp.path.c_str(), GetFileExInfoStandard, &stamp.data) != FALSE;
-                inputs.push_back(std::move(stamp));
+                stamp.part_path = part_path;
+                stamp.present = read_stamp(path, stamp.data);
+                inputs.push_back(stamp);
             };
-            remember(request.archive_input.archive_path);
-            for (const auto &path : request.archive_input.part_paths) remember(path);
-            for (const auto &range : request.archive_input.ranges) remember(range.path);
-            for (const auto &range : request.archive_input.volume_attempts.sources) remember(range.path);
+            remember(request.archive_input.archive_path, nullptr);
+            for (const auto &path : request.archive_input.part_paths) remember(path, &path);
+            for (const auto &range : request.archive_input.ranges) remember(range.path, &range.path);
+            for (const auto &range : request.archive_input.volume_attempts.sources) remember(range.path, &range.path);
         }
-        bool inputs_unchanged() const {
+        bool inputs_unchanged(const WorkerArchiveInput& input) const {
             for (const auto &stamp : inputs) {
                 WIN32_FILE_ATTRIBUTE_DATA data{};
-                const bool present = GetFileAttributesExW(stamp.path.c_str(), GetFileExInfoStandard, &data) != FALSE;
+                const bool present = read_stamp(stamp.part_path ? *stamp.part_path : input.archive_path, data);
                 if (present != stamp.present || (present &&
                     (data.nFileSizeHigh != stamp.data.nFileSizeHigh || data.nFileSizeLow != stamp.data.nFileSizeLow ||
                      CompareFileTime(&data.ftLastWriteTime, &stamp.data.ftLastWriteTime) != 0 ||
@@ -2457,17 +2464,16 @@ private:
         }
     }
 
-    bool begin_output_drain_wait(std::string_view volume) noexcept {
+    bool begin_output_drain_wait(const sunpack::sevenzip::VolumeStatePtr& volume) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || !output_drain_backlog_.load(std::memory_order_relaxed) ||
                 drain_resumers_ != 0 || active_jobs_ < worker_count_ ||
                 drain_loans_ == worker_count_ ||
                 (drain_loans_ != 0 && draining_volume_ != volume) ||
-                !can_overlap_output_locked(volume))
+                !can_overlap_output_locked(volume->key))
                 return false;
             try {
-                if (drain_loans_ == 0) draining_volume_.assign(volume);
                 // Up to one standby per lender, created only when an actual
                 // drain would otherwise tie up a host. Creation failure falls
                 // back to the original blocking path.
@@ -2476,6 +2482,7 @@ private:
             } catch (const std::exception&) {
                 return false;
             }
+            if (drain_loans_ == 0) draining_volume_ = volume;
             ++drain_loans_;
         }
         cpu_budget_.release(1);
@@ -2484,7 +2491,7 @@ private:
 
     void end_output_drain_wait() noexcept {
         std::unique_lock<std::mutex> lock(mutex_);
-        --drain_loans_;
+        if (--drain_loans_ == 0) draining_volume_.reset();
         ++drain_resumers_;
         resume_condition_.wait(lock, [this] { return cpu_budget_.try_acquire_base(); });
         --drain_resumers_;
@@ -2558,13 +2565,16 @@ private:
         // Disk-space monitoring retains its existing active-only schedule.
         // Memory notifications and commitment checks belong to memory_.
         for (;;) {
-            auto deadline = writer_registry_.reap_idle(std::chrono::steady_clock::now());
+            bool reclaimed;
+            auto deadline = writer_registry_.reap_idle(std::chrono::steady_clock::now(), &reclaimed);
             space_monitor_.tick(std::chrono::steady_clock::now());
             std::vector<std::thread> retired;
             const auto now = std::chrono::steady_clock::now();
+            bool compact_heap;
             {
                 std::lock_guard<std::mutex> jobs_lock(mutex_);
                 if (idle_cleanup_deadline_ && now >= *idle_cleanup_deadline_) {
+                    reclaimed = true;
                     NCrypto::N7z::ClearGlobalKeyCache();
                     NCrypto::NRar5::ClearGlobalKeyCache();
                     if (!spare_workers_.empty() && spare_waiters_ == spare_workers_.size()) {
@@ -2578,13 +2588,21 @@ private:
                 if (idle_cleanup_deadline_ && (!deadline || *idle_cleanup_deadline_ < *deadline)) {
                     deadline = idle_cleanup_deadline_;
                 }
+                compact_heap = reclaimed && !deadline && !stopping_ && active_jobs_ == 0 &&
+                    parked_jobs_ == 0 && queues_empty_locked();
             }
             if (!retired.empty()) {
                 // Retire only scheduler waiters. Joining must leave both
                 // scheduler and monitor notifications free to advance.
                 for (auto& worker : retired) worker.join();
-                continue;
             }
+            if (compact_heap) {
+                // Writers and spare threads have retired. Return free heap
+                // pages at this existing idle boundary without holding either lock.
+                HEAP_OPTIMIZE_RESOURCES_INFORMATION info{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, 0};
+                HeapSetInformation(GetProcessHeap(), HeapOptimizeResources, &info, sizeof(info));
+            }
+            if (!retired.empty()) continue;
             if (const auto space = space_monitor_.next_poll_deadline();
                 space && (!deadline || *space < *deadline)) deadline = space;
             if (!space_monitor_.wait_for_work(deadline)) return;
@@ -2663,7 +2681,7 @@ private:
                     const bool empty = queues_empty_locked();
                     return (!empty && drain_resumers_ == 0 && cpu_budget_.can_acquire_base() &&
                             (!spare || (drain_loans_ != 0 && active_jobs_ < worker_count_ + drain_loans_ &&
-                                can_overlap_output_locked(draining_volume_)))) ||
+                                can_overlap_output_locked(draining_volume_->key)))) ||
                         (stopping_ && empty && parked_jobs_ == 0);
                 });
                 if (spare) {
@@ -2729,15 +2747,15 @@ private:
             {
                 struct OutputDrain {
                     NativeJobExecutor& executor;
-                    const std::string& volume;
-                } output_drain{*this, job.request.output_volume_key};
+                    const sunpack::sevenzip::AsyncFileWriter* writer = nullptr;
+                } output_drain{*this};
                 sunpack::sevenzip::NativeCpuJobContext::OutputDrainHandoff handoff;
-                if (!spare && !output_drain.volume.empty()) {
+                if (!spare && !job.request.output_volume_key.empty()) {
                     handoff = {
                         &output_drain,
                         [](void* context) noexcept {
                             const auto& drain = *static_cast<const OutputDrain*>(context);
-                            return drain.executor.begin_output_drain_wait(drain.volume);
+                            return drain.writer && drain.executor.begin_output_drain_wait(drain.writer->volume_state());
                         },
                         [](void* context) noexcept {
                             static_cast<const OutputDrain*>(context)->executor.end_output_drain_wait();
@@ -2753,7 +2771,7 @@ private:
                 sunpack::sevenzip::ExtractionReplayScope replay_scope(replay ? &*replay : nullptr);
                 try {
                     const bool interrupted = memory_job.cancel->load(std::memory_order_acquire);
-                    if (replaying && !interrupted && !job.execution->inputs_unchanged()) {
+                    if (replaying && !interrupted && !job.execution->inputs_unchanged(job.request.archive_input)) {
                         sunpack::sevenzip::NativeMemoryScope response_memory(nullptr);
                         outcome = {1, (wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(job_id) +
                             (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("input_changed") + wire::key("failure_stage") + wire::text("native_replay") + wire::key("message") + wire::text("archive input changed while waiting for memory; rescan required") + wire::end())};
@@ -2761,6 +2779,8 @@ private:
                         auto lease = job.request.output_volume_key.empty()
                             ? writer_registry_.acquire(synthetic_volume_key(job_id))
                             : writer_registry_.acquire(job.request.output_volume_key);
+                        // A writer can hand off only while this attempt has its lease.
+                        output_drain.writer = lease.writer_pointer().get();
                         const auto weak = std::weak_ptr<sunpack::sevenzip::AsyncFileWriter>(lease.writer_pointer());
                         {
                             std::lock_guard<std::mutex> lock(cancel_mutex_);
@@ -2770,6 +2790,7 @@ private:
                         std::optional<sunpack::sevenzip::SpaceJobRegistration> registration(std::in_place, lease, job_id);
                         outcome = run_request(job.request, lease.writer_pointer(), memory_job.cancel, [&] {
                             registration.reset();
+                            output_drain.writer = nullptr;
                             lease.reset();
                             replay_scope.restore();
                             replay.reset();
@@ -2893,9 +2914,9 @@ private:
     std::condition_variable drain_condition_;
     std::condition_variable spare_condition_;
     std::condition_variable resume_condition_;
-    // All simultaneous lenders belong to one output volume. Keep an owned key
-    // since the first lender may finish before the others.
-    std::string draining_volume_;
+    // All simultaneous lenders share the writer registry's existing volume.
+    // The last returning loan releases this reference.
+    sunpack::sevenzip::VolumeStatePtr draining_volume_;
     std::atomic<bool> output_drain_backlog_{false}; // Hint; rechecked under mutex_ before lending.
     std::size_t drain_loans_ = 0;
     std::size_t drain_resumers_ = 0;

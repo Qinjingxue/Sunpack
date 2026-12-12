@@ -55,6 +55,9 @@ namespace sunpack::sevenzip
         config.buffer_count = configured_size(
             L"SUNPACK_ASYNC_WRITER_BUFFERS", kDefaultBufferCount, 4, kMaxBufferCount);
         config.write_through = configured_flag(L"SUNPACK_ASYNC_WRITER_WRITE_THROUGH");
+#ifdef SUP7Z_DEBUG
+        config.buffered_output = configured_flag(L"SUNPACK_ASYNC_WRITER_BUFFERED");
+#endif
         const auto idle_seconds = configured_size(
             L"SUNPACK_ASYNC_WRITER_IDLE_SECONDS",
             static_cast<std::size_t>(std::chrono::duration_cast<std::chrono::seconds>(config.idle_timeout).count()),

@@ -167,6 +167,32 @@ bool write_zero_length_file(const std::filesystem::path& directory) {
         std::filesystem::file_size(directory / L"empty.bin", error) == 0 && !error;
 }
 
+bool file_opened_by_its_tail_has_exact_contents(const std::filesystem::path& directory) {
+    // There is no full staged buffer to select the output mode before close.
+    // Opening on this final buffer still has to preserve its logical EOF.
+    std::array<unsigned char, 4099> expected{};
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        expected[index] = static_cast<unsigned char>(1 + index % 251);
+    }
+    AsyncFileWriter writer;
+    const auto job = writer.make_job();
+    const auto path = directory / L"tail-only.bin";
+    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto size = static_cast<UInt32>(expected.size());
+    UInt32 processed = 0;
+    if (writer.write(file, expected.data(), size, &processed) != S_OK || processed != size) return false;
+    writer.record_operation_result(file, 0);
+    writer.close_file(file, {});
+    if (writer.finish_job(job) != S_OK) return false;
+
+    const auto snapshot = writer.take_file_snapshot(file);
+    std::ifstream input(path, std::ios::binary);
+    decltype(expected) actual{};
+    input.read(reinterpret_cast<char *>(actual.data()), size);
+    return snapshot.closed && snapshot.written_bytes == size && input && actual == expected &&
+        input.peek() == std::char_traits<char>::eof();
+}
+
 bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directory) {
     // Same-file parallel write tests cannot detect a volume-wide lock held
     // across open. A latch gives this test a deterministic overlap, and also
@@ -335,7 +361,10 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
         std::cerr << "queue saturation lost a fully staged buffer or prevented its publication\n";
         return false;
     }
-    return std::filesystem::file_size(output_path) == payload.size() + 1;
+    std::ifstream input(output_path, std::ios::binary);
+    std::vector<unsigned char> actual(payload.size());
+    input.read(reinterpret_cast<char *>(actual.data()), actual.size());
+    return input && actual == payload && input.get() == 0x5a && input.peek() == std::char_traits<char>::eof();
 }
 
 // Only this test reuses the same writer after an actual SetFileTime failure;
@@ -860,6 +889,7 @@ int main() {
     const auto directory = make_test_directory();
     const bool passed = write_same_file_concurrently(directory) &&
         write_zero_length_file(directory) &&
+        file_opened_by_its_tail_has_exact_contents(directory) &&
         blocked_open_does_not_block_other_jobs(directory) &&
         keeps_a_data_consumer_when_close_slots_are_full(directory) &&
         output_drain_handoff_runs_only_for_pending_output(directory) &&

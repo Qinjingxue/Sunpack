@@ -24,6 +24,23 @@ namespace sunpack::sevenzip {
 
 namespace {
 
+bool check_pooled_output_lifetime() {
+    using namespace sunpack::sevenzip;
+    NativeMemoryManager manager(0);
+    NativeMemoryJob job(manager);
+    AsyncFileWriter::Buffer buffer;
+    manager.begin(job);
+    {
+        NativeMemoryScope scope(&job);
+        buffer.reserve_payload(AsyncFileWriter::kStreamBufferSize, AsyncFileWriter::kStreamBufferSize);
+        if (current_native_memory_job() != &job) return false;
+    }
+    manager.end(job);
+    // A retained charge would dereference a destroyed job when a later
+    // request replaces this buffer or the volume pool is trimmed.
+    return job.committed == 0;
+}
+
 bool check_probe_cancellation_lifetime() {
     // Transport/KDF tests never cancel these SDK callbacks on a decoder
     // thread. One lifecycle verifies token capture, interruption and isolation.
@@ -556,6 +573,10 @@ bool check_cpu_context_exchange_propagates_and_restores() {
 
 int wmain(int argc, wchar_t** argv) {
 #ifdef _WIN32
+    if (!check_pooled_output_lifetime()) {
+        std::cerr << "pooled output retained its decoder allocation context\n";
+        return 1;
+    }
     if (!check_probe_cancellation_lifetime()) {
         std::cerr << "password probe cancellation lifetime check failed\n";
         return 34;

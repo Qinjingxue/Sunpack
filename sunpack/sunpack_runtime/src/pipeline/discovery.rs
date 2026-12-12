@@ -241,7 +241,7 @@ fn build_scope(
             for (path, target) in targets.into_singles() {
                 request.cancel.check_io()?;
                 match directory_table(&scope.root, &filtered, &raw, Some(target), candidates, &mut passwords, request) {
-                    Ok(mut single) => table.extend(&mut single),
+                    Ok(single) => table.extend(single),
                     Err(error) if crate::io::cancellation::is_cancellation(&error) => return Err(error),
                     Err(error) => errors.push(watch_discovery_error(path.into(), error)),
                 }
@@ -506,22 +506,18 @@ pub(super) fn discover_ready(
         completed.sort_unstable_by_key(|row| row.0);
         completed
     };
-    let mut tables = Vec::with_capacity(completed.len());
+    // Main resolves one combined table. Consume each scope as it merges;
+    // Watch buckets keep their separate read boundaries.
+    let combine_tables = request.watch_catalog.is_none();
+    let mut tables = Vec::<NativeCandidateTable>::with_capacity(if combine_tables { completed.len().min(1) } else { completed.len() });
     for (_, ScopeDiscovery { table, passwords, retry, errors, scan_errors }) in completed {
         verified.extend(passwords);
         retry_scopes.extend(retry);
         result.errors.extend(errors);
         result.scan_errors.extend(scan_errors);
-        tables.push(table);
-    }
-    // Main resolves one combined candidate table. Watch batches already
-    // partition file targets by catalog bucket, which stays the read boundary.
-    if request.watch_catalog.is_none() {
-        if let [first, rest @ ..] = tables.as_mut_slice() {
-            for table in rest {
-                first.extend(table);
-            }
-            tables.truncate(1);
+        match (combine_tables, tables.first_mut()) {
+            (true, Some(combined)) => combined.extend(table),
+            _ => tables.push(table),
         }
     }
     if let Some(logical_scopes) = logical_scopes {

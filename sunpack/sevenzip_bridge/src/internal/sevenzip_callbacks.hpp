@@ -1187,7 +1187,7 @@ namespace sunpack::sevenzip
             if (is_hard_link) return defer_hard_link(std::move(hard_link));
             const auto metadata = read_item_metadata(index, false);
             auto file = async_writer_->make_file(
-                async_job_, target.native(), index, current_trace_index_, metadata, receipt);
+                async_job_, target.native(), index, current_trace_index_, metadata, receipt, expected_size);
             async_files_.push_back(file);
             CMyComPtr<ISequentialOutStream> stream_owner(new AsyncFileOutStream(async_writer_, std::move(file)));
             *outStream = stream_owner.Detach();

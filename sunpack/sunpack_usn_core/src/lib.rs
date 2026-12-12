@@ -13,7 +13,7 @@ pub use client::{
     broker_volume_cursor,
 };
 #[cfg(feature = "journal")]
-pub use journal::JournalReader;
+pub use journal::{DirectoryParents, JournalReader};
 pub use types::ChangeReasons;
 
 pub const SERVICE_NAME: &str = "SunPackWatchBroker";

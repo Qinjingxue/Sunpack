@@ -424,6 +424,7 @@ impl Engine {
         crate::password::seven_zip::clear_password_pool();
         crate::relations::clear_regex_caches();
         self.output_names.lock().unwrap().clear_history();
+        crate::core::process::release_idle_heap_pages();
     }
 }
 
@@ -823,8 +824,8 @@ impl Drop for CancelPromptPanic<'_> {
 struct OutputNames {
     indices: CacheOrder<Arc<str>, OutputHistory>,
     slots: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
-    claimed: BTreeMap<String, OutputClaim>,
-    owners: HashMap<u64, HashSet<String>>,
+    claimed: BTreeMap<Arc<str>, OutputClaim>,
+    owners: HashMap<u64, HashSet<Arc<str>>>,
 }
 
 const OUTPUT_HISTORY_LIMIT: usize = 256;
@@ -873,13 +874,11 @@ impl Drop for OutputReservationGuard {
 }
 
 impl OutputNames {
-    fn claim(&mut self, key: String, owner: u64, source: String) {
-        if !self.claimed.contains_key(&key) {
-            self.owners.entry(owner).or_default().insert(key.clone());
+    fn claim(&mut self, key: &str, owner: u64, source: String) {
+        let key: Arc<str> = Arc::from(key);
+        if self.claimed.insert(Arc::clone(&key), OutputClaim { owner, source }).is_none() {
+            self.owners.entry(owner).or_default().insert(key);
         }
-        self.claimed.insert(key, OutputClaim {
-            owner, source,
-        });
     }
 
     fn release_path(&mut self, key: &str, owner: u64) {
@@ -898,6 +897,10 @@ impl OutputNames {
                 for (family, index) in slots {
                     if let Some(history) = self.indices.peek_mut(&family) {
                         history.observed.remove(candidate);
+                        let live = history.observed.len();
+                        if history.observed.capacity() > 256.max(live.saturating_mul(4)) {
+                            history.observed.shrink_to(live.saturating_mul(2));
+                        }
                         history.release(index);
                     }
                 }
@@ -975,7 +978,7 @@ impl OutputNames {
         let mut names = registry.lock().unwrap();
         // Several continued carrier segments share one container. Only the
         // same physical source in this request may reuse that exact claim.
-        if names.claimed.get(&key).is_some_and(|claim| {
+        if names.claimed.get(key.as_str()).is_some_and(|claim| {
             claim.owner == owner && claim.source == source
         }) {
             return true;
@@ -983,7 +986,7 @@ impl OutputNames {
         if names.conflicting_ancestor(&parent, owner, input.as_deref()).is_some() || names.has_under(&key) {
             return false;
         }
-        names.claim(key, owner, source);
+        names.claim(&key, owner, source);
         true
     }
 
@@ -1103,7 +1106,7 @@ impl OutputNames {
                     } else {
                         (path, key)
                     };
-                    names.claim(key.clone(), owner, source);
+                    names.claim(&key, owner, source);
                     return Ok(Ok((path, key)));
                 }
                 Ok(true) => occupied_preferred = Some(slot.map_or(key, |(family, _)| family.to_string())),
@@ -1329,7 +1332,7 @@ impl CreatedOutputs {
     }
 }
 
-type ParentOutput = (ArchiveResult, Option<NativeOutputInventory>, Arc<ArchiveInput>, TaskId);
+type ParentOutput = (ArchiveResult, Option<NativeOutputInventory>, Option<Arc<ArchiveInput>>, TaskId);
 
 struct SegmentSlot {
     id: TaskId,
@@ -1559,7 +1562,7 @@ impl<'run, O: Observer> Run<'run, O> {
         }.await;
         let publication = self.observer.outputs_finished(|| {
             self.output_names.registry.lock().unwrap().owners
-                .get(&self.output_names.owner).into_iter().flatten().cloned().collect()
+                .get(&self.output_names.owner).into_iter().flatten().map(ToString::to_string).collect()
         });
         rollback?;
         publication?;
@@ -2410,6 +2413,10 @@ impl<'run, O: Observer> Run<'run, O> {
                             result: super::TaskCompletion::from_result(&result),
                         });
                     }
+                    // A settled ordinary input needs only its output receipt.
+                    // Retain analysis only when this carrier can create a recovery checkpoint.
+                    let input = (this.request.mode == Mode::Extract
+                        && (multi || result.failure.is_some() || keeps_replaced)).then_some(input);
                     parent_outputs.push((result, inventory, input, id));
                     if multi { segment_outputs.push((slot.path, subtree)); }
                 }
@@ -2425,8 +2432,9 @@ impl<'run, O: Observer> Run<'run, O> {
                         && (multi || parent_outputs.first().is_some_and(|(result, ..)| result.failure.is_some())
                             || replacement_retained.is_some())
                     {
-                        parent_outputs.iter().enumerate().map(|(index, (result, _, input, _))| {
-                            let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(input),
+                        parent_outputs.iter_mut().enumerate().map(|(index, (result, _, input, _))| {
+                            let input = input.take()?;
+                            let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(&input),
                                 result, &generations, carrier.as_deref())?;
                             checkpoint.install_report(report_states.get_mut(index).and_then(Option::take));
                             checkpoint.set_planned_output(segment_outputs.get(index).and_then(|(slot, _)| slot.as_deref()));
@@ -2436,6 +2444,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     } else {
                         Vec::new()
                     };
+                    drop(report_states);
                     let replacement_result = replacement_retained.map(|checkpoint| {
                         let mut retained = checkpoint.result(depth);
                         if this.request.mode == Mode::Scan || this.watch_view_layout() {
@@ -2517,7 +2526,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let mut layout_complete = true;
                     let mut carrier_children_complete = true;
                     let mut children = Outcome::default();
-                    for (index, (mut result, inventory, _input, id)) in parent_outputs.into_iter().enumerate() {
+                    for (index, (mut result, inventory, _, id)) in parent_outputs.into_iter().enumerate() {
                         let (mut descendants, ran_recursive_children) = match subtrees.next() {
                             Some(SegmentState::Settled(Some(branch))) => *branch,
                             Some(SegmentState::Settled(None)) => (Outcome::default(), false),

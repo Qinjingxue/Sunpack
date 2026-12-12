@@ -463,6 +463,8 @@ if(SUP7Z_DEBUG)
         add_worker_test_target(${test_target} ${test_name}.cpp)
         add_test(NAME ${test_target} COMMAND ${test_target})
     endforeach()
+    # Exercise pooled output under the worker's actual global allocation policy.
+    target_sources(sunpack_sevenzip_smoke PRIVATE src/worker_alloc.cpp)
 
     add_worker_test_target(sunpack_zlib_ng_deflate_contract zlib_ng_deflate_decoder.cpp)
     add_test(NAME sunpack_zlib_ng_deflate_contract COMMAND sunpack_zlib_ng_deflate_contract)
