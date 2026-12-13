@@ -134,37 +134,6 @@ impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
         Some(&mut self.slots[index].value)
     }
 
-    pub(crate) fn remove<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<V>
-    where
-        K: Borrow<Q>,
-    {
-        let index = self.entries.remove(key)?;
-        self.unlink(index);
-        let removed = self.slots.swap_remove(index);
-        // Repair references to the last slot if swap_remove moved it.
-        if let Some(moved) = self.slots.get(index) {
-            let (previous, next) = (moved.previous, moved.next);
-            *self.entries.get_mut::<K>(&moved.key).unwrap() = index;
-            if let Some(previous) = previous {
-                self.slots[previous].next = Some(index);
-            } else {
-                self.oldest = Some(index);
-            }
-            if let Some(next) = next {
-                self.slots[next].previous = Some(index);
-            } else {
-                self.newest = Some(index);
-            }
-        }
-        trim_map(&mut self.entries);
-        if self.slots.is_empty() {
-            self.slots = Vec::new();
-        } else if self.slots.capacity() > 256.max(self.slots.len().saturating_mul(4)) {
-            self.slots.shrink_to(self.slots.len().saturating_mul(2));
-        }
-        Some(removed.value)
-    }
-
     #[cfg(test)]
     pub(crate) fn peek<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
     where

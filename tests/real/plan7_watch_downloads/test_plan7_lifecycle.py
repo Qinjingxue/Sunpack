@@ -1,4 +1,5 @@
 import io
+import os
 import zipfile
 
 import pytest
@@ -68,6 +69,54 @@ def test_plan7_replacement_and_reappearance(package, tmp_path):
     watch.stop()
     for case in cases:
         assert_once(watch, case)
+
+
+def test_watch_split_lifetime_follows_bytes_and_membership(package, tmp_path):
+    def split(value):
+        raw = io.BytesIO()
+        with zipfile.ZipFile(raw, "w") as writer:
+            writer.writestr(zipfile.ZipInfo("pad.bin"), bytes(65536))
+            writer.writestr(zipfile.ZipInfo("marker.txt"), value)
+        return raw.getvalue()[:32768], raw.getvalue()[32768:]
+
+    first, original = split(b"A")
+    unchanged, replacement = split(b"B")
+    assert first == unchanged and len(original) == len(replacement)
+    watch = watch_setup(package, tmp_path, start=False)
+    head = watch.root / "bundle.qtw"
+    tail = watch.root / "bundle.mkb"
+    head.write_bytes(first)
+    tail.write_bytes(original)
+
+    def outputs():
+        return sorted(path.read_bytes() for path in watch.output.rglob("marker.txt"))
+
+    with package.watch_session():
+        done = watch.await_event("done", path=head.name)
+        assert outputs() == [b"A"]
+        tail = tail.rename(tail.with_suffix(".rty"))
+        os.utime(tail, None)
+        # Observe a later independent arrival before checking the negative case.
+        with zipfile.ZipFile(tmp_path / "barrier.zip", "w") as writer:
+            writer.writestr("barrier.txt", "ready")
+        (tmp_path / "barrier.zip").rename(watch.root / "barrier.zip")
+        watch.await_event("done", path="barrier.zip")
+        assert not package.watch_event("candidate_active", path=tail.name, after=done["ts"], raw=True)
+        assert outputs() == [b"A"]
+
+        before = tail.stat()
+        with tail.open("r+b") as stream:
+            stream.write(replacement)
+        os.utime(tail, ns=(before.st_atime_ns, before.st_mtime_ns))
+        updated = package.await_watch_event("done", path=head.name, after=done["ts"], raw=True)
+        assert outputs() == [b"A", b"B"]
+
+        away = tail.rename(tmp_path / tail.name)
+        waiting = package.await_watch_event("suspended_missing_volume", path=head.name,
+                                           after=updated["ts"], raw=True)
+        away.rename(tail)
+        package.await_watch_event("done", path=head.name, after=waiting["ts"], raw=True)
+    assert outputs() == [b"A", b"B", b"B"]
 
 
 def test_watch_retries_damaged_split_zip_when_another_middle_arrives(package, tmp_path):

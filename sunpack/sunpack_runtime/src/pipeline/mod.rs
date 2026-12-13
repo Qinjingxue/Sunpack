@@ -510,9 +510,12 @@ impl Outcome {
 }
 
 impl ArchiveResult {
-    fn release_extract_provenance(&mut self) {
-        // Cleanup and recovery already consumed these fields.
-        self.source_paths = Vec::new();
+    fn release_extract_provenance(&mut self, watch: bool) {
+        // Watch can defer a shared root until the request completes. Its
+        // journal still needs the winning disks, not the original lease set.
+        if !(watch && self.depth == 1 && self.source_paths.len() > 1 && self.failure.is_none()) {
+            self.source_paths = Vec::new();
+        }
         self.password = None;
         self.volume_attempts = None;
     }
@@ -734,22 +737,14 @@ pub(crate) trait Observer: Send + Sync {
     }
 
     fn completed_sources(
-        &self,
-        _generations: &HashMap<String, PhysicalFileGeneration>,
-        _layout: u128,
-    ) -> io::Result<Option<PathBuf>> {
-        Ok(None)
-    }
+        &self, _generations: &HashMap<String, PhysicalFileGeneration>, _layout: u128,
+        _volume: Option<&crate::io::archive_state::ArchiveInput>,
+    ) -> bool { false }
 
     fn sources_processed(
-        &self,
-        _generations: HashMap<String, PhysicalFileGeneration>,
-        _layout: u128,
-        _output: Option<&Path>,
-        _archives: Option<&[ArchiveResult]>,
-    ) -> io::Result<()> {
-        Ok(())
-    }
+        &self, _generations: HashMap<String, PhysicalFileGeneration>, _layout: u128,
+        _archives: &[ArchiveResult],
+    ) {}
 
     fn generated_source(&self, _path: &str) -> Option<GeneratedSource> {
         None

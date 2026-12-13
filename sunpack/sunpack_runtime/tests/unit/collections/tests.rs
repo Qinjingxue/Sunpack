@@ -11,9 +11,7 @@ fn cache_order_reuses_slots_and_matches_lru_on_hits_and_replacements() {
             let key = (step * 7 + step / 3) % (limit * 2 + 1);
             let previous = expected.iter().position(|(old, _)| *old == key)
                 .and_then(|index| expected.remove(index));
-            if step % 11 == 0 {
-                assert_eq!(cache.remove(&key), previous.map(|(_, value)| value));
-            } else if step % 3 == 0 {
+            if step % 3 == 0 {
                 assert_eq!(cache.get(&key).copied(), previous.map(|(_, value)| value));
                 if let Some(previous) = previous {
                     expected.push_back(previous);

@@ -1,6 +1,6 @@
 use crate::analysis_native::volume_anchor::{
     probe_volume_anchor_reader_at_offset, CheapAnchor, CheapAnchorCell, VolumeAnchor, EMBEDDED_VOLUME, FIRST,
-    MEMBER, RAR_END_CHECKED, RAR_OLD_NUMBERING, RAR_PART_NUMBERING, SEVEN_ZIP_NEXT_HEADER_CRC,
+    MEMBER, RAR_END_CHECKED, RAR_OLD_NUMBERING, RAR_PART_NUMBERING,
     SEVEN_ZIP_STUB, SFX_CHECKED, TERMINAL, UNRESOLVED_VOLUME, WINRAR_STUB, ZIP_CARRIER_CHECKED,
     ZIP_DIRECTORY_MEMBER, ZIP_EOCD_HEAD, ZIP_LOCAL_HEADER, ZIP_SINGLE_DISK, ZIP_SPLIT_END,
     ZIP_AWAITING_TAIL, ZIP_SPLIT_START, ZIP_TAIL_CHECKED, ZIP_TAIL_WITHOUT_HEAD,
@@ -185,27 +185,6 @@ impl<'a> RelationCandidateData<'a> {
             NativeRelationGroup::Proposal(validation) => {
                 Cow::Borrowed(&validation.proposal.logical_name)
             }
-        }
-    }
-
-    pub(crate) fn split_family(&self) -> Cow<'a, str> {
-        match self.group {
-            NativeRelationGroup::Ordinary(_, _) => self
-                .parsed
-                .as_ref()
-                .map(|parsed| {
-                    let format = if self.format_hint.is_empty() {
-                        parsed.family
-                    } else {
-                        self.format_hint
-                    };
-                    split_family_for_proposal(format, parsed.style)
-                })
-                .unwrap_or(Cow::Borrowed("")),
-            NativeRelationGroup::Proposal(validation) => proposal_split_family(
-                &validation.proposal,
-                validation.rar_head(),
-            ),
         }
     }
 }

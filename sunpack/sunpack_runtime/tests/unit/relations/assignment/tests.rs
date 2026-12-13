@@ -36,6 +36,72 @@ fn slots(validation: &ProposalValidation) -> Vec<u32> {
 }
 
 #[test]
+fn ambiguous_siblings_try_local_compositions_before_cross_directory_fallback() {
+    let mut rows = Vec::new();
+    for folder in ["one", "two"] {
+        for (ext, slot) in [("first", 1), ("other", 1), ("aa", 2), ("bb", 2), ("cc", 3), ("dd", 3)] {
+            rows.push(row(&format!(r"{folder}\same.{ext}"), "rar", Some(slot), slot == 3));
+        }
+    }
+    let groups = resolve(&rows);
+    assert_eq!(groups.len(), 4);
+    for group in groups {
+        let plan = group.attempts.unwrap();
+        let parent = Path::new(group.proposal.entry_path()).parent();
+        let local = |i: &usize| Path::new(&plan.sources[*i].path).parent() == parent;
+        let first = &plan.layouts[0].slots;
+        assert_eq!(first.len(), 3);
+        assert!(first.iter().all(|(_, domain)| domain.iter().all(local)));
+        assert_eq!(first[1].1.len(), 2);
+        assert!(plan.layouts.iter().any(|layout| layout.slots[1].1.iter().any(|i| !local(i))));
+    }
+    // One apparently complete set per folder still needs a fallback when
+    // two disks with the same internal slot were swapped between folders.
+    rows.retain(|row| matches!(row.name(), "same.first" | "same.aa" | "same.cc"));
+    let groups = resolve(&rows);
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        let plan = group.attempts.unwrap();
+        assert_eq!(plan.layouts[0].slots[1].1.len(), 1);
+        assert!(plan.layouts.iter().any(|layout| layout.slots[1].1.len() == 2));
+    }
+}
+
+#[test]
+fn unnumbered_seven_zip_heads_keep_only_their_matching_tails() {
+    // Filename-only layout tests cannot catch a bucket-wide CRC proof being
+    // reused for the wrong head. Two tiny suffixes exercise the actual reader.
+    let mut rows = Vec::new();
+    let mut files = Vec::new();
+    for (name, tail, bytes) in [("same.aa", "same.zz", [1, 2, 3]), ("same.bb", "same.yy", [1, 4, 5])] {
+        let mut first = row(name, "7z", Some(1), false);
+        first.anchor_mut().unwrap().seven_zip_next_header = Some(Arc::new(
+            crate::formats::seven_zip::RelationNextHeader {
+                offset: 100, size: bytes.len() as u64, crc: crc32fast::hash(&bytes),
+            },
+        ));
+        let file = crate::test_support::temp_file("seven_zip_tail", &bytes);
+        let mut last = row(tail, "", None, false);
+        let anchor = last.anchor_mut().unwrap();
+        anchor.path = file.to_string_lossy().into_owned();
+        anchor.size = bytes.len() as u64;
+        files.push(file);
+        rows.extend([first, last]);
+    }
+    let index = BucketIndex::build(&rows, None);
+    structural::collect(&mut rows, &index, None);
+    for file in files { std::fs::remove_file(file).unwrap(); }
+    let groups = resolve_buckets(&rows, &index, None);
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        let plan = group.attempts.unwrap();
+        let expected = if group.proposal.entry_path() == "same.aa" { "same.zz" } else { "same.yy" };
+        let tails: Vec<_> = plan.sources.iter().filter(|s| s.terminal).map(|s| s.path.as_str()).collect();
+        assert_eq!(tails, [expected]);
+    }
+}
+
+#[test]
 fn shared_carrier_keeps_unique_terminal_and_fixed_heads_in_either_slice_order() {
     for reverse in [false, true] {
         let mut shared_head = row("same.shared", "rar", Some(1), false);

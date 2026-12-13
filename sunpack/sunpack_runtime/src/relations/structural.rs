@@ -717,43 +717,53 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
 }
 
 fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize]) {
+    // Several heads can share a suffix length. Probe each such range only
+    // once per physical view and keep the matching descriptor on the tail.
     let mut heads = indexes.iter().filter_map(|&i| {
         let a = rows[i].anchor.as_ref()?;
-        (a.format == "7z" && a.multivolume && !a.probe_failed())
-            .then_some((&rows[i].path_key, a.structure_offset, **a.seven_zip_next_header.as_ref()?))
+        let next = a.seven_zip_next_header.as_ref()?;
+        (a.multivolume && a.has_any(FIRST) && !a.probe_failed() && next.size > 0)
+            .then(|| Arc::clone(next))
     });
-    let Some((path, offset, descriptor)) = heads.next() else { return };
-    if descriptor.size == 0 || heads.any(|other| other != (path, offset, descriptor)) { return; }
-    let mut terminal_path = None;
-    let mut terminals = Vec::new();
+    let Some(first) = heads.next() else { return };
+    let mut headers = Cow::Borrowed(std::slice::from_ref(&first));
+    if let Some(second) = heads.next() {
+        let all = headers.to_mut();
+        all.push(second);
+        all.extend(heads);
+        all.sort_unstable_by_key(|h| h.suffix_key());
+        all.dedup_by_key(|h| h.suffix_key());
+    }
     for &i in indexes {
         let Some(a) = rows[i].anchor.as_ref().filter(|a| {
-            !a.probe_failed() && !a.standalone && a.format.is_empty() && a.size >= descriptor.size
+            !a.probe_failed() && !a.standalone && a.format.is_empty() && a.size >= headers[0].size
         }) else {
             continue;
         };
-        let Ok(reader) = a.open() else {return};
-        match crate::formats::seven_zip::relation_header_crc(
-            &reader,
-            a.size - descriptor.size,
-            descriptor,
-        ) {
-            Ok(Some(true)) => {
-                if terminal_path.is_some_and(|path| path != rows[i].path_key) { return; }
-                terminal_path = Some(rows[i].path_key.as_str());
-                terminals.push(i);
-            }
-            Err(_) => return,
-            _ => {}
-        }
-    }
-    for i in terminals {
+        let Ok(reader) = a.open() else { continue };
+        let mut remaining = headers.as_ref();
+        let mut matches = std::iter::from_fn(|| {
+            let size = remaining.first()?.size;
+            let offset = a.size.checked_sub(size)?;
+            let count = remaining.partition_point(|h| h.size == size);
+            let (group, rest) = remaining.split_at(count);
+            remaining = rest;
+            Some((group, offset, size))
+        }).filter_map(|(group, offset, size)| {
+            let crc = crate::formats::seven_zip::relation_header_crc(&reader, offset, size).ok()??;
+            let index = group.binary_search_by_key(&crc, |h| h.crc).ok()?;
+            Some(&group[index])
+        });
+        let Some(header) = matches.next() else { continue };
+        // Different matching lengths prove the terminal role but leave the
+        // exact extent for the normal layout verifier.
+        let descriptor = matches.next().is_none().then(|| Arc::clone(header));
         let a = rows[i].anchor_mut().unwrap();
         a.format = "7z";
         a.strong = true;
         a.multivolume = true;
         a.flags |= TERMINAL;
         a.relation_has_next = Some(false);
-        a.flags |= SEVEN_ZIP_NEXT_HEADER_CRC;
+        a.seven_zip_next_header = descriptor;
     }
 }

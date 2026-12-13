@@ -455,9 +455,8 @@ type WatchTaskGenerations = (Arc<WatchGenerations>, Option<u128>);
 
 enum TaskAdmission {
     Execute(Option<(Arc<SourceGenerations>, u128)>),
-    Departed,
+    Skip,
     Changed(Vec<PathBuf>),
-    Completed(PathBuf),
 }
 
 struct Run<'a, O> {
@@ -1805,7 +1804,7 @@ impl<'run, O: Observer> Run<'run, O> {
             outcome = self.observer.root_finished(id, path, outcome.into(), self.output_names.owner).await?.into();
         }
         if compact {
-            outcome.compact_completed_extract();
+            outcome.compact_completed_extract(self.request.origin == Origin::Watch);
         }
         Ok(outcome)
     }
@@ -1972,12 +1971,8 @@ impl<'run, O: Observer> Run<'run, O> {
                         this.rediscover_task(&task, task_id, changed, &mut outcome);
                         return Ok(ExecutedTask::Complete(outcome));
                     }
-                    TaskAdmission::Departed => {
+                    TaskAdmission::Skip => {
                         this.notify(|| Event::Skipped { id: task_id });
-                        return Ok(ExecutedTask::Complete(outcome));
-                    }
-                    TaskAdmission::Completed(output) => {
-                        this.reuse_completed_task(&task, task_id, depth, output, &mut outcome);
                         return Ok(ExecutedTask::Complete(outcome));
                     }
                 };
@@ -2197,6 +2192,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut replacement_retained = None;
                 let mut replacement_rows = None;
                 let mut retry = retry.filter(|_| !multi);
+                let mut volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&task);
                 let mut physical_sources = task.owned_paths;
                 let mut superseded_candidates = HashSet::new();
                 let source = task.source;
@@ -2322,12 +2318,8 @@ impl<'run, O: Observer> Run<'run, O> {
                                         this.rediscover_task(&replacement, task_id, changed, &mut outcome);
                                         return Ok(ExecutedTask::Complete(outcome));
                                     }
-                                    TaskAdmission::Departed => {
+                                    TaskAdmission::Skip => {
                                         this.notify(|| Event::Skipped { id: task_id });
-                                        return Ok(ExecutedTask::Complete(outcome));
-                                    }
-                                    TaskAdmission::Completed(output) => {
-                                        this.reuse_completed_task(&replacement, task_id, depth, output, &mut outcome);
                                         return Ok(ExecutedTask::Complete(outcome));
                                     }
                                 };
@@ -2349,6 +2341,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 });
                                 split_input = replacement.entry().mode.structured()
                                     || replacement.entry().physical_paths().nth(1).is_some();
+                                volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&replacement);
                                 physical_sources = std::mem::take(&mut replacement.owned_paths);
                                 let (active, retained) = this.replan_input(task_id,
                                     replacement.entry(), replacement_checkpoint.as_ref());
@@ -2491,6 +2484,13 @@ impl<'run, O: Observer> Run<'run, O> {
                             let key = path_key(path);
                             !superseded_candidates.contains(&key) || retained.contains(&key)
                         });
+                        // A late disk for a different head changes the candidate
+                        // pool. Remember only the generations we actually read.
+                        if volume_receipt {
+                            if let Some((family, _)) = &mut completed_family {
+                                Arc::make_mut(family).retain(|path, _| retained.contains(path));
+                            }
+                        }
                         if let Some(sources) = &mut sources { sources.refresh(&physical_sources); }
                     }
                     // A replaced attempt is report history after successful cleanup,
@@ -2765,9 +2765,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
                         if let Some((family, layout)) = completed_family {
                             stage("output_state", &Cancellation::default()).await?;
-                            this.observer.sources_processed(Arc::unwrap_or_clone(family), layout,
-                                carrier.as_deref().or_else(|| completed.iter().find_map(|result| result.output.as_deref())),
-                                this.watch_view_layout().then_some(completed.as_slice()))?;
+                            this.observer.sources_processed(Arc::unwrap_or_clone(family), layout, &completed);
                         }
                         let SourceCleanup { sources: actions, .. } = cleanup_plan.unwrap_or_else(|| {
                             let plan = this.plan_cleanup(sources, &physical_sources, &generations,
@@ -3149,6 +3147,10 @@ impl<'run, O: Observer> Run<'run, O> {
         self.request.origin == Origin::Watch && self.request.config.filesystem.read_views.has_mapped_views()
     }
 
+    fn ordinary_volume_plan(&self, task: &Task) -> bool {
+        !self.watch_view_layout() && task.ordinary_volume_plan()
+    }
+
     fn task_admission<'a>(
         &self,
         task: &Task,
@@ -3163,7 +3165,7 @@ impl<'run, O: Observer> Run<'run, O> {
         if !missing.is_empty() {
             let departed: HashSet<_> = missing.iter().map(|path| path_key(&path.to_string_lossy())).collect();
             if task.input_paths().all(|path| departed.contains(&path_key(path))) {
-                return Ok(TaskAdmission::Departed);
+                return Ok(TaskAdmission::Skip);
             }
         }
         if let Some(peers) = task.watch_peers().filter(|_| watch_root) {
@@ -3206,15 +3208,14 @@ impl<'run, O: Observer> Run<'run, O> {
                 let layout = requested_layout.filter(|_| version.iter().all(|(key, current)| {
                     requested(key).is_some_and(|previous| current.object_id() == previous.object_id())
                 })).unwrap_or_else(|| completed_source_layout(task, |key| version.get(key).and_then(PhysicalFileGeneration::object_id)));
-                if let Some(output) = self.observer.completed_sources(&version, layout)? {
-                    // A consumed member can only be checked against the receipt's
-                    // generation. A stale mapping can never reuse that receipt.
-                    if !self.request.config.filesystem.read_views.has_mapped_views()
-                        || task.inputs.iter().all(|logical| changed_view_source(&logical.input, &version).is_none())
-                    {
-                        return Ok(TaskAdmission::Completed(output));
+                let volume = (missing.is_empty() && self.ordinary_volume_plan(task)).then(|| task.entry());
+                if self.observer.completed_sources(&version, layout, volume) {
+                    if self.watch_view_layout() && task.inputs.iter()
+                        .any(|logical| changed_view_source(&logical.input, &version).is_some()) {
+                        return Ok(TaskAdmission::Execute(None));
                     }
-                    return Ok(TaskAdmission::Execute(None));
+                    // Only the request that delivered the source publishes success.
+                    return Ok(TaskAdmission::Skip);
                 }
                 return Ok(TaskAdmission::Execute(Some((Arc::new(version), layout))));
             }
@@ -3236,21 +3237,6 @@ impl<'run, O: Observer> Run<'run, O> {
                 outcome.errors.push(watch_change_error(path.clone(), Arc::clone(&change)));
             }
         }
-    }
-
-    fn reuse_completed_task(&self, task: &Task, id: TaskId, depth: usize,
-        output: PathBuf, outcome: &mut Outcome) {
-        // main returns one successful target with the existing output. It does
-        // not re-extract/recurse, schedule source cleanup, or publish that
-        // existing directory as a newly owned output operation.
-        let mut result = receipt(task.entry(), task.source, depth);
-        // Watch uses these aliases to settle durable ownership, including
-        // cleanup-only companions that are outside the cache key.
-        result.source_paths = task.owned_paths.iter().map(PathBuf::from).collect();
-        result.output = Some(output);
-        self.notify(|| Event::Finished { id,
-            result: super::TaskCompletion::from_result(&result) });
-        outcome.archives.push(result);
     }
 
     async fn execute_segment(

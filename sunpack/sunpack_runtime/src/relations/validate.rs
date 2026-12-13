@@ -100,8 +100,9 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
         .last()
         .and_then(|p| validation.facts.anchors.get(&path_key(&p.0)));
     // The structure-only pass has already checked this exact terminal range.
-    if last.is_some_and(|a| a.has_any(SEVEN_ZIP_NEXT_HEADER_CRC) && a.size >= next.size) {
-        return Ok(Some(true));
+    if let Some(tail) = last.filter(|a| a.has_any(TERMINAL) && !a.has_any(FIRST) && a.size >= next.size)
+        .and_then(|a| a.seven_zip_next_header.as_ref()).filter(|tail| tail.size == next.size) {
+        return Ok(Some(tail.crc == next.crc));
     }
     let mut crc = crc32fast::Hasher::new();
     let mut logical = 0u64;

@@ -123,7 +123,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
 }
 
 #[test]
-fn completed_family_requires_full_generation_mode_and_live_output() {
+fn completed_family_follows_sources_independently_of_output() {
     let directory = std::env::temp_dir().join(format!("sunpack-completed-family-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     fs::create_dir_all(&directory).unwrap();
@@ -136,12 +136,12 @@ fn completed_family_requires_full_generation_mode_and_live_output() {
     let generations: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
     let cache = CompletedFamilies::default();
-    cache.remember(generations.clone(), false, 1, &output, None);
-    assert_eq!(cache.output(&generations, false, 1), Some(output.clone()));
-    assert_eq!(cache.output(&generations, false, 2), None);
-    assert_eq!(cache.output(&generations, true, 1), None);
+    cache.remember(generations.clone(), false, 1, &[]);
+    assert!(cache.contains(&generations, false, 1));
+    assert!(!cache.contains(&generations, false, 2));
+    assert!(!cache.contains(&generations, true, 1));
     let subset = HashMap::from([(key(&head), generations[&key(&head)].clone())]);
-    assert_eq!(cache.output(&subset, false, 1), None);
+    assert!(!cache.contains(&subset, false, 1));
     assert!(cache.covers(&head, false, None));
     assert!(cache.covers(&tail, false, None));
     assert!(!cache.covers(&head, true, None));
@@ -152,7 +152,7 @@ fn completed_family_requires_full_generation_mode_and_live_output() {
     mapped.scan_layout.head_view = Some(view);
     assert!(!cache.covers(&head, false, Some(&mapped)));
     let mapped_cache = CompletedFamilies::default();
-    mapped_cache.remember(generations.clone(), false, 2, &output, Some(std::slice::from_ref(&mapped)));
+    mapped_cache.remember(generations.clone(), false, 2, std::slice::from_ref(&mapped));
     assert!(mapped_cache.covers(&head, false, Some(&mapped)));
     mapped.scan_layout.head_view = None;
     mapped.scan_layout.views = Box::new([]);
@@ -166,18 +166,69 @@ fn completed_family_requires_full_generation_mode_and_live_output() {
     assert!(!cache.covers(&head, false, None));
     let refreshed: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
-    assert_eq!(cache.output(&refreshed, false, 1), None);
-    cache.remember(refreshed.clone(), false, 1, &output, None);
-    assert_eq!(cache.output(&refreshed, false, 1), Some(output.clone()));
+    assert!(!cache.contains(&refreshed, false, 1));
+    cache.remember(refreshed.clone(), false, 1, &[]);
+    assert!(cache.contains(&refreshed, false, 1));
     assert!(cache.covers(&head, false, None));
     assert!(cache.covers(&tail, false, None));
     fs::remove_dir(&output).unwrap();
-    assert_eq!(cache.output(&refreshed, false, 1), None);
+    assert!(cache.contains(&refreshed, false, 1));
+    assert!(cache.covers(&head, false, None));
+    cache.invalidate(&key(&tail), false);
+    assert!(!cache.contains(&refreshed, false, 1));
     assert!(!cache.covers(&head, false, None));
     let stored = cache.0.lock().unwrap();
-    assert_eq!(stored.receipts.len(), 0);
-    assert!(stored.members.is_empty());
+    assert!(stored.is_empty());
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
+    use crate::io::archive_state::{ArchiveInput, InputExtent, VolumeAttemptPlan, VolumeDomain, VolumeLayout, VolumeSlot};
+    let head = crate::test_support::temp_file("completed_volume", b"head");
+    let tail = head.with_extension("tail");
+    let other = head.with_extension("other");
+    let output = head.with_extension("output");
+    fs::create_dir(&output).unwrap();
+    fs::write(&tail, b"tail").unwrap();
+    let mut generations: SourceGenerations = [&head, &tail].into_iter().map(|p|
+        (key(p), capture_file_generation(p).unwrap())).collect();
+    let mut archive = completion_archive(head.to_str().unwrap(), 1, None);
+    // The worker specializes the generic RAR discovery hint on success.
+    archive.format = "rar4".into();
+    archive.source_paths.push(tail.clone());
+    let cache = CompletedFamilies::default();
+    cache.remember(generations.clone(), false, 1, std::slice::from_ref(&archive));
+
+    fs::write(&other, b"late").unwrap();
+    generations.insert(key(&other), capture_file_generation(&other).unwrap());
+    let mut input = ArchiveInput::file(head.to_string_lossy().into_owned(), "rar".into(), "bundle".into());
+    input.volume_attempts = Some(Arc::new(VolumeAttemptPlan {
+        sources: [&head, &other, &tail].map(|p| InputExtent {
+            path: p.to_string_lossy().into_owned(), start: 0, end: None, view: None, unconfirmed_volume: false,
+        }).into(),
+        layouts: Box::new([VolumeLayout {
+            slots: [0, 1].map(|domain| VolumeSlot {
+                number: domain as u32 + 1, domain, canonical_name: String::new(),
+            }).into(),
+            minimum_slots: 0,
+        }]),
+        domains: [vec![0], vec![1, 2]].map(|choices| VolumeDomain { choices: Arc::new(choices) }).into(),
+        minimum_size: None, head_size_from_total: None, tail_totals: Box::new([]),
+    }));
+    assert!(cache.volume(&generations, false, &input).is_some());
+    input.format_hint = "zip".into();
+    assert!(cache.volume(&generations, false, &input).is_none());
+    input.format_hint = "rar".into();
+    let plan = Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap();
+    plan.domains[1].choices = Arc::new(vec![1]);
+    assert!(cache.volume(&generations, false, &input).is_none());
+    Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().domains[1].choices = Arc::new(vec![1, 2]);
+    fs::write(&tail, b"new tail").unwrap();
+    generations.insert(key(&tail), capture_file_generation(&tail).unwrap());
+    assert!(cache.volume(&generations, false, &input).is_none());
+    fs::remove_dir(output).unwrap();
+    for file in [head, tail, other] { fs::remove_file(file).unwrap(); }
 }
 
 #[test]
@@ -194,29 +245,29 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
             (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect()
     };
     let cache = CompletedFamilies::default();
-    cache.remember(capture(&tail), false, 1, &output, None);
+    cache.remember(capture(&tail), false, 1, &[]);
     let mut mapped = completion_archive(tail.to_str().unwrap(), 1, Some(FailureKind::MissingVolume));
     let view = crate::io::archive_state::ViewReport { method: crate::io::view::ViewMethod::Apate, depth: 1 };
     mapped.scan_layout.observed = true;
     mapped.scan_layout.head_view = Some(view);
-    cache.remember(capture(&tail), false, 2, &output, Some(std::slice::from_ref(&mapped)));
+    cache.remember(capture(&tail), false, 2, std::slice::from_ref(&mapped));
     fs::rename(&tail, &arrived).unwrap();
+    cache.rename(&key(&tail), &key(&arrived));
     let renamed = capture(&arrived);
-    assert_eq!(cache.output(&renamed, false, 1), Some(output.clone()));
+    assert!(cache.contains(&renamed, false, 1));
     assert!(cache.covers(&arrived, false, None));
     assert!(cache.covers(&head, false, None));
     assert!(!cache.covers(&tail, false, None));
-    assert_eq!(cache.output(&renamed, false, 2), Some(output.clone()));
+    assert!(cache.contains(&renamed, false, 2));
     mapped.path.clone_from(&arrived);
     assert!(cache.covers(&arrived, false, Some(&mapped)));
-    assert_eq!(cache.output(&renamed, true, 1), None);
+    assert!(!cache.contains(&renamed, true, 1));
     // A newly created object at the same name is not a completed member,
     // even if it has the same bytes and size. Keep the old object alive.
     fs::rename(&arrived, &old).unwrap();
     fs::write(&arrived, b"tail").unwrap();
-    assert_eq!(cache.output(&capture(&arrived), false, 1), None);
+    assert!(!cache.contains(&capture(&arrived), false, 1));
     assert!(!cache.covers(&arrived, false, Some(&mapped)));
-    assert_ne!(CompletedMember::Object(1, [7; 16]), CompletedMember::Object(2, [7; 16]));
     fs::remove_file(head).unwrap();
     fs::remove_file(arrived).unwrap();
     fs::remove_file(old).unwrap();
@@ -224,7 +275,7 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
 }
 
 #[test]
-fn idle_completed_families_release_old_output_but_live_requests_reuse_it() {
+fn scope_reset_releases_completed_families() {
     let head = crate::test_support::temp_file("idle_family_head", b"head");
     let tail = crate::test_support::temp_file("idle_family_tail", b"tail");
     let output = head.with_extension("output");
@@ -232,43 +283,36 @@ fn idle_completed_families_release_old_output_but_live_requests_reuse_it() {
     let generations: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
     let hub = Hub::new();
-    hub.completed_families.remember(generations.clone(), false, 1, &output, None);
-    assert_eq!(hub.completed_families.output(&generations, false, 1), Some(output.clone()));
-    hub.clear_idle_completed_families();
+    hub.completed_families.remember(generations.clone(), false, 1, &[]);
+    assert!(hub.completed_families.contains(&generations, false, 1));
+    hub.clear_completed_families();
     let cache = &hub.completed_families;
-    assert_eq!(cache.output(&generations, false, 1), None);
+    assert!(!cache.contains(&generations, false, 1));
     let stored = cache.0.lock().unwrap();
-    assert_eq!(stored.receipts.len(), 0);
-    assert!(stored.members.is_empty());
+    assert!(stored.is_empty());
     fs::remove_dir(output).unwrap();
     fs::remove_file(head).unwrap();
     fs::remove_file(tail).unwrap();
 }
 
 #[test]
-fn completed_family_cache_is_bounded_and_refreshes_lru() {
-    let directory = std::env::temp_dir().join(format!("sunpack-family-lru-{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-    fs::create_dir_all(&directory).unwrap();
-    let head = directory.join("head");
-    fs::write(&head, b"head").unwrap();
-    let generation = crate::io::reader::capture_file_generation(&head).unwrap();
+fn completed_families_live_until_their_own_sources_depart() {
+    let source = crate::test_support::temp_file("completed_family", b"member");
+    let generation = crate::io::reader::capture_file_generation(&source).unwrap();
     let cache = CompletedFamilies::default();
-    cache.remember(HashMap::from([(key(&head), generation.clone())]), false, 1, &directory, None);
-    // Synthetic unrelated families exercise the LRU without thousands of
-    // filesystem objects; spellings of the same object now intentionally coalesce.
-    for n in 1..COMPLETED_FAMILY_LIMIT {
-        let family: CompletedFamilyKey = (Arc::from([CompletedMember::Path(format!("other-{n}"))]), false, 1);
-        let generations = Arc::from([(Arc::from(format!("other-{n}")), generation.clone())]);
-        cache.0.lock().unwrap().insert(family, (generations, Arc::from(directory.as_path()), None));
+    let first = HashMap::from([(key(&source), generation.clone())]);
+    cache.remember(first.clone(), false, 1, &[]);
+    let root = key(&source.with_extension("groups"));
+    for group in 0..4100 {
+        let sources = ["001", "002"].map(|ext| (format!(r"{root}\{group}.{ext}"), generation.clone()));
+        cache.remember(sources.into(), false, 1, &[]);
     }
-    assert!(cache.covers(&head, false, None));
-    cache.remember(HashMap::from([(key(&head), generation)]), true, 1, &directory, None);
-    assert!(cache.covers(&head, false, None));
-    let cache = cache.0.lock().unwrap();
-    assert_eq!(cache.receipts.len(), COMPLETED_FAMILY_LIMIT);
-    assert!(!cache.members.contains_key("other-1"));
-    fs::remove_dir_all(directory).unwrap();
+    assert!(cache.contains(&first, false, 1));
+    cache.invalidate(&root, true);
+    assert!(cache.contains(&first, false, 1));
+    cache.invalidate(&key(&source), false);
+    assert!(cache.0.lock().unwrap().is_empty());
+    fs::remove_file(source).unwrap();
 }
 
 #[test]
@@ -1706,7 +1750,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
                 },
                 quiet: quiet::Activity::default(),
             })).collect(),
-            dirty: HashSet::new(), cancel,
+            dirty: HashMap::new(), cancel,
             claimed: Arc::default(), toast: None, request,
         }
     };

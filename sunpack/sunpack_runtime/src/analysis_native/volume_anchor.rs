@@ -34,7 +34,6 @@ pub(crate) const RAR_PART_NUMBERING: u32 = 1 << 11;
 pub(crate) const RAR_VERSION_5: u32 = 1 << 12;
 pub(crate) const RAR_PASSWORD_MATCHED_INCOMPLETE: u32 = 1 << 13;
 pub(crate) const SEVEN_ZIP_CARRIER_INTERRUPTED: u32 = 1 << 14;
-pub(crate) const SEVEN_ZIP_NEXT_HEADER_CRC: u32 = 1 << 15;
 pub(crate) const SFX_CHECKED: u32 = 1 << 16;
 pub(crate) const RAR_END_CHECKED: u32 = 1 << 17;
 pub(crate) const ZIP_TAIL_CHECKED: u32 = 1 << 18;
@@ -82,6 +81,7 @@ pub(crate) struct VolumeAnchor {
     pub(crate) zip_directory: Option<Arc<crate::formats::zip::RelationDirectory>>,
     // A two-disk directory can locate a carrier head without an interior disk.
     pub(crate) zip_head_size: Option<u64>,
+    // A verified terminal shares its head's descriptor for suffix matching only.
     pub(crate) seven_zip_next_header: Option<Arc<crate::formats::seven_zip::RelationNextHeader>>,
     pub(crate) continuation_from_previous: bool,
     pub(crate) continuation_to_next: bool,
@@ -125,7 +125,7 @@ impl VolumeAnchor {
 
     pub(crate) fn volume_header_within(&self, end: u64) -> bool {
         let header = match self.format {
-            "7z" if self.seven_zip_next_header.is_some() => 32,
+            "7z" if self.seven_zip_next_header.is_some() && self.has_any(FIRST) => 32,
             "zip" if self.has_any(ZIP_LOCAL_HEADER) => 30,
             "zip" if self.zip_directory.is_some() => return self.proven_extent_end().is_some_and(|n| n <= end),
             _ => return false,
@@ -167,7 +167,7 @@ impl VolumeAnchor {
         let mut anchor = self.clone();
         if !probe_seven_zip(&prefix, 0, reader.len() - start, &mut anchor)
             || anchor.seven_zip_next_header.as_deref() != Some(header)
-            || crate::formats::seven_zip::relation_header_crc(reader, start + header.offset, *header)? == Some(true)
+            || crate::formats::seven_zip::relation_header_crc(reader, start + header.offset, header.size)? == Some(header.crc)
         {
             return Ok(None);
         }

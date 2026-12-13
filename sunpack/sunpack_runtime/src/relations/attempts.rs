@@ -46,6 +46,27 @@ struct Layouts {
 }
 
 impl Layouts {
+    // Sorting each slot separately still sends DFS through every remote suffix
+    // before it tries the second local choice in an early slot. Offer the
+    // local product first. The full layout remains the cross-directory fallback
+    // and the existing cursor skips selections covered by the earlier layout.
+    fn prefer_local(&mut self, slots: &[(u32, Arc<Vec<usize>>)], minimum: usize,
+        domains: &mut Domains, local: impl Fn(usize) -> bool) {
+        if slots.iter().any(|(_, choices)| !local(choices[0])) { return; }
+        let mut prefixes = HashMap::new();
+        let mut nearby = Vec::with_capacity(slots.len());
+        for (number, choices) in slots {
+            let prefix = if local(*choices.last().unwrap()) { choices } else {
+                prefixes.entry(Arc::as_ptr(choices)).or_insert_with(|| {
+                    let end = choices.partition_point(|&i| local(i));
+                    domains.intern(choices[..end].to_vec())
+                })
+            };
+            nearby.push((*number, Arc::clone(prefix)));
+        }
+        self.push(nearby, minimum);
+    }
+
     fn push(&mut self, slots: Vec<(u32, Arc<Vec<usize>>)>, minimum_slots: usize) {
         // Interned domain identities avoid rehashing large shared slot domains.
         // Keep one index per layout and check equality if hashes coincide.
@@ -572,6 +593,16 @@ pub(super) fn build(
     raw_zip_minimum: Option<u64>,
     locals_cache: Option<&super::structural::ZipLocalKeys<'_>>,
 ) -> Vec<ProposalValidation> {
+    build_with_tails(view, logical, raw_zip_minimum, locals_cache, None)
+}
+
+pub(super) fn build_with_tails(
+    view: &BucketView<'_>,
+    logical: Option<&str>,
+    raw_zip_minimum: Option<u64>,
+    locals_cache: Option<&super::structural::ZipLocalKeys<'_>>,
+    include: Option<&dyn Fn(usize, usize) -> bool>,
+) -> Vec<ProposalValidation> {
     let Some(first) = view.indexes.iter().position(|index| view.facts[index].exact_slot == Some(1)) else {
         return Vec::new();
     };
@@ -596,6 +627,8 @@ pub(super) fn build(
     let aliases = group_head_views(view, &mut heads, raw_zip_minimum.is_some(), locals_cache);
     let mut output = Vec::new();
     let mut shared_facts = None;
+    let mut scoped = Vec::new();
+    let split_seven = view.format == "7z" && heads.len() > 1;
     for (head, position) in heads {
         if position < head_position {
             indexes[position..=head_position].rotate_right(1);
@@ -604,10 +637,26 @@ pub(super) fn build(
         }
         head_position = position;
         indexes[position] = head;
+        // Exclude incompatible terminals before computing bounds or ranking
+        // filename channels. Opaque middle disks remain shared alternatives.
+        let indexes = if split_seven || include.is_some() {
+            let next = view.rows[head].anchor.as_ref().and_then(|a| a.seven_zip_next_header.as_ref());
+            scoped.clear();
+            scoped.extend(indexes.iter().copied().filter(|&i| {
+                if i == head { return true; }
+                if let Some(include) = include { return include(head, i); }
+                let tail = view.rows[i].anchor.as_ref().and_then(|a| a.seven_zip_next_header.as_ref());
+                next.zip(tail).is_none_or(|(head, tail)| head.suffix_key() == tail.suffix_key())
+            }));
+            scoped.as_slice()
+        } else { indexes.as_slice() };
+        let raw_zip_minimum = if include.is_some() && raw_zip_minimum.is_some() {
+            indexes.iter().filter_map(|&i| zip_total(view.rows[i].anchor.as_ref()?)).min().or(raw_zip_minimum)
+        } else { raw_zip_minimum };
         let raw_upper = std::cell::OnceCell::new();
         let profile = NameProfile::new(indexes.iter().filter_map(|i| view.features.get(i)));
         let mut fixed = BTreeMap::<u32, Vec<usize>>::new();
-        for &i in &indexes {
+        for &i in indexes {
             if let Some(n) = view.facts[&i].exact_slot {
                 if view.legal(i, n, None) {
                     fixed.entry(n).or_default().push(i);
@@ -625,7 +674,7 @@ pub(super) fn build(
                 .collect(),
             ..Default::default()
         };
-        let local = BucketView::new(view.rows, &indexes, view.facts, view.features, view.format, true);
+        let local = BucketView::new(view.rows, indexes, view.facts, view.features, view.format, true);
         let (canonical, tokens) = local.channels(&structural, &profile);
         let channels: Vec<_> = canonical.into_iter().chain(tokens).collect();
         let mut layouts = Layouts::default();
@@ -681,7 +730,7 @@ pub(super) fn build(
             .ok()
             .and_then(|n| n.checked_add(1));
             let upper = if unnamed_tail && raw_zip_minimum.is_some() {
-                let bound = raw_upper.get_or_init(|| raw_zip_disk_bound(view, &indexes,
+                let bound = raw_upper.get_or_init(|| raw_zip_disk_bound(view, indexes,
                     std::iter::once(&head).chain(aliases.get(&head).into_iter().flatten())));
                 upper.map(|n| bound.map_or(n, |bound| n.min(bound)))
             } else { upper };
@@ -746,7 +795,7 @@ pub(super) fn build(
                             })
                     });
                 if !spanned_name_hints {
-                    for &i in &indexes {
+                    for &i in indexes {
                         if view.facts[&i].exact_slot.is_some() {
                             continue;
                         }
@@ -799,6 +848,7 @@ pub(super) fn build(
                 }
                 let mut ordered_domains = HashMap::new();
                 let mut unnamed_interior = None;
+                let mut has_remote = false;
                 for (&number, choices) in &mut slots {
                     let fixed = fixed_numbers.contains(&number);
                     let first = number == 1;
@@ -836,6 +886,7 @@ pub(super) fn build(
                     }
                     ordered.sort_by_cached_key(|&i| {
                         let remote = Path::new(&view.rows[i].path).parent() != head_parent;
+                        has_remote |= remote;
                         let width = width_number.and_then(|number| {
                             view.features.get(&i).and_then(|features| {
                                 features.numbers.iter()
@@ -950,6 +1001,13 @@ pub(super) fn build(
                     }
                 }
                 let layout: Vec<_> = slots.into_iter().collect();
+                let mut submit = |layout: Vec<_>, minimum, domains: &mut Domains| {
+                    if has_remote {
+                        layouts.prefer_local(&layout, minimum, domains,
+                            |i| Path::new(&view.rows[i].path).parent() == head_parent);
+                    }
+                    layouts.push(layout, minimum);
+                };
                 if minimum != 0 {
                     // A numbered tail only belongs at its stated position;
                     // keep its ordinary layout ahead of any shorter layouts.
@@ -963,13 +1021,13 @@ pub(super) fn build(
                             family.last_mut().unwrap().1 = domains.intern(movable);
                             family
                         });
-                        layouts.push(layout, 0);
-                        if let Some(family) = family { layouts.push(family, minimum); }
+                        submit(layout, 0, &mut domains);
+                        if let Some(family) = family { submit(family, minimum, &mut domains); }
                     } else {
-                        layouts.push(layout, minimum);
+                        submit(layout, minimum, &mut domains);
                     }
                 } else {
-                    layouts.push(layout, 0);
+                    submit(layout, 0, &mut domains);
                 }
             }
         }

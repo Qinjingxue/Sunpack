@@ -79,6 +79,12 @@ impl Task {
         self.primary.as_deref().unwrap_or(&self.inputs[0].input)
     }
 
+    pub(super) fn ordinary_volume_plan(&self) -> bool {
+        self.source == DiscoverySource::Relations && self.inputs.len() == 1
+            && self.entry().volume_attempts.is_some()
+            && self.entry().source_extents().all(|extent| extent.start == 0 && extent.view.is_none())
+    }
+
     pub(super) fn input_paths(&self) -> impl Iterator<Item = &str> {
         self.inputs.iter().flat_map(|logical| logical.input.physical_paths())
     }
@@ -1552,7 +1558,21 @@ fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
 }
 
 fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String>) {
-    let (mut parents, _) = path_components(tasks.iter().map(|task| task.owned_paths.iter().map(String::as_str)));
+    // A prepared Watch plan and a newly discovered peer can both mention
+    // every opaque disk. Only a confirmed owner (e.g. an embedded input)
+    // makes that overlap a shared carrier. Keep speculative paths for leases.
+    let confirmed = std::cell::OnceCell::new();
+    let (mut parents, _) = path_components(tasks.iter().map(|task| {
+        let ordinary = task.ordinary_volume_plan();
+        let owners = ordinary.then(|| confirmed.get_or_init(|| tasks.iter()
+            .filter(|other| !other.ordinary_volume_plan())
+            .flat_map(|other| other.owned_paths.iter().map(|p| path_key(p)))
+            .collect::<HashSet<_>>()));
+        task.owned_paths.iter().map(String::as_str).filter(move |&path|
+            owners.is_none_or(|paths| path == task.entry().entry_path
+                || (!paths.is_empty() && paths.contains(&path_key(path)))))
+    }));
+    drop(confirmed);
     if parents.iter().enumerate().all(|(index, &parent)| index == parent) {
         return;
     }

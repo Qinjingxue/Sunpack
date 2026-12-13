@@ -1,5 +1,6 @@
 use super::key;
 use crate::event_log::NativeEventLog;
+use crate::pipeline::scheduling::current_task_identity;
 use crate::watch_journal::{JournalSegment, NativeJournalStream, NativeJournalTicket};
 use crate::watch_store::{NativeWatchOperations, NativeWatchState};
 use serde_json::Value;
@@ -11,10 +12,22 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-// Scoped to the admitted scheduler stage: worker publications on other
-// threads retain their own durable boundary.
+// Rayon can poll another request on this thread during a volume lookup.
+// An unscoped commit from that request must still wait for its own WAL.
 thread_local! {
-    static DEFERRED: std::cell::RefCell<Option<(usize, PendingCommits)>> = const { std::cell::RefCell::new(None) };
+    static DEFERRED: std::cell::RefCell<Option<Deferred>> = const { std::cell::RefCell::new(None) };
+}
+
+struct Deferred {
+    journal: *const Journal,
+    task: *const (),
+    tickets: PendingCommits,
+}
+
+impl Deferred {
+    fn owns(&self, journal: &Journal) -> bool {
+        std::ptr::eq(self.journal, journal) && self.task == current_task_identity()
+    }
 }
 
 #[derive(Default)]
@@ -36,9 +49,11 @@ impl PendingCommits {
     }
 }
 
-struct DeferredScope;
+// Hold the interrupted scope on the call stack, including on unwind. Never
+// merge an inner publication's acknowledgement into its caller's tickets.
+struct DeferredScope(Option<Deferred>);
 impl Drop for DeferredScope {
-    fn drop(&mut self) { DEFERRED.with(|slot| { slot.borrow_mut().take(); }); }
+    fn drop(&mut self) { DEFERRED.with(|slot| { slot.replace(self.0.take()); }); }
 }
 
 const CHECKPOINT_RECORDS: u64 = 8192;
@@ -320,8 +335,8 @@ impl Journal {
         drop(retired_plans);
         let ticket = DEFERRED.with(|slot| {
             let mut slot = slot.borrow_mut();
-            if let Some((_, tickets)) = slot.as_mut().filter(|(owner, _)| *owner == self as *const Self as usize) {
-                tickets.push(ticket);
+            if let Some(scope) = slot.as_mut().filter(|scope| scope.owns(self)) {
+                scope.tickets.push(ticket);
                 None
             } else { Some(ticket) }
         });
@@ -332,13 +347,13 @@ impl Journal {
     }
 
     pub(super) fn prepare_waits<T>(&self, prepare: impl FnOnce() -> T) -> (T, PendingCommits) {
-        DEFERRED.with(|slot| {
-            assert!(slot.borrow().is_none(), "nested Watch journal deferral");
-            *slot.borrow_mut() = Some((self as *const Self as usize, PendingCommits::default()));
-        });
-        let scope = DeferredScope;
+        let scope = DeferredScope(DEFERRED.with(|slot| slot.replace(Some(Deferred {
+            journal: self,
+            task: current_task_identity(),
+            tickets: PendingCommits::default(),
+        }))));
         let result = prepare();
-        let tickets = DEFERRED.with(|slot| slot.borrow_mut().take().unwrap().1);
+        let tickets = DEFERRED.with(|slot| slot.take().unwrap().tickets);
         drop(scope);
         (result, tickets)
     }
@@ -369,8 +384,8 @@ impl Journal {
     // A deferred completion must make its intent durable before changing files.
     pub(super) fn wait_before_mutation(&self) -> io::Result<()> {
         let tickets = DEFERRED.with(|slot| slot.borrow_mut().as_mut()
-            .filter(|(owner, _)| *owner == self as *const Self as usize)
-            .map(|(_, tickets)| std::mem::take(tickets)).unwrap_or_default());
+            .filter(|scope| scope.owns(self))
+            .map(|scope| std::mem::take(&mut scope.tickets)).unwrap_or_default());
         self.wait_prepared(tickets)
     }
 

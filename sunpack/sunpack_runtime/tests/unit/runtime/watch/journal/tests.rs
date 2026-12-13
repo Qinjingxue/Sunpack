@@ -75,6 +75,38 @@ fn deferred_completion_submits_every_projection_before_waiting() {
 }
 
 #[test]
+fn reentrant_output_waits_for_its_own_wal_and_restores_completion() {
+    let marker = crate::test_support::temp_file("reentrant_journal", b"");
+    let dir = marker.with_extension("state");
+    let journal = Journal::open(&dir, 7).unwrap();
+    let submit = |generation: i64, durable| journal.commit(durable, |_| {
+        Ok(NativeWatchOperations::password_generation(generation, generation.to_string()))
+    });
+    let (_, outer) = journal.prepare_waits(|| {
+        submit(1, true).unwrap();
+        submit(2, false).unwrap();
+        // Reproduce the interleaving directly, without relying on Rayon stealing work.
+        crate::pipeline::block_on(journal.publish_output("output_state", || submit(3, true))).unwrap();
+        assert!(journal.frontier.lock().unwrap().bytes > 0);
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            journal.prepare_waits(|| panic!("interrupted inner task"));
+        }));
+        assert!(failed.is_err());
+    });
+    // Neither nested scope may replace the completion's mixed durability prefix.
+    assert!(outer.durable.is_some());
+    assert!(!outer.last.as_ref().unwrap().requires_durability());
+    journal.wait_prepared(outer).unwrap();
+    assert!(DEFERRED.with(|slot| slot.borrow().is_none()));
+    drop(journal);
+    let reopened = Journal::open(&dir, 7).unwrap();
+    assert_eq!(reopened.state().password_generation(), 3);
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn rootless_shell_releases_receipts_and_replays_snapshot_and_wal() {
     use crate::watch_store::PendingObservation;
     let marker = crate::test_support::temp_file("rootless_journal", b"");

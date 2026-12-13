@@ -726,6 +726,12 @@ thread_local! {
     static CURRENT_TASK: RefCell<Option<Arc<TaskWake>>> = const { RefCell::new(None) };
     static IN_STAGE: Cell<bool> = const { Cell::new(false) };
 }
+/// Compare only within a synchronous scope. PollJob keeps this allocation
+/// alive even while Rayon runs another task on the same worker.
+pub(crate) fn current_task_identity() -> *const () {
+    CURRENT_TASK.with(|task| task.borrow().as_ref().map_or(std::ptr::null(), |wake| Arc::as_ptr(wake).cast()))
+}
+
 pub(crate) fn in_control_poll() -> bool {
     CURRENT_TASK.with(|task| task.borrow().is_some()) && !in_stage()
 }

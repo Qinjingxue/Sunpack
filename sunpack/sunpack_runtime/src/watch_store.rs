@@ -344,7 +344,7 @@ pub(crate) struct EntryRecord {
 }
 
 impl EntryRecord {
-    fn displays_blocker(&self) -> bool {
+    pub(crate) fn displays_blocker(&self) -> bool {
         matches!(self.status.as_str(), "failed_password" | "suspended_missing_volume")
     }
 
@@ -547,6 +547,59 @@ impl<'de> Deserialize<'de> for Operation {
     }
 }
 
+// Index only dependencies of live multipart groups. Both the WAL projection
+// and completed sources use the same exact-member and subtree lookup.
+pub(crate) struct MemberIndex<T>(BTreeMap<Arc<str>, crate::collections::SmallOrderedSet<T>>);
+
+impl<T> Default for MemberIndex<T> {
+    fn default() -> Self { Self(BTreeMap::new()) }
+}
+
+impl<T: Ord + ?Sized> MemberIndex<Arc<T>> {
+    pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
+
+    pub(crate) fn insert(&mut self, path: Arc<str>, owner: &Arc<T>) {
+        self.0.entry(path).and_modify(|keys| keys.insert(owner.clone()))
+            .or_insert_with(|| crate::collections::SmallOrderedSet::One(owner.clone()));
+    }
+
+    pub(crate) fn remove(&mut self, path: &str, owner: &Arc<T>) {
+        if self.0.get_mut(path).is_some_and(|keys| keys.remove(owner)) { self.0.remove(path); }
+    }
+
+    pub(crate) fn owners(&self, path: &str) -> impl Iterator<Item = &Arc<T>> {
+        self.0.get(path).into_iter().flat_map(crate::collections::SmallOrderedSet::iter)
+    }
+
+    pub(crate) fn affected(&self, path: &str, recursive: bool) -> Vec<Arc<T>> {
+        if self.is_empty() { return Vec::new(); }
+        let mut owners: Vec<_> = self.owners(path).cloned().collect();
+        if recursive {
+            let range = descendant_key_range(path);
+            owners.extend(self.0.range::<str, _>((Included(range.start.as_str()), std::ops::Bound::Excluded(range.end.as_str())))
+                .flat_map(|(_, keys)| keys.iter().cloned()));
+            // All links for one owner share an allocation. Comparing the
+            // full layout for each alias would be quadratic on large sets.
+            owners.sort_unstable_by_key(|owner| Arc::as_ptr(owner).cast::<()>());
+            owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        }
+        owners
+    }
+}
+
+impl MemberIndex<Arc<str>> {
+    fn update(&mut self, key: &str, entry: &EntryRecord, insert: bool) {
+        if !entry.waits_for_volume() { return; }
+        let head = Arc::<str>::from(key);
+        let peers = entry.failure_payload.get("source_group").and_then(|group| group["members"].as_array())
+            .into_iter().flatten().filter_map(Value::as_str).map(crate::path_keys::path_key)
+            .filter(|path| path != key).map(Arc::<str>::from);
+        for path in std::iter::once(Arc::clone(&head)).chain(peers) {
+            if insert { self.insert(path, &head); } else { self.remove(&path, &head); }
+        }
+    }
+}
+
 struct VolumeCheck {
     revision: u64,
     prepared: Option<Arc<crate::pipeline::PreparedVolume>>,
@@ -556,7 +609,7 @@ struct VolumeCheck {
 pub(crate) struct StateData {
     pending: HashMap<String, Arc<PendingRecord>>,
     entries: HashMap<String, Arc<EntryRecord>>,
-    volume_wait_count: usize,
+    volume_members: MemberIndex<Arc<str>>,
     missing_volume_count: usize,
     // Runtime cache owned by live missing-volume entries. Never checkpointed.
     volume_checks: HashMap<String, VolumeCheck>,
@@ -640,9 +693,9 @@ impl StateData {
                 let previous = self.entries.insert(key.clone(), Arc::clone(record));
                 self.missing_volume_count += usize::from(record.is_missing_volume());
                 let waiting = record.waits_for_volume();
-                self.volume_wait_count += usize::from(waiting);
+                if let Some(before) = &previous { self.volume_members.update(key, before, false); }
+                self.volume_members.update(key, record, true);
                 if let Some(before) = previous.filter(|entry| entry.waits_for_volume()) {
-                    self.volume_wait_count -= 1;
                     self.missing_volume_count -= usize::from(before.is_missing_volume());
                     // Metadata refreshes can replace the Arc without changing the input.
                     if !waiting || before.is_missing_volume() != record.is_missing_volume() || before.file_id != record.file_id || before.size != record.size {
@@ -674,7 +727,7 @@ impl StateData {
                     }
                 }
                 if let Some(before) = previous.filter(|entry| entry.waits_for_volume()) {
-                    self.volume_wait_count -= 1;
+                    self.volume_members.update(key, &before, false);
                     self.missing_volume_count -= usize::from(before.is_missing_volume());
                     return self.volume_checks.remove(key).and_then(|check| check.prepared);
                 }
@@ -1328,7 +1381,15 @@ impl NativeWatchState {
     }
 
     pub(crate) fn has_volume_waiters(&self) -> bool {
-        self.lock().volume_wait_count != 0
+        !self.lock().volume_members.is_empty()
+    }
+
+    pub(crate) fn volume_entries(&self, key: &str, recursive: bool) -> Vec<(Arc<str>, Arc<EntryRecord>)> {
+        let data = self.lock();
+        data.volume_members.affected(key, recursive).into_iter().map(|head| {
+            let entry = Arc::clone(&data.entries[head.as_ref()]);
+            (head, entry)
+        }).collect()
     }
 
     pub(crate) fn pending_items(&self) -> Vec<Arc<PendingRecord>> {
@@ -1551,11 +1612,13 @@ fn load_snapshot_file(path: &Path) -> std::io::Result<(u64, StateData)> {
         )));
     }
     let password_generation = snapshot.password_generation;
+    let mut volume_members = MemberIndex::default();
+    for (key, entry) in &snapshot.entries { volume_members.update(key, entry, true); }
     let data = StateData {
         runtime: snapshot.runtime,
         pending: snapshot.pending_work,
         missing_volume_count: snapshot.entries.values().filter(|entry| entry.is_missing_volume()).count(),
-        volume_wait_count: snapshot.entries.values().filter(|entry| entry.waits_for_volume()).count(),
+        volume_members,
         entries: snapshot.entries,
         password_generation,
         password_source_signature: snapshot.password_source_signature,

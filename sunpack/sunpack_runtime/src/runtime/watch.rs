@@ -493,7 +493,7 @@ struct FinishRun(Arc<Hub>);
 impl FinishRun {
     fn complete(&self, result: &io::Result<()>) {
         let hub = &self.0;
-        hub.clear_idle_completed_families();
+        hub.clear_completed_families();
         {
             let mut signals = hub.signals.lock().unwrap_or_else(|error| error.into_inner());
             hub.stopped.store(true, Ordering::Release);
@@ -1166,6 +1166,7 @@ impl VolumeChanges {
 #[derive(Debug, PartialEq, Eq)]
 enum CandidateEvent {
     Created,
+    Removed,
     Modified,
     Moved(PathBuf),
     Business(&'static str),
@@ -1175,6 +1176,7 @@ impl CandidateEvent {
     fn native(action: u32, path: &Path, rename_source: &mut Option<PathBuf>) -> Option<Self> {
         match action {
             1 => Some(Self::Created),
+            2 => Some(Self::Removed),
             3 => Some(Self::Modified),
             4 => { *rename_source = Some(path.to_owned()); None }
             5 => rename_source.take().map(Self::Moved),
@@ -1183,7 +1185,7 @@ impl CandidateEvent {
     }
 
     fn kind(&self) -> &'static str {
-        match self { Self::Created => "created", Self::Modified => "modified", Self::Moved(_) => "moved", Self::Business(kind) => kind }
+        match self { Self::Created => "created", Self::Removed => "removed", Self::Modified => "modified", Self::Moved(_) => "moved", Self::Business(kind) => kind }
     }
 
     fn source(&self) -> std::borrow::Cow<'_, str> {
@@ -1227,6 +1229,17 @@ struct PathChange {
     observation: Option<Box<CapturedPath>>,
 }
 
+impl PathChange {
+    fn merge_event(&mut self, event: Option<CandidateEvent>) {
+        // A removal survives a coalesced add, even if the same file object
+        // is already back by the time the scheduler reads the directory.
+        if self.event.is_none() || matches!(event, Some(CandidateEvent::Removed))
+            || matches!(self.event, Some(CandidateEvent::Modified)) && matches!(event, Some(CandidateEvent::Moved(_))) {
+            self.event = event;
+        }
+    }
+}
+
 impl RootChanges {
     fn root_changed(&mut self, id: &str, paths: impl IntoIterator<Item = (PathBuf, PathChange)>) {
         let changed = self.changed_roots.entry(id.to_owned()).or_default();
@@ -1236,7 +1249,7 @@ impl RootChanges {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
                     let current = entry.get_mut();
                     current.modified_only &= change.modified_only;
-                    if current.event.is_none() { current.event = change.event; }
+                    current.merge_event(change.event);
                     // A later notification invalidates the earlier snapshot
                     // even when its probe returned no file.
                     current.observation = change.observation;
@@ -1294,28 +1307,44 @@ pub(super) struct Hub {
 
 type SourceGenerations = HashMap<String, PhysicalFileGeneration>;
 
-// Like main's completed Watch family cache, this outlives candidate admission but
-// remains bounded. Receipt publication can lag behind source lease release.
-const COMPLETED_FAMILY_LIMIT: usize = 4096;
-#[derive(Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
-enum CompletedMember {
-    Object(u64, [u8; 16]),
-    Path(String),
+// One record per live multipart source. All member paths point to this same
+// immutable record. A removal unlinks it from every member before rediscovery.
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct CompletedMember {
+    path: Arc<str>,
+    object: Option<(u64, [u8; 16])>,
+    size: u64,
 }
 
 impl CompletedMember {
-    fn new(path: &str, generation: &PhysicalFileGeneration) -> Self {
-        generation.object_id().map_or_else(|| Self::Path(path.to_owned()),
-            |(volume, file)| Self::Object(volume, file))
+    fn matches(&self, current: &PhysicalFileGeneration) -> bool {
+        current.len == self.size && current.object_id() == self.object
     }
 }
 
-type CompletedFamilyKey = (Arc<[CompletedMember]>, bool, u128);
-type CompletedGenerations = Arc<[(Arc<str>, PhysicalFileGeneration)]>;
-type CompletedReceipt = (CompletedGenerations, Arc<Path>, Option<Arc<[CompletedHead]>>);
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct CompletedFamily {
+    deep: bool,
+    layout: u128,
+    members: Box<[CompletedMember]>,
+    heads: Box<[CompletedHead]>,
+}
 
+impl CompletedFamily {
+    fn matches(&self, sources: &SourceGenerations) -> bool {
+        self.members.iter().all(|member| sources.get(member.path.as_ref()).is_some_and(|g| member.matches(g)))
+    }
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+enum CompletedEntry {
+    View(usize),
+    Volumes(Box<[usize]>),
+}
+
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct CompletedHead {
-    member_index: usize,
+    entry: CompletedEntry,
     format: String,
     start: u64,
     end: Option<u64>,
@@ -1324,138 +1353,143 @@ struct CompletedHead {
 }
 
 impl CompletedHead {
-    fn new(member_index: usize, archive: &ArchiveResult) -> Self {
-        Self {
-            member_index, format: archive.format.clone(), start: archive.offset,
-            end: archive.end_offset.filter(|_| archive.scan_layout.distinguish_end),
-            view: archive.scan_layout.head_view, directory: archive.scan_layout.zip_directory_id.clone(),
+    fn index(&self) -> usize {
+        match &self.entry {
+            CompletedEntry::Volumes(disks) => disks[0],
+            CompletedEntry::View(index) => *index,
         }
     }
 
-    fn covers(&self, members: &[CompletedMember], member: &CompletedMember, archive: &ArchiveResult) -> bool {
-        &members[self.member_index] == member && self.format == archive.format && self.start == archive.offset
+    fn covers(&self, members: &[CompletedMember], path: &str, archive: &ArchiveResult) -> bool {
+        let CompletedEntry::View(index) = self.entry else { return !archive.scan_layout.observed; };
+        members[index].path.as_ref() == path && self.format == archive.format && self.start == archive.offset
             && self.view == archive.scan_layout.head_view
             && self.end == archive.end_offset.filter(|_| archive.scan_layout.distinguish_end)
             && archive.scan_layout.zip_directory_id.as_ref().is_none_or(|id| self.directory.as_ref() == Some(id))
     }
 }
 
-#[derive(Default)]
-struct CompletedFamilies(Mutex<CompletedFamilyCache>);
+type CompletedIndex = crate::watch_store::MemberIndex<Arc<CompletedFamily>>;
 
 #[derive(Default)]
-struct CompletedFamilyCache {
-    receipts: crate::collections::CacheOrder<CompletedFamilyKey, CompletedReceipt>,
-    members: HashMap<Arc<str>, crate::collections::SmallOrderedSet<CompletedFamilyKey>>,
-}
-
-impl CompletedFamilyCache {
-    fn index(&mut self, family: &CompletedFamilyKey, generations: &CompletedGenerations) {
-        for (path, _) in generations.iter() {
-            self.members.entry(Arc::clone(path))
-                .and_modify(|keys| keys.insert(family.clone()))
-                .or_insert_with(|| crate::collections::SmallOrderedSet::One(family.clone()));
-        }
-    }
-
-    fn unindex(&mut self, family: &CompletedFamilyKey, generations: &CompletedGenerations) {
-        for (path, _) in generations.iter() {
-            if self.members.get_mut(path).expect("indexed receipt member").remove(family) {
-                self.members.remove(path);
-            }
-        }
-    }
-
-    fn insert(&mut self, family: CompletedFamilyKey, (generations, output, heads): CompletedReceipt) {
-        if let Some((previous, saved_output, saved_heads)) = self.receipts.get_mut(&family) {
-            *saved_output = output;
-            *saved_heads = heads;
-            let previous = std::mem::replace(previous, Arc::clone(&generations));
-            if previous.iter().map(|(path, _)| path).ne(generations.iter().map(|(path, _)| path)) {
-                self.unindex(&family, &previous);
-                self.index(&family, &generations);
-            }
-        } else {
-            self.index(&family, &generations);
-            if let Some((evicted, (generations, _, _))) = self.receipts.insert(family, (generations, output, heads), COMPLETED_FAMILY_LIMIT) {
-                self.unindex(&evicted, &generations);
-            }
-        }
-        crate::collections::trim_map(&mut self.members);
-    }
-
-    fn validate_output(&mut self, family: &CompletedFamilyKey, output: &Arc<Path>, live: bool) -> bool {
-        // An old probe cannot refresh or remove a replacement receipt.
-        if !self.receipts.peek_mut(family).is_some_and(|(_, current, _)| Arc::ptr_eq(output, current)) {
-            return false;
-        }
-        if !live {
-            let (generations, _, _) = self.receipts.remove(family).unwrap();
-            self.unindex(family, &generations);
-            crate::collections::trim_map(&mut self.members);
-        }
-        live
-    }
-}
+struct CompletedFamilies(Mutex<CompletedIndex>);
 
 impl CompletedFamilies {
-    fn remember(&self, sources: SourceGenerations, deep: bool, layout: u128, output: &Path,
-        archives: Option<&[ArchiveResult]>) {
-        if sources.is_empty() { return; }
-        let mut ordered: Vec<_> = sources.iter().map(|(path, generation)|
-            (CompletedMember::new(path, generation), (path, generation))).collect();
-        ordered.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let heads = archives.map(|archives| archives.iter().filter_map(|archive| {
-            let path = key(&archive.path);
-            let member = CompletedMember::new(&path, sources.get(&path)?);
-            let index = ordered.binary_search_by(|(stored, _)| stored.cmp(&member)).unwrap();
-            Some(CompletedHead::new(index, archive))
-        }).collect());
-        let (members, generations): (Vec<_>, Vec<_>) = ordered.into_iter().map(|(member, (path, generation))| {
-            (member, (Arc::<str>::from(path.as_str()), generation.clone()))
-        }).unzip();
-        drop(sources);
-        let family = (Arc::from(members), deep, layout);
-        let generations = Arc::from(generations);
-        let output = Arc::from(output);
-        self.0.lock().unwrap().insert(family, (generations, output, heads));
+    fn insert(index: &mut CompletedIndex, family: &Arc<CompletedFamily>) {
+        for member in &family.members { index.insert(Arc::clone(&member.path), family); }
     }
 
-    fn output(&self, generations: &SourceGenerations, deep: bool, layout: u128) -> Option<PathBuf> {
-        // Rename changes a spelling, not an already extracted physical member.
-        // Keep the full family and content-generation checks, without another
-        // metadata pass or a search through all cached families.
-        let mut current: Vec<_> = generations.iter().map(|(path, generation)|
-            (CompletedMember::new(path, generation), (path, generation))).collect();
-        current.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let family = (current.iter().map(|(member, _)| member.clone()).collect(), deep, layout);
-        let current = current.iter().map(|(_, source)| source);
-        let output = {
-            let mut cache = self.0.lock().unwrap();
-            let (previous, output, _) = cache.receipts.peek_mut(&family)?;
-            if !current.clone().zip(previous.iter()).all(|((_, current), (_, previous))|
-                current.matches_input(previous)) {
-                return None;
-            }
-            Arc::clone(output)
-        };
-        let live = output.is_dir();
-        let mut cache = self.0.lock().unwrap();
-        if !cache.validate_output(&family, &output, live) { return None; }
-        let (previous, _, heads) = cache.receipts.peek_mut(&family).unwrap();
-        if current.clone().zip(previous.iter()).any(|((path, _), (stored, _))| stored.as_ref() != path.as_str()) {
-            // Keep the validated versions and publish the live names for late
-            // completion checks, retaining allocations for unchanged names.
-            let renamed = current.zip(previous.iter()).map(|((path, _), (stored, generation))| {
-                let path = if stored.as_ref() == path.as_str() { Arc::clone(stored) } else { Arc::from(path.as_str()) };
-                (path, generation.clone())
-            }).collect::<CompletedGenerations>();
-            let heads = heads.clone();
-            cache.insert(family, (renamed, Arc::clone(&output), heads));
-        } else {
-            cache.receipts.get(&family);
+    fn take(index: &mut CompletedIndex, id: &str, recursive: bool) -> Vec<Arc<CompletedFamily>> {
+        let families = index.affected(id, recursive);
+        for family in &families {
+            for member in &family.members { index.remove(&member.path, family); }
         }
-        Some(output.to_path_buf())
+        families
+    }
+
+    fn invalidate(&self, id: &str, recursive: bool) -> HashSet<Arc<str>> {
+        let removed = Self::take(&mut self.0.lock().unwrap(), id, recursive);
+        let mut retry = HashSet::new();
+        for family in removed {
+            for head in &family.heads {
+                let path = &family.members[head.index()].path;
+                if path.as_ref() != id && !(recursive && is_path_under(path, id)) {
+                    retry.insert(Arc::clone(path));
+                }
+            }
+        }
+        retry
+    }
+
+    fn rename(&self, old: &str, new: &str) {
+        let mut index = self.0.lock().unwrap();
+        for mut family in Self::take(&mut index, old, false) {
+            for member in &mut Arc::make_mut(&mut family).members {
+                if member.path.as_ref() == old { member.path = Arc::from(new); }
+            }
+            Self::insert(&mut index, &family);
+        }
+    }
+
+    fn remember(&self, sources: SourceGenerations, deep: bool, layout: u128, archives: &[ArchiveResult]) {
+        if sources.is_empty() { return; }
+        let mut members: Box<[_]> = sources.into_iter().map(|(path, generation)| CompletedMember {
+            path: Arc::from(path), object: generation.object_id(), size: generation.len,
+        }).collect();
+        members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let index = |path: &Path| {
+            let path = key(path);
+            members.binary_search_by(|member| member.path.as_ref().cmp(&path)).ok()
+        };
+        let heads = archives.iter().filter_map(|archive| {
+            let entry = if archive.scan_layout.observed {
+                CompletedEntry::View(index(&archive.path)?)
+            } else {
+                let disks = archive.source_paths.iter().map(|path| index(path)).collect::<Option<Box<[_]>>>()?;
+                if disks.len() != members.len() || disks.first().copied()? != index(&archive.path)? { return None; }
+                CompletedEntry::Volumes(disks)
+            };
+            Some(CompletedHead {
+                entry, format: archive.format.clone(), start: archive.offset,
+                end: archive.end_offset.filter(|_| !archive.scan_layout.observed || archive.scan_layout.distinguish_end),
+                view: archive.scan_layout.head_view, directory: archive.scan_layout.zip_directory_id.clone(),
+            })
+        }).collect();
+        let family = Arc::new(CompletedFamily { deep, layout, members, heads });
+        Self::insert(&mut self.0.lock().unwrap(), &family);
+    }
+
+    fn contains(&self, generations: &SourceGenerations, deep: bool, layout: u128) -> bool {
+        let Some(path) = generations.keys().next() else { return false; };
+        self.0.lock().unwrap().owners(path).any(|family| family.deep == deep && family.layout == layout
+            && family.members.len() == generations.len() && family.matches(generations))
+    }
+
+    fn candidates(&self, physical: &str, deep: bool) -> Vec<Arc<CompletedFamily>> {
+        self.0.lock().unwrap().owners(physical).filter(|family| family.deep == deep).cloned().collect()
+    }
+
+    fn live(&self, family: &Arc<CompletedFamily>) -> bool {
+        self.0.lock().unwrap().owners(&family.members[0].path).any(|current| Arc::ptr_eq(current, family))
+    }
+
+    fn volume(&self, generations: &SourceGenerations, deep: bool, input: &crate::io::archive_state::ArchiveInput)
+        -> Option<()> {
+        use crate::io::archive_state::{DomainMembers, VolumeSelection};
+        let plan = input.volume_attempts.as_deref()?;
+        let path = watch_path_key(&input.entry_path);
+        let positions = std::cell::OnceCell::new();
+        let mut domains = DomainMembers::default();
+        for family in self.candidates(&path, deep) {
+            let [head] = family.heads.as_ref() else { continue; };
+            let CompletedEntry::Volumes(disks) = &head.entry else { continue; };
+            // Relations identifies the RAR family. The worker reports the
+            // concrete handler after decoding the same physical head.
+            let same_format = head.format == input.format_hint
+                || (input.format_hint == "rar" && matches!(head.format.as_str(), "rar4" | "rar5"));
+            if family.members[disks[0]].path.as_ref() != path || !same_format
+                || head.directory != input.analysis.zip_directory_id || head.view.is_some()
+                || !family.matches(generations) { continue; }
+            // Additional choices can change the plan digest. Reuse only if the
+            // same ordered selection still belongs to a current layout.
+            let positions = positions.get_or_init(|| plan.sources.iter().enumerate()
+                .map(|(i, extent)| (watch_path_key(&extent.path), i)).collect::<HashMap<_, _>>());
+            if positions.len() != plan.sources.len() { return None; }
+            let Some(sources) = disks.iter().map(|&i| positions.get(family.members[i].path.as_ref()).copied())
+                .collect::<Option<Vec<_>>>() else { continue; };
+            let mut selection = VolumeSelection { layout: 0, sources };
+            for layout in 0..plan.layouts.len() {
+                selection.layout = layout;
+                let Ok(parts) = plan.selected_parts_indexed(&selection, &mut domains) else { continue; };
+                let extent = &parts[0].extent;
+                if extent.start != head.start || extent.end != head.end { continue; }
+                if self.live(&family) {
+                    return Some(());
+                }
+                break;
+            }
+        }
+        None
     }
 
     fn covers(&self, path: &Path, deep: bool, failure: Option<&ArchiveResult>) -> bool {
@@ -1464,35 +1498,16 @@ impl CompletedFamilies {
             if path == archive.path { Cow::Borrowed(physical.as_str()) }
             else { Cow::Owned(key(&archive.path)) }
         });
-        let candidates: Vec<_> = {
-            let mut cache = self.0.lock().unwrap();
-            let CompletedFamilyCache { receipts, members } = &mut *cache;
-            let Some(families) = members.get(physical.as_str()) else { return false; };
-            families.iter().filter(|family| family.1 == deep).filter_map(|family| {
-                let (generations, output, heads) = receipts.peek_mut(family).expect("indexed receipt");
-                let covered = heads.as_ref().map_or_else(
-                    || failure.is_none_or(|archive| !archive.scan_layout.observed),
-                    |heads| failure.zip(failure_path.as_deref()).is_some_and(|(archive, path)| {
-                        generations.iter().zip(family.0.iter()).find(|((stored, _), _)| stored.as_ref() == path)
-                            .is_some_and(|(_, member)| heads.iter().any(|head| head.covers(&family.0, member, archive)))
-                    }),
-                );
-                covered.then(|| (family.clone(), Arc::clone(generations), Arc::clone(output)))
-            }).collect()
-        };
-        for (family, generations, output) in candidates {
-            // Require the entire current family, not only the old request's head.
-            if !generations.iter().all(|(member, previous)| {
-                crate::io::reader::capture_file_generation(Path::new(member.as_ref()))
-                    .is_ok_and(|current| current.matches_input(previous))
-            }) { continue; }
-            let live = output.is_dir();
-            let mut cache = self.0.lock().unwrap();
-            if cache.receipts.peek_mut(&family).is_some_and(|(current, _, _)| Arc::ptr_eq(current, &generations))
-                && cache.validate_output(&family, &output, live) {
-                cache.receipts.get(&family);
-                return true;
+        for family in self.candidates(&physical, deep) {
+            if let Some((archive, path)) = failure.zip(failure_path.as_deref()) {
+                let covered = if family.heads.is_empty() { !archive.scan_layout.observed }
+                    else { family.heads.iter().any(|head| head.covers(&family.members, path, archive)) };
+                if !covered { continue; }
             }
+            if family.members.iter().all(|member| {
+                crate::io::reader::capture_file_generation(Path::new(member.path.as_ref()))
+                    .is_ok_and(|current| member.matches(&current))
+            }) && self.live(&family) { return true; }
         }
         false
     }
@@ -1562,9 +1577,8 @@ impl Hub {
         self.wake.notify_one();
     }
 
-    fn clear_idle_completed_families(&self) {
-        // Drop both entries and their allocated tables at the existing idle
-        // maintenance boundary, as main clears completed Watch generations.
+    fn clear_completed_families(&self) {
+        // A new monitoring scope has its own source inventory.
         let retired = std::mem::take(&mut *self.completed_families.0.lock()
             .unwrap_or_else(|error| error.into_inner()));
         drop(retired);
@@ -1911,7 +1925,7 @@ impl RootObserver {
                         std::collections::hash_map::Entry::Occupied(mut entry) => {
                             let (change, _) = entry.get_mut();
                             change.modified_only &= modified;
-                            if change.event.is_none() { change.event = event; }
+                            change.merge_event(event);
                         }
                         std::collections::hash_map::Entry::Vacant(entry) => {
                             entry.insert((PathChange { modified_only: modified, event, observation: None }, ordinary));
@@ -2461,7 +2475,7 @@ struct Active {
     password_scope: PathBuf,
     password_signature: Arc<str>,
     inputs: HashMap<String, AdmittedInput>,
-    dirty: HashSet<String>,
+    dirty: HashMap<String, bool>,
     cancel: Cancellation,
     groups: Arc<Mutex<SourceGroups>>,
     claimed: Arc<Mutex<ClaimedSources>>,
@@ -2509,7 +2523,7 @@ struct CompletionContext {
     password_signature: Arc<str>,
     inputs: Vec<WatchCandidateRow>,
     quiet: HashMap<String, quiet::Activity>,
-    dirty: HashSet<String>,
+    dirty: HashMap<String, bool>,
     claimed: Arc<Mutex<ClaimedSources>>,
     groups: HashMap<String, Arc<SourceGroup>>,
     toast: Option<super::toast::Activity>,
@@ -3076,7 +3090,7 @@ impl Scheduler {
         self.flatten_retries = HashMap::new();
         self.candidate_diagnostics = CandidateDiagnostics::default();
         self.cache_deadline = None;
-        self.hub.clear_idle_completed_families();
+        self.hub.clear_completed_families();
     }
 
     fn commit_idle_catalog(&mut self) {
@@ -3298,6 +3312,7 @@ impl Scheduler {
         if restart_scheduler || policy_changed {
             self.dedup_rebuild.take();
             self.drain_active(&mut Ok(()))?;
+            self.hub.clear_completed_families();
             // Main builds its new scheduler from the durable work. In-memory
             // candidates produced by the stop checkpoint must not mask pending
             // output cleanup or retained recovery under the new policy.
@@ -3894,7 +3909,6 @@ impl Scheduler {
                         self.checkpoint(&HashMap::new(), true, false)?;
                         engine.run_stage("catalog_maintenance", Origin::Watch, || {
                             self.commit_idle_catalog();
-                            self.hub.clear_idle_completed_families();
                             let batches: Vec<_> = self.flatten_retries.keys().cloned().collect();
                             batches.iter().try_for_each(|batch| self.retry_batch_flattens(batch, false))
                         })?
@@ -4019,7 +4033,7 @@ impl Scheduler {
         for path in paths {
             let id = watch_path_key(&path);
             // Reobserve a changed recovery source when its active owner settles.
-            if self.defer_claimed_path(&id) { continue; }
+            if self.defer_claimed_path(&id, false) { continue; }
             let entry = self.journal.state().entry_by_key(&id);
             if !self.pending.contains_key(&id) && entry.is_none()
                 && self.journal.state().pending_by_key(&id).is_none() { continue; }
@@ -4090,6 +4104,75 @@ impl Scheduler {
         Ok(())
     }
 
+    // Native rename pairs within one watched scope preserve the source.
+    // Transfer only settled observations. Pending downloads still need their
+    // first admission under the new name.
+    fn relocate_source(&mut self, old: &Path, new: &Path) -> io::Result<()> {
+        let from = key(old);
+        let to = key(new);
+        if from == to || self.pending.contains_key(&from) || self.active_paths.contains_key(&from)
+            || self.hub.claims.lock().unwrap().contains_key(&from) { return Ok(()); }
+        let Some((_, (root, scope))) = containing_root(&self.roots, &from) else { return Ok(()); };
+        if !scope.contains_key(&to) || self.catalog.is_owned(&to) { return Ok(()); }
+        let Some(previous) = self.catalog.observation_by_key(&from) else { return Ok(()); };
+        let Ok(Some(current)) = watch_candidate_for_path(new, Some(previous.change_usn)) else { return Ok(()); };
+        if quiet::content_changed(previous.size, previous.mtime, &previous.file_id(), previous.change_usn, &current) {
+            return Ok(());
+        }
+        self.scan_options(root.deep)?.catalog_update(&self.catalog, scope, Some(&current.path))?;
+        self.catalog.remember_observation(&current.path, current.size, current.mtime, &current.observation.file_id,
+            current.observation.change_usn, quiet::is_boundary(&current));
+        self.hub.completed_families.rename(&from, &to);
+        let state = self.journal.state();
+        let mut entries = state.volume_entries(&from, false);
+        if let Some(entry) = state.entry_by_key(&from).filter(|e| !e.waits_for_volume()) {
+            entries.push((Arc::from(from.as_str()), entry));
+        }
+        if !entries.is_empty() {
+            let mut ops = crate::watch_store::NativeWatchOperations::empty();
+            let mut groups = Vec::new();
+            for (id, mut entry) in entries {
+                if entry.continuation().is_some() { continue; }
+                let moved = id.as_ref() == from;
+                let record = Arc::make_mut(&mut entry);
+                if moved {
+                    ops.finish_pending(&record.path, None);
+                    record.path.clone_from(&current.path);
+                    record.change_usn = current.observation.change_usn;
+                    record.mtime = current.mtime;
+                }
+                let relocate = |group: &mut Value| {
+                    let replace = |path: &mut Value| {
+                        if path.as_str().is_some_and(|path| crate::path_keys::path_key(path) == from) {
+                            *path = json!(current.path);
+                        }
+                    };
+                    replace(&mut group["path"]);
+                    if let Some(members) = group["members"].as_array_mut() {
+                        members.iter_mut().for_each(replace);
+                    }
+                };
+                if let Some(segments) = record.failure_payload.get_mut("segments").and_then(Value::as_array_mut) {
+                    segments.iter_mut().for_each(relocate);
+                }
+                let visible = record.displays_blocker();
+                if let Some(group) = record.failure_payload.get_mut("source_group") {
+                    relocate(group);
+                    if visible { groups.push(group.clone()); }
+                }
+                state.forget_volume_checks(&id, false);
+                ops.put_entry(entry);
+            }
+            self.journal.commit(false, |_| Ok(ops))?;
+            // No pipeline runs for a rename. Rebind the live aliases to the
+            // committed members before the old name's departure is projected.
+            if !groups.is_empty() {
+                self.journal.log(json!({"event":"pipeline_sources_claimed","groups":groups}));
+            }
+        }
+        Ok(())
+    }
+
     fn observe_root_changes(&mut self, changes: &mut RootChanges) -> io::Result<()> {
         if self.settings.watch.deduplication != config::WatchDeduplication::None {
             for root in &changes.topology_roots {
@@ -4117,6 +4200,11 @@ impl Scheduler {
         }
         let engine = Arc::clone(&self.engine);
         engine.run_stage("watch_directory", Origin::Watch, || {
+            for (path, change) in &changes.paths {
+                if let Some(CandidateEvent::Moved(old)) = &change.event {
+                    self.relocate_source(old, path)?;
+                }
+            }
             for (id, paths) in &changes.changed_roots {
                 if let Some((_, scope)) = self.roots.get(id) {
                     let invalid = self.validate_generated_sources(scope, Some(paths))?;
@@ -4289,11 +4377,15 @@ impl Scheduler {
         let mut baseline_count = 0;
         for (id, root, scope, identity, current, cached) in probes {
             let baseline = self.resuming || self.baseline_roots.contains(&id);
-            let refresh = |options: &NativeDirectoryScanOptions, catalog: &NativeWatchCatalog, path: Option<&str>| {
+            let mut removed = Vec::new();
+            let mut refresh = |options: &NativeDirectoryScanOptions, catalog: &NativeWatchCatalog, path: Option<&str>| {
                 if baseline {
                     options.catalog_baseline(catalog, &scope, path).map(|errors| (errors, Vec::new()))
                 } else {
-                    options.catalog_refresh(catalog, &scope, path)
+                    options.catalog_refresh(catalog, &scope, path).map(|(errors, arrivals, mut departed)| {
+                        removed.append(&mut departed);
+                        (errors, arrivals)
+                    })
                 }
             };
             let range = match (&current, &cached) {
@@ -4410,6 +4502,11 @@ impl Scheduler {
                         paths.push(path.to_owned());
                     }
                 }
+            }
+            // An overflow or a directory-only notification may have no
+            // individual removal names. Use the same catalog delta as the WAL.
+            for member in removed {
+                if recorded_file_is_absent(&member) { self.departed(&member, false, None)?; }
             }
             if self.settings.watch.deduplication != config::WatchDeduplication::None {
                 if baseline {
@@ -4604,12 +4701,47 @@ impl Scheduler {
             && (self.active_paths.contains_key(key) || self.hub.claims.lock().unwrap().contains_key(key))
     }
 
+    // A content write and a departure end the same source lifetime. Only
+    // actual members can retire a result, even after a filename change.
+    fn invalidate_member(&mut self, id: &str, recursive: bool, arriving: Option<&quiet::Activity>) -> io::Result<()> {
+        let mut heads = self.hub.completed_families.invalidate(id, recursive);
+        let state = self.journal.state();
+        let mut retired = Vec::new();
+        for (name, entry) in state.volume_entries(id, recursive) {
+            if name.as_ref() == id || (recursive && is_path_under(&name, id)) { continue; }
+            // Multi-segment carriers own successful sibling checkpoints.
+            // Existing per-segment recovery revalidates the affected input.
+            if entry.continuation().is_some() || entry.failure_payload.contains_key("segments") {
+                state.forget_volume_checks(&name, false);
+                if arriving.is_none() { heads.insert(name); }
+                continue;
+            }
+            retired.push(name.to_string());
+            heads.insert(name);
+        }
+        if !retired.is_empty() {
+            self.journal.commit(false, |_| Ok(crate::watch_store::NativeWatchOperations::retire_entries(retired)))?;
+        }
+        for head in heads {
+            if let Some(quiet) = arriving {
+                // An open writer gates the retry, including an embedded head.
+                quiet.retry_head(id, Path::new(head.as_ref()));
+            } else if !self.pending.contains_key(head.as_ref()) {
+                let Some((root, _)) = containing_root(&self.roots, &head) else { continue; };
+                self.observe_candidate_with_event(&root.clone(), head.to_string(), CandidateAdmission::VolumeRetry,
+                    None, None, None, Some(&CandidateEvent::Business("volume_departed")), None)?;
+            }
+        }
+        Ok(())
+    }
+
     fn departed(&mut self, path: &str, recursive: bool, detached_admission: Option<&str>) -> io::Result<()> {
         if self.settings.watch.deduplication != config::WatchDeduplication::None {
             if recursive { dedup::invalidate_tree(&self.dedup, path)?; }
             else { dedup::invalidate(&self.dedup, [path])?; }
         }
         let path_key = watch_path_key(path);
+        if !recursive { self.defer_claimed_path(&path_key, true); }
         self.candidate_diagnostics.retire_path(&path_key, recursive);
         self.journal.state().forget_volume_checks(&path_key, recursive);
         let mut available = HashMap::new();
@@ -4644,7 +4776,8 @@ impl Scheduler {
         }
         self.journal.log(json!({"event":"candidate_departed","path":path,"recursive":recursive}));
         self.catalog.forget_missing_observation(path, recursive);
-        self.retire_missing_entries(Some(&path_key), recursive, departed_admissions)
+        self.retire_missing_entries(Some(&path_key), recursive, departed_admissions)?;
+        self.invalidate_member(&path_key, recursive, None)
     }
 
     #[cfg(test)]
@@ -4652,7 +4785,7 @@ impl Scheduler {
         self.observe_candidate_with_quiet(root_id, path, admission, None, None, None)
     }
 
-    fn defer_claimed_path(&mut self, id: &str) -> bool {
+    fn defer_claimed_path(&mut self, id: &str, removed: bool) -> bool {
         let claimed;
         let owner = if let Some(owner) = self.active_paths.get(id) {
             Some(owner)
@@ -4662,7 +4795,7 @@ impl Scheduler {
         };
         let Some(owner) = owner else { return false; };
         if let Some(active) = self.active.get_mut(owner.as_ref()) {
-            active.dirty.insert(id.to_owned());
+            *active.dirty.entry(id.to_owned()).or_default() |= removed;
         }
         true
     }
@@ -4700,7 +4833,8 @@ impl Scheduler {
         {
             return Ok(());
         }
-        if self.defer_claimed_path(&id) { return Ok(()); }
+        let returned = matches!(event, Some(CandidateEvent::Removed));
+        if self.defer_claimed_path(&id, returned) { return Ok(()); }
         let previous = self.catalog.observation_by_key(&lexical_key);
         let blocked = self.journal.state().entry_by_key(&id);
         let interrupted = blocked
@@ -4730,6 +4864,14 @@ impl Scheduler {
         let (candidate, observed_now, observed_at) = match current {
             Ok((Some(candidate), now, at)) => (candidate, now, at),
             Ok((None, _, _)) => {
+                // A truncation to zero retires the old bytes immediately;
+                // there is no readable candidate until data arrives again.
+                if (previous.is_some() || blocked.is_some())
+                    && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+                    self.retire_recovery(std::iter::once(path.clone()))?;
+                    self.catalog.content_changed(&path);
+                    self.invalidate_member(&id, false, None)?;
+                }
                 self.candidate_diagnostics.log_unobservable(
                     &self.journal, admission_now(), &id, &path);
                 return Ok(());
@@ -4745,15 +4887,15 @@ impl Scheduler {
             }
         };
         // Workers can acquire a sibling while the filesystem probe runs.
-        if self.defer_claimed_path(&id) { return Ok(()); }
+        if self.defer_claimed_path(&id, returned) { return Ok(()); }
         if recovery.is_some() && blocked.as_ref().is_some_and(|before|
             crate::postprocess::watch_source_changed(before.size.max(0) as u64, before.mtime,
                 &before.file_id, before.change_usn, &candidate)) {
             self.retire_recovery(std::iter::once(path))?;
             return Ok(());
         }
-        let blocked_unchanged = blocked.as_ref().is_some_and(|before| !entry_changed(before, &candidate));
-        let unchanged = if let Some(before) = self.pending.get(&id).map(|entry| &entry.candidate) {
+        let blocked_unchanged = !returned && blocked.as_ref().is_some_and(|before| !entry_changed(before, &candidate));
+        let unchanged = !returned && if let Some(before) = self.pending.get(&id).map(|entry| &entry.candidate) {
             !quiet::changed(before, &candidate)
         } else if let Some(before) = captured {
             !quiet::changed(before, &candidate)
@@ -4827,7 +4969,12 @@ impl Scheduler {
             }
             return Ok(());
         }
-        if !unchanged { self.catalog.content_changed(&path); }
+        if !unchanged {
+            self.catalog.content_changed(&path);
+            if returned || previous.is_some() || captured.is_some() || blocked.is_some() {
+                self.invalidate_member(&id, false, Some(&activity))?;
+            }
+        }
         // Retire blockers from the replaced generation before peer recovery
         // can invalidate that old input and discard this new pending arrival.
         if let Some(retired) = interrupted.or_else(|| blocked.as_ref().filter(|_| !blocked_unchanged)) {
@@ -4841,7 +4988,7 @@ impl Scheduler {
         }
         let prior = self.pending.remove(&id);
         let became_active = prior.is_none();
-        let new_identity = prior.as_ref().map_or_else(
+        let new_identity = returned || prior.as_ref().map_or_else(
             || {
                 previous.as_ref().map_or_else(
                     || captured.is_some_and(|old| old.observation.file_id != candidate.observation.file_id || old.size > candidate.size),
@@ -5124,7 +5271,7 @@ impl Scheduler {
         if !entry.is_missing_volume() && self.pending.contains_key(&id) { return Ok(()); }
         if !self.journal.state().volume_check_needed(&id, entry, revision, retry_incomplete) { return Ok(()); }
         self.invalidate_recovery(std::iter::once(entry.path.as_str()))?;
-        if self.journal.state().entry_by_key(&id).is_none() || self.defer_claimed_path(&id) { return Ok(()); }
+        if self.journal.state().entry_by_key(&id).is_none() || self.defer_claimed_path(&id, false) { return Ok(()); }
         let policy = &self.roots[&root].0;
         let mut request = Request::with_config(vec![PathBuf::from(&entry.path)], Mode::Extract, Arc::clone(&self.settings));
         request.origin = Origin::Watch;
@@ -5673,6 +5820,7 @@ impl Scheduler {
             let content_changed = quiet::changed(&pending.candidate, &current);
             if content_changed {
                 self.catalog.content_changed(&current.path);
+                self.invalidate_member(&id, false, Some(&pending.quiet))?;
             }
             if content_changed && !captured {
                 let boundary = quiet::is_boundary(&current);
@@ -6067,7 +6215,7 @@ impl Scheduler {
                 password_scope,
                 password_signature: password_signature.into(),
                 inputs: candidates.into_iter().collect(),
-                dirty: HashSet::new(),
+                dirty: HashMap::new(),
                 cancel,
                 groups,
                 claimed,
@@ -6212,10 +6360,10 @@ impl Scheduler {
         let members: HashSet<_> = root.groups.keys().cloned()
             .chain(std::iter::once(root.root_key)).collect();
         let mut inputs = Vec::new();
-        let mut dirty = HashSet::new();
+        let mut dirty = HashMap::new();
         let mut quiet = HashMap::new();
         for member in &members {
-            if let Some(path) = active.dirty.take(member) { dirty.insert(path); }
+            if let Some((path, removed)) = active.dirty.remove_entry(member) { dirty.insert(path, removed); }
             if let Some((path, input)) = active.inputs.remove_entry(member) {
                 inputs.push(input.candidate);
                 quiet.insert(path, input.quiet);
@@ -6321,13 +6469,18 @@ impl Scheduler {
     }
 
     fn observe_released_member(&mut self, root: &str, id: &str, claimed: &Mutex<ClaimedSources>,
-        quiet: &HashMap<String, quiet::Activity>) -> io::Result<bool> {
+        quiet: &HashMap<String, quiet::Activity>, removed: bool) -> io::Result<bool> {
+        if removed && recorded_file_is_absent(id) {
+            self.invalidate_member(id, false, None)?;
+            return Ok(false);
+        }
         if !self.pending.contains_key(id) {
             let before = claimed.lock().unwrap().candidates.get(id).and_then(Option::as_ref).cloned();
             // Only a surviving blocker may authorize a retry outside the watched root.
             self.observe_candidate_with_event(root, id.to_owned(), CandidateAdmission::Observe,
                 None, before.as_ref(), quiet.get(id).cloned(),
-                Some(&CandidateEvent::Business("pipeline_claim_released")), None)?;
+                Some(if removed { &CandidateEvent::Removed }
+                    else { &CandidateEvent::Business("pipeline_claim_released") }), None)?;
         }
         Ok(self.pending.contains_key(id))
     }
@@ -6339,7 +6492,7 @@ impl Scheduler {
             active.groups.keys().filter(|path| self.active_paths.get(*path).is_none_or(|owner| owner.as_ref() == batch)),
             &active.claimed, &mut active.inputs, &mut active.quiet,
             |id, current| {
-                active.dirty.remove(id);
+                if active.dirty.get(id) == Some(&false) { active.dirty.remove(id); }
                 self.catalog.remember_observation(&current.path, current.size, current.mtime,
                     &current.observation.file_id, current.observation.change_usn, quiet::is_boundary(current));
             },
@@ -6350,8 +6503,8 @@ impl Scheduler {
         let result = self.apply_completion_blocking(batch, &active, completed, &mut quiet, &mut dirty)?;
         // Publish the old generation first. An interrupted blocker then
         // suppresses only that generation, not a replacement during claim.
-        for path in dirty {
-            if self.observe_released_member(&active.root, &path, &active.claimed, &quiet)? {
+        for (path, removed) in dirty {
+            if self.observe_released_member(&active.root, &path, &active.claimed, &quiet, removed)? {
                 if let Some(group) = active.groups.get(&path).filter(|_| !cancelled) {
                     self.pending[&path].quiet.retry_head(&path, &group.path);
                 }
@@ -6366,7 +6519,7 @@ impl Scheduler {
     }
 
     fn apply_completion_blocking(&mut self, batch: &str, active: &CompletionContext, completed: Completed,
-        quiet: &mut HashMap<String, quiet::Activity>, dirty: &mut HashSet<String>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
+        quiet: &mut HashMap<String, quiet::Activity>, dirty: &mut HashMap<String, bool>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         let published_outputs = if completed.outputs.is_empty() {
             Vec::new()
         } else {
@@ -6481,8 +6634,15 @@ impl Scheduler {
                 return Ok((Outcome::default(), finish));
             }
         };
-        self.catalog.retire_consumed(outcome.archives.iter().flat_map(|archive| archive.source_paths.iter().map(PathBuf::as_path))
+        let consumed = self.catalog.retire_consumed(outcome.archives.iter()
+            .flat_map(|archive| archive.source_paths.iter().map(PathBuf::as_path))
             .collect::<HashSet<_>>().into_iter());
+        // Source cleanup can precede its native notification. Release the
+        // consumed membership here, without scheduling work on deleted inputs.
+        if !consumed.is_empty() {
+            let mut index = self.hub.completed_families.0.lock().unwrap();
+            for path in consumed { CompletedFamilies::take(&mut index, &path, false); }
+        }
         let input_failures = outcome.input_failures();
         let (by_path, success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
         for archive in &outcome.archives {
@@ -6699,16 +6859,18 @@ impl Scheduler {
         let mut reported_discovery = HashSet::new();
         for candidate in &active.inputs {
             let id = watch_path_key(&candidate.path);
-            if self.pending.contains_key(&id)
-
-                || unfinished.contains(&id)
-            {
+            if self.pending.contains_key(&id) || unfinished.contains(&id) {
                 continue;
             }
+            // A shared proposal has no unique owner until selection. Resolve
+            // its successful aliases from the actual result, so each physical
+            // arrival retires its own WAL row but only one head publishes done.
             let group = groups.get(&id);
-            let canonical = group.map_or(Cow::Borrowed(candidate.path.as_str()), |group| {
-                group.path.to_string_lossy()
-            });
+            let canonical = group.map(|group| &group.path).or_else(|| {
+                let [archive] = by_path.get(&id)?.as_slice() else { return None; };
+                (archive.depth == start_depth && archive.failure.is_none() && archive.source_paths.len() > 1
+                    && !error_paths.contains_key(&id)).then_some(&archive.path)
+            }).map_or(Cow::Borrowed(candidate.path.as_str()), |path| path.to_string_lossy());
             let canonical_key = (canonical.as_ref() != candidate.path).then(|| watch_path_key(&canonical));
             let canonical_id = canonical_key.as_deref().unwrap_or(&id);
             let alias = (canonical_id != id).then_some(id.as_str());
@@ -6785,8 +6947,8 @@ impl Scheduler {
                 let mut changed = false;
                 for member in &group.unwrap().members {
                     let member_id = watch_path_key(member);
-                    dirty.remove(&member_id);
-                    if self.observe_released_member(&active.root, &member_id, &active.claimed, quiet)? {
+                    let removed = dirty.remove(&member_id).unwrap_or(false);
+                    if self.observe_released_member(&active.root, &member_id, &active.claimed, quiet, removed)? {
                         self.pending[&member_id].quiet.retry_head(&member_id, &group.unwrap().path);
                         changed = true;
                     }
@@ -7124,7 +7286,7 @@ impl Scheduler {
         operations: &mut crate::watch_store::NativeWatchOperations,
     ) -> io::Result<()> {
         let id = watch_path_key(path);
-        if self.pending.contains_key(&id) || self.defer_claimed_path(&id) { return Ok(()); }
+        if self.pending.contains_key(&id) || self.defer_claimed_path(&id, false) { return Ok(()); }
         if recorded_file_is_absent(path) {
             operations.finish_pending(path, None);
             return Ok(());
@@ -7871,21 +8033,15 @@ impl Observer for WatchObserver {
             .then(|| GeneratedSource::from_generation(path, &generation))
     }
 
-    fn completed_sources(&self, generations: &SourceGenerations, layout: u128) -> io::Result<Option<PathBuf>> {
-        Ok(self.hub.completed_families.output(generations, self.deep, layout))
+    fn completed_sources(&self, generations: &SourceGenerations, layout: u128,
+        volume: Option<&crate::io::archive_state::ArchiveInput>) -> bool {
+        let completed = &self.hub.completed_families;
+        completed.contains(generations, self.deep, layout)
+            || volume.is_some_and(|input| completed.volume(generations, self.deep, input).is_some())
     }
 
-    fn sources_processed(
-        &self,
-        generations: SourceGenerations,
-        layout: u128,
-        output: Option<&Path>,
-        archives: Option<&[ArchiveResult]>,
-    ) -> io::Result<()> {
-        if let Some(output) = output {
-            self.hub.completed_families.remember(generations, self.deep, layout, output, archives);
-        }
-        Ok(())
+    fn sources_processed(&self, generations: SourceGenerations, layout: u128, archives: &[ArchiveResult]) {
+        self.hub.completed_families.remember(generations, self.deep, layout, archives);
     }
 
     fn claim_sources<'a>(&self, path: &Path, members: &[String], depth: usize,

@@ -621,7 +621,7 @@ def test_password_blocked_split_group_retires_departed_non_head_member(package, 
     package.json("daemon", "start", "-nt")
     events = package.data / ".sunpack_watch" / "events.json"
 
-    def wait_members(expected):
+    def wait_members(expected, status):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             try:
@@ -629,19 +629,29 @@ def test_password_blocked_split_group_retires_departed_non_head_member(package, 
             except subprocess.CalledProcessError:
                 pass
             else:
-                blocked = [row for row in rows if row.get("event") == "failed_password"
+                blocked = [row for row in rows if row.get("event") in {"failed_password", "suspended_missing_volume"}
                            and Path(row.get("path", "")) == parts[0]]
-                if len(blocked) == 1 and {
+                if len(blocked) == 1 and blocked[0]["event"] == status and {
                     Path(member) for member in blocked[0].get("group", {}).get("members", [])
                 } == expected:
-                    return
+                    return blocked[0]["ts"]
             time.sleep(0.05)
-        pytest.fail("Password blocker did not publish the current physical member set")
+        pytest.fail(f"Expected {status} for the current member set, got {rows!r}")
 
     try:
-        wait_members(set(parts))
+        attempt = wait_members(set(parts), "failed_password")
+        # A rename updates the live blocker without a new attempt. Check both
+        # the member aliases and the canonical path before removing a volume.
+        for index in (-1, 0):
+            original = parts[index]
+            parts[index] = original.rename(original.with_suffix(".renamed"))
+            assert wait_members(set(parts), "failed_password") == attempt
+            parts[index] = parts[index].rename(original)
+            assert wait_members(set(parts), "failed_password") == attempt
         # No write to the head or password change accompanies this departure.
-        parts[-1].replace(tmp_path / parts[-1].name)
-        wait_members(set(parts[:-1]))
+        away = parts[-1].replace(tmp_path / parts[-1].name)
+        wait_members(set(parts[:-1]), "suspended_missing_volume")
+        away.replace(parts[-1])
+        wait_members(set(parts), "failed_password")
     finally:
         package.json("daemon", "stop")

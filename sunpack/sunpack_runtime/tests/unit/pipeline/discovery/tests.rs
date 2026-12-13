@@ -3,6 +3,41 @@ use super::*;
 const STORED_ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00item.txtpayloadPK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00item.txtPK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x006\x00\x00\x00-\x00\x00\x00\x00\x00";
 
 #[test]
+fn raw_zip_disjoint_heads_keep_only_compatible_tails() {
+    let root = crate::test_support::temp_file("zip_peer_tails", &[]);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    for dir in ["one", "two"] { std::fs::create_dir(root.join(dir)).unwrap(); }
+    for (head, tail, first) in [("one/set.red", "two/set.gray", b'r'), ("two/set.blue", "one/set.gold", b'b')] {
+        let mut bytes = STORED_ZIP.to_vec();
+        // Change the first member name in both records, keeping identical geometry.
+        bytes[30] = first;
+        bytes[45 + 46] = first;
+        std::fs::write(root.join(head), &bytes[..40]).unwrap();
+        std::fs::write(root.join(tail), &bytes[42..]).unwrap();
+    }
+    std::fs::write(root.join("set.opaque"), &STORED_ZIP[40..42]).unwrap();
+    let mut request = Request::new(vec![root.clone()], super::super::Mode::Scan);
+    request.recursive = true;
+    let options = scan_options(&request.config, false).unwrap();
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let mut result = discover(&request, &options, &candidates, false).unwrap();
+    // Watch combines a prepared plan with fresh discovery. Both may list
+    // the same unconfirmed middle disk without sharing a carrier.
+    merge_shared_inputs(&mut result.tasks, &mut result.blocked_paths);
+    assert_eq!(result.tasks.len(), 2);
+    let mut pairs: Vec<_> = result.tasks.iter().flat_map(|task| &task.inputs).map(|logical| {
+        let plan = logical.input.volume_attempts.as_ref().unwrap();
+        assert_eq!(plan.sources.len(), 3);
+        let name = |i: usize| Path::new(&plan.sources[i].path).file_name().unwrap().to_str().unwrap();
+        (name(0), name(if name(1) == "set.opaque" { 2 } else { 1 }))
+    }).collect();
+    pairs.sort_unstable();
+    assert_eq!(pairs, [("set.blue", "set.gold"), ("set.red", "set.gray")]);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
     let mut bytes = b"prefix".to_vec();
     bytes.extend_from_slice(&STORED_ZIP[..STORED_ZIP.len() - 12]);

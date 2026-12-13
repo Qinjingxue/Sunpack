@@ -20,7 +20,6 @@ use crate::scan::pe_overlay::{inspect_pe_image_native, PeProbe, PeState};
 use rayon::prelude::*;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 
 use super::dispatch;
@@ -1160,34 +1159,10 @@ impl NativeCandidateTable {
         let mut positions: HashMap<String, usize> = HashMap::new();
         let mut unique_len = 0;
         for index in 0..self.rows.len() {
-            let key = match &self.rows[index] {
-                Candidate::File(table, index) => path_key(&table.paths[*index]),
-                Candidate::Relation(group) => {
-                    let data = group.candidate_data();
-                    // Encryption-header partitions already have a stable
-                    // representative. A filename-family key would erase an
-                    // independent encrypted set sharing the same display name.
-                    if data.is_split && group.entry_anchor()
-                        .is_none_or(|a| a.rar5_encryption.is_none()) {
-                        let parent = Path::new(data.entry_path)
-                            .parent()
-                            .unwrap_or_else(|| Path::new(""));
-                        let split_family = data.split_family();
-                        let family = if split_family.is_empty() {
-                            data.format_hint
-                        } else {
-                            split_family.as_ref()
-                        };
-                        path_key(
-                            &parent
-                                .join(format!("{}\x1f{}", case_key(&data.logical_name()), family))
-                                .to_string_lossy(),
-                        )
-                    } else {
-                        path_key(data.entry_path)
-                    }
-                }
-            };
+            // Relations has already grouped alternative layouts by entry.
+            // Independent heads can share both a display name and every
+            // continuation candidate. Only collapse routes to the same entry.
+            let key = path_key(self.rows[index].path());
             match positions.entry(key) {
                 Entry::Occupied(existing) => {
                     let position = *existing.get();

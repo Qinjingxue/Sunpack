@@ -196,7 +196,7 @@ impl RunOutcome {
 
     /// Keep the physical task summary after the root's observer has consumed
     /// the detailed results and completed any relocation.
-    pub fn compact_completed_extract(&mut self) {
+    pub fn compact_completed_extract(&mut self, watch: bool) {
         if !self.settled() { return; }
         // A blocked descendant needs receipts for its ancestors and siblings.
         if !self.scan_incomplete && self.errors.is_empty() && self.cleanup_results.is_empty()
@@ -210,13 +210,13 @@ impl RunOutcome {
                 if archive.failure.is_none() && !archive.partial {
                     archive.output = archive.output.as_deref().and_then(|path| std::path::absolute(path).ok());
                 }
-                archive.release_extract_provenance();
+                archive.release_extract_provenance(watch);
             }
             return;
         }
         let Results { blocks, tail, incomplete, cancelled, .. } = std::mem::take(&mut self.archives);
         let entries = blocks.into_iter().flatten().chain(tail).map(|mut archive| {
-            archive.release_extract_provenance();
+            archive.release_extract_provenance(watch);
             archive
         });
         let groups = group_archives(entries, crate::path_keys::path_key);

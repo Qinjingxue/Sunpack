@@ -346,7 +346,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             members: vec![old.path.clone(), same.path.clone()] });
         let groups: HashMap<_, _> = group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect();
         scheduler.hub.claims.lock().unwrap().extend(groups.keys().map(|path| (path.clone(), Arc::<str>::from("owner"))));
-        let dirty = HashSet::from([key(&source), key(&sibling)]);
+        let dirty = HashMap::from([(key(&source), false), (key(&sibling), false)]);
         scheduler.apply_completion("owner", CompletionContext {
             max_depth: usize::MAX,
             deep: false,
@@ -388,7 +388,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             scheduler.apply_completion("claim", CompletionContext {
                 max_depth: usize::MAX, deep: false, root: key(&watched), recovery: None,
                 password_scope: watched.clone(), password_signature: Arc::default(),
-                inputs: vec![candidate], quiet: HashMap::new(), dirty: HashSet::new(),
+                inputs: vec![candidate], quiet: HashMap::new(), dirty: HashMap::new(),
                 claimed: Arc::new(Mutex::new(claimed)), toast: None, task: None,
                 groups: group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect(),
             }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
@@ -425,15 +425,14 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 batch: Arc::from("new-success"), toast: None, hub: Arc::clone(&scheduler.hub),
                 groups: Arc::default(), claimed: Arc::default(),
             };
-            // Main remembers complete source output even if a child failed.
-            observer.sources_processed(generations.clone(), 1, Some(&output), None).unwrap();
-            assert_eq!(observer.completed_sources(&generations, 1).unwrap(), Some(output.clone()));
+            observer.sources_processed(generations.clone(), 1, &[]);
+            assert!(observer.completed_sources(&generations, 1, None));
             let mut outcome = Outcome::default();
             outcome.archives.push(old);
             scheduler.apply_completion("late-old-failure", CompletionContext {
             max_depth: usize::MAX,
                 deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
-                inputs: vec![candidate.clone()], quiet: HashMap::new(), dirty: HashSet::new(),
+                inputs: vec![candidate.clone()], quiet: HashMap::new(), dirty: HashMap::new(),
                 claimed: Arc::default(), groups: HashMap::new(), toast: None, task: None,
             }, Completed { cancelled: false, result: Ok(outcome),
                  outputs: BTreeMap::new() }).unwrap();

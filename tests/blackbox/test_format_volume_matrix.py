@@ -126,6 +126,29 @@ def test_renamed_rar5_volumes_resolve_encrypted_headers_before_numbering(package
         assert (output / "renamed" / case.marker_name).read_text(encoding="utf-8") == case.marker_text
 
 
+@pytest.mark.parametrize("kind", ["rar", "zip", "7z"])
+def test_opaque_same_stem_preserves_both_split_archives(package, tmp_path, kind):
+    # Distinct heads can share every middle-slot candidate. A successful
+    # command with just one of the two deliveries is still a discovery loss.
+    inputs, output = tmp_path / "inputs", tmp_path / "out"
+    inputs.mkdir()
+    cases = []
+    for label, suffixes in (("left", ("qtw", "mkb", "fzp", "iyr")),
+                            ("right", ("jvd", "edk", "unx", "lqh"))):
+        case = ArchiveFixtureFactory().create(
+            tmp_path, label, kind, split=True, compression_level=0,
+            payload_size=160 * 1024, split_volume_size=48 * 1024,
+        )
+        cases.append(case)
+        for part, suffix in zip(sorted(case.archive_dir.iterdir()), suffixes, strict=True):
+            part.rename(inputs / f"bundle.{suffix}")
+    report = package.json("extract", "-c", "k", "-o", output, inputs)
+    assert report["summary"]["success_count"] == 2, report
+    for case in cases:
+        marker, = output.rglob(case.marker_name)
+        assert marker.read_text(encoding="utf-8") == case.marker_text
+
+
 def test_encrypted_rar5_same_stem_keeps_independent_sets_and_singleton(package, tmp_path):
     # Same password and stem cannot distinguish independent sets. The single
     # set test cannot catch cross-set merging during cached password retry.

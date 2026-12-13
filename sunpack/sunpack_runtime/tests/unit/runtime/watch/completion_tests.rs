@@ -56,10 +56,11 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     let head_path = base.join("outer.001");
     let tail_path = base.join("outer.002");
     let other_path = base.join("other.zip");
+    let shared = base.join("other.tail");
     let head = head_path.as_path();
     let tail = tail_path.as_path();
     let other = other_path.as_path();
-    for path in [head, tail, other] { fs::write(path, b"archive").unwrap(); }
+    for path in [head, tail, other, &shared] { fs::write(path, b"archive").unwrap(); }
     let group = Arc::new(SourceGroup {
         path: head.into(),
         members: vec![head.to_string_lossy().into(), tail.to_string_lossy().into()],
@@ -73,17 +74,19 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     partial.partial = true;
     partial.source_paths.push(tail.into());
     let mut outcome = Outcome::default();
+    // Shared discovery aliases have no unique group until actual selection.
+    let mut selected = completion_archive(other.to_str().unwrap(), 1, None);
+    selected.source_paths.push(shared.clone());
     outcome.archives = vec![full, partial,
-        completion_archive(base.join("outer/inner.zip").to_str().unwrap(), 2, None),
-        completion_archive(other.to_str().unwrap(), 1, None)];
+        completion_archive(base.join("outer/inner.zip").to_str().unwrap(), 2, None), selected];
     let context = CompletionContext {
             max_depth: usize::MAX,
         deep: true, root: key(&base), recovery: None, password_scope: base.clone(),
         password_signature: password_source_signature(&scheduler.user_password_signature,
             &scheduler.passwords.snapshot().scope_signature(&base)).into(),
-        inputs: [head, tail, other].into_iter().map(|path|
+        inputs: [head, tail, &shared, other].into_iter().map(|path|
             watch_candidate_for_path(path, None).unwrap().unwrap()).collect(),
-        quiet: HashMap::new(), dirty: HashSet::new(), claimed: Arc::default(),
+        quiet: HashMap::new(), dirty: HashMap::new(), claimed: Arc::default(),
         groups, toast: None, task: None,
     };
     scheduler.apply_completion("one-batch", context, Completed {

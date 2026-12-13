@@ -137,7 +137,7 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
         assert_eq!(published.len(), 1);
     }))));
 
-    let (errors, arrivals) = options.catalog_refresh(&catalog, &scope, None).unwrap();
+    let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, None).unwrap();
     assert!(errors.is_empty());
     // Published output retains its identity baseline for ordinary admission;
     // returning it for observation does not make it a new arrival.
@@ -204,7 +204,7 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     assert!(!catalog.is_owned(file.to_str().unwrap()));
     assert!(catalog.generated_observation(file.to_str().unwrap()).is_none());
     fs::write(&file, b"a later active edit remains eligible").unwrap();
-    let (errors, arrivals) = options.catalog_refresh(&catalog, &scope, file.to_str()).unwrap();
+    let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, file.to_str()).unwrap();
     assert!(errors.is_empty());
     assert_eq!(arrivals, vec![file.to_str().unwrap().to_owned()]);
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();

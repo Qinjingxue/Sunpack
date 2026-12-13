@@ -546,7 +546,7 @@ impl NativeDirectoryScanOptions {
         state: &NativeWatchCatalog,
         scope: &crate::scan::scope::NativeDiscoveryScope,
         changed: Option<&str>,
-    ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>)> {
+    ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
         update_catalog(self, state, scope, changed, true, false)
     }
 
@@ -1798,7 +1798,7 @@ impl NativeWatchCatalog {
                     if !dependency || key.as_ref() != crate::path_keys::resolved_path_key(Path::new(path)) { continue; }
                 }
                 let prepared = scan_catalog(options, self, scope, target, true)?;
-                let (errors, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
+                let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
                 covered.insert(target_key.trim_end_matches('\\'));
                 let mut buckets = HashSet::new();
@@ -1966,10 +1966,10 @@ impl NativeWatchCatalog {
         Ok(invalidated)
     }
 
-    pub(crate) fn retire_consumed<'a>(&self, paths: impl Iterator<Item = &'a Path>) {
+    pub(crate) fn retire_consumed<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> Vec<String> {
         let missing: Vec<_> = paths.filter(|path| matches!(path.try_exists(), Ok(false)))
             .map(|path| crate::path_keys::path_key(&path.to_string_lossy())).collect();
-        if missing.is_empty() { return; }
+        if missing.is_empty() { return missing; }
         let mut guard = self.catalogs.lock().unwrap();
         let tables = guard.edit();
         let mut changes = Vec::new();
@@ -1981,6 +1981,7 @@ impl NativeWatchCatalog {
         for (scope, removed) in changes {
             self.persist(tables, super::catalog_store::DeltaView { scope: &scope, removed: &removed, rows: Vec::new(), stamp: None }, false);
         }
+        missing
     }
     pub(crate) fn observation(&self, path: &str) -> Option<NativeWatchObservation> {
         self.observation_by_key(&crate::path_keys::path_key(path))
@@ -2378,7 +2379,7 @@ fn update_catalog(
     changed: Option<&str>,
     report_changes: bool,
     adopt_observations: bool,
-) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>)> {
+) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
     let target = changed.unwrap_or(&scope.root);
     let scan = || scan_catalog(options, state, scope, target, false);
     let revision = state.catalogs.lock().unwrap_or_else(|e| e.into_inner()).revision;
@@ -2494,11 +2495,11 @@ fn apply_catalog_scan(
     adopt_observations: bool,
     prepared: Option<CatalogScan>,
     catalogs: &mut HashMap<String, ScopeCatalog>,
-) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>)> {
+) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
     let Some(CatalogScan { effective, raw, errors }) = prepared else {
         return Ok((
             vec![(scope.root.clone(), "metadata".into(), "watch root unavailable".into())],
-            Vec::new(),
+            Vec::new(), Vec::new(),
         ));
     };
     let target = changed.unwrap_or(&scope.root);
@@ -2587,7 +2588,11 @@ fn apply_catalog_scan(
             changed.is_none(),
         );
     }
-    Ok((errors, changed_paths))
+    // Named removals already have a scheduler event. A full or subtree
+    // scan can discover additional departures without an event of their own.
+    let mut removed = removed_keys;
+    if changed.is_some() { removed.retain(|key| key != &target_key); }
+    Ok((errors, changed_paths, removed))
 }
 
 #[cfg(test)]

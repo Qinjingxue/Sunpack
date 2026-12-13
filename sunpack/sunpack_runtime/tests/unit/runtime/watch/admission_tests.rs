@@ -1107,7 +1107,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     outcome.archives.push(archive);
     let (outcome, _) = scheduler.apply_completion("tail-request", CompletionContext {
         max_depth: 1, deep: false, root: key(&directory), recovery: None, password_scope: directory.clone(),
-        password_signature: Arc::default(), inputs: vec![last], quiet: HashMap::new(), dirty: HashSet::new(),
+        password_signature: Arc::default(), inputs: vec![last], quiet: HashMap::new(), dirty: HashMap::new(),
         groups: HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
         claimed: Arc::default(), toast: None, task: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
@@ -1146,7 +1146,7 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
         max_depth: 1, deep: false, root: key(&directory), recovery: None,
         password_scope: directory, password_signature: Arc::from(signature.as_str()),
         inputs: vec![watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()],
-        quiet: HashMap::new(), dirty: HashSet::new(), groups: HashMap::new(),
+        quiet: HashMap::new(), dirty: HashMap::new(), groups: HashMap::new(),
         claimed: Arc::default(), toast: None, task: None,
     };
     scheduler.user_password_signature = user_password_signature(&["added after admission".into()]);
@@ -1464,7 +1464,7 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
             inputs: HashMap::from([(id.clone(), AdmittedInput {
                 candidate: candidate.clone(), quiet: quiet::Activity::default(),
             })]),
-            dirty: HashSet::new(), claimed,
+            dirty: HashMap::new(), claimed,
             groups: Arc::default(), toast: None, cancel: cancel.clone(), request,
         });
         // The leader has already released its physical claim but the follower
@@ -1541,7 +1541,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
         max_depth: usize::MAX, deep: false, root: root.clone(), recovery: None,
         password_scope: watched, password_signature: Arc::default(),
         inputs: vec![watch_candidate_for_path(&head, None).unwrap().unwrap()],
-        quiet: HashMap::new(), dirty: HashSet::new(), claimed: Arc::default(),
+        quiet: HashMap::new(), dirty: HashMap::new(), claimed: Arc::default(),
         groups: HashMap::new(), toast: None, task: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert_eq!(scheduler.pending.len(), 1);
@@ -1565,7 +1565,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     scheduler.apply_completion("reopened", CompletionContext {
         max_depth: usize::MAX, deep: false, root, recovery: None,
         password_scope: base.join("input"), password_signature: Arc::default(),
-        inputs, quiet, dirty: HashSet::from([key(&peer)]), claimed: Arc::default(),
+        inputs, quiet, dirty: HashMap::from([(key(&peer), false)]), claimed: Arc::default(),
         groups: HashMap::new(), toast: None, task: None,
     }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;

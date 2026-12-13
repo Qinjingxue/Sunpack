@@ -59,21 +59,26 @@ impl RelationNextHeader {
     pub(crate) fn end(self) -> u64 {
         self.offset + self.size
     }
+
+    // A suffix proves the Next Header bytes, not their logical offset.
+    pub(crate) fn suffix_key(self) -> (u64, u32) {
+        (self.size, self.crc)
+    }
 }
 
 pub(crate) fn relation_header_crc(
     reader: &crate::io::reader::ManagedReader,
     offset: u64,
-    header: RelationNextHeader,
-) -> std::io::Result<Option<bool>> {
+    size: u64,
+) -> std::io::Result<Option<u32>> {
     let reader = reader.probe_reader();
     if offset
-        .checked_add(header.size)
+        .checked_add(size)
         .is_none_or(|end| end > reader.len())
     {
         return Ok(None);
     }
-    let first = reader.read_cached_at(offset, header.size.min(512) as usize)?;
+    let first = reader.read_cached_at(offset, size.min(512) as usize)?;
     if !matches!(first.first(), Some(1 | 0x17)) {
         return Ok(None);
     }
@@ -82,10 +87,10 @@ pub(crate) fn relation_header_crc(
     update_relation_crc(
         &reader,
         offset + first.len() as u64,
-        header.size - first.len() as u64,
+        size - first.len() as u64,
         &mut crc,
     )?;
-    Ok(Some(crc.finalize() == header.crc))
+    Ok(Some(crc.finalize()))
 }
 
 pub(crate) fn update_relation_crc(

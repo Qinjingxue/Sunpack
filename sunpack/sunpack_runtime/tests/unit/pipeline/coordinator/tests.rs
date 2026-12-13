@@ -1039,20 +1039,19 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
 }
 
 #[test]
-fn completed_watch_family_returns_existing_success_without_extracting_or_reowning_output() {
+fn completed_watch_family_skips_extraction_without_republishing_success() {
     struct Reuse {
-        output: PathBuf,
         events: Mutex<Vec<Event>>,
         queries: std::sync::atomic::AtomicUsize,
         layout: OnceLock<u128>,
     }
     impl Observer for Reuse {
         fn notify(&self, event: Event) { self.events.lock().unwrap().push(event); }
-        fn completed_sources(&self, generations: &HashMap<String, PhysicalFileGeneration>, layout: u128) -> io::Result<Option<PathBuf>> {
-            if !self.output.is_dir() { return Ok(None); }
+        fn completed_sources(&self, generations: &HashMap<String, PhysicalFileGeneration>, layout: u128, _: Option<&ArchiveInput>) -> bool {
+            if self.layout.get().is_none() { return false; }
             assert_eq!(generations.len(), 2);
             self.queries.fetch_add(1, Ordering::SeqCst);
-            Ok((self.layout.get() == Some(&layout)).then(|| self.output.clone()))
+            self.layout.get() == Some(&layout)
         }
         async fn register_output(&self, _: &ArchiveResult, _: &Path, _: bool) -> io::Result<()> {
             panic!("completed output must not be created again")
@@ -1070,7 +1069,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     let engine = Engine::new(PathBuf::from("must-not-start-worker.exe"));
     let mut request = Request::new(vec![tail.clone()], Mode::Extract);
     request.origin = Origin::Watch;
-    let observer = Reuse { output: output.clone(), events: Mutex::default(), queries: 0.into(), layout: Default::default() };
+    let observer = Reuse { events: Mutex::default(), queries: 0.into(), layout: Default::default() };
     let run = test_run(&engine, &request, &observer);
     let mut input = ArchiveInput::file(head.to_string_lossy().into_owned(), "zip".into(), "archive".into());
     input.mode = OpenMode::NativeVolumes;
@@ -1094,7 +1093,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     let mut partial = generations.clone();
     partial.remove(&path_key(&tail.to_string_lossy()));
     assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
-    assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true, |_| None, None).unwrap(), TaskAdmission::Departed));
+    assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true, |_| None, None).unwrap(), TaskAdmission::Skip));
     let single = Task { primary: None, owned_paths: vec![head.to_string_lossy().into_owned()],
         inputs: vec![LogicalInput {
             input: ArchiveInput::file(head.to_string_lossy().into_owned(), "zip".into(), "archive".into()),
@@ -1104,9 +1103,9 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     assert_eq!(observer.queries.load(Ordering::SeqCst), 0);
     let requested_layout = observer.layout.get().copied();
     assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |path| generations.get(path), requested_layout).unwrap(),
-        TaskAdmission::Completed(ref path) if path == &output));
+        TaskAdmission::Skip));
     assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true,
-        |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Departed));
+        |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Skip));
     let changed = HashMap::from([(path_key(&head.to_string_lossy()), generations[&path_key(&tail.to_string_lossy())].clone())]);
     assert!(matches!(run.task_admission(&task, &changed, &[tail.clone()], true, |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Execute(None)));
     let mut changed_complete = generations.clone();
@@ -1142,7 +1141,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
         inputs: vec![LogicalInput { input: alternative_input, password: None, failure: None }],
         source: DiscoverySource::Relations, context: None,
     };
-    let uncached = Reuse { output: output.join("absent"), events: Mutex::default(), queries: 0.into(), layout: Default::default() };
+    let uncached = Reuse { events: Mutex::default(), queries: 0.into(), layout: Default::default() };
     let uncached = test_run(&engine, &request, &uncached);
     let (physical, missing, _) = uncached.capture_generations(&alternative_task, true);
     let TaskAdmission::Execute(Some((cache_key, _))) = uncached.task_admission(
@@ -1172,7 +1171,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     drop(run);
     Arc::make_mut(&mut request.config).filesystem.read_views =
         crate::io::view::ConfiguredViews::parse([Some("apate:1")].into_iter()).unwrap();
-    let observer = Reuse { output: output.clone(), events: Mutex::default(), queries: 0.into(), layout: OnceLock::from(layout) };
+    let observer = Reuse { events: Mutex::default(), queries: 0.into(), layout: OnceLock::from(layout) };
     let run = test_run(&engine, &request, &observer);
     view.generation = Some(Arc::new(generations[&path_key(&head.to_string_lossy())].clone()));
     let original_view = task.inputs[0].input.parts[1].extent.view.replace(Arc::new(view));
@@ -1187,19 +1186,13 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
         run.execute_task(registered, 1, 1, None, spawner)
     }).unwrap();
     assert_eq!(observer.queries.load(Ordering::SeqCst), 1);
-    assert_eq!(outcome.archives.len(), 1);
-    let reused = &outcome.archives[0];
-    assert_eq!(reused.path, head);
-    assert_eq!(reused.output.as_ref(), Some(&output));
-    assert_eq!(reused.source_paths, [head.clone(), tail.clone(), launcher.clone()]);
-    assert!(reused.failure.is_none() && !reused.partial);
-    assert_eq!(reused.files, 0); // No invented member inventory/count.
+    assert!(outcome.archives.is_empty());
     assert!(outcome.cleanup_results.is_empty());
     assert!(outcome.checkpoints.is_empty());
     assert!(run.created_outputs.lock().unwrap().0.is_empty());
     assert!(run.cleanup_refs.lock().unwrap().paths.is_empty());
     assert!(matches!(observer.events.lock().unwrap().as_slice(),
-        [Event::Finished { id: 1, result, .. }] if result.output.as_ref() == Some(&output)));
+        [Event::Skipped { id: 1 }]));
     assert_eq!(fs::read(output.join("damaged-inner.zip")).unwrap(), b"retained terminal inner failure");
     assert!(launcher.is_file());
     fs::remove_dir_all(output).unwrap();

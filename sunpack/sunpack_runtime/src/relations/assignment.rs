@@ -606,14 +606,13 @@ fn raw_embedded_zip(
     let heads = std::iter::once(first).chain(heads);
 
     let parent = Path::new(&view.rows[first].path).parent();
+    let mut crosses_directories = false;
     let mut paths = HashSet::new();
     let mut alternatives = locals_cache.is_some();
     let mut tails = Vec::new();
     for &i in view.indexes {
         let row = &view.rows[i];
-        if Path::new(&row.path).parent() != parent {
-            return None;
-        }
+        crosses_directories |= Path::new(&row.path).parent() != parent;
         alternatives |= !paths.insert(&row.path_key);
         if let Some(a) = anchor(i) {
             if a.has_any(ZIP_SPLIT_START | ZIP_SPLIT_END | ZIP_DIRECTORY_MEMBER)
@@ -645,6 +644,7 @@ fn raw_embedded_zip(
     let numbered_path = numbered_heads.first().map(|&i| &view.rows[i].path_key)
         .filter(|path| numbered_heads.iter().all(|&i| &view.rows[i].path_key == *path));
     let mut interior_heads = HashSet::new();
+    let mut directory_groups = HashMap::new();
     let (candidates, minimum_total) = if tails.is_empty() {
         let path = numbered_path?;
         if heads.clone().any(|i| &view.rows[i].path_key != path && !anchor(i).is_some_and(weak)) {
@@ -671,7 +671,7 @@ fn raw_embedded_zip(
         let mut candidates = Vec::new();
         let mut minimum = u64::MAX;
         let mut seen_directories = HashSet::new();
-        for &(_, tail, directory) in &tails {
+        for &(tail_index, tail, directory) in &tails {
             minimum = minimum.min(attempts::zip_total(tail)?);
             if directory.end < directory.size {
                 // The first directory record lives on an earlier disk. Keep
@@ -687,6 +687,19 @@ fn raw_embedded_zip(
             }
             let Some((mut matches, members)) = validate::raw_zip_directory_heads(&locals, tail, directory, alternatives) else { continue };
             if matches.is_empty() { continue; }
+            if !alternatives && keys.len() > 1 && (tails.len() > 1 || numbered_path.is_none()) {
+                // A directory names its first local record. Heads with the same
+                // key (e.g. AES with no public CRC) must remain alternatives for
+                // that tail, even before another tail arrives. Represent each
+                // class once, not every head/tail pair.
+                let group = matches[0];
+                directory_groups.insert(tail_index, group);
+                if !directory_groups.contains_key(&group) {
+                    directory_groups.extend(matches.iter().map(|&i| (i, group)));
+                    candidates.extend(matches);
+                }
+                continue;
+            }
             let first_path = &view.rows[matches[0]].path_key;
             if matches.iter().any(|&i| view.rows[i].path_key != *first_path) {
                 // Repeated local records on distinct disks require the original
@@ -725,6 +738,11 @@ fn raw_embedded_zip(
         if candidates.is_empty() { return None; }
         (candidates, Some(minimum))
     };
+    // A local record alone cannot connect unrelated directories. Independent
+    // directory-proven heads can use the usual local-first volume search.
+    if crosses_directories && (directory_groups.is_empty() || candidates.len() < 2) {
+        return None;
+    }
     let head = candidates[0];
     if view.indexes.iter().any(|&i| candidates.binary_search(&i).is_err() && anchor(i).is_some_and(|a| a.carrier_limit.is_some())) {
         return None;
@@ -732,6 +750,15 @@ fn raw_embedded_zip(
     let mut facts = view.facts.clone();
     for &i in &candidates { facts.get_mut(&i)?.exact_slot = Some(1); }
     let view = BucketView::new(view.rows, view.indexes, &facts, features, view.format, false);
+    if !directory_groups.is_empty() && candidates.len() > 1 {
+        // A directory beginning on an earlier chunk cannot rule out a head.
+        // Preserve all opaque continuations, but never borrow another group's
+        // proven tail to close a missing or incomplete set.
+        let include = |head, other| directory_groups.get(&other).is_none_or(|group|
+            directory_groups.get(&head) == Some(group));
+        let plans = attempts::build_with_tails(&view, None, minimum_total, locals_cache, Some(&include));
+        return (!plans.is_empty()).then_some(plans);
+    }
     let logical = filename::logical_name(view.rows[head].name(), &view.features[&head], "zip");
     if alternatives {
         let mut attempts = attempts::build(&view, Some(&logical), Some(minimum_total?), locals_cache);
@@ -1188,10 +1215,12 @@ fn resolve_buckets_inner(
                         }
                     }
                 }
-                // A complete local set is independent even when another directory
-                // has a gap. Only the remaining members may pair across directories.
+                // A RAR header proves a slot, not which archive owns it. Without
+                // filename evidence a locally complete set may contain a swapped
+                // disk. Let the local-first planner keep the other choices.
                 let mut local_assignments = HashMap::new();
-                if competing_families {
+                if competing_families && (format != "rar" || members.iter().all(|i|
+                    features[i].canonical.iter().any(|name| name.family == format))) {
                     let mut local: HashMap<String, Vec<usize>> = HashMap::new();
                     for &i in &members {
                         let parent = Path::new(&rows[i].path).parent().unwrap_or(Path::new(""));
