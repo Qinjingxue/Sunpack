@@ -308,7 +308,8 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         let old = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let same = watch_candidate_for_path(&sibling, None).unwrap().unwrap();
         let captured = Arc::new(Mutex::new(ClaimedSources::default()));
-        captured.lock().unwrap().capture(&[old.path.clone(), same.path.clone()]).unwrap();
+        captured.lock().unwrap().capture(&[old.path.clone(), same.path.clone()],
+            vec![Some(old.clone()), Some(same.clone())]).unwrap();
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
         let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
         let settings = Arc::new(Config::default());
@@ -361,6 +362,41 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         scheduler.enqueue(&key(&watched), sibling.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
         assert_eq!(scheduler.pending.len(), 1);
         assert_eq!(scheduler.due.len(), 1);
+
+        // A stale queued sibling already consumed by the worker must not run
+        // twice. A later write must defeat both kinds of blocker even when the
+        // change notification has not reached the scheduler yet.
+        for kind in [None, Some(FailureKind::MissingVolume), Some(FailureKind::WrongPassword)] {
+            let head = watched.join(format!("claim-{kind:?}.001"));
+            let tail = watched.join(format!("claim-{kind:?}.002"));
+            fs::write(&head, b"head").unwrap();
+            fs::write(&tail, b"partial").unwrap();
+            if kind.is_none() {
+                scheduler.enqueue(&key(&watched), tail.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+                fs::write(&tail, b"complete tail").unwrap();
+            }
+            let candidate = watch_candidate_for_path(&head, None).unwrap().unwrap();
+            let group = Arc::new(SourceGroup { path: head.clone(),
+                members: vec![candidate.path.clone(), tail.to_string_lossy().into_owned()] });
+            let mut claimed = ClaimedSources::default();
+            claimed.capture(&group.members, Vec::new()).unwrap();
+            if kind.is_some() { fs::write(&tail, b"complete tail").unwrap(); }
+            let mut archive = super::tests::completion_archive(head.to_str().unwrap(), 1, kind);
+            archive.source_paths.push(tail.clone());
+            let mut outcome = Outcome::default();
+            outcome.archives.push(archive);
+            scheduler.apply_completion("claim", CompletionContext {
+                max_depth: usize::MAX, deep: false, root: key(&watched), recovery: None,
+                password_scope: watched.clone(), password_signature: Arc::default(),
+                inputs: vec![candidate], quiet: HashMap::new(), dirty: HashSet::new(),
+                claimed: Arc::new(Mutex::new(claimed)), toast: None, task: None,
+                groups: group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect(),
+            }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+            assert!(scheduler.journal.state().entry(&head.to_string_lossy()).is_none());
+            assert!(!scheduler.pending.contains_key(&key(&head)));
+            assert_eq!(scheduler.pending.contains_key(&key(&tail)), kind.is_some());
+            assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().size, 13);
+        }
 
         // The old request is already released and awaiting its root report.
         // A later complete family is recorded through the production observer

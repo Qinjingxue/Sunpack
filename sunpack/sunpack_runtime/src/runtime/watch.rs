@@ -2304,15 +2304,24 @@ fn consume_claimed_pending<'a>(
     due: &mut BTreeMap<(Instant, String), ()>,
     unpublished: &mut HashSet<String>,
     paths: impl Iterator<Item = &'a String>,
-    captured: &HashMap<String, Option<WatchCandidateRow>>,
+    claimed: &Mutex<ClaimedSources>,
     inputs: &mut Vec<WatchCandidateRow>,
     quiet: &mut HashMap<String, quiet::Activity>,
+    mut verified: impl FnMut(&str, &WatchCandidateRow),
 ) {
     if pending.is_empty() { return; }
     for path in paths {
-        if captured.get(path).and_then(Option::as_ref).is_some_and(|before|
-            pending.get(path).is_some_and(|queued| quiet::changed(before, &queued.candidate))) {
-            continue;
+        let Some(queued) = pending.get_mut(path) else { continue; };
+        // A queued observation can precede the claim or race ahead of it.
+        // Resolve only disagreements, without holding the claim lock across I/O.
+        let disputed = claimed.lock().unwrap().candidates.get(path).and_then(Option::as_ref)
+            .filter(|before| quiet::observation_changed(before, &queued.candidate)).cloned();
+        if let Some(before) = disputed {
+            let Ok(Some(current)) = watch_candidate_for_path(Path::new(&before.path),
+                Some(before.observation.change_usn)) else { continue; };
+            if quiet::changed(&before, &current) { continue; }
+            if queued.recovery.is_none() { verified(path, &current); }
+            queued.candidate = before;
         }
         if let Some(queued) = pending.remove(path) {
             due.remove(&(queued.due, path.clone()));
@@ -2410,18 +2419,19 @@ struct ClaimedSources {
 }
 
 impl ClaimedSources {
-    fn capture(&mut self, members: &[String]) -> io::Result<()> {
+    fn capture(&mut self, members: &[String], observations: Vec<Option<WatchCandidateRow>>) -> io::Result<()> {
         if self.cancelled {
             return Err(crate::io::cancellation::cancelled_io());
         }
+        let mut observations = observations.into_iter();
         for member in members {
             let id = watch_path_key(member);
+            let observed = observations.next();
             // Cancellation bookkeeping must not fail an unrelated archive.
             // Retain failed/missing observations too: sampling again on a later
             // claim could mistake a replacement for this request's generation.
-            self.candidates.entry(id).or_insert_with(|| {
-                watch_candidate_for_path(Path::new(member), None).ok().flatten()
-            });
+            self.candidates.entry(id).or_insert_with(|| observed.unwrap_or_else(||
+                watch_candidate_for_path(Path::new(member), None).ok().flatten()));
         }
         Ok(())
     }
@@ -4776,7 +4786,7 @@ impl Scheduler {
             }
             if recovery.is_none()
                 && previous.as_ref().map_or(captured.is_some(), |before| {
-                    before.mtime != candidate.mtime
+                    before.size != candidate.size || before.mtime != candidate.mtime
                         || before.change_usn != candidate.observation.change_usn
                 })
             {
@@ -6284,39 +6294,50 @@ impl Scheduler {
         result
     }
 
+    fn observe_released_member(&mut self, root: &str, id: &str, claimed: &Mutex<ClaimedSources>,
+        quiet: &HashMap<String, quiet::Activity>) -> io::Result<bool> {
+        if !self.pending.contains_key(id) {
+            let before = claimed.lock().unwrap().candidates.get(id).and_then(Option::as_ref).cloned();
+            // Only a surviving blocker may authorize a retry outside the watched root.
+            self.observe_candidate_with_event(root, id.to_owned(), CandidateAdmission::Observe,
+                None, before.as_ref(), quiet.get(id).cloned(),
+                Some(&CandidateEvent::Business("pipeline_claim_released")), None)?;
+        }
+        Ok(self.pending.contains_key(id))
+    }
+
     fn apply_completion(&mut self, batch: &str, mut active: CompletionContext, completed: Completed) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         // Root and request completion already run on the shared blocking stage.
         consume_claimed_pending(
             &mut self.pending, &mut self.due, &mut self.unpublished,
             active.groups.keys().filter(|path| self.active_paths.get(*path).is_none_or(|owner| owner.as_ref() == batch)),
-            &active.claimed.lock().unwrap().candidates, &mut active.inputs, &mut active.quiet,
+            &active.claimed, &mut active.inputs, &mut active.quiet,
+            |id, current| {
+                active.dirty.remove(id);
+                self.catalog.remember_observation(&current.path, current.size, current.mtime,
+                    &current.observation.file_id, current.observation.change_usn, quiet::is_boundary(current));
+            },
         );
         let mut quiet = std::mem::take(&mut active.quiet);
-        let dirty = std::mem::take(&mut active.dirty);
+        let mut dirty = std::mem::take(&mut active.dirty);
         let root = active.root.clone();
         let claimed = Arc::clone(&active.claimed);
-        let result = self.apply_completion_blocking(batch, active, completed, &mut quiet)?;
+        let result = self.apply_completion_blocking(batch, active, completed, &mut quiet, &mut dirty)?;
         // Publish the old generation first. An interrupted blocker then
         // suppresses only that generation, not a replacement during claim.
         for path in dirty {
-            if !self.pending.contains_key(&path) {
-                let captured = claimed.lock().unwrap().candidates.get(&path).and_then(Option::as_ref).cloned();
-                let tracker = quiet.remove(&path);
-                if let Some(entry) = self.journal.state().entry(&path)
+            if !self.observe_released_member(&root, &path, &claimed, &quiet)? {
+                if let Some(entry) = self.journal.state().entry_by_key(&path)
                     .filter(|entry| entry.waits_for_volume()) {
                     self.check_volume_waiter(&entry, None)?;
-                    continue;
                 }
-                // A deferred filesystem change is a fresh observation. Only a
-                // surviving blocker can authorize a retry outside the watched root.
-                self.observe_candidate_with_event(&root, path, CandidateAdmission::Observe, None, captured.as_ref(), tracker,
-                    Some(&CandidateEvent::Business("pipeline_claim_released")), None)?;
             }
         }
         Ok(result)
     }
 
-    fn apply_completion_blocking(&mut self, batch: &str, active: CompletionContext, completed: Completed, quiet: &mut HashMap<String, quiet::Activity>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
+    fn apply_completion_blocking(&mut self, batch: &str, active: CompletionContext, completed: Completed,
+        quiet: &mut HashMap<String, quiet::Activity>, dirty: &mut HashSet<String>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         let published_outputs = if completed.outputs.is_empty() {
             Vec::new()
         } else {
@@ -6640,6 +6661,12 @@ impl Scheduler {
             let archives = by_path.get(canonical_id).or_else(|| alias.and_then(|id| by_path.get(id)));
             let input_error = error_paths.get(canonical_id).or_else(|| alias.and_then(|id| error_paths.get(id)));
             if let Some(error) = input_error {
+                if !completed.cancelled && error.kind == crate::pipeline::InputErrorKind::WatchInputChanged {
+                    self.observe_candidate_with_event(&active.root, candidate.path.clone(),
+                        CandidateAdmission::Retry, active.recovery.clone(), None, quiet.remove(&id),
+                        Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
+                    continue;
+                }
                 if let crate::pipeline::InputErrorKind::WatchDiscoveryIo(kind) = error.kind {
                     if !completed.cancelled {
                         self.retry_pipeline_error(batch, &active.root, active.recovery.as_ref(),
@@ -6697,7 +6724,33 @@ impl Scheduler {
                     .map(|candidate| (watch_path_key(&candidate.path), candidate)).collect::<HashMap<_, _>>())
                     .get(canonical_id).copied()
             };
-            let candidate = if let Some(input) = admitted {
+            // A failed multipart read can precede delivery of the writer's
+            // notification. Reconcile the claimed versions before persisting
+            // a password/layout blocker. The changed member owns the retry.
+            if multipart_failure && !completed.cancelled && !defer_output && active.recovery.is_none()
+                && !archives.is_some_and(|items| items.iter().any(|item| item.partial || item.failure.is_none()))
+            {
+                let mut changed = false;
+                for member in &group.unwrap().members {
+                    let member_id = watch_path_key(member);
+                    dirty.remove(&member_id);
+                    changed |= self.observe_released_member(&active.root, &member_id, &active.claimed, quiet)?;
+                }
+                if changed {
+                    if !self.pending.contains_key(canonical_id) {
+                        operations.complete_entry(&canonical, None, false, admitted.is_some());
+                    }
+                    continue;
+                }
+            }
+            // Failure evidence belongs to the execution snapshot. The
+            // original admission can be older, and a fresh open can be newer.
+            let sealed = if error.is_some() && !completed.cancelled {
+                active.claimed.lock().unwrap().candidates.get(canonical_id).and_then(Option::as_ref).cloned()
+            } else { None };
+            let candidate = if let Some(input) = sealed {
+                std::borrow::Cow::Owned(input)
+            } else if let Some(input) = admitted {
                 std::borrow::Cow::Borrowed(input)
             } else if error.is_none() {
                 // Successful source cleanup may already have removed the
@@ -6975,7 +7028,8 @@ impl Scheduler {
             }
         }
         let discovery_retry = outcome.errors.iter()
-            .any(|error| matches!(error.kind, crate::pipeline::InputErrorKind::WatchDiscoveryIo(_)));
+            .any(|error| matches!(error.kind, crate::pipeline::InputErrorKind::WatchDiscoveryIo(_)
+                | crate::pipeline::InputErrorKind::WatchInputChanged));
         self.persist_candidates(BTreeMap::new(), discovery_retry)?;
         self.arm_idle_cleanup();
         Ok((outcome, finish))
@@ -7669,7 +7723,7 @@ impl Observer for WatchObserver {
             // Claim the physical proposal exactly as an ordinary root does so
             // root_finished retires every pending member. No successful archive
             // result is manufactured and no extraction/cleanup is entered.
-            self.claim_sources(owner, members, depth, inputs.iter().copied())?;
+            self.claim_sources(owner, members, depth, inputs.iter().copied(), Vec::new())?;
             self.claimed.lock().unwrap().deduplicated.insert(key(owner));
         }
         Ok(!duplicate)
@@ -7776,6 +7830,7 @@ impl Observer for WatchObserver {
 
     fn claim_sources<'a>(&self, path: &Path, members: &[String], depth: usize,
         inputs: impl ExactSizeIterator<Item = &'a crate::io::archive_state::ArchiveInput>,
+        observations: Vec<Option<WatchCandidateRow>>,
     ) -> io::Result<()> {
         if depth != 1 {
             return Ok(());
@@ -7792,7 +7847,7 @@ impl Observer for WatchObserver {
         {
             let mut claimed = self.claimed.lock().unwrap();
             // Seal the original generations, never resample on cancellation.
-            claimed.capture(&group.members)?;
+            claimed.capture(&group.members, observations)?;
             let mut aliases = self.groups.lock().unwrap();
             aliases.insert(Arc::clone(&group));
             let mut claims = self.hub.claims.lock().unwrap();

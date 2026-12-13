@@ -12,7 +12,7 @@ use crate::analysis_native::volume_anchor::{
     cheap_fast_probe_pool, probe_volume_anchor_from_head, probe_volume_anchor_path_cheap,
     probe_volume_anchor_record_cheap, CheapAnchor, CheapAnchorCell, ZIP_LOCAL_HEADER,
 };
-use crate::io::reader::capture_file_generation;
+use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
 use crate::io::resource_lifecycle::{NativeReadScope, PromotionCompletion};
 
 #[derive(Debug, Default, Clone)]
@@ -75,6 +75,7 @@ impl DirectorySnapshotTable {
 #[derive(Clone)]
 pub(crate) struct NativeDirectorySnapshot {
     pub(crate) table: Arc<DirectorySnapshotTable>,
+    pub(crate) watch_peers: Option<Arc<WatchMembers>>,
     // An unfiltered snapshot uses the table's implicit row order.
     selected_rows: Option<Arc<Vec<usize>>>,
 }
@@ -83,6 +84,7 @@ impl NativeDirectorySnapshot {
     pub(crate) fn view(&self, rows: Vec<usize>) -> Self {
         Self {
             table: Arc::clone(&self.table),
+            watch_peers: self.watch_peers.clone(),
             selected_rows: Some(Arc::new(rows)),
         }
     }
@@ -146,10 +148,12 @@ impl NativeDirectorySnapshot {
         (
             Self {
                 table: Arc::clone(&table),
+                watch_peers: None,
                 selected_rows: Some(Arc::new(filtered_rows)),
             },
             Self {
                 table,
+                watch_peers: None,
                 selected_rows: None,
             },
         )
@@ -385,7 +389,7 @@ impl NativeOutputInventory {
             deduplicate_paths,
         );
         if let Some(probes) = options.probes(true, None) {
-            probes.populate(&mut files, &[], &self.root);
+            probes.populate(&mut files, &mut [], &self.root);
         }
         Ok(NativeDirectorySnapshot::from_views(
             filtered,
@@ -567,7 +571,8 @@ impl NativeDirectoryScanOptions {
             table.buckets.get(stem).into_iter().flat_map(|bucket| bucket.iter())
                 .filter(|key| table.generated.contains_key(key.as_ref())).cloned().collect()
         }, None)?;
-        let (filtered, raw) = (|| {
+        let mut peers = HashMap::new();
+        let (filtered, mut raw) = (|| {
             let root = Path::new(&scope.root);
             let mut filter_scratch = PathFilterScratch::new(&self.options);
             let mut directory_cache = HashMap::new();
@@ -601,9 +606,14 @@ impl NativeDirectoryScanOptions {
                                     &self.options.mtime_ranges,
                                     record.mtime_ns,
                                 );
-                                cells.push((self.probe_plain && record.relation_member_eligible).then(|| {
-                                    Arc::clone(row.cheap_anchor.get_or_insert_with(Default::default))
-                                }));
+                                cells.push(CatalogProbe {
+                                    key: Arc::clone(key),
+                                    id: row.observation.as_ref().and_then(|seen| seen.physical_id()),
+                                    cell: (self.probe_plain && record.relation_member_eligible).then(|| {
+                                        Arc::clone(row.cheap_anchor.get_or_insert_with(Default::default))
+                                    }),
+                                    generation: None,
+                                });
                                 records.push(record);
                             }
                         }
@@ -611,11 +621,19 @@ impl NativeDirectoryScanOptions {
                 }
                 (records, cells)
             };
-            let probes = DirectoryProbes { views: self.probe_plain.then_some(self.probe_views), target: Some(&is_target) };
-            probes.populate(&mut raw, &cells, &scope.root);
-            for (record, cell) in raw.iter().zip(&mut cells) {
-                if !record.relation_member_eligible { *cell = None; }
-            }
+            // A lone submitted file already passed Watch admission.
+            let lone = matches!(cells.as_slice(), [one] if is_target(&one.key));
+            let probes = DirectoryProbes {
+                views: self.probe_plain.then_some(self.probe_views),
+                target: (!lone).then_some(&is_target),
+            };
+            probes.populate(&mut raw, &mut cells, &scope.root);
+            let cells = cells.into_iter().map(|probe| {
+                if let Some(generation) = probe.generation {
+                    peers.insert(probe.key, generation);
+                }
+                probe.cell
+            }).collect();
             let mut accepted = HashSet::new();
             let size_ranges = &self.options.size_ranges;
             if !size_ranges.is_empty() {
@@ -642,6 +660,7 @@ impl NativeDirectoryScanOptions {
                 .collect();
             NativeDirectorySnapshot::from_views(filtered, raw, DirectoryReadErrors::report(), cells)
         })();
+        if !peers.is_empty() { raw.watch_peers = Some(Arc::new(peers)); }
         Ok((filtered, raw))
     }
 
@@ -672,7 +691,7 @@ impl NativeDirectoryScanOptions {
             if let Some(previous) = previous {
                 reuse_retry_anchors(&mut records.raw, previous);
             }
-            probes.populate(&mut records.raw, &[], &scope.root);
+            probes.populate(&mut records.raw, &mut [], &scope.root);
         }
         Ok(NativeDirectorySnapshot::from_views(
             records.filtered,
@@ -750,7 +769,7 @@ fn reuse_retry_anchors(records: &mut [DirectoryEntryRecord], previous: &NativeDi
 impl DirectoryScanRecords {
     fn exclude_unready_watch_peers(&mut self, is_target: &dyn Fn(&str) -> bool) {
         for record in &mut self.raw {
-            exclude_unready_watch_peer(record, is_target);
+            exclude_unready_watch_peer(record, is_target, None);
         }
         self.filtered.retain(|&row| self.raw[row].relation_member_eligible || self.raw[row].is_dir);
     }
@@ -759,15 +778,39 @@ impl DirectoryScanRecords {
 // A readable peer can supply bytes while its writer is still open. Leave the
 // completeness check to archive discovery. A live download under a staging
 // name can still be renamed for publication, so wait for its rename or close.
-fn exclude_unready_watch_peer(record: &mut DirectoryEntryRecord, is_target: &dyn Fn(&str) -> bool) -> bool {
-    if record.is_dir || !record.relation_member_eligible || is_target(&crate::path_keys::path_key(&record.path)) {
-        return false;
-    }
-    let staging = Path::new(&record.path).extension().and_then(|value| value.to_str())
+fn exclude_unready_watch_peer(record: &mut DirectoryEntryRecord, is_target: &dyn Fn(&str) -> bool,
+    probe: Option<&mut CatalogProbe>) -> bool {
+    if record.is_dir || !record.relation_member_eligible { return false; }
+    let target = match &probe {
+        Some(p) => is_target(&p.key),
+        None => is_target(&crate::path_keys::path_key(&record.path)),
+    };
+    if target && probe.is_none() { return false; }
+    let staging = !target && Path::new(&record.path).extension().and_then(|value| value.to_str())
         .is_some_and(|ext| ["crdownload", "downloading", "part", "tmp"]
             .iter().any(|staging| ext.eq_ignore_ascii_case(staging)));
-    let unavailable = match crate::filesystem::watch_file_is_readable(&record.path, !staging) {
-        Ok(ready) => !ready,
+    // A catalog scan can predate the last write. Use the existing shared
+    // open to bind both the relation geometry and its lease to the same file.
+    let opened = crate::filesystem::with_readable_watch_file(&record.path, !staging, |file| {
+        if let Some(probe) = probe {
+            let metadata = file.metadata()?;
+            let generation = crate::io::reader::physical_file_generation_from_metadata(file, &metadata)?;
+            let mtime = metadata_mtime_ns(&metadata);
+            if record.size != Some(generation.len) || record.mtime_ns != mtime
+                || probe.id.is_some_and(|id| generation.object_id().is_some_and(|(_, current)| current != id))
+            {
+                // Neither read nor publish tail facts in the previous version's slot.
+                probe.cell = None;
+            }
+            record.size = Some(generation.len);
+            record.mtime_ns = mtime;
+            probe.generation = Some(generation);
+        }
+        Ok(())
+    });
+    // Explicit inputs report their own discovery errors; never silently filter them out.
+    let unavailable = !target && match opened {
+        Ok(file) => file.is_none(),
         Err(error) => matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
     };
     if unavailable {
@@ -1148,6 +1191,16 @@ pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
 
 type WatchTarget<'a> = &'a (dyn Fn(&str) -> bool + Sync);
 
+// Disjoint probe slots are local to one catalog bucket, never resident rows.
+pub(crate) type WatchMembers = HashMap<Arc<str>, PhysicalFileGeneration>;
+
+struct CatalogProbe {
+    key: Arc<str>,
+    id: Option<[u8; 16]>,
+    cell: Option<CheapAnchorCell>,
+    generation: Option<PhysicalFileGeneration>,
+}
+
 #[derive(Clone, Copy)]
 struct DirectoryProbes<'a> {
     views: Option<crate::io::view::ViewProbes>,
@@ -1170,10 +1223,14 @@ impl DirectoryProbes<'_> {
         })
     }
 
-    fn prepare(&self, row: &mut DirectoryEntryRecord, cell: Option<&CheapAnchorCell>,
+    fn prepare(&self, row: &mut DirectoryEntryRecord, mut slot: Option<&mut CatalogProbe>,
         scope: Option<&NativeReadScope>) {
         if row.is_dir || !row.relation_member_eligible { return; }
-        if self.target.is_some_and(|target| exclude_unready_watch_peer(row, target)) { return; }
+        if self.target.is_some_and(|target| exclude_unready_watch_peer(row, target, slot.as_deref_mut())) {
+            if let Some(slot) = slot { slot.cell = None; }
+            return;
+        }
+        let cell = slot.and_then(|slot| slot.cell.as_ref());
         let Some(views) = self.views.filter(|_| row.relation_anchor.is_none()) else { return; };
         row.relation_anchor = Some(match row.size {
             Some(size) => probe_volume_anchor_record_cheap(&row.path, size, cell, scope, views),
@@ -1181,30 +1238,34 @@ impl DirectoryProbes<'_> {
         });
     }
 
-    fn populate(&self, records: &mut [DirectoryEntryRecord], cells: &[Option<CheapAnchorCell>], root: &str) {
+    fn populate(&self, records: &mut [DirectoryEntryRecord], cells: &mut [CatalogProbe], root: &str) {
         if !records.iter().any(|row| !row.is_dir && row.relation_member_eligible &&
             (self.target.is_some() || row.relation_anchor.is_none())) { return; }
         if let [row] = records {
             // No pool handoff or nested Rayon work while this guard is held.
-            self.prepare(row, cells.first().and_then(Option::as_ref), self.read_scope(root).as_ref());
+            self.prepare(row, cells.first_mut(), self.read_scope(root).as_ref());
             return;
         }
         self.with_scope(root, |scope, cancel| self.probe_batch(records, cells, scope, cancel));
     }
 
-    fn probe_batch(&self, rows: &mut [DirectoryEntryRecord], cells: &[Option<CheapAnchorCell>],
+    fn probe_batch(&self, rows: &mut [DirectoryEntryRecord], cells: &mut [CatalogProbe],
         scope: Option<&NativeReadScope>, cancel: &crate::io::cancellation::Cancellation) {
         if rows.is_empty() { return; }
         // Bind cancellation once per worker-sized slice, including on stolen work.
         let width = rows.len().div_ceil(rayon::current_num_threads());
-        rows.par_chunks_mut(width).enumerate().for_each(|(chunk_index, chunk)| {
+        let probe = |(chunk, slots): (&mut [DirectoryEntryRecord], &mut [CatalogProbe])| {
             cancel.run(|| {
-                let start = chunk_index * width;
                 for (index, row) in chunk.iter_mut().enumerate() {
-                    self.prepare(row, cells.get(start + index).and_then(Option::as_ref), scope);
+                    self.prepare(row, slots.get_mut(index), scope);
                 }
             });
-        });
+        };
+        if cells.is_empty() {
+            rows.par_chunks_mut(width).for_each(|chunk| probe((chunk, &mut [])));
+        } else {
+            rows.par_chunks_mut(width).zip_eq(cells.par_chunks_mut(width)).for_each(probe);
+        }
     }
 
     fn collect(&self, root: &str, mut rows: impl Iterator<Item = DirectoryEntryRecord> + Send) -> Vec<DirectoryEntryRecord> {
@@ -1235,12 +1296,12 @@ impl DirectoryProbes<'_> {
                     ready.store(false, Ordering::Relaxed);
                     let (completed, ready) = (&completed, &ready);
                     tasks.spawn_fifo(move |_| {
-                        self.probe_batch(&mut batch, &[], guard, cancel);
+                        self.probe_batch(&mut batch, &mut [], guard, cancel);
                         *completed.lock().unwrap() = batch;
                         ready.store(true, Ordering::Release);
                     });
                 }
-                self.probe_batch(&mut next, &[], guard, cancel);
+                self.probe_batch(&mut next, &mut [], guard, cancel);
             });
             raw.append(&mut completed.into_inner().unwrap());
             raw.append(&mut next);
@@ -1345,7 +1406,7 @@ fn scan_directory_impl(
         let accepted = eligible && numeric_ranges_allow(&options.size_ranges, Some(size));
         let mut raw = vec![record];
         if let Some(probes) = probes {
-            probes.populate(&mut raw, &[], root_path);
+            probes.populate(&mut raw, &mut [], root_path);
         }
         let filtered = if accepted && raw[0].relation_member_eligible { vec![0] } else { Vec::new() };
         return Ok(DirectoryScanRecords { filtered, raw, errors });

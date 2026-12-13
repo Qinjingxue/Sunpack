@@ -89,6 +89,13 @@ impl NativeWatchObservation {
     pub(crate) fn file_id(&self) -> String {
         self.file_id.text()
     }
+
+    pub(super) fn physical_id(&self) -> Option<[u8; 16]> {
+        let FileId::Usn { mut bytes, len } = self.file_id else { return None; };
+        // USN text prints the little-endian identifier most significant byte first.
+        bytes[..usize::from(len)].reverse();
+        Some(bytes)
+    }
 }
 
 impl NativeWatchObservation {

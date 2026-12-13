@@ -606,7 +606,7 @@ fn preflight_damage_keeps_a_proven_password_in_scan_and_extract() {
         let mut shell = engine.shell.branch();
         let mut outcome = Outcome::default();
         let mut future = Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, &run.candidates, |path| shell.output(path), &mut outcome));
+            1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome));
         let waker = Waker::from(Arc::new(NoWake));
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             panic!("preflight failure started worker execution");
@@ -657,7 +657,7 @@ fn verified_scan_finishes_without_starting_worker() {
         let mut outcome = Outcome::default();
         let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Detection,
-                1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+                1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
         }).unwrap();
         assert!(executed.result.failure.is_none(), "{:?}", executed.result.failure);
         assert_eq!(executed.result.encrypted, Some(true));
@@ -717,7 +717,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let mut outcome = Outcome::default();
         let result = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-                1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+                1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
         }).unwrap().result;
         let submitted = responder.join().unwrap();
         assert_eq!(submitted["password"], "secret");
@@ -824,7 +824,7 @@ fn password_failure_keeps_real_planned_output_after_cleanup() {
     let mut outcome = Outcome::default();
     let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
         Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+            1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
     }).unwrap();
     assert!(matches!(executed.result.failure.as_ref().unwrap().context.as_deref(),
         Some(super::super::FailureContext::PasswordResolution)));
@@ -930,7 +930,7 @@ fn replacement_worker_spawn_failure_preserves_start_classification() {
             // The first borrow and handshake succeed inside this request.
             let started = engine.worker(&request.config.performance.worker, &request.cancel).await.unwrap();
             assert!(Arc::ptr_eq(&started, &initial));
-            run.execute_input(logical, 1, DiscoverySource::Embedded, 1, None, None,
+            run.execute_input(logical, 1, DiscoverySource::Embedded, 1, None, None, None,
                 &run.candidates, |path| shell.output(path), &mut outcome).await
         })
     }).unwrap().result;
@@ -1084,7 +1084,7 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
             password: None, failure: None }],
         source: DiscoverySource::Relations, context: None,
     };
-    let (generations, missing) = run.capture_generations(&task);
+    let (generations, missing, _) = run.capture_generations(&task, true);
     observer.layout.set(completed_source_layout(&task, |key| generations.get(key).and_then(PhysicalFileGeneration::object_id))).unwrap();
     assert_eq!(generations.len(), 3, "launcher remains owned for cleanup");
     assert_eq!(run.requested_generation(&task, true).unwrap().len(), 2);
@@ -1144,13 +1144,19 @@ fn completed_watch_family_returns_existing_success_without_extracting_or_reownin
     };
     let uncached = Reuse { output: output.join("absent"), events: Mutex::default(), queries: 0.into(), layout: Default::default() };
     let uncached = test_run(&engine, &request, &uncached);
-    let (physical, missing) = uncached.capture_generations(&alternative_task);
+    let (physical, missing, _) = uncached.capture_generations(&alternative_task, true);
     let TaskAdmission::Execute(Some((cache_key, _))) = uncached.task_admission(
         &alternative_task, &physical, &missing, true, |_| None, None,
     ).unwrap() else { panic!("uncached speculative family should execute"); };
     let candidate_paths = [&head, &tail, &alternative].map(|path| path_key(&path.to_string_lossy()));
     assert_eq!(cache_key.len(), candidate_paths.len());
     assert!(candidate_paths.iter().all(|path| cache_key.contains_key(path)));
+    let mut wire = alternative_task.entry().clone();
+    bind_worker_versions(&mut wire, Some(&cache_key));
+    assert!(wire.source_extents().all(|extent| extent.view.as_ref().is_some_and(|view|
+        view.generation.as_deref() == cache_key.get(&path_key(&extent.path)))));
+    bind_worker_versions(&mut wire, None);
+    assert_eq!(&wire, alternative_task.entry());
     fs::remove_file(alternative).unwrap();
 
     // A mapped member consumed after discovery can still reuse the completed
@@ -1230,7 +1236,7 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
             context: Some(discovery::TaskContext::Report(Arc::new(crate::scan::scope::NativeDiscoveryScope::new(
                 path.parent().unwrap().to_string_lossy().into_owned(), Some(0), Vec::new())))),
         };
-        let (generations, absent) = run.capture_generations(&task);
+        let (generations, absent, _) = run.capture_generations(&task, false);
         assert_eq!(absent, vec![missing.clone()]);
         match mode {
             Mode::Scan => assert!(generations.is_empty()),
@@ -2152,6 +2158,7 @@ fn cancelled_batch_does_not_swallow_unrelated_journal_io_errors() {
         fn notify(&self, _: Event) {}
         fn claim_sources<'a>(&self, _: &Path, _: &[String], _: usize,
             _: impl ExactSizeIterator<Item = &'a crate::io::archive_state::ArchiveInput>,
+            _: Vec<Option<WatchCandidateRow>>,
         ) -> io::Result<()> {
             self.0.cancel();
             Err(io::Error::new(self.1, "journal failure"))
@@ -2297,6 +2304,37 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     drop(state.apply(&crate::watch_store::NativeWatchOperations::retire_entries([id])));
     assert!(weak.upgrade().is_none());
     drop(checkpoint);
+
+    // A shared writer may finish between inventory and discovery, or
+    // replace the same-sized peer between discovery and lease acquisition.
+    let catalog = Arc::new(crate::scan::directory::NativeWatchCatalog::new(&state, None));
+    fs::write(&last, [0; 4]).unwrap();
+    options.catalog_refresh(&catalog, lookup.discovery_scope.as_ref().unwrap(), None).unwrap();
+    lookup.watch_catalog = Some(catalog);
+    let mut writer = fs::OpenOptions::new().append(true).open(&last).unwrap();
+    writer.write_all(&[0; 9]).unwrap();
+    writer.write_all(&next_header).unwrap();
+    let planned = discovery::discover(&lookup, &options, &candidates, true).unwrap();
+    let [proposal] = planned.tasks.as_slice() else { panic!("expected one volume group"); };
+    assert!(proposal.inputs[0].failure.is_none());
+    let before = run.watch_generations(&planned).unwrap().0;
+    let admit = || {
+        let (current, missing, _) = run.capture_generations(proposal, true);
+        run.task_admission(proposal, &current, &missing, true, |path| before.get(path), None).unwrap()
+    };
+    let TaskAdmission::Execute(Some((bound, _))) = admit() else { panic!("expected a bound volume group"); };
+    drop(writer);
+    let previous = root.join("previous");
+    fs::rename(&last, &previous).unwrap();
+    fs::copy(&previous, &last).unwrap();
+    assert!(matches!(admit(), TaskAdmission::Changed));
+    let mut wire = proposal.entry().clone();
+    bind_worker_versions(&mut wire, Some(&bound));
+    let (after, _, _) = run.capture_generations(proposal, true);
+    assert_eq!(changed_view_source(&wire, &after), last.to_str());
+    bind_worker_versions(&mut wire, None);
+    assert_eq!(&wire, proposal.entry());
+    drop(planned);
 
     drop(discovered);
     release_reader_resources_under_roots(vec![root.to_string_lossy().into_owned()]).unwrap();

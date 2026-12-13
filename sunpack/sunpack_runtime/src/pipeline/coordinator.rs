@@ -30,7 +30,7 @@ use crate::io::resource_lifecycle::Promotion;
 use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_key};
 use crate::postprocess::{
     discover_flatten_leaf, flatten_single_branch_directories, remove_owned_tree,
-    FlattenLeaf, FlattenOutcome,
+    watch_candidate_with_generation, FlattenLeaf, FlattenOutcome, WatchCandidateRow,
 };
 use crate::scan::directory::{
     scan_output_stats, NativeDirectoryScanOptions, NativeOutputInventory,
@@ -454,8 +454,9 @@ type WatchBatchGenerations = (Arc<WatchGenerations>, Arc<[u128]>);
 type WatchTaskGenerations = (Arc<WatchGenerations>, Option<u128>);
 
 enum TaskAdmission {
-    Execute(Option<(SourceGenerations, u128)>),
+    Execute(Option<(Arc<SourceGenerations>, u128)>),
     Departed,
+    Changed,
     Completed(PathBuf),
 }
 
@@ -1529,9 +1530,12 @@ impl<'run, O: Observer> Run<'run, O> {
         // Different selections of a shared tail can resolve to multiple heads.
         // Capture each physical path once, regardless of the number of tasks.
         let mut members = BTreeMap::new();
-        for path in discovered.tasks.iter().flat_map(|task| &task.owned_paths) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = members.entry(path_key(path)) {
-                entry.insert(capture_file_generation(Path::new(path)).ok()?);
+        for task in &discovered.tasks {
+            for path in &task.owned_paths {
+                if let std::collections::btree_map::Entry::Vacant(entry) = members.entry(path_key(path)) {
+                    let generation = task.planned_generation(path, entry.key()).ok()?;
+                    entry.insert(generation);
+                }
             }
         }
         let object = |key: &str| members.get(key).and_then(PhysicalFileGeneration::object_id);
@@ -1956,8 +1960,7 @@ impl<'run, O: Observer> Run<'run, O> {
             let execution = boxed_phase(move || async move {
                 let mut outcome = Outcome::default();
                 let mut shell = this.engine.shell.branch();
-                let (mut generations, missing) = this.capture_generations(&task);
-                let (discovery_scope, retry) = task.take_context(this.request.mode == Mode::Extract);
+                let (mut generations, missing, observations) = this.capture_generations(&task, watch_root);
                 let admission = this.task_admission(&task, &generations, &missing, watch_root,
                     |path| requested.as_ref().and_then(|(members, _)| members.get(path))
                         .or_else(|| captured.as_ref().and_then(|members| members.get(path))),
@@ -1965,6 +1968,10 @@ impl<'run, O: Observer> Run<'run, O> {
                 drop((requested, captured));
                 let mut completed_family = match admission {
                     TaskAdmission::Execute(family) => family,
+                    TaskAdmission::Changed => {
+                        this.rediscover_task(&task, task_id, &mut outcome);
+                        return Ok(ExecutedTask::Complete(outcome));
+                    }
                     TaskAdmission::Departed => {
                         this.notify(|| Event::Skipped { id: task_id });
                         return Ok(ExecutedTask::Complete(outcome));
@@ -1974,6 +1981,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         return Ok(ExecutedTask::Complete(outcome));
                     }
                 };
+                let (discovery_scope, retry) = task.take_context(this.request.mode == Mode::Extract);
                 if this.request.config.filesystem.read_views.has_mapped_views()
                     && admit_changed_views(&mut task, &generations)
                 {
@@ -2000,7 +2008,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 // belongs to the original recursive tree.
                 let dispatch_depth = depth - this.request.start_depth + 1;
                 this.observer.claim_sources(Path::new(&task.entry().entry_path), &task.owned_paths,
-                    dispatch_depth, task.inputs.iter().map(|logical| &logical.input))?;
+                    dispatch_depth, task.inputs.iter().map(|logical| &logical.input), observations)?;
                 let owner_path = PathBuf::from(&task.entry().entry_path);
                 // Task preflight precedes segment queueing. Keep single missing-
                 // volume failures on the existing one-replacement retry path.
@@ -2207,15 +2215,17 @@ impl<'run, O: Observer> Run<'run, O> {
                     let carrier: Option<Arc<Path>> = carrier.as_deref().map(Arc::from);
                     let candidates = candidates.clone();
                     let children = spawner.clone();
+                    let versions = completed_family.as_ref().map(|(members, _)| Arc::clone(members));
                     executed_inputs = spawner.bounded_map(inputs, move |(logical, slot)| {
                         let run = Arc::clone(&run);
                         let carrier = carrier.clone();
                         let candidates = candidates.clone();
                         let children = children.clone();
+                        let versions = versions.clone();
                         Box::pin(async move {
                             let mut created = None;
                             let result = run.execute_segment(logical, slot, source, depth, true, carrier.as_deref(),
-                                &candidates, &children, |path| created = Some(path.to_owned())).await;
+                                versions.as_deref(), &candidates, &children, |path| created = Some(path.to_owned())).await;
                             (result, created)
                         })
                     }).await;
@@ -2228,6 +2238,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 } else {
                     let (logical, slot) = inputs.next().expect("a physical task has an input");
                     Some(this.execute_segment(logical, slot, source, depth, false, None,
+                        completed_family.as_ref().map(|(members, _)| members.as_ref()),
                         &candidates, &spawner, |path| shell.output(path)).await)
                 };
                 let mut segment_outputs = Vec::new();
@@ -2300,13 +2311,17 @@ impl<'run, O: Observer> Run<'run, O> {
                                 let requested = this.requested_generation(&replacement, watch_root);
                                 lease = this.claim_task(&replacement, None).await?;
                                 stage("preflight", cancel).await?;
-                                let (current_generations, missing) = this.capture_generations(&replacement);
+                                let (current_generations, missing, observations) = this.capture_generations(&replacement, watch_root);
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
                                     |path| requested.as_ref().and_then(|members| members.get(path)), None)?;
                                 drop(requested);
                                 completed_family = match admission {
                                     TaskAdmission::Execute(family) => family,
+                                    TaskAdmission::Changed => {
+                                        this.rediscover_task(&replacement, task_id, &mut outcome);
+                                        return Ok(ExecutedTask::Complete(outcome));
+                                    }
                                     TaskAdmission::Departed => {
                                         this.notify(|| Event::Skipped { id: task_id });
                                         return Ok(ExecutedTask::Complete(outcome));
@@ -2324,7 +2339,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 this.admit_missing_inputs(&mut replacement, &missing);
                                 this.observer.claim_sources(Path::new(&replacement.entry().entry_path),
                                     &replacement.owned_paths, dispatch_depth,
-                                    replacement.inputs.iter().map(|logical| &logical.input))?;
+                                    replacement.inputs.iter().map(|logical| &logical.input), observations)?;
                                 attempted = replacement.entry().volume_attempts.as_ref().map(|_| {
                                     replacement
                                         .entry()
@@ -2352,6 +2367,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                         depth,
                                         None,
                                         retry_output.as_deref().map(RetryOutput::Recreate),
+                                        completed_family.as_ref().map(|(members, _)| members.as_ref()),
                                         &candidates,
                                         |path| shell.output(path),
                                         &mut outcome,
@@ -2749,7 +2765,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
                         if let Some((family, layout)) = completed_family {
                             stage("output_state", &Cancellation::default()).await?;
-                            this.observer.sources_processed(family, layout,
+                            this.observer.sources_processed(Arc::unwrap_or_clone(family), layout,
                                 carrier.as_deref().or_else(|| completed.iter().find_map(|result| result.output.as_deref())),
                                 this.watch_view_layout().then_some(completed.as_slice()))?;
                         }
@@ -3056,16 +3072,32 @@ impl<'run, O: Observer> Run<'run, O> {
         self.engine.leases.acquire_shared(keys, self.output_names.owner, &self.request.cancel).await
     }
 
-    fn capture_generations(&self, task: &Task) -> (HashMap<String, PhysicalFileGeneration>, Vec<PathBuf>) {
-        // The lease owns this one metadata snapshot. Keep actual NotFound
-        // observations separate from permission/read errors; neither is inferred
-        // from a missing generation entry or rechecked later with another stat.
-        let mut generations = HashMap::new();
+    fn capture_generations(&self, task: &Task, watch_root: bool)
+        -> (SourceGenerations, Vec<PathBuf>, Vec<Option<WatchCandidateRow>>) {
+        // Only an explicit NotFound means a member is missing. A failed Watch
+        // observation can still supply metadata through the ordinary fallback.
         let mut missing = Vec::new();
+        let capture_watch = watch_root && O::PUBLISHES_ROOTS;
+        let mut observations = if capture_watch { Vec::with_capacity(task.owned_paths.len()) } else { Vec::new() };
         let retain_generations = self.request.mode == Mode::Extract || !self.generated_sources.is_empty()
             || self.request.config.filesystem.read_views.has_mapped_views()
                 && task.inputs.iter().any(|logical| logical.input.source_extents().any(|extent| extent.view.is_some()));
+        let mut generations = if retain_generations || capture_watch {
+            HashMap::with_capacity(task.owned_paths.len())
+        } else {
+            HashMap::new()
+        };
         for path in &task.owned_paths {
+            // Seal the Watch observation on the same handle as the execution
+            // generation. A later reopen must remain visible on claim release.
+            if capture_watch {
+                if let Ok(Some((row, generation))) = watch_candidate_with_generation(Path::new(path), None) {
+                    observations.push(Some(row));
+                    generations.insert(path_key(path), generation);
+                    continue;
+                }
+                observations.push(None);
+            }
             match capture_file_generation(Path::new(path)) {
                 Ok(generation) if retain_generations => { generations.insert(path_key(path), generation); }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(PathBuf::from(path)),
@@ -3078,7 +3110,7 @@ impl<'run, O: Observer> Run<'run, O> {
             let members: HashSet<_> = task.input_paths().map(path_key).collect();
             missing.retain(|path| members.contains(&path_key(&path.to_string_lossy())));
         }
-        (generations, missing)
+        (generations, missing, observations)
     }
 
     fn admit_missing_inputs(&self, task: &mut Task, missing: &[PathBuf]) {
@@ -3101,7 +3133,8 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut generations = HashMap::new();
         for path in task.input_paths() {
             if let std::collections::hash_map::Entry::Vacant(entry) = generations.entry(path_key(path)) {
-                entry.insert(capture_file_generation(Path::new(path)).ok()?);
+                let generation = task.planned_generation(path, entry.key()).ok()?;
+                entry.insert(generation);
             }
         }
         (generations.len() > 1).then_some(generations)
@@ -3126,6 +3159,14 @@ impl<'run, O: Observer> Run<'run, O> {
             let departed: HashSet<_> = missing.iter().map(|path| path_key(&path.to_string_lossy())).collect();
             if task.input_paths().all(|path| departed.contains(&path_key(path))) {
                 return Ok(TaskAdmission::Departed);
+            }
+        }
+        if let Some(peers) = task.watch_peers().filter(|_| watch_root) {
+            // A sibling can grow or be replaced between discovery and the
+            // lease. Neither its old layout nor its failures describe this input.
+            if generations.iter().any(|(key, current)|
+                peers.get(key.as_str()).is_some_and(|before| !current.matches_input(before))) {
+                return Ok(TaskAdmission::Changed);
             }
         }
         if watch_root && task.owned_paths.len() > 1 {
@@ -3167,10 +3208,25 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     return Ok(TaskAdmission::Execute(None));
                 }
-                return Ok(TaskAdmission::Execute(Some((version, layout))));
+                return Ok(TaskAdmission::Execute(Some((Arc::new(version), layout))));
             }
         }
         Ok(TaskAdmission::Execute(None))
+    }
+
+    fn rediscover_task(&self, task: &Task, id: TaskId, outcome: &mut Outcome) {
+        self.notify(|| Event::Skipped { id });
+        // Only originally admitted inputs have pending owners. A borrowed
+        // member keeps its own readiness tracking until it is admitted.
+        let members: HashSet<_> = task.owned_paths.iter().map(|path| path_key(path)).collect();
+        for path in &self.request.inputs {
+            if members.contains(&path_key(&path.to_string_lossy())) {
+                outcome.errors.push(InputError {
+                    path: path.clone(), kind: InputErrorKind::WatchInputChanged,
+                    message: "Input changed during discovery".into(), failure: None, scan_operation: None,
+                });
+            }
+        }
     }
 
     fn reuse_completed_task(&self, task: &Task, id: TaskId, depth: usize,
@@ -3190,7 +3246,7 @@ impl<'run, O: Observer> Run<'run, O> {
 
     async fn execute_segment(
         self: &Arc<Self>, logical: LogicalInput, slot: SegmentSlot, source: DiscoverySource,
-        depth: usize, multi: bool, carrier: Option<&Path>,
+        depth: usize, multi: bool, carrier: Option<&Path>, versions: Option<&SourceGenerations>,
         candidates: &CandidateSet, spawner: &Spawner<'run>, created: impl FnOnce(&Path) + Send,
     ) -> io::Result<SegmentOutput> {
         let id = slot.id;
@@ -3251,6 +3307,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 depth,
                 carrier,
                 retry_output,
+                versions,
                 candidates,
                 created,
                 &mut outcome,
@@ -3346,6 +3403,7 @@ impl<'run, O: Observer> Run<'run, O> {
         depth: usize,
         carrier: Option<&Path>,
         retry_output: Option<RetryOutput<'_>>,
+        versions: Option<&SourceGenerations>,
         candidates: &CandidateSet,
         created: impl FnOnce(&Path) + Send,
         outcome: &mut Outcome,
@@ -3511,6 +3569,8 @@ impl<'run, O: Observer> Run<'run, O> {
             .map(|path| path.to_string_lossy())
             .unwrap_or_default();
         self.notify(|| Event::Waiting { id });
+        let guarded = versions.is_some() && input.mode.structured();
+        if guarded { bind_worker_versions(&mut input, versions); }
         let mut input = Arc::new(input);
         let native = match self.engine.worker(&self.request.config.performance.worker, &self.request.cancel).await {
             Ok(worker) => {
@@ -3568,6 +3628,7 @@ impl<'run, O: Observer> Run<'run, O> {
             }
             Err(error) => Err(error),
         };
+        if guarded { bind_worker_versions(Arc::make_mut(&mut input), None); }
         stage("complete_extract", &self.request.cancel).await?;
         self.notify(|| Event::Finalizing { id });
         let mut inventory = None;
@@ -4217,6 +4278,34 @@ fn complete_verified_scan_layout(input: &mut ArchiveInput, result: &mut ArchiveR
         return true;
     }
     !input.mode.structured() || complete(&input.parts)
+}
+
+// The worker validates mapped extents on the actual read handle. Apply the
+// same check to plain Watch volumes, including alternative parts. These
+// identity mappings are wire-only: never change the plan or its receipt.
+fn bind_worker_versions(input: &mut ArchiveInput, versions: Option<&SourceGenerations>) {
+    use crate::io::view::{ReadView, Span, ViewMethod};
+    let bind = |extent: &mut crate::io::archive_state::InputExtent| {
+        let Some(versions) = versions else {
+            if extent.view.as_ref().is_some_and(|view| view.method == ViewMethod::Plain) {
+                extent.view = None;
+            }
+            return;
+        };
+        if extent.view.is_some() { return; }
+        let Some(version) = versions.get(&path_key(&extent.path)) else { return; };
+        extent.view = Some(Arc::new(ReadView {
+            method: ViewMethod::Plain, depth: 0, physical_size: version.len,
+            spans: if version.len == 0 { Vec::new() }
+                else { vec![Span { start: 0, end: version.len, reverse: false }] },
+            generation: Some(Arc::new(version.clone())),
+        }));
+    };
+    if let Some(attempts) = input.volume_attempts.as_mut() {
+        Arc::make_mut(attempts).sources.iter_mut().for_each(bind);
+    } else {
+        input.parts.iter_mut().for_each(|part| bind(&mut part.extent));
+    }
 }
 
 fn record_selected_layout(input: &ArchiveInput, result: &mut ArchiveResult) {

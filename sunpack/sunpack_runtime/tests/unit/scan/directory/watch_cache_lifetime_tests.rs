@@ -77,7 +77,7 @@ fn queued_relation_probe_does_not_block_same_root_promotion() {
         let mut records = [record.clone(), record];
         started.send(()).unwrap();
         DirectoryProbes { views: Some(Default::default()), target: None }
-            .populate(&mut records, &[], &root_path);
+            .populate(&mut records, &mut [], &root_path);
         probe_done.send(records.iter().all(|record| record.relation_anchor.is_some())).unwrap();
     });
     starting.recv().unwrap();

@@ -300,17 +300,19 @@ fn volume_for_handle(file: &File, path: &Path) -> io::Result<String> {
     .map_or_else(|| volume_device(path), Ok)
 }
 
-pub(super) fn watch_file_is_readable(path: &Path, allow_writer: bool) -> io::Result<bool> {
+pub(super) fn with_readable_watch_file<T>(
+    path: &Path, allow_writer: bool, capture: impl FnOnce(&File) -> io::Result<T>,
+) -> io::Result<Option<T>> {
     let share = if allow_writer { SHARE_ALL } else { FILE_SHARE_READ };
     match open_path(path, GENERIC_READ, share, false) {
-        Ok(_handle) => Ok(true),
+        Ok(handle) => capture(&handle.file).map(Some),
         Err(error)
             if matches!(
                 error.raw_os_error(),
                 Some(ERROR_SHARING_VIOLATION) | Some(ERROR_LOCK_VIOLATION)
             ) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(error) => Err(error),
     }

@@ -1613,13 +1613,16 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     assert_eq!(pending.len(), 2); // observations survive until generation-safe completion
     // A probe may publish just before the worker claims its captured
     // generation. Completion must not consume that newer pending value.
-    let mut captured: HashMap<_, _> = pending.iter()
+    let captured: HashMap<_, _> = pending.iter()
         .map(|(id, pending)| (id.clone(), Some(pending.candidate.clone()))).collect();
     pending.get_mut(&changed).unwrap().candidate.observation.change_usn += 1;
     pending.get_mut(&changed).unwrap().candidate.size += 1;
     let mut inputs = Vec::new();
     let mut trackers = HashMap::new();
-    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &captured, &mut inputs, &mut trackers);
+    let claimed = Mutex::new(ClaimedSources { candidates: captured, ..Default::default() });
+    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &claimed, &mut inputs, &mut trackers,
+        |_, _| panic!("a newer or unobservable sibling must remain pending"));
+    let mut captured = claimed.into_inner().unwrap().candidates;
     let tracker = trackers.remove(&watch_path_key("split.002")).unwrap();
     let learned = tracker.summary().0;
     assert_eq!(tracker.sample_count(), 4);
@@ -1731,8 +1734,8 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         members: vec![names[0].clone(), names[1].clone(), discovered.to_string_lossy().into_owned()] });
     {
         let mut claimed = scheduler.active["first"].claimed.lock().unwrap();
-        claimed.capture(&group.members).unwrap();
-        claimed.capture(&names[2..3]).unwrap();
+        claimed.capture(&group.members, Vec::new()).unwrap();
+        claimed.capture(&names[2..3], Vec::new()).unwrap();
         claimed.finished.extend(group.members.iter().map(|member| watch_path_key(member)));
     }
     let root = || RootCompleted {
@@ -2000,18 +2003,18 @@ fn cancelling_claimed_volumes_preserves_a_replaced_sibling_generation() {
         unreadable.clone(),
     ];
     let mut claimed = ClaimedSources::default();
-    claimed.capture(&members).unwrap();
+    claimed.capture(&members, Vec::new()).unwrap();
     fs::write(&sibling, b"a newer independently queued volume").unwrap();
     fs::write(&late, b"a volume arriving after the original claim").unwrap();
     // Repeated claims and cancellation must retain the generation the
     // request started with, rather than consuming the replacement.
-    claimed.capture(&members).unwrap();
+    claimed.capture(&members, Vec::new()).unwrap();
     let current = watch_candidate_for_path(&sibling, None).unwrap().unwrap();
     assert!(quiet::changed(claimed.candidates[&key(&sibling)].as_ref().unwrap(), &current));
     assert!(claimed.candidates[&key(&late)].is_none());
     assert!(claimed.candidates[&watch_path_key(&unreadable)].is_none());
     claimed.cancelled = true;
-    assert!(crate::io::cancellation::is_cancellation(&claimed.capture(&members).unwrap_err()));
+    assert!(crate::io::cancellation::is_cancellation(&claimed.capture(&members, Vec::new()).unwrap_err()));
     fs::remove_file(head).unwrap();
     fs::remove_file(sibling).unwrap();
     fs::remove_file(late).unwrap();

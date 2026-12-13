@@ -347,6 +347,7 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     let mut scopes = vec![Arc::new(RetryScope {
         scope: Arc::new(outer.clone()),
         snapshot: Some(outer_raw),
+        watch_peers: None,
         bucket: String::new(),
     })];
     retain_logical_retry_scopes([outer, inner.clone(), inner.clone()], &mut scopes);

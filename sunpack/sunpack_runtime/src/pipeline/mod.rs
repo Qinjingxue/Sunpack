@@ -333,6 +333,7 @@ pub enum InputErrorKind {
     InvalidInput,
     FilesystemScan,
     EmbeddedDiscovery,
+    WatchInputChanged,
     WatchDiscoveryIo(io::ErrorKind),
 }
 
@@ -709,6 +710,7 @@ pub(crate) trait Observer: Send + Sync {
 
     fn claim_sources<'a>(&self, _path: &Path, _members: &[String], _depth: usize,
         _inputs: impl ExactSizeIterator<Item = &'a crate::io::archive_state::ArchiveInput>,
+        _observations: Vec<Option<crate::postprocess::WatchCandidateRow>>,
     ) -> io::Result<()> {
         Ok(())
     }

@@ -308,17 +308,19 @@ pub(crate) fn watch_volume_cursor(volume: &str) -> std::io::Result<(u64, i64)> {
 }
 
 pub(crate) fn watch_file_is_ready(path: &str) -> std::io::Result<bool> {
-    watch_file_is_readable(path, false)
+    with_readable_watch_file(path, false, |_| Ok(())).map(|file| file.is_some())
 }
 
-pub(crate) fn watch_file_is_readable(path: &str, allow_writer: bool) -> std::io::Result<bool> {
+pub(crate) fn with_readable_watch_file<T>(
+    path: &str, allow_writer: bool, capture: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<Option<T>> {
     #[cfg(windows)]
     {
-        return windows::watch_file_is_readable(Path::new(path), allow_writer);
+        return windows::with_readable_watch_file(Path::new(path), allow_writer, capture);
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, allow_writer);
+        let _ = (path, allow_writer, capture);
         Err(std::io::Error::other("watch mode requires Windows NTFS or ReFS"))
     }
 }
