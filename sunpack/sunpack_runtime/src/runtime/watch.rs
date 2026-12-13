@@ -69,7 +69,7 @@ fn admission_readable(path: &str) -> io::Result<bool> {
     filesystem::watch_file_is_ready(path)
 }
 
-// Sample metadata and USN from the same handle that excludes writers and renames.
+// Sample metadata and USN from the same handle that excludes writers.
 fn admission_snapshot(path: &str, since_usn: i64) -> io::Result<AdmissionSnapshot> {
     #[cfg(test)]
     if let Some(readable) = quiet_replay::readable(path) {
@@ -2117,17 +2117,6 @@ struct Pending {
     due: Instant,
     force: bool,
     recovery: Option<Arc<Recovery>>,
-    // Only changed peers carry rediscovery work. It lives exactly as long
-    // as this physical admission, including subsequent writes to that peer.
-    retry_heads: Vec<PathBuf>,
-}
-
-impl Pending {
-    fn retry_head(&mut self, member_id: &str, head: &Path) {
-        if member_id != key(head) && !self.retry_heads.iter().any(|path| path == head) {
-            self.retry_heads.push(head.to_owned());
-        }
-    }
 }
 
 // One bounded history for both admission waits (30s) and observation errors
@@ -4864,9 +4853,9 @@ impl Scheduler {
                     || old.candidate.size > candidate.size
             },
         );
-        let (busy_retry, retry_heads) = prior.map_or_else(Default::default, |old| {
+        let busy_retry = prior.map_or_else(BusyRetry::default, |old| {
             self.due.remove(&(old.due, id.clone()));
-            (if new_identity { BusyRetry::default() } else { old.busy_retry }, old.retry_heads)
+            if new_identity { BusyRetry::default() } else { old.busy_retry }
         });
         let quiet = activity;
         let retry_unchanged = became_active && match admission {
@@ -4915,7 +4904,6 @@ impl Scheduler {
             id,
             Pending {
                 busy_retry,
-                retry_heads,
                 root: root_id.to_owned(),
                 candidate,
                 quiet,
@@ -5737,15 +5725,18 @@ impl Scheduler {
                 }
                 continue;
             }
-            if let Err(deadline) = pending.quiet.admit(observed_now, admission_now()) {
-                self.requeue(id, pending, deadline);
-                continue;
-            }
+            let retry_heads = match pending.quiet.admit(observed_now, admission_now()) {
+                Ok(heads) => heads,
+                Err(deadline) => {
+                    self.requeue(id, pending, deadline);
+                    continue;
+                }
+            };
             // A carrier may be discoverable only from the logical head. A
             // writer on a peer gates its rediscovery; never force the stable
             // head around that writer's normal readiness checks.
-            for head in std::mem::take(&mut pending.retry_heads) {
-                let head_id = key(&head);
+            for head in retry_heads.as_deref().into_iter().flatten() {
+                let head_id = key(head);
                 if self.pending.contains_key(&head_id)
                     || prepared.iter().any(|(path, _)| *path == head_id)
                     || self.active_paths.contains_key(&head_id)
@@ -6362,7 +6353,7 @@ impl Scheduler {
         for path in dirty {
             if self.observe_released_member(&active.root, &path, &active.claimed, &quiet)? {
                 if let Some(group) = active.groups.get(&path).filter(|_| !cancelled) {
-                    self.pending.get_mut(&path).unwrap().retry_head(&path, &group.path);
+                    self.pending[&path].quiet.retry_head(&path, &group.path);
                 }
             } else {
                 if let Some(entry) = self.journal.state().entry_by_key(&path)
@@ -6431,9 +6422,9 @@ impl Scheduler {
         {
             let claimed = active.claimed.lock().unwrap();
             for path in completion_claims(active.task, groups, &claimed) {
-                if let Some(pending) = self.pending.get_mut(path) {
+                if let Some(pending) = self.pending.get(path) {
                     if let Some(group) = groups.get(path).filter(|_| !completed.cancelled) {
-                        pending.retry_head(path, &group.path);
+                        pending.quiet.retry_head(path, &group.path);
                     }
                     self.due.insert((pending.due, path.clone()), ());
                 }
@@ -6541,8 +6532,8 @@ impl Scheduler {
                             CandidateAdmission::Retry, active.recovery.clone(), None, quiet.remove(&id),
                             Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
                     }
-                    if let Some(pending) = self.pending.get_mut(&id) {
-                        pending.retry_head(&id, &change.entry);
+                    if let Some(pending) = self.pending.get(&id) {
+                        pending.quiet.retry_head(&id, &change.entry);
                     }
                 }
                 continue;
@@ -6796,7 +6787,7 @@ impl Scheduler {
                     let member_id = watch_path_key(member);
                     dirty.remove(&member_id);
                     if self.observe_released_member(&active.root, &member_id, &active.claimed, quiet)? {
-                        self.pending.get_mut(&member_id).unwrap().retry_head(&member_id, &group.unwrap().path);
+                        self.pending[&member_id].quiet.retry_head(&member_id, &group.unwrap().path);
                         changed = true;
                     }
                 }

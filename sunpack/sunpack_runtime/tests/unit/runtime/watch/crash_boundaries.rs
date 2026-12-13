@@ -396,7 +396,9 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             assert!(!scheduler.pending.contains_key(&key(&head)));
             assert_eq!(scheduler.pending.contains_key(&key(&tail)), kind.is_some());
             if kind.is_some() {
-                assert_eq!(scheduler.pending[&key(&tail)].retry_heads, [head]);
+                let now = Instant::now();
+                let heads = scheduler.pending[&key(&tail)].quiet.admit(now, now).unwrap().unwrap();
+                assert_eq!(heads.as_slice(), [head]);
             }
             assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().size, 13);
         }

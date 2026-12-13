@@ -1550,6 +1550,24 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     writer.write_all(b"last part").unwrap();
     drop(writer);
     scheduler.enqueue(&root, peer.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+    // A write refreshes the content deadline without cancelling the
+    // previous sharing conflict. Advance both clocks without sleeping.
+    let pending = &scheduler.pending[&key(&peer)];
+    let due = pending.due.max(pending.busy_retry.until.unwrap());
+    let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
+    assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&peer), key(&head)]);
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    // A second reopen races discovery before it can claim a source group.
+    // Only a dirty peer survives the empty result, and it must still wake the head.
+    let (inputs, quiet) = ready.into_iter()
+        .map(|(id, pending)| (pending.candidate, (id, pending.quiet))).unzip();
+    fs::write(&peer, b"the replacement contains more data").unwrap();
+    scheduler.apply_completion("reopened", CompletionContext {
+        max_depth: usize::MAX, deep: false, root, recovery: None,
+        password_scope: base.join("input"), password_signature: Arc::default(),
+        inputs, quiet, dirty: HashSet::from([key(&peer)]), claimed: Arc::default(),
+        groups: HashMap::new(), toast: None, task: None,
+    }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
     assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&peer), key(&head)]);

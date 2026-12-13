@@ -1,5 +1,6 @@
 use crate::postprocess::WatchCandidateRow;
 use crate::scan::catalog::NativeWatchObservation;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -30,6 +31,9 @@ struct ActivityState {
     baseline: Option<(u64, f64, String, i64)>,
     due: Option<Instant>,
     observed: Option<Instant>,
+    // A writer can reopen during discovery, before a source claim exists.
+    // Keep its heads through pending -> active -> dirty, never in the catalog.
+    retry_heads: Option<Arc<Vec<PathBuf>>>,
 }
 
 impl Drop for ActivityInner {
@@ -80,7 +84,7 @@ impl Activity {
         Self::from_state(ActivityState {
             quiet: Quiet::saved(value),
             baseline: Some((value.size, value.mtime, value.file_id(), value.change_usn)),
-            due: None, observed: None,
+            ..Default::default()
         })
     }
 
@@ -149,15 +153,24 @@ impl Activity {
         self.0.state.lock().unwrap().retry_cadence()
     }
 
+    pub(super) fn retry_head(&self, member_id: &str, head: &Path) {
+        if member_id == super::key(head) { return; }
+        let mut state = self.0.state.lock().unwrap();
+        let heads = state.retry_heads.get_or_insert_with(Default::default);
+        if !heads.iter().any(|path| path == head) {
+            Arc::make_mut(heads).push(head.to_owned());
+        }
+    }
+
     // Linearize admission with native captures, after the readability check.
     // Reuse the probe timestamp: even a replacement with identical metadata
     // must not admit observations published after that probe.
-    pub(super) fn admit(&self, probed: Instant, now: Instant) -> Result<(), Instant> {
+    pub(super) fn admit(&self, probed: Instant, now: Instant) -> Result<Option<Arc<Vec<PathBuf>>>, Instant> {
         let state = self.0.state.lock().unwrap();
         if state.observed.is_some_and(|observed| observed > probed) {
             Err(state.due.unwrap_or(now).max(now))
         } else {
-            Ok(())
+            Ok(state.retry_heads.clone())
         }
     }
     #[cfg(test)]
