@@ -91,8 +91,9 @@ const fn simd_prefix_tables() -> [[u8; 32]; 6] {
 static EMBEDDED_MATCHER: OnceLock<AhoCorasick> = OnceLock::new();
 static EMBEDDED_PACKED_MATCHER: OnceLock<Option<packed::Searcher>> = OnceLock::new();
 
-pub(super) const MAX_DISCOVERY_IOCP_CHUNK_SIZE: usize = 512 * 1024;
-const DEFAULT_IOCP_BUFFERS: usize = 2;
+const MAX_DISCOVERY_IOCP_CHUNK_SIZE: usize = 512 * 1024;
+const PARALLEL_REMAINING: u64 = 8 << 20;
+const BORROW_INTERVAL: u64 = 4 << 20;
 #[cfg(test)]
 const TEST_IOCP_CHUNK_SIZE: usize = 1024 * 1024;
 
@@ -343,18 +344,14 @@ impl NativeScanResult {
 }
 
 /// Scan one physical byte stream and validate each supported archive signature.
-pub(crate) fn scan_embedded_path(
-    path: &str,
-    read_ahead: bool,
-) -> io::Result<NativeScanResult> {
-    scan_embedded_path_with_generation(path, read_ahead, None)
+pub(crate) fn scan_embedded_path(path: &str) -> io::Result<NativeScanResult> {
+    scan_embedded_path_with_generation(path, None)
 }
 
 /// Pin the IOCP read and its negative evidence to the same generation.
-pub(crate) fn scan_physical_for_views(path: &str, read_ahead: bool) -> io::Result<NativeScanResult> {
+pub(crate) fn scan_physical_for_views(path: &str) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
-    let generation = reader.physical_generation().cloned();
-    scan_embedded_view(reader, read_ahead, generation.as_ref(), None)
+    scan_embedded_view(&reader, reader.physical_generation(), None)
 }
 
 /// Scope-local carrier evidence, usable only while this path names the scanned file.
@@ -366,7 +363,7 @@ pub(crate) struct PreparedZipScan {
 
 impl PreparedZipScan {
     pub(crate) fn scan(path: &str, generation: PhysicalFileGeneration) -> io::Result<Self> {
-        let scan = scan_embedded_path_with_generation(path, true, Some(&generation))?;
+        let scan = scan_embedded_path_with_generation(path, Some(&generation))?;
         if capture_file_generation(Path::new(path))? != generation {
             return Err(io::Error::other("file changed after embedded scan"));
         }
@@ -394,14 +391,13 @@ impl PreparedZipScan {
 
 fn scan_embedded_path_with_generation(
     path: &str,
-    read_ahead: bool,
     generation: Option<&PhysicalFileGeneration>,
 ) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
     if generation.is_some() && reader.physical_generation() != generation {
         return Err(io::Error::other("file changed before embedded scan"));
     }
-    scan_embedded_view(reader, read_ahead, generation, None)
+    scan_embedded_view(&reader, generation, None)
 }
 
 pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Option<&mut VolumeAnchor>) -> io::Result<NativeScanResult> {
@@ -431,19 +427,11 @@ pub(crate) fn bounded_candidate(
     validate_candidate(reader, end, kind, offset, &mut suffix)
 }
 
-pub(crate) fn scan_embedded_view(reader: ManagedReader, read_ahead: bool,
+pub(crate) fn scan_embedded_view(
+    reader: &ManagedReader,
     generation: Option<&PhysicalFileGeneration>, shared_empty: Option<&mut std::ops::Range<u64>>,
 ) -> io::Result<NativeScanResult> {
-    // Each active stream owns its read buffer. More independent files must
-    // never fragment the reads of an existing stream into smaller operations.
-    let mapped = reader.read_view().is_some();
-    let owned_generation = mapped.then(|| reader.physical_generation().cloned()).flatten();
-    let workers = if !mapped && reader.len() > MAX_DISCOVERY_IOCP_CHUNK_SIZE as u64 && read_ahead {
-        super::dispatch::matching_capacity()
-    } else { 1 };
-    scan_embedded_archives_native_with_iocp(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE,
-        DEFAULT_IOCP_BUFFERS, if workers > 1 { workers } else { 0 },
-        generation.or(owned_generation.as_ref()), shared_empty)
+    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty)
 }
 
 fn embedded_matcher() -> &'static AhoCorasick {
@@ -467,28 +455,22 @@ fn embedded_packed_matcher() -> Option<&'static packed::Searcher> {
         .as_ref()
 }
 
-fn scan_embedded_archives_native_with_iocp(
-    reader: ManagedReader,
-    iocp_chunk_bytes: usize,
-    iocp_buffers: usize,
-    iocp_workers: usize,
+fn scan_embedded_chunks(
+    reader: &ManagedReader,
+    chunk_bytes: usize,
     generation: Option<&PhysicalFileGeneration>,
     shared_empty: Option<&mut std::ops::Range<u64>>,
 ) -> io::Result<NativeScanResult> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
     let file_size = reader.len();
-    let chunk_bytes = iocp_chunk_bytes
-        .min((HIT_OFFSET_MASK - HIT_LOOKBEHIND) as usize - embedded_overlap())
-        .max(64 * 1024);
+    let view = reader.read_view();
+    let generation = generation.or_else(|| view.and(reader.physical_generation()));
+    debug_assert!((64 * 1024..=(HIT_OFFSET_MASK - HIT_LOOKBEHIND) as usize - embedded_overlap()).contains(&chunk_bytes));
     #[cfg(all(test, windows))]
-    let matching_window = if iocp_workers == 0 || reader.iocp_path().is_none() || file_size <= chunk_bytes as u64 {
-        1
-    } else {
-        iocp::scan_window(file_size.div_ceil(chunk_bytes as u64), iocp_buffers, iocp_workers)
-    };
+    let capture = benchmark_capture::Capture::open(file_size, chunk_bytes)?;
     #[cfg(all(test, windows))]
-    let capture = benchmark_capture::Capture::open(file_size, chunk_bytes, matching_window)?;
+    let mut matching_window = 1;
     let mut builder = HitBuilder::new(file_size, chunk_bytes)?;
     #[cfg(test)]
     let mut raw_hit_count = 0;
@@ -505,12 +487,24 @@ fn scan_embedded_archives_native_with_iocp(
     // Zero is absent. A definite single signature stores its offset plus one.
     // Multiple or untracked signatures keep the legacy relation tail search.
     let physical_zip_eocd = AtomicU64::new(0);
-    // IOCP jobs finish out of order. Only hit-bearing chunks update these
-    // bounds. The interval around the midpoint is empty regardless of order.
+    // Out-of-order completions can shrink the empty interval around the
+    // midpoint independently. A changed view range is never shared.
     let clean_start = AtomicU64::new(0);
     let clean_end = AtomicU64::new(file_size);
     let leading_legacy_tar = AtomicBool::new(false);
-    let physical_evidence = generation.is_some() && reader.iocp_path().is_some();
+    let physical_evidence = generation.is_some() && view.is_none() && reader.iocp_path().is_some();
+    let share = shared_empty.is_some() && view.is_some();
+    let previous = shared_empty.as_deref().cloned().unwrap_or(0..0);
+    let overlap = embedded_overlap();
+    // A rejected signature may depend on the surrounding 512-byte TAR header.
+    let unchanged = |base: u64, stop: u64| {
+        let end = stop.saturating_add(512);
+        end <= file_size && view.is_some_and(|v| v.unchanged(base.saturating_sub(512), end))
+    };
+    let skip = |offset: u64, stop: u64| {
+        let base = offset.saturating_sub(overlap as u64);
+        offset != 0 && stop <= previous.end && previous.start <= base && unchanged(base, stop)
+    };
     let scan = |sample: &[u8], carry: usize, base: u64| {
         if base == 0 && crate::formats::tar::possible_legacy_header(sample, file_size) {
             leading_legacy_tar.store(true, Ordering::Relaxed);
@@ -538,18 +532,18 @@ fn scan_embedded_archives_native_with_iocp(
             }
         }
         let no_signatures = batch.results.is_empty() && first == u64::MAX;
-        if !no_signatures && physical_evidence {
-            let stop = base + sample.len() as u64;
+        let stop = base + sample.len() as u64;
+        if (physical_evidence && !no_signatures) || (share && (!no_signatures || !unchanged(base, stop))) {
             if base <= file_size / 2 { clean_start.fetch_max(stop, Ordering::Relaxed); }
             if stop >= file_size / 2 { clean_end.fetch_min(base, Ordering::Relaxed); }
         }
-        (ScanBatch {
+        ScanBatch {
             results: (!batch.results.is_empty()).then(|| {
                 hit_storage::prepare(batch.results, base + sample.len() as u64 == file_size)
             }),
             #[cfg(test)]
             discarded_results: batch.discarded_results,
-        }, no_signatures)
+        }
     };
     let (_output, full_buffer) = {
         #[cfg(windows)]
@@ -563,7 +557,7 @@ fn scan_embedded_archives_native_with_iocp(
                 if generation.is_some() && !complete {
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short embedded scan read"));
                 }
-                let (hits, _) = scan(&data, 0, 0);
+                let hits = scan(&data, 0, 0);
                 if !complete {
                     physical_zip_eocd.store(u64::MAX, Ordering::Relaxed);
                 }
@@ -580,111 +574,84 @@ fn scan_embedded_archives_native_with_iocp(
                     #[cfg(test)]
                     read_operations: u64::from(file_size != 0),
                 }, reuse.then_some(data))
-            } else if let Some(path) = path.filter(|_| iocp_workers != 0) {
-                (iocp::scan_file(
-                    path,
-                    file_size,
-                    chunk_bytes,
-                    iocp_buffers,
-                    iocp_workers,
-                    embedded_overlap(),
-                    generation,
-                    |sample, carry, base| {
-                        let (batch, _) = scan(sample, carry, base);
-                        ScanBatch {
-                            // Empty read jobs send only a pointer-sized None.
-                            // Keep encoded metadata off the IOCP channel's hot
-                            // path; the box lives only until this completion.
-                            results: batch.results.map(Box::new),
-                            #[cfg(test)]
-                            discarded_results: batch.discarded_results,
-                        }
-                    },
-                    |batch, resident| collect(batch.map(|batch| *batch), resident),
-                )?, None)
             } else {
-                let overlap = embedded_overlap();
+                let _producer = super::dispatch::Producer::caller();
                 let mut buffer = crate::io::resource_error::zeroed_bytes(chunk_bytes + overlap)?;
                 let mut offset = 0;
-                let mut carry = 0;
-                #[cfg(test)]
-                let mut discarded_results = 0;
-                #[cfg(test)]
-                let mut read_operations = 0;
-                // One interval of negative signature evidence per open file.
-                // Only equal logical/physical coordinates (including overlap)
-                // may reuse it. Hits and changed seams keep normal validation.
-                let previous = shared_empty.as_deref().cloned().unwrap_or(0..0);
-                let mut best = previous.clone();
-                let mut run = 0..0;
                 let mut reload_carry = false;
+                #[allow(unused_mut)]
+                let mut output = iocp::IocpScanOutput {
+                    #[cfg(test)] discarded_results: 0,
+                    #[cfg(test)] read_operations: 0,
+                };
                 while offset < file_size {
                     cancellation.check_io()?;
+                    if file_size - offset >= PARALLEL_REMAINING && offset % BORROW_INTERVAL == 0 && path.is_some() {
+                        if let Some(lease) = super::dispatch::Lease::for_chunks() {
+                            // The original reader and the overlapped handle must
+                            // describe the same source. Keep the prefix's hit index.
+                            #[cfg(test)]
+                            { matching_window = lease.window(); }
+                            let _suffix = iocp::scan_file(
+                                reader, offset..file_size, buffer, lease.window(), overlap, skip,
+                                |sample, carry, base| {
+                                    let batch = scan(sample, carry, base);
+                                    ScanBatch {
+                                        results: batch.results.map(Box::new),
+                                        #[cfg(test)] discarded_results: batch.discarded_results,
+                                    }
+                                },
+                                |batch, resident| collect(batch.map(|batch| *batch), resident),
+                            )?;
+                            #[cfg(test)]
+                            {
+                                output.discarded_results += _suffix.discarded_results;
+                                output.read_operations += _suffix.read_operations;
+                            }
+                            break;
+                        }
+                    }
                     let len = (file_size - offset).min(chunk_bytes as u64) as usize;
                     let stop = offset + len as u64;
-                    let base = offset - carry as u64;
-                    // Physical and mapped producers may have different chunk sizes.
-                    // A rejected signature can depend on surrounding header bytes
-                    // (the largest in-buffer check is one 512-byte TAR header).
-                    let validation_end = stop.saturating_add(512);
-                    let reusable = shared_empty.is_some() && offset != 0 && validation_end <= file_size
-                        && reader.read_view().is_some_and(|v| v.unchanged(base.saturating_sub(512), validation_end));
-                    if reusable && previous.start <= base && stop <= previous.end {
-                        // The identical interval already has negative signature evidence,
-                        // including raw ZIP terminal signatures.
+                    if skip(offset, stop) {
                         reload_carry = true;
                     } else {
+                        let carry = if offset == 0 { 0 } else { overlap };
+                        let base = offset - carry as u64;
                         let end = carry + len;
                         let (at, from) = if reload_carry { (base, 0) } else { (offset, carry) };
                         if reader.read_direct_into_at(at, &mut buffer[from..end])? != end - from {
                             return Err(io::ErrorKind::UnexpectedEof.into());
                         }
-                        let (batch, empty) = scan(&buffer[..end], carry, base);
+                        let batch = scan(&buffer[..end], carry, base);
                         #[cfg(test)]
-                        { discarded_results += batch.discarded_results; read_operations += 1; }
+                        { output.discarded_results += batch.discarded_results; output.read_operations += 1; }
                         collect(batch.results, 1)?;
-                        if reusable && empty {
-                            if run.end != offset { run.start = base; }
-                            run.end = stop;
-                            if run.end - run.start > best.end - best.start { best = run.clone(); }
-                        } else { run = 0..0; }
-                        carry = overlap.min(end);
-                        buffer.copy_within(end - carry..end, 0);
+                        buffer.copy_within(end - overlap..end, 0);
                         reload_carry = false;
                     }
                     offset = stop;
                 }
-                if let Some((path, expected)) = path.zip(generation) {
+                if let Some((path, expected)) = path.zip(generation).filter(|_| view.is_none()) {
                     if capture_file_generation(path)? != *expected {
                         return Err(io::Error::other("file changed during embedded scan"));
                     }
                 }
-                if let Some(saved) = shared_empty { *saved = best; }
-                (iocp::IocpScanOutput {
-                    #[cfg(test)] discarded_results,
-                    #[cfg(test)] read_operations,
-                }, None)
+                (output, None)
             }
         }
         #[cfg(not(windows))]
-        {
-            let _ = (
-                reader,
-                file_size,
-                iocp_chunk_bytes,
-                iocp_buffers,
-                iocp_workers,
-                generation,
-            );
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "IOCP embedded scanning requires Windows",
-            ));
-        }
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "IOCP embedded scanning requires Windows"));
     };
     #[cfg(all(test, windows))]
     if let Some(capture) = capture {
-        capture.finish()?;
+        capture.finish(matching_window)?;
+    }
+    let clean = clean_start.into_inner()..clean_end.into_inner();
+    if let Some(saved) = shared_empty {
+        if share && file_size > chunk_bytes as u64 && clean.end.saturating_sub(clean.start) > saved.end.saturating_sub(saved.start) {
+            *saved = clean.clone();
+        }
     }
     let storage = builder.finish()?;
     cancellation.check_io()?;
@@ -722,7 +689,6 @@ fn scan_embedded_archives_native_with_iocp(
     // A large sibling can make a split 7z's declared length fit the carrier.
     // Retain that failed NextHeader proposal only with independent evidence
     // that another archive interrupts its declared range. No second probe.
-    let view_generation = generation.or_else(|| reader.read_view().and(reader.physical_generation()));
     let mut interrupted = Vec::new();
     if candidates.iter().any(|c| {
         c.format == "7z"
@@ -747,7 +713,7 @@ fn scan_embedded_archives_native_with_iocp(
             let retained = exact
                 .get(exact.partition_point(|start| *start <= c.offset))
                 .is_some_and(|start| *start < end);
-            if view_generation.is_some() && !retained {
+            if generation.is_some() && !retained {
                 interrupted.push(*c.volume_anchor.take().unwrap());
             }
             retained
@@ -758,12 +724,9 @@ fn scan_embedded_archives_native_with_iocp(
     let physical_zip_eocd = physical_zip_eocd.load(Ordering::Relaxed);
     Ok(NativeScanResult {
         file_size,
-        empty_middle: generation.filter(|_| reader.iocp_path().is_some() && file_size > chunk_bytes as u64)
-            .and_then(|g| {
-                let interval = clean_start.into_inner()..clean_end.into_inner();
-                (!interval.is_empty()).then(|| (g.clone(), interval))
-            }),
-        seven_zip_view_evidence: view_generation.filter(|_| !interrupted.is_empty())
+        empty_middle: generation.filter(|_| physical_evidence && file_size > chunk_bytes as u64 && !clean.is_empty())
+            .map(|g| (g.clone(), clean)),
+        seven_zip_view_evidence: generation.filter(|_| !interrupted.is_empty())
             .map(|generation| Arc::new(SevenZipViewEvidence { generation: generation.clone(), interrupted })),
         candidates,
         #[cfg(test)]

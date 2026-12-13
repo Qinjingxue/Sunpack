@@ -3,9 +3,8 @@
 //! bytes in place before returning the slot to the issuing scanner.
 
 use super::cancellation::{Cancellation, Subscription};
-use super::reader::{physical_file_generation, physical_file_generation_from_metadata, PhysicalFileGeneration};
+use super::reader::{physical_file_generation, physical_file_generation_from_metadata, ManagedReader, PhysicalFileGeneration};
 use super::resource_lifecycle::TrackedFile;
-use super::scan_capacity::{scan_memory_capacity, AdaptiveWidth};
 use super::ScanBatch;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -48,25 +47,21 @@ unsafe extern "system" {
 // The callback receives a pointer to the first field. The box and its buffer
 // stay allocated from submission until exactly one completion takes them back.
 #[repr(C)]
+#[derive(Default)]
 struct IocpSlot {
     overlapped: Overlapped,
     buffer: Vec<u8>,
     read_start: u64,
     leading_overlap: usize,
     bytes_read: usize,
+    reverse: bool,
 }
 
 unsafe impl Send for IocpSlot {}
 
 impl IocpSlot {
     fn new(capacity: usize) -> io::Result<Self> {
-        Ok(Self {
-            overlapped: Overlapped::default(),
-            buffer: super::resource_error::zeroed_bytes(capacity)?,
-            read_start: 0,
-            leading_overlap: 0,
-            bytes_read: 0,
-        })
+        Ok(Self { buffer: super::resource_error::zeroed_bytes(capacity)?, ..Self::default() })
     }
 }
 
@@ -109,6 +104,7 @@ impl<F: Fn(&IocpSlot) -> T, T> Callbacks<F, T> {
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short overlapped read"));
             }
             slot.bytes_read = bytes.min(slot.buffer.len());
+            if slot.reverse { slot.buffer[..slot.bytes_read].reverse(); }
             let result = self.cancellation.run(|| (self.process)(&slot));
             Ok((slot, result))
         }))
@@ -317,20 +313,12 @@ pub(crate) fn read_range_ordered(
     Ok(())
 }
 
-/// Maximum simultaneous read/match slots for this file. Unused slots do not
-/// allocate a buffer, and the hit index can budget for this same bound.
-pub(crate) fn scan_window(chunks: u64, read_ahead: usize, matching: usize) -> usize {
-    // A slot goes straight from a read to its matching callback. The same
-    // allocation serves both, so the two demands share their capacity.
-    read_ahead.max(matching).max(1)
-        .min(usize::try_from(chunks).unwrap_or(usize::MAX))
-}
-
 /// Match independent chunks in the completion callbacks. Each slot carries
 /// its own overlap so the sink can accept chunks in any completion order.
+/// The incoming scratch buffer holds one full chunk plus its leading overlap.
 pub(crate) fn scan_file<T, F, C>(
-    path: &Path, file_size: u64, chunk_bytes: usize, buffer_count: usize,
-    requested_worker_count: usize, overlap: usize, generation: Option<&PhysicalFileGeneration>,
+    reader: &ManagedReader, range: std::ops::Range<u64>, buffer: Vec<u8>, slots: usize,
+    overlap: usize, skip: impl Fn(u64, u64) -> bool,
     scan: F, mut collect: C,
 ) -> io::Result<IocpScanOutput>
 where
@@ -339,8 +327,13 @@ where
     C: FnMut(T, usize) -> io::Result<()> + Send,
 {
     Cancellation::check_current_io()?;
-    let chunk_bytes = chunk_bytes.max(64 * 1024);
-    let chunks = file_size.div_ceil(chunk_bytes as u64);
+    let capacity = buffer.len();
+    let chunk_bytes = capacity.checked_sub(overlap).filter(|&n| n != 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "empty IOCP chunk"))?;
+    // The first chunk of a promoted stream also looks back into its prefix.
+    let file_size = range.end;
+    let mut next = range.start;
+    let chunks = file_size.saturating_sub(next).div_ceil(chunk_bytes as u64);
     #[allow(unused_mut)]
     let mut output = IocpScanOutput {
         #[cfg(test)]
@@ -349,7 +342,10 @@ where
         read_operations: chunks,
     };
     if chunks == 0 { return Ok(output); }
-    let window = scan_window(chunks, buffer_count, requested_worker_count);
+    let mut window = slots.max(1).min(usize::try_from(chunks).unwrap_or(usize::MAX));
+    let path = reader.iocp_path().ok_or_else(|| io::Error::other("missing IOCP source"))?;
+    let generation = reader.physical_generation();
+    let view = reader.read_view();
     let mut reads = FileReads::open(path, SHARE_ALL, generation.is_some(), window == 1,
         |slot| (slot.bytes_read != 0).then(|| scan(
             &slot.buffer[..slot.bytes_read], slot.leading_overlap, slot.read_start)))?;
@@ -362,39 +358,67 @@ where
         Ok(())
     };
     check_generation(&reads.file)?;
-    let capacity = chunk_bytes.saturating_add(overlap).min(usize::try_from(file_size).unwrap_or(usize::MAX));
-    let mut width = AdaptiveWidth::new(buffer_count.max(1).min(scan_memory_capacity(window, capacity)));
-    let mut next = 0u64;
-    let mut recycled = None;
+    let mut recycled = Some(Box::new(IocpSlot { buffer, ..IocpSlot::default() }));
     let mut completed: Option<ScanBatch<T>> = None;
     loop {
-        while next < file_size && reads.pending < width.goal() {
+        while next < file_size && reads.pending < window {
+            let stop = next.saturating_add(chunk_bytes as u64).min(file_size);
+            if skip(next, stop) {
+                reads.callbacks.cancellation.check_io()?;
+                next = stop;
+                #[cfg(test)]
+                { output.read_operations -= 1; }
+                continue;
+            }
             let mut slot = match recycled.take() {
                 Some(slot) => slot,
                 None => match IocpSlot::new(capacity) {
                     Ok(slot) => Box::new(slot),
-                    Err(_) if reads.pending != 0 => break,
-                    Err(error) => return Err(error),
+                    // Keep recycling the buffers we have. Do not retry the
+                    // failed allocation on every subsequent completion.
+                    Err(_) => {
+                        // The caller supplied the first slot.
+                        debug_assert_ne!(reads.pending, 0);
+                        window = reads.pending;
+                        break;
+                    }
                 },
             };
             configure_slot(&mut slot, next, file_size, chunk_bytes, overlap)?;
-            next = next.saturating_add(chunk_bytes as u64);
+            next = stop;
+            if let Some(view) = view {
+                // Only the kernel offset is physical. Match and collect in logical
+                // coordinates, including the overlap of a reversed chunk.
+                let len = slot.buffer.len();
+                if let Some(span) = view.single_run(slot.read_start, len as u64) {
+                    slot.overlapped.offset = span.start as u32;
+                    slot.overlapped.offset_high = (span.start >> 32) as u32;
+                    slot.reverse = span.reverse;
+                } else {
+                    // A seam needs several physical ranges. Reuse the view reader
+                    // and the same completion path while other reads are in flight.
+                    if reader.read_direct_into_at(slot.read_start, &mut slot.buffer)? != len {
+                        return Err(io::ErrorKind::UnexpectedEof.into());
+                    }
+                    slot.reverse = false;
+                    reads.immediate.push_back(reads.callbacks.complete(slot, len, 0));
+                    reads.pending += 1;
+                    continue;
+                }
+            }
             reads.submit(slot)?;
         }
-        // Shrinking the window releases completed buffers without cancelling
-        // already submitted work. Refill before invoking the result consumer.
+        // Refill before invoking the result consumer.
         drop(recycled.take());
         if let Some(batch) = completed.take() {
             #[cfg(test)]
             { output.discarded_results += batch.discarded_results; }
             // Includes callbacks that already sent their result but whose
-            // slot has not yet been received, even after a window reduction.
+            // slot has not yet been received.
             collect(batch.results, reads.pending + 1)?;
         }
         if reads.pending == 0 { break; }
         let (slot, batch) = reads.next()?;
-        let bytes = slot.bytes_read.saturating_sub(slot.leading_overlap) as u64;
-        width.record(bytes, reads.pending + 1, || scan_memory_capacity(window, capacity));
         recycled = Some(slot);
         completed = batch;
     }

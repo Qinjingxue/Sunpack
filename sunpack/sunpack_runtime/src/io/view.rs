@@ -278,6 +278,13 @@ struct ViewSource {
     len: u64,
 }
 impl ByteSource for ViewSource {
+    #[cfg(windows)]
+    fn iocp_path(&self) -> Option<&std::path::Path> {
+        // One mapping into a physical file. Composed sources still use read().
+        if self.file.read_view().is_some() { return None; }
+        self.file.iocp_path()
+    }
+
     fn len(&self) -> u64 {
         self.len
     }

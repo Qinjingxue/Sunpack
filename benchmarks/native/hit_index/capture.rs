@@ -10,14 +10,14 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn open(size: u64, chunk: usize, window: usize) -> io::Result<Option<Self>> {
+    pub(super) fn open(size: u64, chunk: usize) -> io::Result<Option<Self>> {
         let Some(path) = std::env::var_os("SUNPACK_BENCH_HIT_TRACE") else {
             return Ok(None);
         };
         let chunk = chunk as u64;
         let mut file = BufWriter::new(File::create(path)?);
         file.write_all(b"SPHITS\0\x02")?;
-        for value in [size, 0, window as u64, chunk] {
+        for value in [size, 0, 0, chunk] {
             file.write_all(&value.to_le_bytes())?;
         }
         Ok(Some(Self {
@@ -50,11 +50,12 @@ impl Capture {
         })();
     }
 
-    pub(super) fn finish(self) -> io::Result<()> {
+    pub(super) fn finish(self, window: usize) -> io::Result<()> {
         let (mut file, count, status) = self.output.into_inner().unwrap();
         status?;
         file.seek(SeekFrom::Start(16))?;
         file.write_all(&count.to_le_bytes())?;
+        file.write_all(&(window as u64).to_le_bytes())?;
         file.flush()
     }
 }

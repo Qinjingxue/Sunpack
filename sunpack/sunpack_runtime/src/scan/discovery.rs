@@ -376,7 +376,6 @@ enum EmbeddedOutcome {
 
 #[derive(Default)]
 pub(crate) struct NativeEmbeddedBatch {
-    scan_history: Option<dispatch::History>,
     relation_cache: RelationCache,
     ids: VecDeque<usize>,
     nominated: usize,
@@ -495,14 +494,13 @@ struct FrontierUpdates {
 
 fn scan_embedded_jobs<R: Send>(
     table: &NativeCandidateTable, batch: &NativeEmbeddedBatch,
-    history: &mut Option<dispatch::History>,
     project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
     updates: &std::sync::Mutex<FrontierUpdates>,
 ) -> std::io::Result<Vec<R>> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
     let jobs = &batch.ids;
-    let run = |position: usize, read_ahead: bool| {
+    let run = |position: usize| {
         let index = jobs[position];
         let (path, pe) = table.rows[index].embedded_source();
         let retention = match table.read_scopes.first() {
@@ -513,14 +511,14 @@ fn scan_embedded_jobs<R: Send>(
                 _ => ScanRetention::ViewEvidence,
             },
         };
-        let outcome = scan_embedded_candidate(path, batch.force_scan, pe, read_ahead,
+        let outcome = scan_embedded_candidate(path, batch.force_scan, pe,
             table.prepared_zip_scan.as_ref(), retention);
         batch.record_outcome(table, position, index, outcome, updates)
             .map(|row| project(table, row))
     };
     let outcomes = dispatch::scan(0..jobs.len(), |&position| {
         table.embedded_size(jobs[position])
-    }, &cancellation, history, run);
+    }, &cancellation, run);
     cancellation.check_io()?;
     outcomes.into_iter().map(|(_, result)| result).collect()
 }
@@ -555,10 +553,8 @@ impl NativeEmbeddedBatch {
         project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
     ) -> io::Result<Vec<R>> {
         self.enqueue_volume_peers(table);
-        let mut history = self.scan_history;
         let updates = std::sync::Mutex::new(FrontierUpdates::default());
-        let results = scan_embedded_jobs(table, self, &mut history, project, &updates)?;
-        self.scan_history = history;
+        let results = scan_embedded_jobs(table, self, project, &updates)?;
         self.ids.clear();
         let mut updates = updates.into_inner().unwrap();
         table.empty_middles.extend(updates.empty_middles);
@@ -1475,7 +1471,6 @@ impl NativeCandidateTable {
             pending_volumes.push(PendingEmbeddedVolume { index, anchor, scan: None });
         }
         let mut batch = NativeEmbeddedBatch {
-            scan_history: None,
             relation_cache,
             pending_volumes,
             excluded,
@@ -1506,7 +1501,6 @@ fn scan_embedded_candidate(
     path: &str,
     force_scan: bool,
     pe_state: Option<PeState>,
-    read_ahead: bool,
     prepared_zip_scan: Option<&PreparedZipScan>,
     retention: ScanRetention,
 ) -> EmbeddedOutcome {
@@ -1546,7 +1540,7 @@ fn scan_embedded_candidate(
     }
     #[cfg(test)]
     peer_scan_tests::record_scan(path);
-    let result = if retention != ScanRetention::Archives { super::embedded::scan_physical_for_views(path, read_ahead) } else { scan_embedded_path(path, read_ahead) };
+    let result = if retention != ScanRetention::Archives { super::embedded::scan_physical_for_views(path) } else { scan_embedded_path(path) };
     match result {
         Ok(scan) if keep_scan(&scan) => EmbeddedOutcome::Scan(Arc::new(scan)),
         Ok(_) => EmbeddedOutcome::Residual,

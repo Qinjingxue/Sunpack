@@ -1,4 +1,3 @@
-pub(crate) mod scan_capacity;
 pub(crate) mod archive_state;
 pub(crate) mod atomic_file;
 pub(crate) mod cancellation;

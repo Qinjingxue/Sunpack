@@ -65,13 +65,12 @@ fn cancellation_drains_live_scan_and_preserves_other_requests() {
     let mut matched = 0;
     let result = Cancellation(Some(Arc::clone(&state))).run(|| {
         iocp::scan_file(
-            &path,
-            size as u64,
-            64 * 1024,
+            &crate::io::reader::ManagedReader::open(&path).unwrap(),
+            0..size as u64,
+            vec![0; 64 * 1024],
             2,
-            1,
             0,
-            None,
+            |_, _| false,
             |data, _, _| {
                 if first.swap(false, Ordering::Relaxed) {
                     entered_tx.send(()).unwrap();
@@ -95,13 +94,12 @@ fn cancellation_drains_live_scan_and_preserves_other_requests() {
     assert!(!Cancellation::current().cancelled());
     let mut surviving = 0;
     iocp::scan_file(
-        &path,
-        size as u64,
-        64 * 1024,
+        &crate::io::reader::ManagedReader::open(&path).unwrap(),
+        0..size as u64,
+        vec![0; 64 * 1024],
         2,
-        1,
         0,
-        None,
+        |_, _| false,
         |data, _, _| ScanBatch {
             results: data.len(),
             discarded_results: 0,

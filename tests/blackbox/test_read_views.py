@@ -210,8 +210,9 @@ def test_deep_scan_rechecks_changed_chunks_after_plain_scan(package, tmp_path):
         writer.writestr("seam.txt", b"restored across the mask boundary")
     # The local header straddles the changed prefix and the identical middle.
     # Its EOCD and several signature-free IOCP chunks survive in both views.
-    mask = bytes(1024 * 1024)
-    data = bytes(len(mask) - 2) + archive.getvalue() + bytes(4 * 1024 * 1024)
+    # Keep enough data past the seam for a scan to borrow IOCP slots.
+    mask = bytes(4 * 1024 * 1024)
+    data = bytes(len(mask) - 2) + archive.getvalue() + bytes(8 * 1024 * 1024)
     source = tmp_path / "seam.blob"
     source.write_bytes(_apate(data, mask))
     package.configure(filesystem={"read_views": ["plain", "apate:1"]})

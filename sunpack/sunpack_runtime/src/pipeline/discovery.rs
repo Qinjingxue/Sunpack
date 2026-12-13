@@ -1162,12 +1162,12 @@ impl Discovered {
         if tables.len() == 1 {
             emit(project(std::mem::take(&mut tables[0]), prepared)?);
         } else if !tables.is_empty() {
-            // Independent roots use the same completion-driven leases as files.
+            // Independent roots use the same physical-core budget as files.
             // No thread waits on another root to scan or resolve its own peers.
             let mut first = prepared;
             let work = tables.iter_mut().map(|table| (std::mem::take(table), first.take()));
             let rows = crate::scan::dispatch::scan(work, |(table, _)| table.scan_bytes(),
-                &request.cancel, &mut None, |(table, scope), _| Some(project(table, scope)));
+                &request.cancel, |(table, scope)| Some(project(table, scope)));
             request.cancel.check_io()?;
             // Recursive authorization and reporting consume original table order.
             for (_, result) in rows { emit(result?); }

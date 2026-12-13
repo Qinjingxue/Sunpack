@@ -58,7 +58,6 @@ fn inspect(
     prepared: Option<ArchiveRoot>,
     selected: bool,
     embedded: bool,
-    read_ahead: bool,
     request: &Request,
     passwords: &CandidateSet,
     found: &mut Findings,
@@ -115,21 +114,11 @@ fn inspect(
     }
     // A full scan may supply better boundaries for the same leading anchor.
     let scan = if request.deep && embedded {
-        Some(scan_embedded_view(
-            reader.clone(),
-            read_ahead,
-            None,
-            shared_empty.as_deref_mut(),
-        )?)
+        Some(scan_embedded_view(reader, None, shared_empty.as_deref_mut())?)
     } else if selected || embedded || !root.format.is_empty() {
         match root_scan {
             Some(scan) if !embedded || route == RootRoute::Complete => Some(scan),
-            _ if embedded => Some(scan_embedded_view(
-                reader.clone(),
-                read_ahead,
-                None,
-                shared_empty.as_deref_mut(),
-            )?),
+            _ if embedded => Some(scan_embedded_view(reader, None, shared_empty.as_deref_mut())?),
             other => other,
         }
     } else {
@@ -722,7 +711,7 @@ pub(super) fn discover<'a>(
                 .map(|&r| catalog_stem(&raw.table.paths[r])),
         );
     }
-    let examine = |session: &NativeArchiveSession, row, file: FileViews, read_ahead| {
+    let examine = |session: &NativeArchiveSession, row, file: FileViews| {
         let eligible = admission.accepts(file.masks.generation.len);
         let primary = is_selected(row) && (!request.deep || eligible);
         let full_scan = embedded && (eligible || deep_filter || !is_selected(row));
@@ -788,7 +777,6 @@ pub(super) fn discover<'a>(
                     prepared,
                     primary,
                     full_scan,
-                    read_ahead,
                     request,
                     passwords,
                     &mut found,
@@ -823,9 +811,8 @@ pub(super) fn discover<'a>(
     let cached = inventory.unwrap_or_default().0.into_iter()
         .filter(|(row, result)| result.is_err() || wanted(*row))
         .map(|(row, result)| (row, Some(Box::new(result))));
-    let mut scan_history = None;
     let results = crate::scan::dispatch::scan(fresh.chain(cached), |(row, _)| raw.table.size(*row).unwrap_or(0),
-        &request.cancel, &mut scan_history, |(row, cached), read_ahead| {
+        &request.cancel, |(row, cached)| {
             let opened = match cached {
                 None => open_views(read_scope, row, None, request),
                 Some(file) => (*file).and_then(|file| {
@@ -836,7 +823,7 @@ pub(super) fn discover<'a>(
                     Ok(Some((session, file)))
                 }),
             };
-            opened.and_then(|item| item.map(|(session, file)| examine(&session, row, file, read_ahead)).transpose())
+            opened.and_then(|item| item.map(|(session, file)| examine(&session, row, file)).transpose())
                 .transpose().map(|found| (row, found))
         });
     request.cancel.check_io()?;
@@ -987,7 +974,7 @@ pub(super) fn discover<'a>(
     }
     if !peers.is_empty() {
         let resolved = crate::scan::dispatch::scan(peers, |(_, row, _)| raw.table.size(*row).unwrap_or(0),
-            &request.cancel, &mut scan_history, |(stem, row, mapped), read_ahead| {
+            &request.cancel, |(stem, row, mapped)| {
                     let path = &raw.table.paths[row];
                     let result = (|| {
                         let session = NativeArchiveSession::new(path.clone())?;
@@ -1012,12 +999,7 @@ pub(super) fn discover<'a>(
                             for view in views {
                                 let result = (|| {
                                     let reader = view.bind(session.reader())?;
-                                    let scan = scan_embedded_view(
-                                        reader.clone(),
-                                        read_ahead,
-                                        None,
-                                        Some(&mut empty),
-                                    )?;
+                                    let scan = scan_embedded_view(&reader, None, Some(&mut empty))?;
                                     record_scan(
                                         &session,
                                         &reader,
@@ -1049,7 +1031,6 @@ pub(super) fn discover<'a>(
                                 None,
                                 false,
                                 embedded,
-                                read_ahead,
                                 request,
                                 passwords,
                                 &mut found,

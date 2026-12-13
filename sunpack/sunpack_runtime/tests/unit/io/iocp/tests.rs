@@ -12,13 +12,12 @@ fn panicking_callbacks_release_scan_resources_and_leave_pool_usable() {
     for (length, worker_panic) in [(size, true), (size, false), (1024, true)] {
         let result = std::panic::catch_unwind(|| {
             scan_file(
-                &path,
-                length as u64,
-                64 * 1024,
-                2,
+                &ManagedReader::open(&path).unwrap(),
+                0..length as u64,
+                vec![0; 64 * 1024 + 11],
                 2,
                 11,
-                None,
+                |_, _| false,
                 |data, carry, base| {
                     if worker_panic && base == 0 {
                         panic!("scan callback failed");
@@ -60,13 +59,12 @@ fn panicking_callbacks_release_scan_resources_and_leave_pool_usable() {
     }
     let mut matched = 0;
     scan_file(
-        &path,
-        size as u64,
-        64 * 1024,
-        2,
+        &ManagedReader::open(&path).unwrap(),
+        0..size as u64,
+        vec![0; 64 * 1024 + 11],
         2,
         11,
-        None,
+        |_, _| false,
         |data, carry, _| ScanBatch {
             results: data.len() - carry,
             discarded_results: 0,
@@ -112,13 +110,12 @@ fn keeps_io_slots_independent_of_slow_scan_workers() {
     let output = pool
         .install(|| {
             scan_file(
-                &path,
-                data.len() as u64,
-                chunk_bytes,
+                &ManagedReader::open(&path).unwrap(),
+                0..data.len() as u64,
+                vec![0; chunk_bytes],
                 2,
-                1,
                 0,
-                None,
+                |_, _| false,
                 |_, _, base_offset| {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                     ScanBatch {
@@ -161,13 +158,12 @@ fn short_job_sets_drain_with_overlap_and_no_spare_tail_buffers() {
         std::fs::write(&path, &data).unwrap();
         let mut pieces = Vec::new();
         let result = scan_file(
-            &path,
-            data.len() as u64,
-            chunk,
-            4,
+            &ManagedReader::open(&path).unwrap(),
+            0..data.len() as u64,
+            vec![0; chunk + 11],
             4,
             11,
-            None,
+            |_, _| false,
             |sample, carry, base| {
                 let start = base as usize;
                 assert_eq!(sample, &data[start..start + sample.len()]);
@@ -193,6 +189,43 @@ fn short_job_sets_drain_with_overlap_and_no_spare_tail_buffers() {
         assert_eq!(result.read_operations, chunks as u64);
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn promoted_view_keeps_logical_overlap_across_reversed_and_skipped_chunks() {
+    use crate::io::view::{ReadView, Span, ViewMethod};
+    let chunk = 64 * 1024;
+    let bytes: Vec<u8> = (0..12 * chunk + 173).map(|i| ((i * 23 + i / 997) % 251) as u8).collect();
+    let path = crate::test_support::temp_file("promoted_view", &bytes);
+    let physical = ManagedReader::open(&path).unwrap();
+    let n = bytes.len();
+    let seam = 5 * chunk + 27;
+    let view = Arc::new(ReadView {
+        method: ViewMethod::Apate, depth: 1, generation: None, physical_size: n as u64,
+        spans: vec![
+            Span { start: (n - seam) as u64, end: n as u64, reverse: true },
+            Span { start: 0, end: (n - seam) as u64, reverse: false },
+        ],
+    });
+    let mapped = view.bind(&physical).unwrap();
+    let expected: Vec<_> = bytes[n - seam..].iter().rev().chain(&bytes[..n - seam]).copied().collect();
+    let mut starts = Vec::new();
+    let result = scan_file(
+        &mapped, (2 * chunk) as u64..n as u64, vec![0x33; chunk + 11], 4, 11,
+        |start, _| start == (7 * chunk) as u64,
+        |data, carry, base| {
+            let base = base as usize;
+            assert_eq!(carry, 11);
+            assert_eq!(data, &expected[base..base + data.len()]);
+            ScanBatch { results: base + carry, discarded_results: 0 }
+        },
+        |at, _| { starts.push(at); Ok(()) },
+    ).unwrap();
+    starts.sort_unstable();
+    assert_eq!(starts, (2..13).filter(|&i| i != 7).map(|i| i * chunk).collect::<Vec<_>>());
+    assert_eq!(result.read_operations, starts.len() as u64);
+    drop((mapped, physical));
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
