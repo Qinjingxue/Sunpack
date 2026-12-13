@@ -565,7 +565,7 @@ fn checkpoint_submits_the_first_ready_generation() {
                     scheduler.enqueue(&root_id, check_source.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
                 }
                 if case == "claim" {
-                    scheduler.hub.claims.lock().unwrap().insert(check_id.clone(), Arc::from("foreground"));
+                    scheduler.hub.claims.lock().unwrap().insert(check_id.clone(), SmallOrderedSet::One(Arc::from("foreground")));
                 }
                 if case == "resnapshot" {
                     let file = fs::OpenOptions::new().write(true).open(&check_source).unwrap();
@@ -1103,6 +1103,23 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     let group = Arc::new(SourceGroup { path: head.clone(), members: vec![first.path.clone(), last.path.clone()] });
     let mut archive = super::tests::completion_archive(&first.path, 1, None);
     archive.source_paths.push(tail.clone());
+    // Before scheduler completion the output callback only sees this
+    // request's admissions. Its selected peer is still another WAL owner.
+    let winner = WatchObserver {
+        deep: false, dedup: None, catalog: Arc::clone(&scheduler.catalog),
+        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("tail-request"),
+        toast: None, hub: Arc::clone(&scheduler.hub), claimed: Arc::default(),
+        groups: Arc::new(Mutex::new(SourceGroups {
+            owners: HashMap::from([(key(&tail), SourceOwner::from(last.path.as_str()))]), ..Default::default()
+        })),
+    };
+    winner.claim_sources(&head, &group.members, 1, std::iter::empty(), vec![Some(first.clone()), Some(last.clone())]).unwrap();
+    scheduler.hub.claims.lock().unwrap().get_mut(&key(&head)).unwrap().insert(Arc::from("head-request"));
+    let output = base.join("winner");
+    block_on(winner.register_output(&archive, &output, true)).unwrap();
+    archive.output = Some(output);
+    winner.prepare_finished_output(&archive, Some(CleanupReceipt { id: 1, sources: &[] })).unwrap();
+    drop(winner);
     let mut outcome = Outcome::default();
     outcome.archives.push(archive);
     let (outcome, _) = scheduler.apply_completion("tail-request", CompletionContext {
@@ -1112,6 +1129,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         claimed: Arc::default(), toast: None, task: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
+    assert!(scheduler.hub.claims.lock().unwrap()[&key(&head)].iter().map(AsRef::as_ref).eq(["head-request"]));
     let observer = WatchObserver {
         deep: false, dedup: None, catalog: Arc::clone(&scheduler.catalog),
         journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("head-request"),

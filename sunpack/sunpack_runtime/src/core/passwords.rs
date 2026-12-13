@@ -853,14 +853,20 @@ impl BuiltinStore {
         span: Range<usize>,
         write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> io::Result<()>,
     ) -> io::Result<bool> {
-        resources::publish_editable_file(&self.path, atomic_file::replace_once, |file| {
+        // Readers publish under state. Serialize only the name swap and
+        // invalidation with them, leaving all serialization and writes outside.
+        resources::publish_editable_file(&self.path, |from, to| {
+            let _state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+            atomic_file::replace_once(from, to)?;
+            self.invalidate();
+            Ok(())
+        }, |file| {
             let mut file = BufWriter::new(file);
             file.write_all(original[..span.start].as_bytes())?;
             write(&mut file)?;
             file.write_all(original[span.end..].as_bytes())?;
             file.flush()
         })?;
-        self.invalidate();
         Ok(true)
     }
 }

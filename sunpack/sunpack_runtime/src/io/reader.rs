@@ -645,6 +645,9 @@ impl PhysicalFileGeneration {
     }
 
     #[cfg(windows)]
+    pub(crate) fn change_time(&self) -> i64 { self.windows.change_time }
+
+    #[cfg(windows)]
     pub(crate) fn worker_stamp(&self) -> [u64; 4] {
         let id = self.windows.file_id;
         [self.windows.volume, u64::from_le_bytes(id[..8].try_into().unwrap()),

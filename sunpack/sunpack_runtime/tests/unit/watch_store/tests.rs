@@ -202,7 +202,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     let record = |path: &str, status: &str, size| Arc::new(EntryRecord {
         path: path.into(), status: status.into(), size, mtime: 1.0, file_id: String::new(),
         change_usn: 0, last_error: String::new(), failure_kind: String::new(),
-        failure_payload: Map::new(), layout_checked_at: 0, last_attempt_at: 1.0,
+        failure_payload: Map::new(), layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
     });
     let set = |path, status, size| {
         let record = record(path, status, size);

@@ -2378,6 +2378,11 @@ impl<'run, O: Observer> Run<'run, O> {
                     if this.request.mode == Mode::Scan || this.watch_view_layout() {
                         result.scan_layout = super::ScanLayout::from_input(&input, this.request.mode);
                     }
+                    // Watch needs the unresolved domains through root handoff.
+                    // Successful attempts already have the selected source_paths.
+                    if watch_root && result.failure.is_some() && !multi {
+                        result.volume_attempts = input.volume_attempts.clone();
+                    }
                     if this.request.mode == Mode::Scan {
                         result.volume_attempts = Arc::make_mut(&mut input).volume_attempts.take();
                         if result

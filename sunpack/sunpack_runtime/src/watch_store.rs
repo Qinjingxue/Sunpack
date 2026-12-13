@@ -341,9 +341,70 @@ pub(crate) struct EntryRecord {
     // Catalog revisions belong to the running process. Reconcile restored entries against the new catalog.
     #[serde(skip)]
     pub(crate) layout_checked_at: u64,
+    // Only competing selections needed by a live blocker survive restart.
+    // Share the same immutable records as the source membership index.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub(crate) selections: Box<[Arc<crate::runtime::CompletedFamily>]>,
 }
 
 impl EntryRecord {
+    // Keep the paths of an unresolved layout exactly once. Only singleton
+    // choices common to every layout are fixed. Other paths still wake this
+    // head, but are not aliases of the live task while there are alternatives.
+    pub(crate) fn partition_volumes(&mut self, plan: &crate::io::archive_state::VolumeAttemptPlan) {
+        if plan.layouts.is_empty() || plan.sources.iter().any(|s| s.start != 0 || s.view.is_some()) { return; }
+        let Some(members) = self.failure_payload.get_mut("source_group")
+            .and_then(|g| g["members"].as_array_mut()) else { return; };
+        let mut fixed = HashMap::new();
+        let mut required = usize::MAX;
+        for (index, layout) in plan.layouts.iter().enumerate() {
+            let count = if layout.minimum_slots == 0 { layout.slots.len() } else { layout.minimum_slots };
+            required = required.min(count);
+            for slot in layout.slots.iter().take(count.saturating_sub(1)).chain(layout.slots.last()) {
+                if let [i] = plan.domains[slot.domain].choices.as_slice() {
+                    let path = plan.sources[*i].path.as_str();
+                    let seen = fixed.entry(path).or_insert(0usize);
+                    if *seen == index { *seen += 1; }
+                }
+            }
+        }
+        let mut candidates = Vec::new();
+        members.retain_mut(|path| {
+            let name = path.as_str().unwrap_or_default();
+            if name == self.path || fixed.get(name) == Some(&plan.layouts.len()) { return true; }
+            candidates.push(path.take());
+            false
+        });
+        if !candidates.is_empty() {
+            // Variable-length layouts can admit just head + tail by name.
+            // Relations also supplies a byte lower bound for this archive.
+            if let Some(total) = plan.minimum_size {
+                let largest = plan.sources.iter().map(|s| s.end.unwrap_or(u64::MAX)).max().unwrap_or(0);
+                if largest != 0 { required = required.max(total.div_ceil(largest) as usize); }
+            }
+            let mut pool = serde_json::json!({"slots":required.saturating_sub(members.len())});
+            pool["members"] = Value::Array(candidates);
+            self.failure_payload.insert("volume_candidates".into(), pool);
+        }
+    }
+
+    pub(crate) fn resolve_volume_candidates(&mut self, mut taken: impl FnMut(&str) -> bool) {
+        let Some(pool) = self.failure_payload.get_mut("volume_candidates") else { return; };
+        let slots = pool["slots"].as_u64().unwrap_or_default() as usize;
+        let Some(candidates) = pool["members"].as_array_mut() else { return; };
+        // A shortage alone proves no ownership: two incomplete heads can
+        // both need every remaining disk. Narrow only on a real selection.
+        let before = candidates.len();
+        candidates.retain(|path| !path.as_str().is_some_and(|path| taken(&watch_path_key(path))));
+        if candidates.len() < before && candidates.len() <= slots {
+            let remaining = std::mem::take(candidates);
+            self.failure_payload.remove("volume_candidates");
+            if let Some(members) = self.failure_payload.get_mut("source_group").and_then(|g| g["members"].as_array_mut()) {
+                members.extend(remaining);
+            }
+        }
+    }
+
     pub(crate) fn displays_blocker(&self) -> bool {
         matches!(self.status.as_str(), "failed_password" | "suspended_missing_volume")
     }
@@ -591,8 +652,9 @@ impl MemberIndex<Arc<str>> {
     fn update(&mut self, key: &str, entry: &EntryRecord, insert: bool) {
         if !entry.waits_for_volume() { return; }
         let head = Arc::<str>::from(key);
-        let peers = entry.failure_payload.get("source_group").and_then(|group| group["members"].as_array())
-            .into_iter().flatten().filter_map(Value::as_str).map(crate::path_keys::path_key)
+        let peers = ["source_group", "volume_candidates"].into_iter()
+            .filter_map(|field| entry.failure_payload.get(field)?.get("members")?.as_array())
+            .flatten().filter_map(Value::as_str).map(crate::path_keys::path_key)
             .filter(|path| path != key).map(Arc::<str>::from);
         for path in std::iter::once(Arc::clone(&head)).chain(peers) {
             if insert { self.insert(path, &head); } else { self.remove(&path, &head); }
@@ -812,6 +874,38 @@ impl NativeWatchOperations {
         self.0.push(Operation::Delete(Collection::Pending, key));
     }
 
+    pub(crate) fn update_volume_candidates(&mut self, state: &NativeWatchState,
+        mut selected: impl Iterator<Item = String>, mut resolve: impl FnMut(&mut EntryRecord)) {
+        let Some(first) = selected.next() else { return; };
+        let mut affected = HashMap::new();
+        {
+            let data = state.lock();
+            if data.volume_members.is_empty() { return; }
+            for path in std::iter::once(first).chain(selected) {
+                for head in data.volume_members.owners(&path) {
+                    let entry = &data.entries[head.as_ref()];
+                    if entry.failure_payload.contains_key("volume_candidates") {
+                        affected.entry(Arc::clone(head)).or_insert_with(|| Arc::clone(entry));
+                    }
+                }
+            }
+        }
+        if affected.is_empty() { return; }
+        // A newer disposition in this batch supersedes the previous blocker.
+        for op in &self.0 {
+            if let Operation::PutEntry(id, _) | Operation::Delete(Collection::Entries | Collection::SettledEntries, id) = op {
+                affected.remove(id.as_str());
+            }
+        }
+        for entry in affected.into_values() {
+            let mut next = entry.as_ref().clone();
+            resolve(&mut next);
+            if next.failure_payload.get("volume_candidates") != entry.failure_payload.get("volume_candidates") {
+                self.put_entry(Arc::new(next));
+            }
+        }
+    }
+
     pub(crate) fn retire_entries(keys: impl IntoIterator<Item = String>) -> Self {
         Self(keys.into_iter()
             .map(|key| Operation::Delete(Collection::Entries, key))
@@ -935,6 +1029,9 @@ pub(crate) struct NativeWatchReplay {
 fn entry_event(record: &EntryRecord) -> Value {
     let mut event = serde_json::json!({"event":record.status,"path":record.path,"ts":record.last_attempt_at,
         "error":record.last_error,"error_kind":record.failure_kind});
+    if let Some(group) = record.failure_payload.get("source_group") {
+        event["group"] = group.clone();
+    }
     if let Some(segments) = record.failure_payload.get("segments") {
         event["segments"] = segments.clone();
     }
@@ -991,11 +1088,10 @@ impl NativeWatchState {
         });
         for record in &entries {
             let mut status = entry_event(record);
-            if let Some(group) = record.failure_payload.get("source_group") {
+            if let Some(group) = status.get_mut("group") {
                 // A member can disappear after its blocker WAL commit (even
                 // while offline). Verify only recorded member presence; never
                 // probe or rediscover an archive for the GUI projection.
-                let mut group = group.clone();
                 if let Some(members) = group["members"].as_array_mut() {
                     let count = members.len();
                     members.retain(|member| {
@@ -1008,9 +1104,6 @@ impl NativeWatchState {
                     if members.len() != count {
                         crate::event_log::retain_waiting_members(&mut status, |member|
                             !member_presence.get(&watch_path_key(member)).copied().unwrap_or(false));
-                    }
-                    if !members.is_empty() {
-                        rows.push(serde_json::json!({"event":"pipeline_sources_claimed","groups":[group]}));
                     }
                 }
             }
@@ -1378,6 +1471,10 @@ impl NativeWatchState {
 
     pub(crate) fn has_missing_volume_blockers(&self) -> bool {
         self.lock().missing_volume_count != 0
+    }
+
+    pub(crate) fn retained_selections(&self) -> Vec<Arc<crate::runtime::CompletedFamily>> {
+        self.lock().entries.values().flat_map(|entry| entry.selections.iter().cloned()).collect()
     }
 
     pub(crate) fn has_volume_waiters(&self) -> bool {

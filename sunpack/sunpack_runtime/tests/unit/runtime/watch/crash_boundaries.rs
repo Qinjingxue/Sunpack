@@ -345,7 +345,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         let group = Arc::new(SourceGroup { path: source.clone(),
             members: vec![old.path.clone(), same.path.clone()] });
         let groups: HashMap<_, _> = group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect();
-        scheduler.hub.claims.lock().unwrap().extend(groups.keys().map(|path| (path.clone(), Arc::<str>::from("owner"))));
+        scheduler.hub.claims.lock().unwrap().extend(groups.keys().map(|path| (path.clone(), SmallOrderedSet::One(Arc::<str>::from("owner")))));
         let dirty = HashMap::from([(key(&source), false), (key(&sibling), false)]);
         scheduler.apply_completion("owner", CompletionContext {
             max_depth: usize::MAX,

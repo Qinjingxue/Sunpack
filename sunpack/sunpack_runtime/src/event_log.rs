@@ -119,7 +119,16 @@ struct Task {
     owners: HashSet<Arc<str>>,
     order: u64,
 }
+fn group_members(group: &Value) -> HashSet<Arc<str>> {
+    group["members"].as_array().into_iter().flatten().filter_map(Value::as_str)
+        .filter(|s| !s.is_empty()).map(key).map(Arc::from).collect()
+}
+
 impl Task {
+    fn addresses(&self, path: &str) -> bool {
+        self.group.as_ref().is_none_or(|group| key(field(group, "path")) == path)
+    }
+
     fn owner_name(&self) -> &str {
         self.owner.as_deref().unwrap_or_default()
     }
@@ -334,22 +343,16 @@ impl Projection {
                     if path.is_empty() {
                         continue;
                     }
-                    let members: HashSet<Arc<str>> = group["members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(key)
-                        .map(Arc::from)
-                        .collect();
+                    let members = group_members(group);
                     if members.is_empty() {
                         continue;
                     }
+                    // A common candidate is not a transfer between two heads.
+                    // Provisional member cards can still join their real head.
                     let previous: HashSet<_> = members
                         .iter()
-                        .filter_map(|member| self.alias_id(member))
-                        .filter(|id| self.tasks.contains_key(*id))
+                        .filter_map(|member| self.alias_id(member).filter(|id|
+                            self.tasks.get(*id).is_some_and(|task| task.addresses(member))))
                         .cloned()
                         .collect();
                     // Keep an established group's ID across first-volume
@@ -436,8 +439,9 @@ impl Projection {
             } else {
                 field(value, "task_path")
             };
-            if let Some(id) = self.alias_id(&key(path)).cloned() {
-                if self.tasks.get(&id).is_some_and(|t| t.blocked) {
+            let head = key(path);
+            if let Some(id) = self.alias_id(&head).cloned() {
+                if self.tasks.get(&id).is_some_and(|t| t.blocked && t.addresses(&head)) {
                     self.remove(&id);
                 }
             }
@@ -496,11 +500,9 @@ impl Projection {
         if event == "no_tasks_found" || event == "pipeline_request_coalesced" {
             if let Some(id) = self.alias_id(&physical).cloned() {
                 if self.tasks.get(&id).is_some_and(|t| {
-                    (field(value, "owner").is_empty() || t.owner_name() == field(value, "owner"))
-                        && (t.group.is_none()
-                            || (event == "no_tasks_found"
-                                && (t.members.len() == 1
-                                    || value["retire_group"].as_bool().unwrap_or(false))))
+                    !t.blocked && t.addresses(&physical)
+                        && (field(value, "owner").is_empty() || t.owner_name() == field(value, "owner"))
+                        && (t.group.is_none() || event == "no_tasks_found")
                 }) {
                     self.remove(&id);
                 }
@@ -532,7 +534,8 @@ impl Projection {
                 return false;
             }
             let id = self.alias_id(&physical)
-                .filter(|id| self.tasks.contains_key(*id))
+                .filter(|id| self.tasks.get(*id).is_some_and(|task|
+                    (terminal && value.get("group").is_none() && !task.blocked) || task.addresses(&physical)))
                 .cloned()
                 .unwrap_or_else(|| self.instance_id(owner, &physical));
             if let Some(current) = self.tasks.get_mut(&id).filter(|task| {
@@ -555,7 +558,12 @@ impl Projection {
             let deduplicated = event == "watch_deduplicated";
             value["task_id"] = json!(id);
             let mut task = self.remove(&id).unwrap_or_default();
-            if task.group.is_none() {
+            // The same committed record drives live updates and WAL replay.
+            // Replace provisional aliases even if the processing card is gone.
+            if let Some(group) = value.as_object_mut().filter(|_| blocked).and_then(|fields| fields.remove("group")) {
+                task.members = group_members(&group);
+                task.group = Some(Arc::new(group));
+            } else if task.group.is_none() {
                 task.members.insert(physical.into());
             }
             // Snapshot status always addresses its canonical group, even when

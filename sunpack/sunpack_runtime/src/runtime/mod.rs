@@ -17,6 +17,8 @@ mod tray;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+pub(crate) use watch::CompletedFamily;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::current_user_sid;

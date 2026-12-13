@@ -217,6 +217,45 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
         minimum_size: None, head_size_from_total: None, tail_totals: Box::new([]),
     }));
     assert!(cache.volume(&generations, false, &input).is_some());
+
+    // A competing head can block before or after this exact selection.
+    // Its unresolved alternatives must still wake it, but never alias it.
+    let peer = head.with_extension("peer");
+    fs::write(&peer, b"peer").unwrap();
+    let row = watch_candidate_for_path(&peer, None).unwrap().unwrap();
+    let mut entry = observed_entry(&row, "suspended_missing_volume");
+    entry.failure_payload.insert("source_group".into(), json!({
+        "path":peer,"members":[peer,other,tail],"multipart":true
+    }));
+    let mut proposal = input.volume_attempts.as_deref().unwrap().clone();
+    proposal.sources[0].path = row.path.clone();
+    proposal.minimum_size = Some(12);
+    for source in &mut proposal.sources { source.end = Some(4); }
+    entry.partition_volumes(&proposal);
+    entry.resolve_volume_candidates(|_| false);
+    let state = crate::watch_store::NativeWatchState::new();
+    let mut ops = NativeWatchOperations::empty();
+    ops.put_entry(Arc::new(entry.clone()));
+    state.apply(&ops);
+    assert_eq!(entry.failure_payload["source_group"]["members"], json!([peer]));
+    assert_eq!(state.volume_entries(&key(&tail), false).len(), 1);
+    let mut selection = NativeWatchOperations::empty();
+    selection.update_volume_candidates(&state, std::iter::once(key(&tail)), |entry| cache.resolve(entry, false));
+    state.apply(&selection);
+    cache.resolve(&mut entry, false);
+    assert_eq!(entry.failure_payload["source_group"]["members"], json!([peer, other]));
+    assert_eq!(state.entry(&row.path).unwrap().failure_payload, entry.failure_payload);
+    assert!(state.volume_entries(&key(&tail), false).is_empty());
+    assert_eq!(state.volume_entries(&key(&other), false).len(), 1);
+    let snapshot = head.with_extension("snapshot");
+    state.capture(1).write(&snapshot).unwrap();
+    let reopened = crate::watch_store::NativeWatchState::new();
+    reopened.load_snapshot(&snapshot).unwrap();
+    let restored = CompletedFamilies::default();
+    restored.restore(&reopened);
+    assert!(restored.volume(&generations, false, &input).is_some());
+    fs::remove_file(snapshot).unwrap();
+    fs::remove_file(peer).unwrap();
     input.format_hint = "zip".into();
     assert!(cache.volume(&generations, false, &input).is_none());
     input.format_hint = "rar".into();
@@ -224,6 +263,11 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     plan.domains[1].choices = Arc::new(vec![1]);
     assert!(cache.volume(&generations, false, &input).is_none());
     Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().domains[1].choices = Arc::new(vec![1, 2]);
+    // An offline rewrite can keep both the file ID and its length.
+    fs::write(&tail, b"edit").unwrap();
+    let changed = CompletedFamilies::default();
+    changed.restore(&reopened);
+    assert!(changed.0.lock().unwrap().is_empty());
     fs::write(&tail, b"new tail").unwrap();
     generations.insert(key(&tail), capture_file_generation(&tail).unwrap());
     assert!(cache.volume(&generations, false, &input).is_none());
@@ -1296,7 +1340,7 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
             change_usn: 0, status: "failed_password".into(), last_error: "blocked".into(),
             failure_kind: "wrong_password".into(),
             failure_payload: json!({"blockers":["password"]}).as_object().unwrap().clone(),
-            layout_checked_at: 0,
+            layout_checked_at: 0, selections: Box::default(),
             last_attempt_at: 1.0,
         };
         blocker.failure_payload.insert("input_checkpoints".into(), serde_json::to_value(
@@ -1651,7 +1695,7 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
         pending.quiet.end_phase();
     }
     let changed = watch_path_key("split.003");
-    let claims = groups.keys().map(|path| (path.clone(), Arc::<str>::from("owner"))).collect();
+    let claims = groups.keys().map(|path| (path.clone(), SmallOrderedSet::One(Arc::<str>::from("owner")))).collect();
     park_claimed_deadlines(&pending, &mut due, &claims, groups.keys().cloned().collect());
     assert!(due.is_empty());
     assert_eq!(pending.len(), 2); // observations survive until generation-safe completion
@@ -1772,7 +1816,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     // member never consumed an admission slot. Remaining siblings stay live.
     let head = Path::new(&names[0]);
     let discovered = base.join("not-admitted.002");
-    scheduler.hub.claims.lock().unwrap().insert(key(&discovered), Arc::from("first"));
+    scheduler.hub.claims.lock().unwrap().insert(key(&discovered), SmallOrderedSet::One(Arc::from("first")));
     assert_eq!(scheduler.admission_available(), 0, "discovered physical claims do not consume candidate slots");
     let group = Arc::new(SourceGroup { path: head.into(),
         members: vec![names[0].clone(), names[1].clone(), discovered.to_string_lossy().into_owned()] });

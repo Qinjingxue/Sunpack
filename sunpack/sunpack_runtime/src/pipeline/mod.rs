@@ -517,7 +517,9 @@ impl ArchiveResult {
             self.source_paths = Vec::new();
         }
         self.password = None;
-        self.volume_attempts = None;
+        if !watch || self.failure.is_none() {
+            self.volume_attempts = None;
+        }
     }
 }
 

@@ -152,6 +152,19 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
         .unwrap();
     let old_lifetime = Arc::downgrade(&old);
 
+    // A sibling sharing the same request and a provisional middle volume
+    // cannot consume the first head's blocker, even on late alias retirement.
+    let peer = "C:/peer.fake";
+    projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"run",
+        "processing":true,"groups":[{"path":peer,"members":[peer,member]}]}));
+    assert_eq!(projection.tasks.len(), 2);
+    assert!(projection.apply(&mut json!({"event":"done","owner":"run","path":peer})));
+    projection.apply(&mut json!({"event":"pipeline_sources_released","owner":"run","path":peer}));
+    projection.apply(&mut json!({"event":"suspended_missing_volume","path":path,
+        "group":{"path":path,"members":[path,member]},"ts":1}));
+    projection.apply(&mut json!({"event":"no_tasks_found","owner":"run","path":member,"retire_group":true}));
+    assert_eq!(projection.tasks.len(), 1);
+    projection.updates();
     projection.apply(&mut json!({"event":"candidate_departed","path":member}));
     let current = projection
         .updates()

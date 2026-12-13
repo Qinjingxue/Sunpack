@@ -91,7 +91,7 @@ impl Activity {
     // Probe and timestamp on the collection thread, before WAL/catalog work.
     // Serializing this small per-path operation also prevents an older probe
     // from replacing a newer sample collected by the scheduler.
-    pub(super) fn capture(&self, path: &std::path::Path, claims: &std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<str>>>, key: &str) -> std::io::Result<Option<Observation>> {
+    pub(super) fn capture(&self, path: &std::path::Path, claims: &std::sync::Mutex<super::SourceClaims>, key: &str) -> std::io::Result<Option<Observation>> {
         let mut state = self.0.state.lock().unwrap();
         let since_usn = state.baseline.as_ref().map(|value| value.3);
         let real_probe = || -> std::io::Result<_> {

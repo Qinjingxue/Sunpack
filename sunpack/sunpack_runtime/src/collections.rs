@@ -39,9 +39,10 @@ impl<T: Ord + Clone> SmallOrderedSet<T> {
     }
 
     /// Returns true when the enclosing map entry can be removed.
-    pub(crate) fn remove(&mut self, value: &T) -> bool {
+    pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, value: &Q) -> bool
+    where T: Borrow<Q> {
         match self {
-            Self::One(first) => first == value,
+            Self::One(first) => Borrow::<Q>::borrow(&*first) == value,
             Self::Many(values) => {
                 values.remove(value);
                 if values.len() == 1 {
