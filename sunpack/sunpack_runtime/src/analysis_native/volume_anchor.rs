@@ -394,6 +394,13 @@ impl CheapAnchor {
         self.probe_evidence() & EMBEDDED_VOLUME_ENTRY != 0
     }
 
+    pub(crate) fn hide_embedded_volume_entry(&mut self) {
+        match self {
+            Self::Negative { evidence, .. } => *evidence &= !EMBEDDED_VOLUME_ENTRY,
+            Self::Full(full) => Arc::make_mut(full).probe_evidence &= !EMBEDDED_VOLUME_ENTRY,
+        }
+    }
+
     pub(crate) fn add_evidence(&mut self, mask: u32) {
         match self {
             Self::Negative { evidence, .. } => *evidence |= mask,

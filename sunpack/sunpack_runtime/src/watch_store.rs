@@ -889,12 +889,30 @@ fn entry_event(record: &EntryRecord) -> Value {
 }
 
 pub(crate) struct NativeWatchState {
-    data: Mutex<StateData>,
+    data: Arc<Mutex<StateData>>,
     pub(crate) outputs: active_outputs::OutputReservations,
     events: Mutex<Option<std::sync::Weak<crate::event_log::Shared>>>,
 }
 
+/// A catalog can outlive its journal. Never keep the journal's prepared
+/// discovery plans alive through their own catalog.
+pub(crate) struct VolumeOwners(std::sync::Weak<Mutex<StateData>>);
+
+impl VolumeOwners {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.0.upgrade().is_some_and(|state| {
+            let data = state.lock().unwrap_or_else(|e| e.into_inner());
+            data.entries.get(key).is_some_and(|entry| entry.waits_for_volume())
+                || data.pending.get(key).is_some_and(|pending| pending.has_output_work())
+        })
+    }
+}
+
 impl NativeWatchState {
+    pub(crate) fn volume_owners(&self) -> VolumeOwners {
+        VolumeOwners(Arc::downgrade(&self.data))
+    }
+
     pub(crate) fn with_event_projection<T>(&self, publish: impl FnOnce(Vec<Value>) -> T) -> T {
         // Use the existing sink mutex to order snapshot publication with apply's
         // state mutation + notifications. The data-map lock still ends before
@@ -1216,7 +1234,7 @@ impl NativeWatchState {
 
     pub(crate) fn new() -> Self {
         Self {
-            data: Mutex::default(),
+            data: Arc::default(),
             outputs: Arc::default(),
             events: Mutex::new(None),
         }

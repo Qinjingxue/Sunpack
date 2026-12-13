@@ -628,7 +628,16 @@ impl NativeDirectoryScanOptions {
                 target: (!lone).then_some(&is_target),
             };
             probes.populate(&mut raw, &mut cells, &scope.root);
-            let cells = cells.into_iter().map(|probe| {
+            let cells = cells.into_iter().zip(&mut raw).map(|(probe, row)| {
+                // A retained group must retry under its original owner and
+                // checkpoints. Mask only the fallback direction in this
+                // snapshot, leaving the generation's shared probe intact.
+                if let Some(anchor) = row.relation_anchor.as_mut() {
+                    if anchor.has_embedded_volume_entry() && !is_target(&probe.key)
+                        && state.volume_owners.contains(&probe.key) {
+                        anchor.hide_embedded_volume_entry();
+                    }
+                }
                 if let Some(generation) = probe.generation {
                     peers.insert(probe.key, generation);
                 }
@@ -1703,6 +1712,7 @@ pub(crate) fn scope_file_paths(
 pub(crate) struct NativeWatchCatalog {
     catalogs: Mutex<CatalogTables>,
     outputs: crate::watch_store::active_outputs::OutputReservations,
+    volume_owners: crate::watch_store::VolumeOwners,
     store: Mutex<Option<super::catalog_store::CatalogStore>>,
     error: Mutex<Option<String>>,
 }
@@ -1745,6 +1755,7 @@ impl NativeWatchCatalog {
         Self {
             catalogs: Mutex::new(CatalogTables { scopes: catalogs, revision: 0, committed: None }),
             outputs: Arc::clone(&outputs.outputs),
+            volume_owners: outputs.volume_owners(),
             store: Mutex::new(store),
             error: Mutex::new(error),
         }
