@@ -74,8 +74,8 @@ bug.txt
 # Temporary 7z comparison artifacts
 .codex_7z_compare/
 
-# Codebase memory generated metadata
-.codebase-memory/
+# CodeGraph local index
+.codegraph/
 .codewhale/
 
 # Local reference corpus (upstream source trees and format specifications)

@@ -1,3 +1,0 @@
-# Keep the default project graph focused on SunPack's own source tree.
-# The reference corpus has its own codebase-memory project/index.
-/reference/
