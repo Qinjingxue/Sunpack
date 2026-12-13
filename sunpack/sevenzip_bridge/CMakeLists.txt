@@ -387,9 +387,7 @@ if(WIN32)
 endif()
 target_link_libraries(sunpack_sevenzip_core PUBLIC sunpack_lz4 PRIVATE zlib-ng::zlibstatic)
 if(SUP7Z_DEBUG)
-    target_sources(sunpack_sevenzip_core PRIVATE
-        src/internal/native_memory_debug.cpp
-        src/worker_pipeline_timing.cpp)
+    target_sources(sunpack_sevenzip_core PRIVATE src/worker_pipeline_timing.cpp)
     target_compile_definitions(sunpack_sevenzip_core PUBLIC SUP7Z_DEBUG=1)
 endif()
 
@@ -410,19 +408,6 @@ target_link_libraries(sunpack_sevenzip_worker
 )
 
 sup7z_attach_bundled_7z(sunpack_sevenzip_worker)
-
-if(SUP7Z_DEBUG)
-    add_executable(sunpack_sevenzip_memory_worker
-        src/worker.cpp tests/memory_worker.cpp src/worker_alloc.cpp)
-    apply_release_optimizations(sunpack_sevenzip_memory_worker)
-    apply_source_charset(sunpack_sevenzip_memory_worker)
-    target_link_libraries(sunpack_sevenzip_memory_worker PRIVATE sunpack_sevenzip_core)
-    sup7z_attach_bundled_7z(sunpack_sevenzip_memory_worker)
-    if(MSVC)
-        target_link_options(sunpack_sevenzip_memory_worker PRIVATE /STACK:1048576,65536)
-    endif()
-    target_compile_definitions(sunpack_sevenzip_memory_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-endif()
 
 if(WIN32)
     target_compile_definitions(sunpack_sevenzip_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
