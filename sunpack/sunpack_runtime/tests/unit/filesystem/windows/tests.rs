@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn readiness_allows_rename_but_rejects_an_open_writer() {
+    let staged = crate::test_support::temp_file("watch_publish", b"payload");
+    let published = staged.with_extension("published");
+    let writer = std::fs::OpenOptions::new().append(true).open(&staged).unwrap();
+    assert!(matches!(watch_ready_file_snapshot_status(&staged, None, |_, _| Ok(())).unwrap(),
+        WatchSnapshotResult::Busy));
+    drop(writer);
+    let snapshot = watch_ready_file_snapshot(&staged, None, |_, _| {
+        std::fs::rename(&staged, &published)
+    }).unwrap().unwrap();
+    assert_eq!(snapshot.metadata.len(), std::fs::metadata(&published).unwrap().len());
+    with_readable_watch_file(&published, false, |_| std::fs::rename(&published, &staged))
+        .unwrap().unwrap();
+    std::fs::remove_file(staged).unwrap();
+}
+
+#[test]
 fn reclaim_only_abandoned_empty_output() {
     use crate::filesystem::unpublished_output::{clear, open_root, reclaim_empty};
     let fixture = crate::test_support::temp_file("unpublished_root", b"");

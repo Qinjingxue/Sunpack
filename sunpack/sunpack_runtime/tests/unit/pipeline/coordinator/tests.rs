@@ -2327,7 +2327,24 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let previous = root.join("previous");
     fs::rename(&last, &previous).unwrap();
     fs::copy(&previous, &last).unwrap();
-    assert!(matches!(admit(), TaskAdmission::Changed));
+    let TaskAdmission::Changed(changed) = admit() else { panic!("same-sized peer was replaced"); };
+    assert_eq!(changed, [last.clone()]);
+    let mut outcome = Outcome::default();
+    run.rediscover_task(proposal, 1, changed, &mut outcome);
+    let InputErrorKind::WatchInputChanged(preflight) = &outcome.errors.iter().next().unwrap().kind else {
+        panic!("the member and its entry must survive preflight");
+    };
+    assert_eq!(preflight.entry, first);
+    assert_eq!(preflight.members, [last.clone()]);
+    let worker_failure = |code: i64| {
+        let mut archive = receipt(proposal.entry(), proposal.source, 1);
+        let mut failure = Failure::new(FailureKind::Unknown, "input stream");
+        failure.evidence = worker_evidence(&json!({"failure_kind": "input_stream", "hresult": code}), None);
+        archive.failure = Some(failure);
+        changed_worker_input(&[archive], &proposal.owned_paths, &bound)
+    };
+    assert!(worker_failure(-2147467259).is_none(), "ordinary E_FAIL is not a version signal");
+    assert_eq!(worker_failure(-2147023890).as_ref(), Some(preflight.as_ref()));
     let mut wire = proposal.entry().clone();
     bind_worker_versions(&mut wire, Some(&bound));
     let (after, _, _) = run.capture_generations(proposal, true);

@@ -2117,6 +2117,17 @@ struct Pending {
     due: Instant,
     force: bool,
     recovery: Option<Arc<Recovery>>,
+    // Only changed peers carry rediscovery work. It lives exactly as long
+    // as this physical admission, including subsequent writes to that peer.
+    retry_heads: Vec<PathBuf>,
+}
+
+impl Pending {
+    fn retry_head(&mut self, member_id: &str, head: &Path) {
+        if member_id != key(head) && !self.retry_heads.iter().any(|path| path == head) {
+            self.retry_heads.push(head.to_owned());
+        }
+    }
 }
 
 // One bounded history for both admission waits (30s) and observation errors
@@ -2271,6 +2282,7 @@ impl CandidateDiagnostics {
 enum CandidateAdmission {
     Observe,
     Retry,
+    VolumeRetry,
     QueuedRecovery,
     CrashRecovery,
     PasswordRetry,
@@ -4852,14 +4864,15 @@ impl Scheduler {
                     || old.candidate.size > candidate.size
             },
         );
-        let busy_retry = prior.map_or_else(BusyRetry::default, |old| {
+        let (busy_retry, retry_heads) = prior.map_or_else(Default::default, |old| {
             self.due.remove(&(old.due, id.clone()));
-            if new_identity { BusyRetry::default() } else { old.busy_retry }
+            (if new_identity { BusyRetry::default() } else { old.busy_retry }, old.retry_heads)
         });
         let quiet = activity;
         let retry_unchanged = became_active && match admission {
             CandidateAdmission::PasswordRetry => blocked_unchanged,
-            CandidateAdmission::QueuedRecovery | CandidateAdmission::CrashRecovery => unchanged,
+            CandidateAdmission::QueuedRecovery | CandidateAdmission::CrashRecovery
+            | CandidateAdmission::VolumeRetry => unchanged,
             _ => false,
         };
         // Force admission of a stable head when a peer arrives, without
@@ -4902,6 +4915,7 @@ impl Scheduler {
             id,
             Pending {
                 busy_retry,
+                retry_heads,
                 root: root_id.to_owned(),
                 candidate,
                 quiet,
@@ -5589,8 +5603,10 @@ impl Scheduler {
                 !self.active_paths.contains_key(path) && !claims.contains_key(path)
             })
         };
-        let mut prepared = Vec::new();
-        for (due, id) in ready {
+        let mut prepared: Vec<(String, Pending)> = Vec::new();
+        let mut ready = ready.into_iter();
+        let mut heads = Vec::new();
+        while let Some((due, id)) = ready.next().or_else(|| heads.pop()) {
             if self.hub.stopped.load(Ordering::Acquire) {
                 break;
             }
@@ -5724,6 +5740,25 @@ impl Scheduler {
             if let Err(deadline) = pending.quiet.admit(observed_now, admission_now()) {
                 self.requeue(id, pending, deadline);
                 continue;
+            }
+            // A carrier may be discoverable only from the logical head. A
+            // writer on a peer gates its rediscovery; never force the stable
+            // head around that writer's normal readiness checks.
+            for head in std::mem::take(&mut pending.retry_heads) {
+                let head_id = key(&head);
+                if self.pending.contains_key(&head_id)
+                    || prepared.iter().any(|(path, _)| *path == head_id)
+                    || self.active_paths.contains_key(&head_id)
+                    || self.hub.claims.lock().unwrap().contains_key(&head_id)
+                { continue; }
+                self.observe_candidate_with_event(&pending.root, head.to_string_lossy().into_owned(),
+                    CandidateAdmission::VolumeRetry, pending.recovery.clone(), None, None,
+                    Some(&CandidateEvent::Business("volume_changed")), None)?;
+                if prepared.len() + ready.len() + heads.len() + 1 < available {
+                    if let Some(entry) = self.pending.get(&head_id).filter(|entry| entry.due <= admission_now()) {
+                        heads.push((entry.due, head_id));
+                    }
+                }
             }
             prepared.push((id, pending));
         }
@@ -6320,13 +6355,16 @@ impl Scheduler {
         );
         let mut quiet = std::mem::take(&mut active.quiet);
         let mut dirty = std::mem::take(&mut active.dirty);
-        let root = active.root.clone();
-        let claimed = Arc::clone(&active.claimed);
-        let result = self.apply_completion_blocking(batch, active, completed, &mut quiet, &mut dirty)?;
+        let cancelled = completed.cancelled;
+        let result = self.apply_completion_blocking(batch, &active, completed, &mut quiet, &mut dirty)?;
         // Publish the old generation first. An interrupted blocker then
         // suppresses only that generation, not a replacement during claim.
         for path in dirty {
-            if !self.observe_released_member(&root, &path, &claimed, &quiet)? {
+            if self.observe_released_member(&active.root, &path, &active.claimed, &quiet)? {
+                if let Some(group) = active.groups.get(&path).filter(|_| !cancelled) {
+                    self.pending.get_mut(&path).unwrap().retry_head(&path, &group.path);
+                }
+            } else {
                 if let Some(entry) = self.journal.state().entry_by_key(&path)
                     .filter(|entry| entry.waits_for_volume()) {
                     self.check_volume_waiter(&entry, None)?;
@@ -6336,7 +6374,7 @@ impl Scheduler {
         Ok(result)
     }
 
-    fn apply_completion_blocking(&mut self, batch: &str, active: CompletionContext, completed: Completed,
+    fn apply_completion_blocking(&mut self, batch: &str, active: &CompletionContext, completed: Completed,
         quiet: &mut HashMap<String, quiet::Activity>, dirty: &mut HashSet<String>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         let published_outputs = if completed.outputs.is_empty() {
             Vec::new()
@@ -6365,13 +6403,13 @@ impl Scheduler {
                 };
             }
         }
-        let groups = active.groups;
+        let groups = &active.groups;
         let finish = active.toast.as_ref().filter(|_| active.task.is_none()).and_then(|toast| {
             toast.prepare_finish(
                 &completed.result,
                 completed.cancelled && coalesced_from.is_none(),
                 !unfinished.is_empty(),
-                |path| completion_owner(path, &completed.outputs, &groups),
+                |path| completion_owner(path, &completed.outputs, groups),
             )
         });
         {
@@ -6384,7 +6422,7 @@ impl Scheduler {
                     claims.remove(path);
                 }
             };
-            for path in completion_claims(active.task, &groups, &claimed) { release(path); }
+            for path in completion_claims(active.task, groups, &claimed) { release(path); }
             for input in &active.inputs { release(&watch_path_key(&input.path)); }
             crate::collections::trim_map(&mut claims);
         }
@@ -6392,8 +6430,11 @@ impl Scheduler {
         // members of the completed request. Restore only their admission keys.
         {
             let claimed = active.claimed.lock().unwrap();
-            for path in completion_claims(active.task, &groups, &claimed) {
-                if let Some(pending) = self.pending.get(path) {
+            for path in completion_claims(active.task, groups, &claimed) {
+                if let Some(pending) = self.pending.get_mut(path) {
+                    if let Some(group) = groups.get(path).filter(|_| !completed.cancelled) {
+                        pending.retry_head(path, &group.path);
+                    }
                     self.due.insert((pending.due, path.clone()), ());
                 }
             }
@@ -6452,7 +6493,7 @@ impl Scheduler {
         self.catalog.retire_consumed(outcome.archives.iter().flat_map(|archive| archive.source_paths.iter().map(PathBuf::as_path))
             .collect::<HashSet<_>>().into_iter());
         let input_failures = outcome.input_failures();
-        let (by_path, success_counts) = completion_archives(&outcome, &completed.outputs, &groups, &input_failures);
+        let (by_path, success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
         for archive in &outcome.archives {
             if let Some(failure) = archive
                 .failure
@@ -6483,7 +6524,29 @@ impl Scheduler {
                 "owner":batch,"cleanup":cleanup}),
             );
         }
+        let mut last_change = None;
         for error in &outcome.errors {
+            if let crate::pipeline::InputErrorKind::WatchInputChanged(change) = &error.kind {
+                // Rediscovery attaches the same change to each admitted alias.
+                // Process the member list once even for a large volume set.
+                if completed.cancelled || last_change == Some(Arc::as_ptr(change)) { continue; }
+                last_change = Some(Arc::as_ptr(change));
+                // Preflight can reject a plan before it has claimed a source
+                // group. Only the changed physical inputs need a new gate.
+                for path in &change.members {
+                    let id = key(path);
+                    dirty.remove(&id);
+                    if !self.pending.contains_key(&id) {
+                        self.observe_candidate_with_event(&active.root, path.to_string_lossy().into_owned(),
+                            CandidateAdmission::Retry, active.recovery.clone(), None, quiet.remove(&id),
+                            Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
+                    }
+                    if let Some(pending) = self.pending.get_mut(&id) {
+                        pending.retry_head(&id, &change.entry);
+                    }
+                }
+                continue;
+            }
             if error.kind == crate::pipeline::InputErrorKind::FilesystemScan {
                 // Discovery diagnostics do not change extraction completion.
                 // Preserve the diagnostic without turning an accepted archive
@@ -6492,7 +6555,7 @@ impl Scheduler {
                     "path":error.path,"owner":batch,"error":error.message}));
             }
         }
-        let error_paths = completion_input_errors(&outcome.errors, &completed.outputs, &groups, &active.inputs);
+        let error_paths = completion_input_errors(&outcome.errors, &completed.outputs, groups, &active.inputs);
         let mut operations = crate::watch_store::NativeWatchOperations::empty();
         let current_passwords = self.passwords.snapshot();
         let current_password_signature = std::cell::OnceCell::new();
@@ -6570,7 +6633,7 @@ impl Scheduler {
             };
             let directory = archive.path.parent().unwrap_or(Path::new(""));
             let continuation = resumed.as_mut().or_else(|| {
-                let owner = completion_owner(&archive.path, &completed.outputs, &groups)?;
+                let owner = completion_owner(&archive.path, &completed.outputs, groups)?;
                 Some(parents.entry(owner.clone()).or_insert_with(|| {
                     (continuation::Continuation::id(batch, &owner), continuation::Continuation::default())
                 }))
@@ -6661,10 +6724,8 @@ impl Scheduler {
             let archives = by_path.get(canonical_id).or_else(|| alias.and_then(|id| by_path.get(id)));
             let input_error = error_paths.get(canonical_id).or_else(|| alias.and_then(|id| error_paths.get(id)));
             if let Some(error) = input_error {
-                if !completed.cancelled && error.kind == crate::pipeline::InputErrorKind::WatchInputChanged {
-                    self.observe_candidate_with_event(&active.root, candidate.path.clone(),
-                        CandidateAdmission::Retry, active.recovery.clone(), None, quiet.remove(&id),
-                        Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
+                if !completed.cancelled && matches!(error.kind, crate::pipeline::InputErrorKind::WatchInputChanged(_)) {
+                    operations.complete_entry(&candidate.path, None, false, true);
                     continue;
                 }
                 if let crate::pipeline::InputErrorKind::WatchDiscoveryIo(kind) = error.kind {
@@ -6734,7 +6795,10 @@ impl Scheduler {
                 for member in &group.unwrap().members {
                     let member_id = watch_path_key(member);
                     dirty.remove(&member_id);
-                    changed |= self.observe_released_member(&active.root, &member_id, &active.claimed, quiet)?;
+                    if self.observe_released_member(&active.root, &member_id, &active.claimed, quiet)? {
+                        self.pending.get_mut(&member_id).unwrap().retry_head(&member_id, &group.unwrap().path);
+                        changed = true;
+                    }
                 }
                 if changed {
                     if !self.pending.contains_key(canonical_id) {
@@ -6913,11 +6977,19 @@ impl Scheduler {
             if published.insert(canonical_key.unwrap_or(id)) {
                 let outputs = completion_output_dirs(archives.into_iter().flatten()
                     .filter_map(|item| item.output.as_deref()), &output_containers);
+                let publish_group = matches!(event, "done" | "failed_terminal" | "watch_deduplicated");
                 let mut event = json!({"event":event,"path":canonical,"owner":batch,
                     "error":error,"error_kind":failure.map(|failure| failure.kind),
                     "output_dirs":outputs,"retire_group":true});
                 if let Some(segments) = segments {
                     event["segments"] = segments;
+                } else if publish_group {
+                    if let Some(archive) = archives.and_then(|items| items.iter()
+                        .find(|item| item.depth == start_depth && item.source_paths.len() > 1)) {
+                        event["group"] = json!(source_group_record(&archive.path, &archive.source_paths, true));
+                    } else if let Some(group) = group.filter(|group| group.members.len() > 1) {
+                        event["group"] = json!(group.record());
+                    }
                 }
                 if event["event"] == "done" {
                     counts.write(&mut event);
@@ -6943,9 +7015,6 @@ impl Scheduler {
                         if let Some(segments) = record.as_ref().and_then(|entry| entry.failure_payload.get("segments")) {
                             event["segments"] = segments.clone();
                         }
-                    }
-                    if let Some(group) = group.filter(|group| group.members.len() > 1 && event.get("segments").is_none()) {
-                        event["group"] = json!(group.record());
                     }
                     continuation.begin(&active.root, event);
                     continuations.push((id, continuation));
@@ -7029,7 +7098,7 @@ impl Scheduler {
         }
         let discovery_retry = outcome.errors.iter()
             .any(|error| matches!(error.kind, crate::pipeline::InputErrorKind::WatchDiscoveryIo(_)
-                | crate::pipeline::InputErrorKind::WatchInputChanged));
+                | crate::pipeline::InputErrorKind::WatchInputChanged(_)));
         self.persist_candidates(BTreeMap::new(), discovery_retry)?;
         self.arm_idle_cleanup();
         Ok((outcome, finish))

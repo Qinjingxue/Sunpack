@@ -395,6 +395,9 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             assert!(scheduler.journal.state().entry(&head.to_string_lossy()).is_none());
             assert!(!scheduler.pending.contains_key(&key(&head)));
             assert_eq!(scheduler.pending.contains_key(&key(&tail)), kind.is_some());
+            if kind.is_some() {
+                assert_eq!(scheduler.pending[&key(&tail)].retry_heads, [head]);
+            }
             assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().size, 13);
         }
 

@@ -45,6 +45,25 @@ fn history_expiration_trims_overlapping_runs_and_reopens_the_surviving_run() {
 }
 
 #[test]
+fn a_failed_manifest_publication_preserves_appended_history() {
+    let root = gui_contract::Directory::new("manifest_retry");
+    let path = root.0.join("events.json");
+    let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
+    log.write(json!({"event":"pipeline_request_started","owner":"run","path":"x.zip"})).unwrap();
+    log.flush().unwrap();
+    // Refuse publication after the append, independently of sharing violations.
+    let blocked = root.0.join("events.json.tmp");
+    std::fs::create_dir(&blocked).unwrap();
+    log.write(json!({"event":"done","owner":"run","path":"x.zip"})).unwrap();
+    assert!(log.flush().is_err());
+    std::fs::remove_dir(blocked).unwrap();
+    log.flush().unwrap();
+    let manifest: crate::io::display_store::Manifest =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(manifest.runs.iter().map(|run| run.count).sum::<u64>(), 2);
+}
+
+#[test]
 fn history_cleanup_retries_a_locked_run_without_pinning_other_runs() {
     use std::os::windows::fs::OpenOptionsExt;
 
@@ -147,9 +166,10 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
     assert_eq!(old["members"], json!([path, member]));
     assert_eq!(current["members"], json!([path]));
 
-    let mut row = json!({"event":"done","path":path,"owner":"run","ts":2});
+    // The live card lost a peer, but the worker consumed the complete group.
+    let mut row = json!({"event":"done","path":path,"owner":"run","ts":2,"group":*old});
     assert!(projection.apply(&mut row));
-    assert_eq!(row["group"], *current);
+    assert_eq!(row["group"], *old);
     assert!(projection.tasks.is_empty());
     projection.apply(&mut json!({"event":"pipeline_sources_released",
         "owner":"run","path":path}));

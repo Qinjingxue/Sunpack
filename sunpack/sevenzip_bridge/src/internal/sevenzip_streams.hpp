@@ -641,7 +641,11 @@ namespace sunpack::sevenzip
     template<class Emit>
     HRESULT visit_view_range(const ExtractInputRange& input, UInt64 file_size, Emit emit)
     {
-        if (input.view->physical_size != file_size) return E_FAIL;
+        // A stamped mapping represents the same generation as the handle
+        // guard. A resize before open and a mismatch at first read must
+        // reach the caller as the same specific failure.
+        if (input.view->physical_size != file_size)
+            return input.view->file_generation ? HRESULT_FROM_WIN32(ERROR_FILE_INVALID) : E_FAIL;
         UInt64 base = 0;
         for (const auto& span : input.view->spans) {
             if (span.start >= span.end || span.end > file_size ||

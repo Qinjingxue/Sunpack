@@ -1263,7 +1263,7 @@ fn input_error_message(error: &InputError, language: Language, json: bool) -> St
     } else {
         format!("{}: {}", error.path.display(), error.message)
     };
-    match (json, error.kind) {
+    match (json, &error.kind) {
         (false, InputErrorKind::FilesystemScan) => {
             language.translate("report.scan_error", &[("task", &text)])
         }

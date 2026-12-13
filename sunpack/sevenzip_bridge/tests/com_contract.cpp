@@ -772,13 +772,18 @@ void check_prefetch_virtual_inputs()
         auto view = std::make_shared<ReadView>();
         view->physical_size = 257;
         view->spans = {{128, 257, false}, {0, 128, false}};
-        view->file_generation.emplace();
         range.view = view;
+        const auto resized = [&] {
+            return visit_view_range(range, 258, [](auto, auto, bool) { return true; });
+        };
+        check(resized() == E_FAIL, "an unstamped view has no generation evidence");
+        view->file_generation.emplace();
+        const auto changed = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        check(resized() == changed, "a resize before open invalidates the stamped view");
         auto *raw = new MultiRangeInStream({range}, &trace, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         unsigned char bytes[8]{};
         UInt32 read = 0;
-        const auto changed = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
         check(raw->is_open() && stream->Read(bytes, sizeof(bytes), &read) == changed &&
               trace.read_hresult == changed && read == 0,
               "the real mapped read handle rejects a different generation of the same size");

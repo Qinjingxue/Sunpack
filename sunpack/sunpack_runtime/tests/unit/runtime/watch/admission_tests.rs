@@ -1517,6 +1517,49 @@ fn monitor_disable_preserves_accepted_intent_without_accepting_offline_files() {
 
 
 #[test]
+fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
+    use std::io::Write;
+    let marker = crate::test_support::temp_file("watch_changed_peer", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let watched = base.join("input");
+    let root = key(&watched);
+    let head = watched.join("carrier.001");
+    let peer = watched.join("carrier.002");
+    fs::write(&head, b"stable carrier").unwrap();
+    let mut writer = fs::OpenOptions::new().create_new(true).write(true).share_mode(7).open(&peer).unwrap();
+    writer.write_all(b"first part").unwrap();
+    let mut outcome = Outcome::default();
+    let change = Arc::new(crate::pipeline::WatchInputChange { entry: head.clone(), members: vec![peer.clone()] });
+    for path in [&head, &peer] {
+        outcome.errors.push(crate::pipeline::InputError {
+            path: path.clone(), message: String::new(), failure: None, scan_operation: None,
+            kind: crate::pipeline::InputErrorKind::WatchInputChanged(Arc::clone(&change)),
+        });
+    }
+    scheduler.apply_completion("stale", CompletionContext {
+        max_depth: usize::MAX, deep: false, root: root.clone(), recovery: None,
+        password_scope: watched, password_signature: Arc::default(),
+        inputs: vec![watch_candidate_for_path(&head, None).unwrap().unwrap()],
+        quiet: HashMap::new(), dirty: HashSet::new(), claimed: Arc::default(),
+        groups: HashMap::new(), toast: None, task: None,
+    }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+    assert_eq!(scheduler.pending.len(), 1);
+    assert!(scheduler.prepare_ready_blocking(scheduler.pending[&key(&peer)].due, 8).unwrap().is_empty());
+    assert!(!scheduler.pending.contains_key(&key(&head)));
+    writer.write_all(b"last part").unwrap();
+    drop(writer);
+    scheduler.enqueue(&root, peer.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+    let due = scheduler.pending[&key(&peer)].due;
+    let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
+    assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&peer), key(&head)]);
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn readiness_seals_post_close_usn_before_discovery_without_reauthorizing_recovery() {
     const CHILD: &str = "SUNPACK_READINESS_SEALED_USN_TEST";
     let Some(base) = std::env::var_os(CHILD) else {

@@ -456,7 +456,7 @@ type WatchTaskGenerations = (Arc<WatchGenerations>, Option<u128>);
 enum TaskAdmission {
     Execute(Option<(Arc<SourceGenerations>, u128)>),
     Departed,
-    Changed,
+    Changed(Vec<PathBuf>),
     Completed(PathBuf),
 }
 
@@ -1968,8 +1968,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 drop((requested, captured));
                 let mut completed_family = match admission {
                     TaskAdmission::Execute(family) => family,
-                    TaskAdmission::Changed => {
-                        this.rediscover_task(&task, task_id, &mut outcome);
+                    TaskAdmission::Changed(changed) => {
+                        this.rediscover_task(&task, task_id, changed, &mut outcome);
                         return Ok(ExecutedTask::Complete(outcome));
                     }
                     TaskAdmission::Departed => {
@@ -2318,8 +2318,8 @@ impl<'run, O: Observer> Run<'run, O> {
                                 drop(requested);
                                 completed_family = match admission {
                                     TaskAdmission::Execute(family) => family,
-                                    TaskAdmission::Changed => {
-                                        this.rediscover_task(&replacement, task_id, &mut outcome);
+                                    TaskAdmission::Changed(changed) => {
+                                        this.rediscover_task(&replacement, task_id, changed, &mut outcome);
                                         return Ok(ExecutedTask::Complete(outcome));
                                     }
                                     TaskAdmission::Departed => {
@@ -2815,6 +2815,11 @@ impl<'run, O: Observer> Run<'run, O> {
                             }
                         }
                     } else {
+                        if let Some(change) = completed_family.as_ref().filter(|_| !cancel.cancelled())
+                            .and_then(|(family, _)| changed_worker_input(&completed, &physical_sources, family))
+                        {
+                            outcome.errors.push(watch_change_error(change.entry.clone(), Arc::new(change)));
+                        }
                         outcome.generated_sources.extend(physical_sources.iter().filter_map(|path|
                             this.generated_source(path, &generations, watch_root, depth)));
                         drop(lease);
@@ -3164,9 +3169,12 @@ impl<'run, O: Observer> Run<'run, O> {
         if let Some(peers) = task.watch_peers().filter(|_| watch_root) {
             // A sibling can grow or be replaced between discovery and the
             // lease. Neither its old layout nor its failures describe this input.
-            if generations.iter().any(|(key, current)|
-                peers.get(key.as_str()).is_some_and(|before| !current.matches_input(before))) {
-                return Ok(TaskAdmission::Changed);
+            let changed: HashSet<_> = generations.iter().filter_map(|(key, current)|
+                peers.get(key.as_str()).filter(|before| !current.matches_input(before)).map(|_| key.as_str())
+            ).collect();
+            if !changed.is_empty() {
+                return Ok(TaskAdmission::Changed(task.owned_paths.iter()
+                    .filter(|path| changed.contains(path_key(path).as_str())).map(PathBuf::from).collect()));
             }
         }
         if watch_root && task.owned_paths.len() > 1 {
@@ -3214,17 +3222,18 @@ impl<'run, O: Observer> Run<'run, O> {
         Ok(TaskAdmission::Execute(None))
     }
 
-    fn rediscover_task(&self, task: &Task, id: TaskId, outcome: &mut Outcome) {
+    fn rediscover_task(&self, task: &Task, id: TaskId, changed: Vec<PathBuf>, outcome: &mut Outcome) {
         self.notify(|| Event::Skipped { id });
         // Only originally admitted inputs have pending owners. A borrowed
         // member keeps its own readiness tracking until it is admitted.
+        let change = Arc::new(super::WatchInputChange {
+            entry: PathBuf::from(&task.entry().entry_path),
+            members: changed,
+        });
         let members: HashSet<_> = task.owned_paths.iter().map(|path| path_key(path)).collect();
         for path in &self.request.inputs {
             if members.contains(&path_key(&path.to_string_lossy())) {
-                outcome.errors.push(InputError {
-                    path: path.clone(), kind: InputErrorKind::WatchInputChanged,
-                    message: "Input changed during discovery".into(), failure: None, scan_operation: None,
-                });
+                outcome.errors.push(watch_change_error(path.clone(), Arc::clone(&change)));
             }
         }
     }
@@ -4278,6 +4287,32 @@ fn complete_verified_scan_layout(input: &mut ArchiveInput, result: &mut ArchiveR
         return true;
     }
     !input.mode.structured() || complete(&input.parts)
+}
+
+fn watch_change_error(path: PathBuf, change: Arc<super::WatchInputChange>) -> InputError {
+    InputError {
+        path, kind: InputErrorKind::WatchInputChanged(change),
+        message: "Archive input changed".into(), failure: None, scan_operation: None,
+    }
+}
+
+fn changed_worker_input(archives: &[ArchiveResult], paths: &[String], versions: &SourceGenerations)
+    -> Option<super::WatchInputChange> {
+    // The worker may see the mismatch before the writer's close reaches
+    // Watch. A named-volume callback reports the HRESULT without a path.
+    // Resolve the actual members only for this failure, while still leased.
+    const FILE_INVALID: u32 = 0x8007_03ee; // HRESULT_FROM_WIN32(ERROR_FILE_INVALID)
+    let failed = archives.iter().find(|archive| archive.failure.as_ref()
+        .and_then(|failure| failure.evidence.as_ref()).is_some_and(|evidence|
+            evidence.native_kind.as_deref() == Some("input_stream")
+                && evidence.hresult.map(|code| code as u32) == Some(FILE_INVALID)))?;
+    if archives.iter().any(|archive| archive.partial || archive.failure.is_none()) { return None; }
+    let members = paths.iter().filter_map(|path| {
+        let before = versions.get(&path_key(path))?;
+        let current = capture_file_generation(Path::new(path)).ok()?;
+        (!current.matches_input(before)).then(|| PathBuf::from(path))
+    }).collect::<Vec<_>>();
+    (!members.is_empty()).then(|| super::WatchInputChange { entry: failed.path.clone(), members })
 }
 
 // The worker validates mapped extents on the actual read handle. Apply the

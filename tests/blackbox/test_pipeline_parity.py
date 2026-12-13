@@ -213,7 +213,10 @@ def test_unreplaced_missing_volume_preflight_has_no_extraction_receipt(package, 
     source = tmp_path / "truncated.bin"
     with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("payload.txt", b"payload")
-    source.write_bytes(source.read_bytes()[:-12])
+    # Cut inside the stored member. A damaged end record after an intact
+    # local member alone does not establish a continuation on another disk.
+    data = source.read_bytes()
+    source.write_bytes(data[:data.index(b"PK\x01\x02") - 1])
 
     report = package.json("extract", "-r", "1", source, code=1)
 

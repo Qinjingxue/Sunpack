@@ -30,7 +30,10 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+// Readiness excludes writers, but a producer must be able to publish a
+// completed file by rename while we inspect its original handle.
+const SHARE_NO_WRITER: u32 = FILE_SHARE_READ | FILE_SHARE_DELETE;
+const SHARE_ALL: u32 = SHARE_NO_WRITER | FILE_SHARE_WRITE;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FSCTL_READ_FILE_USN_DATA: u32 = 0x0009_00eb;
 const ERROR_SHARING_VIOLATION: i32 = 32;
@@ -201,7 +204,7 @@ fn watch_file_snapshot<T>(
         )?;
         let (access, share, allow_directory) = match mode {
             WatchSnapshotMode::Observe { .. } => (FILE_READ_ATTRIBUTES, SHARE_ALL, true),
-            WatchSnapshotMode::Ready => (GENERIC_READ, FILE_SHARE_READ, false),
+            WatchSnapshotMode::Ready => (GENERIC_READ, SHARE_NO_WRITER, false),
         };
         let handle = match open_watch_path(path, access, share, allow_directory) {
             Ok(handle) => handle,
@@ -303,7 +306,7 @@ fn volume_for_handle(file: &File, path: &Path) -> io::Result<String> {
 pub(super) fn with_readable_watch_file<T>(
     path: &Path, allow_writer: bool, capture: impl FnOnce(&File) -> io::Result<T>,
 ) -> io::Result<Option<T>> {
-    let share = if allow_writer { SHARE_ALL } else { FILE_SHARE_READ };
+    let share = if allow_writer { SHARE_ALL } else { SHARE_NO_WRITER };
     match open_path(path, GENERIC_READ, share, false) {
         Ok(handle) => capture(&handle.file).map(Some),
         Err(error)

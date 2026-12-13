@@ -554,8 +554,9 @@ impl Projection {
             }
             // Snapshot status always addresses its canonical group, even when
             // the original event named a member retired by a later regrouping.
-            if let Some(group) = &task.group {
-                // Publish the same canonical path that the snapshot retains.
+            // A completed extraction owns its final layout. The live card
+            // may already have lost a volume or been regrouped.
+            if let Some(group) = task.group.as_ref().filter(|_| value.get("group").is_none()) {
                 value["path"] = group["path"].clone();
             }
             task.stamp = timestamp(value);
@@ -608,7 +609,7 @@ impl Projection {
                         },
                     );
                 }
-                if let Some(group) = task.group.filter(|_| value.get("segments").is_none()) {
+                if let Some(group) = task.group.filter(|_| value.get("group").is_none() && value.get("segments").is_none()) {
                     value["group"] = Arc::unwrap_or_clone(group);
                 }
                 return true;
@@ -903,13 +904,10 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
             deadline = store.expire(cutoff)?.map(|ts| ts.saturating_add(retention));
             Ok(())
         })();
+        // A failed manifest replacement or obsolete-run cleanup does not
+        // invalidate appended rows. Publish them on the next event or flush.
         let records_written = result.is_ok();
         let result = result.and_then(|()| store.as_mut().unwrap().publish());
-        // Retry a sharing conflict during manifest replacement or obsolete-run
-        // cleanup on the next event or explicit flush.
-        let publication_blocked = records_written && result.as_ref().is_err_and(|error| {
-            crate::io::atomic_file::sharing_conflict(error)
-        });
         let expired = store
             .as_mut()
             .map(|store| std::mem::take(&mut store.expired_live))
@@ -925,7 +923,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
         }
         state.working = false;
         state.error = result.err().map(|error| error.to_string());
-        if state.error.is_some() && !publication_blocked {
+        if !records_written {
             deadline = None;
             store = None;
             state.rebuild = true;

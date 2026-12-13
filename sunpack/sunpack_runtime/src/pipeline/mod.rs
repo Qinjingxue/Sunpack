@@ -328,12 +328,18 @@ pub struct InputError {
     pub scan_operation: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchInputChange {
+    pub entry: PathBuf,
+    pub members: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputErrorKind {
     InvalidInput,
     FilesystemScan,
     EmbeddedDiscovery,
-    WatchInputChanged,
+    WatchInputChanged(Arc<WatchInputChange>),
     WatchDiscoveryIo(io::ErrorKind),
 }
 
