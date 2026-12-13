@@ -53,6 +53,7 @@ pub(crate) const PROBE_FAILED: u32 = 1 << 27;
 pub(crate) const ZIP_LOCAL_INTERIOR: u32 = 1 << 28;
 // View probe evidence uses bits 15 and above.
 const TAR_HEADER: u32 = 1;
+const EMBEDDED_VOLUME_ENTRY: u32 = 1 << 1;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct VolumeAnchor {
@@ -389,6 +390,24 @@ impl CheapAnchor {
         self.probe_evidence() & TAR_HEADER != 0
     }
 
+    pub(crate) fn has_embedded_volume_entry(&self) -> bool {
+        self.probe_evidence() & EMBEDDED_VOLUME_ENTRY != 0
+    }
+
+    pub(crate) fn add_evidence(&mut self, mask: u32) {
+        match self {
+            Self::Negative { evidence, .. } => *evidence |= mask,
+            Self::Full(full) => Arc::make_mut(full).probe_evidence |= mask,
+        }
+    }
+
+    pub(crate) fn remember_embedded_volume_entry(cell: &CheapAnchorCell) {
+        let mut cached = cell.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(anchor) = cached.as_mut().filter(|a| !a.has_embedded_volume_entry()) {
+            anchor.add_evidence(EMBEDDED_VOLUME_ENTRY);
+        }
+    }
+
     pub(crate) fn reusable(&self) -> bool {
         self.anchor().is_none_or(|anchor| !anchor.probe_failed())
     }
@@ -416,12 +435,7 @@ pub(crate) fn probe_volume_anchor_record_cheap(
             // A long header or stream footer belongs to the same opened file.
             let mut anchor = anchor_from_prefix(path, size, prefix, |offset, len|
                 crate::io::reader::read_file_at(&file, offset, len));
-            if mask != 0 {
-                match &mut anchor {
-                    CheapAnchor::Negative { evidence, .. } => *evidence |= mask,
-                    CheapAnchor::Full(full) => Arc::make_mut(full).probe_evidence |= mask,
-                }
-            }
+            if mask != 0 { anchor.add_evidence(mask); }
             Ok(anchor)
         });
     let anchor = match read {

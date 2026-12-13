@@ -449,6 +449,17 @@ impl NativeEmbeddedBatch {
                 }
                 if !scan.has_candidates() { return None; }
                 let mut anchors = scan.relation_anchors(path, None);
+                // A concurrent writer can invalidate the plan before Watch
+                // ever claims a group. Remember only the direction of this
+                // edge, on the same generation as the cheap probe. A later
+                // raw continuation still has to prove the complete relation.
+                if let Candidate::File(facts, row) = &table.rows[index] {
+                    if let Some(cell) = facts.relation_anchor_cells.get(*row).and_then(Option::as_ref) {
+                        if anchors.iter().any(|a| a.multivolume && a.is_volume_entry()) {
+                            CheapAnchor::remember_embedded_volume_entry(cell);
+                        }
+                    }
+                }
                 let has_claims = self.claimed_ranges.contains_key(&key);
                 let independent = (has_claims || !anchors.is_empty()) && scan.has_independent_archive();
                 if has_claims {
@@ -1007,7 +1018,8 @@ impl NativeCandidateTable {
             .map(|row| Candidate::File(Arc::clone(&selected.table), row)));
         if let Some((targets, _)) = targets {
             targets.retain(&mut table.rows);
-            if deep || opaque_peers {
+            if deep || opaque_peers || (raw.watch_peers.is_some() && filtered.rows().any(|row|
+                filtered.table.relation_anchors[row].as_ref().is_some_and(CheapAnchor::has_embedded_volume_entry))) {
                 table.find_volume_entry_peers(filtered, targets, opaque_peers);
             }
         }
@@ -1037,8 +1049,9 @@ impl NativeCandidateTable {
         let mut stem = String::new();
         let mut key = String::new();
         for row in filtered.rows() {
-            let anchor = facts.relation_anchors[row].as_ref().and_then(CheapAnchor::anchor);
-            if !facts.relation_member_eligible(row) || !anchor.map_or(opaque_peers, |a| a.multivolume && a.is_volume_entry())
+            let probe = facts.relation_anchors[row].as_ref();
+            if !facts.relation_member_eligible(row) || !(probe.is_some_and(CheapAnchor::has_embedded_volume_entry)
+                || probe.and_then(CheapAnchor::anchor).map_or(opaque_peers, |a| a.multivolume && a.is_volume_entry()))
             {
                 continue;
             }

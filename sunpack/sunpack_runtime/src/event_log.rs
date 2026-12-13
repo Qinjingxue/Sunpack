@@ -535,15 +535,21 @@ impl Projection {
                 .filter(|id| self.tasks.contains_key(*id))
                 .cloned()
                 .unwrap_or_else(|| self.instance_id(owner, &physical));
-            // A transferred family may still receive an older request's
-            // completion. It cannot overwrite the current owner's result.
-            if !owner.is_empty()
-                && self
-                    .tasks
-                    .get(&id)
-                    .is_some_and(|t| t.owner.as_deref().is_some_and(|current| current != owner))
-            {
-                return false;
+            if let Some(current) = self.tasks.get_mut(&id).filter(|task| {
+                !owner.is_empty() && task.owner.as_deref().is_some_and(|active| active != owner)
+            }) {
+                // A new claim can take the live card between output commit and
+                // root reporting. Consume the earlier claim exactly once, keeping
+                // its delivery in history without touching the new live status.
+                if event != "done" || !value["success_count"].as_u64().is_some_and(|n| n > 0)
+                    || !value["output_dirs"].as_array().is_some_and(|dirs| !dirs.is_empty())
+                    || !current.owners.remove(owner)
+                {
+                    return false;
+                }
+                self.unbind_owner(&id, owner);
+                value["task_id"] = json!(format!("{owner}|{physical}|{}", self.order));
+                return true;
             }
             let blocked = matches!(event, "failed_password" | "suspended_missing_volume");
             let deduplicated = event == "watch_deduplicated";

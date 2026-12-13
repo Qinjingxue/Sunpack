@@ -2353,6 +2353,32 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     assert_eq!(&wire, proposal.entry());
     drop(planned);
 
+    // The head was discovered while a sibling was still incomplete. Discard
+    // its plan before admission, just as a racing writer can do. With no
+    // claim or blocker, a tail-only notification must still find the carrier.
+    let mut carrier = b"carrier".to_vec();
+    carrier.extend_from_slice(&head);
+    fs::write(&first, carrier).unwrap();
+    fs::write(&last, [0; 4]).unwrap();
+    let mut late = Request::new(vec![first.clone()], Mode::Extract);
+    late.origin = Origin::Watch;
+    late.discovery_scope = lookup.discovery_scope.clone();
+    let options = discovery::scan_options(&late.config, false).unwrap();
+    let catalog = Arc::new(crate::scan::directory::NativeWatchCatalog::new(&state, None));
+    let scope = late.discovery_scope.as_ref().unwrap();
+    options.catalog_refresh(&catalog, scope, None).unwrap();
+    late.watch_catalog = Some(Arc::clone(&catalog));
+    drop(discovery::discover(&late, &options, &candidates, true).unwrap());
+    fs::copy(&previous, &last).unwrap();
+    options.catalog_refresh(&catalog, scope, last.to_str()).unwrap();
+    late.inputs = vec![last.clone()];
+    let recovered = discovery::discover(&late, &options, &candidates, true).unwrap();
+    let [task] = recovered.tasks.as_slice() else { panic!("expected one recovered volume group") };
+    assert!(task.inputs[0].failure.is_none());
+    assert_eq!(Path::new(&task.entry().entry_path), first);
+    assert_eq!(task.entry().parts.len(), 2);
+    drop(recovered);
+
     drop(discovered);
     release_reader_resources_under_roots(vec![root.to_string_lossy().into_owned()]).unwrap();
     fs::remove_dir_all(root).unwrap();

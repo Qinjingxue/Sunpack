@@ -181,6 +181,31 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
 }
 
 #[test]
+fn transferred_delivery_survives_a_new_claim_without_retiring_it() {
+    let mut projection = Projection::default();
+    let head = "C:/first.fake";
+    let tail = "C:/tail.002";
+    let group = json!({"path":head,"members":[head,tail]});
+    for (owner, layout) in [("writer",group.clone()), ("peer",json!({"path":head,"members":[head]}))] {
+        projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":owner,
+            "processing":true,"groups":[layout]}));
+    }
+    let live = projection.alias_id(&key(head)).unwrap().clone();
+    let mut delivery = json!({"event":"done","path":head,"owner":"writer",
+        "success_count":1,"output_dirs":["C:/out"],"group":group});
+    assert!(projection.apply(&mut delivery));
+    assert_eq!(delivery["group"], group);
+    assert_ne!(delivery["task_id"], live.as_ref());
+    assert!(!projection.apply(&mut delivery));
+    assert!(!projection.apply(&mut json!({"event":"failed_terminal","owner":"writer","path":head})));
+    assert_eq!(projection.tasks[&live].owner_name(), "peer");
+    assert!(!projection.owner_tasks.contains_key("writer"));
+    projection.apply(&mut json!({"event":"pipeline_sources_released","owner":"peer"}));
+    assert!(projection.tasks.is_empty() && projection.aliases.is_empty()
+        && projection.owner_tasks.is_empty() && projection.retiring.is_empty());
+}
+
+#[test]
 fn expired_processing_row_releases_payload_and_still_routes_completion() {
     let mut projection = Projection::default();
     let path = "C:/archive.fake";
