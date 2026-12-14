@@ -417,6 +417,12 @@ impl EntryRecord {
         self.is_missing_volume() || self.waits_for_layout()
     }
 
+    pub(crate) fn volume_members(&self) -> impl Iterator<Item = &str> {
+        ["source_group", "volume_candidates"].into_iter()
+            .filter_map(move |field| self.failure_payload.get(field)?.get("members")?.as_array())
+            .flatten().filter_map(Value::as_str)
+    }
+
     pub(crate) fn waits_for_layout(&self) -> bool {
         matches!(self.status.as_str(), "failed_password" | "failed_terminal")
             && self.failure_payload.get("source_group").is_some_and(|group| group["multipart"] == true)
@@ -652,9 +658,7 @@ impl MemberIndex<Arc<str>> {
     fn update(&mut self, key: &str, entry: &EntryRecord, insert: bool) {
         if !entry.waits_for_volume() { return; }
         let head = Arc::<str>::from(key);
-        let peers = ["source_group", "volume_candidates"].into_iter()
-            .filter_map(|field| entry.failure_payload.get(field)?.get("members")?.as_array())
-            .flatten().filter_map(Value::as_str).map(crate::path_keys::path_key)
+        let peers = entry.volume_members().map(crate::path_keys::path_key)
             .filter(|path| path != key).map(Arc::<str>::from);
         for path in std::iter::once(Arc::clone(&head)).chain(peers) {
             if insert { self.insert(path, &head); } else { self.remove(&path, &head); }

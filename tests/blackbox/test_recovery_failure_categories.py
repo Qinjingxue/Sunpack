@@ -95,10 +95,9 @@ def test_allow_partial_rejects_nonrecoverable_worker_failure_after_complete_memb
     assert not list(output.rglob("must-not-recurse.txt"))
 
 
-def test_complete_carrier_keeps_damaged_segment_output_beside_success(package, tmp_path):
-    # Direct complete-mode failure may discard its output. A physical carrier
-    # with an independent successful sibling must aggregate first and preserve
-    # the failed segment's useful bytes, while still reporting failure.
+def test_complete_carrier_discards_only_the_damaged_segment(package, tmp_path):
+    # Complete applies per segment even when the failed ZIP finished one
+    # member. The successful sibling survives and protects the shared source.
     (tmp_path / "success.txt").write_bytes(b"independent successful segment")
     first = tmp_path / "first.7z"
     subprocess.run(
@@ -128,10 +127,8 @@ def test_complete_carrier_keeps_damaged_segment_output_beside_success(package, t
     assert failure["kind"] == "inputs_failed", report
     assert any(cause["kind"] == "damaged" for cause in failure["causes"]), report
     good, = output.rglob("success.txt")
-    recovered, = output.rglob("recovered.txt")
     assert good.read_bytes() == b"independent successful segment"
-    assert recovered.read_bytes() == b"complete member from damaged segment"
-    assert good.parent != recovered.parent
+    assert [path for path in output.rglob("*") if path.is_file()] == [good]
     assert carrier.is_file()
 
 

@@ -89,6 +89,7 @@ fn admission_snapshot(path: &str, since_usn: i64) -> io::Result<AdmissionSnapsho
             observation: snapshot.observation(),
         }),
         WatchSnapshotResult::Busy => AdmissionSnapshot::NotReady(Readiness::Busy),
+        WatchSnapshotResult::Empty => AdmissionSnapshot::Empty,
         WatchSnapshotResult::Unavailable => AdmissionSnapshot::NotReady(Readiness::Unavailable),
     })
 }
@@ -98,6 +99,7 @@ enum Readiness { Ready, Busy, Unavailable }
 
 enum AdmissionSnapshot {
     Ready(WatchCandidateRow),
+    Empty,
     NotReady(Readiness),
 }
 
@@ -4918,14 +4920,6 @@ impl Scheduler {
         let (candidate, observed_now, observed_at) = match current {
             Ok((Some(candidate), now, at)) => (candidate, now, at),
             Ok((None, _, _)) => {
-                // A truncation to zero retires the old bytes immediately;
-                // there is no readable candidate until data arrives again.
-                if (previous.is_some() || blocked.is_some())
-                    && fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == 0) {
-                    self.retire_recovery(std::iter::once(path.clone()))?;
-                    self.catalog.content_changed(&path);
-                    self.invalidate_member(&id, false, None)?;
-                }
                 self.candidate_diagnostics.log_unobservable(
                     &self.journal, admission_now(), &id, &path);
                 return Ok(());
@@ -5025,7 +5019,9 @@ impl Scheduler {
         }
         if !unchanged {
             self.catalog.content_changed(&path);
-            if returned || previous.is_some() || captured.is_some() || blocked.is_some() {
+            // A writer may still be replacing the peer in place. Preserve
+            // its heads until either new content or a sealed empty file.
+            if candidate.size != 0 && (returned || previous.is_some() || captured.is_some() || blocked.is_some()) {
                 self.invalidate_member(&id, false, Some(&activity))?;
             }
         }
@@ -5325,6 +5321,12 @@ impl Scheduler {
         { return Ok(()); }
         if !entry.is_missing_volume() && self.pending.contains_key(&id) { return Ok(()); }
         if !self.journal.state().volume_check_needed(&id, entry, revision, retry_incomplete) { return Ok(()); }
+        // Reconciliation can run before a restored writer's first readiness
+        // check. Its admission or confirmed departure will wake this head.
+        if catalog_visible && !self.pending.is_empty() && entry.volume_members().any(|member| {
+            let key = watch_path_key(member);
+            key != id && self.pending.get(&key).is_some_and(|peer| peer.recovery.is_none() && peer.root == root)
+        }) { return Ok(()); }
         self.invalidate_recovery(std::iter::once(entry.path.as_str()))?;
         if self.journal.state().entry_by_key(&id).is_none() || self.defer_claimed_path(&id, false) { return Ok(()); }
         let policy = &self.roots[&root].0;
@@ -5820,6 +5822,17 @@ impl Scheduler {
             admission_tests::before_readiness(path);
             let (current, readiness, observed_now, observed_at) = match admission_snapshot(path, previous_usn) {
                 Ok(AdmissionSnapshot::Ready(current)) => (current, Readiness::Ready, observed_now, observed_at),
+                Ok(AdmissionSnapshot::Empty) => {
+                    if let Err(deadline) = pending.quiet.admit(observed_now, admission_now()) {
+                        self.requeue(id, pending, deadline);
+                        continue;
+                    }
+                    self.unpublished.remove(&id);
+                    self.retire_recovery(std::iter::once(path.clone()))?;
+                    self.catalog.content_changed(path);
+                    self.invalidate_member(&id, false, None)?;
+                    continue;
+                }
                 fallback => {
                     let (current, stamp, at) = match pending.quiet.probe(Path::new(path), Some(previous_usn)) {
                         Ok((Some(current), stamp, at)) => (current, stamp, at),
@@ -5852,7 +5865,7 @@ impl Scheduler {
                             self.delay(id, pending, admission_now());
                             continue;
                         }
-                        Ok(AdmissionSnapshot::Ready(_)) => unreachable!(),
+                        Ok(AdmissionSnapshot::Ready(_) | AdmissionSnapshot::Empty) => unreachable!(),
                     };
                     (current, readiness, stamp, at)
                 }
@@ -5872,7 +5885,7 @@ impl Scheduler {
                 continue;
             }
             let content_changed = quiet::changed(&pending.candidate, &current);
-            if content_changed {
+            if content_changed && current.size != 0 {
                 self.catalog.content_changed(&current.path);
                 self.invalidate_member(&id, false, Some(&pending.quiet))?;
             }

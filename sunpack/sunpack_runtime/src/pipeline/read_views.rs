@@ -292,86 +292,105 @@ fn zip_signature(extent: &InputExtent, offset: u64) -> crate::io::archive_state:
     crate::io::archive_state::PhysicalRanges::new(extent.view.as_deref(), start, Some(start.saturating_add(4)))
 }
 
-// Another view can cut a known single-disk ZIP inside its EOCD and
-// expose a later member as a weak local-header-only missing volume. Use only
-// proven ZIP coordinates and identical mapped bytes. A confirmed volume plan
-// or a split signature remains independent evidence.
-fn clipped_zip_heads<'a>(
-    tasks: &[Task],
-    facts: impl Iterator<Item = &'a Arc<VolumeAnchor>> + Clone,
-) -> HashSet<InputHeadKey> {
-    use crate::analysis_native::volume_anchor::ZIP_LOCAL_HEADER;
-    use crate::io::archive_state::PhysicalRanges;
+// A shorter read view can end in a ZIP directory and make a later member
+// look like another, incomplete archive. Index weak locals once. Both single
+// archives and validated volume tails own only the bytes they actually map.
+struct ZipLocal {
+    at: u64,
+    size: u64,
+    view: Option<Arc<ReadView>>,
+}
 
-    let mut weak = HashMap::<_, Vec<_>>::new();
-    for anchor in facts.clone().filter(|a| {
-        a.format == "zip"
-            && !a.strong
-            && !a.multivolume
-            && !a.standalone
-            && a.zip_directory.is_none()
-            && a.carrier_limit.is_none_or(|limit| limit >= a.size)
-            && a.has_any(ZIP_LOCAL_HEADER)
-    }) {
-        weak.entry(anchor.path.as_str())
-            .or_default()
-            .push(anchor.as_ref());
-    }
-    let mut excluded = HashSet::new();
-    if weak.is_empty() {
-        return excluded;
-    }
-    for anchors in weak.values_mut() {
-        anchors.sort_unstable_by_key(|a| a.size);
-    }
-    for logical in tasks.iter().flat_map(|task| &task.inputs) {
-        let input = &logical.input;
-        if logical.failure.is_some() || input.format_hint != "zip" || input.mode.structured() {
-            continue;
-        }
-        let Some(anchors) = weak.get(input.entry_path.as_str()) else {
-            continue;
-        };
-        let extent = input.parts.first().map(|p| &p.extent);
-        let base = extent.map_or(0, |e| e.start);
-        let Some(eocd) = input
-            .analysis
-            .zip_eocd_offset
-            .and_then(|at| base.checked_add(at))
-        else {
-            continue;
-        };
-        let source = extent.and_then(|e| e.view.as_deref());
-        // A bounded ZIP retains the verified end of its comment. For a plain
-        // whole-file task only the fixed portion is known here.
-        let tail_end = extent
-            .and_then(|e| e.end)
-            .unwrap_or(eocd.saturating_add(22))
-            .min(eocd.saturating_add(22 + u16::MAX as u64));
-        let first = anchors.partition_point(|a| a.size < eocd.saturating_add(4));
-        for anchor in anchors[first..].iter().take_while(|a| a.size < tail_end) {
-            let Some(at) = anchor.structure_offset.filter(|&at| base < at && at < eocd) else {
-                continue;
-            };
-            let view = anchor.view.as_deref();
-            if source != view
-                && PhysicalRanges::new(source, at, Some(anchor.size))
-                    == PhysicalRanges::new(view, at, Some(anchor.size))
-            {
-                excluded.insert((path_key(&anchor.path), at, anchor.view.clone()));
-            }
+#[derive(Default)]
+struct ZipClips {
+    locals: HashMap<String, Vec<ZipLocal>>,
+    covered: HashSet<(InputHeadKey, Option<u64>)>,
+}
+
+impl ZipClips {
+    // Embedded can return several segments while the volume pass needs
+    // only the first local. Keep the remaining open ends in the same index.
+    fn observe_truncated(&mut self, input: &ArchiveInput) {
+        if input.format_hint != "zip" || input.analysis.zip_eocd_offset.is_some()
+            || input.volume_attempts.is_some() || input.parts.len() != 1 { return; }
+        let e = &input.parts[0].extent;
+        if let Some(view) = e.view.as_ref().filter(|_| e.end.is_none()) {
+            self.locals.entry(e.path.clone()).or_default().push(ZipLocal {
+                at: e.start, size: view.len(), view: e.view.clone(),
+            });
         }
     }
-    if !excluded.is_empty() {
-        for a in facts.filter(|a| {
-            a.format == "zip" && (a.strong || a.multivolume || a.zip_directory.is_some())
+
+    fn collect<'a>(&mut self, tasks: &[Task], facts: impl Iterator<Item = &'a Arc<VolumeAnchor>> + Clone) {
+        use crate::analysis_native::volume_anchor::ZIP_LOCAL_HEADER;
+        for a in facts.clone().filter(|a| {
+            a.format == "zip" && !a.strong && !a.multivolume && !a.standalone
+                && a.zip_directory.is_none() && a.has_any(ZIP_LOCAL_HEADER)
+                && a.carrier_limit.is_none_or(|limit| limit >= a.size)
         }) {
             if let Some(at) = a.structure_offset {
-                excluded.remove(&(path_key(&a.path), at, a.view.clone()));
+                self.locals.entry(a.path.clone()).or_default().push(ZipLocal {
+                    at, size: a.size, view: a.view.clone(),
+                });
+            }
+        }
+        if self.locals.is_empty() { return; }
+        for anchors in self.locals.values_mut() {
+            anchors.sort_unstable_by_key(|a| a.at);
+            anchors.dedup_by(|a, b| a.at == b.at && a.size == b.size && a.view == b.view);
+        }
+        // Never retire a separately proven head at the same coordinates.
+        for a in facts.filter(|a| a.format == "zip" && (a.strong || a.multivolume || a.zip_directory.is_some())) {
+            if let (Some(locals), Some(at)) = (self.locals.get_mut(&a.path), a.structure_offset) {
+                if locals.binary_search_by_key(&at, |weak| weak.at).is_ok() {
+                    locals.retain(|weak| weak.at != at || weak.view != a.view);
+                }
+            }
+        }
+        for logical in tasks.iter().flat_map(|task| &task.inputs) {
+            let input = &logical.input;
+            if logical.failure.is_some() || input.format_hint != "zip" || input.mode.structured() {
+                continue;
+            }
+            let extent = input.parts.first().map(|p| &p.extent);
+            let base = extent.map_or(0, |e| e.start);
+            let Some(eocd) = input.analysis.zip_eocd_offset.and_then(|at| base.checked_add(at)) else {
+                continue;
+            };
+            let end = extent.and_then(|e| e.end).unwrap_or(eocd.saturating_add(22));
+            self.cover(&input.entry_path, extent.and_then(|e| e.view.as_deref()), base, eocd, end);
+        }
+    }
+
+    fn cover(&mut self, path: &str, source: Option<&ReadView>, base: u64, eocd: u64, end: u64) {
+        use crate::io::archive_state::PhysicalRanges;
+        let Some(anchors) = self.locals.get(path) else { return; };
+        let first = anchors.partition_point(|a| a.at < base);
+        let limit = end.min(eocd.saturating_add(22 + u16::MAX as u64));
+        for a in anchors[first..].iter().take_while(|a| a.at < eocd) {
+            let at = a.at;
+            let through = a.size.min(limit);
+            if through <= at { continue; }
+            let view = a.view.as_deref();
+            if source != view && PhysicalRanges::new(source, at, Some(through))
+                == PhysicalRanges::new(view, at, Some(through))
+            {
+                // A view spanning later siblings may still have an unverified
+                // local here. Resolve it first and retire only a failed plan
+                // citing this exact directory, never a different later ZIP.
+                let directory = (a.size >= limit).then_some(eocd - at);
+                self.covered.insert(((path_key(path), at, a.view.clone()), directory));
             }
         }
     }
-    excluded
+
+    fn contains(&self, logical: &LogicalInput) -> bool {
+        if self.covered.is_empty() { return false; }
+        let input = &logical.input;
+        input.format_hint == "zip" && input.volume_attempts.is_none() && input.parts.len() == 1
+            && logical.failure.as_ref().is_some_and(|f| matches!(f.kind, FailureKind::MissingVolume | FailureKind::Damaged))
+            && self.covered.contains(&(input_head_key(input), input.analysis.zip_eocd_offset))
+    }
 }
 
 pub(super) struct FileMasks {
@@ -1082,13 +1101,16 @@ pub(super) fn discover<'a>(
     let mut has_fixed_zip = false;
     let mut has_missing = false;
     let mut has_pending = false;
+    let mut clipped = ZipClips::default();
     for logical in out.tasks.iter().flat_map(|t| &t.inputs) {
         let input = &logical.input;
         has_fixed_zip |= input.format_hint == "zip" && input.parts.len() > 1
             && input.volume_attempts.is_none() && input.analysis.zip_eocd_offset.is_some();
-        has_missing |= logical.failure.as_ref().is_some_and(|f| f.kind == FailureKind::MissingVolume);
+        if let Some(failure) = &logical.failure {
+            has_missing |= failure.kind == FailureKind::MissingVolume;
+            if failure.kind == FailureKind::Damaged { clipped.observe_truncated(input); }
+        }
         has_pending |= input.volume_attempts.is_some();
-        if has_fixed_zip && has_missing && has_pending { break; }
     }
     let mut continuations = HashSet::new();
     let plain_zip_locals = |key: &str| {
@@ -1122,20 +1144,13 @@ pub(super) fn discover<'a>(
     // only by a supplemental scan must connect to an admitted file.
     let relation_start =
         |row| is_selected(row) && (!below_threshold(row) || primary_roots.contains(&row));
-    let clipped = clipped_zip_heads(&out.tasks, groups.values().flat_map(|(_, facts)| facts));
-    let clipped_missing = |logical: &LogicalInput| {
-        !clipped.is_empty()
-            && logical
-                .failure
-                .as_ref()
-                .is_some_and(|f| f.kind == FailureKind::MissingVolume)
-            && logical.input.format_hint == "zip"
-            && logical.input.volume_attempts.is_none()
-            && logical.input.parts.len() == 1
-            && clipped.contains(&input_head_key(&logical.input))
-    };
+    clipped.collect(&out.tasks, groups.values().flat_map(|(_, facts)| facts));
     let mut proposals = Vec::new();
     for (rows, mut facts) in groups.into_values() {
+        if !clipped.covered.is_empty() {
+            facts.retain(|a| a.format != "zip" || !a.structure_offset.is_some_and(|at|
+                clipped.covered.contains(&((path_key(&a.path), at, a.view.clone()), None))));
+        }
         if !facts.iter().any(|a| needs_peers(a)) {
             continue;
         }
@@ -1217,13 +1232,18 @@ pub(super) fn discover<'a>(
         }
         for group in relations {
             let mut has_zip_directory = false;
-            for (path, view, eocd) in group.proven_zip_tails() {
+            for tail in group.proven_zip_tails() {
+                let path = tail.path.as_str();
+                let view = tail.view.as_deref();
                 // A competing, directory-confirmed tail can be optional across
                 // layouts. It still accounts for its own headless missing marker.
-                if let Some(at) = eocd {
+                if let Some(at) = tail.zip_eocd_offset {
                     has_zip_directory = true;
-                    if !has_missing { break; }
-                    proven_zip_ends.entry(path_key(path)).or_default().insert(zip_end(view, at));
+                    clipped.cover(path, view, tail.start, at, tail.end);
+                    if !has_missing && clipped.locals.is_empty() { break; }
+                    if has_missing {
+                        proven_zip_ends.entry(path_key(path)).or_default().insert(zip_end(view, at));
+                    }
                 }
                 if has_missing {
                     if let Some(&row) = zip_rows.get(path) {
@@ -1267,7 +1287,7 @@ pub(super) fn discover<'a>(
                 DiscoverySource::Relations,
                 evidence,
             );
-            if clipped_missing(&task.inputs[0]) {
+            if clipped.contains(&task.inputs[0]) {
                 continue;
             }
             let input = task.entry();
@@ -1454,7 +1474,7 @@ pub(super) fn discover<'a>(
     proposals.retain(|task| !superseded_zip_head(&task.inputs[0]));
     // The expanded domain replaces earlier plain-only volume proposals for the
     // same head. Preserve independent siblings sharing its physical carrier.
-    if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.is_empty() {
+    if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.covered.is_empty() {
         out.tasks.retain_mut(|task| {
             let count = task.inputs.len();
             task.inputs.retain(|logical| {
@@ -1483,7 +1503,7 @@ pub(super) fn discover<'a>(
                         return false;
                     }
                 }
-                if clipped_missing(logical) || superseded_zip_head(logical) {
+                if clipped.contains(logical) || superseded_zip_head(logical) {
                     return false;
                 }
                 let key = head_key(input);

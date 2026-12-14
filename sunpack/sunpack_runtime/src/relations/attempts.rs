@@ -328,7 +328,7 @@ impl Domains {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct AttemptSource {
+pub(crate) struct AttemptSource {
     pub view: Option<Arc<crate::io::view::ReadView>>,
     pub path: String,
     pub start: u64,

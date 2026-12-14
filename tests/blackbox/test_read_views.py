@@ -816,20 +816,26 @@ def test_zip_discovery_and_missing_parity(package, tmp_path):
 
 def test_leading_zip_and_later_directory_project_both_archives(package, tmp_path):
     archives = []
-    expected = {"first.txt": b"first ZIP", "second.txt": b"second independent ZIP"}
+    # The directory offsets make shorter views clip the ZIP ends. Neither
+    # archive nor its later local record should become a new failed segment.
+    expected = {"first.txt": b"A" * (150 * 1024), "second.txt": b"B" * (150 * 1024)}
     for name, content in expected.items():
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, "w") as writer:
             writer.writestr(name, content)
+            writer.writestr(name + ".bin", b"tail")
         archives.append(stream.getvalue())
     source = tmp_path / "joined.blob"
     data = b"".join(archives)
     for mapped, view in ((False, "plain"), (True, "apate:1")):
         source.write_bytes(_apate(data, b"MASK") if mapped else data)
-        package.configure(filesystem={"read_views": [view]}, embedded_scan={"enabled": True})
+        package.configure(filesystem={"read_views": [view, "apate:2", "apate:3"]}, embedded_scan={"enabled": True})
         output = tmp_path / view.split(":")[0]
-        package.json("extract", "-c", "k", "-o", output, source)
-        assert {file.name: file.read_bytes() for file in output.rglob("*.txt")} == expected
+        flags = () if mapped else ("-d",)
+        package.json("extract", *flags, "-c", "k", "-o", output, source)
+        files = [f for f in output.rglob("*") if f.is_file()]
+        assert len(files) == 4
+        assert {f.name: f.read_bytes() for f in files} == expected | {n + ".bin": b"tail" for n in expected}
 
 
 @pytest.mark.parametrize("spanned", [False, True])

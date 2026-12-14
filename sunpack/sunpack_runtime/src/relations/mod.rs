@@ -190,13 +190,12 @@ impl<'a> RelationCandidateData<'a> {
 }
 
 impl NativeRelationGroup {
-    pub(crate) fn proven_zip_tails(&self) -> impl Iterator<Item = (&str, Option<&crate::io::view::ReadView>, Option<u64>)> {
+    pub(crate) fn proven_zip_tails(&self) -> impl Iterator<Item = &attempts::AttemptSource> {
         let plan = match self {
             Self::Proposal(v) if v.proposal.format == "zip" && v.status == ProposalStatus::Valid => v.attempts.as_ref(),
             _ => None,
         };
-        plan.into_iter().flat_map(|p| p.sources.iter().filter(|s| s.terminal)
-            .map(|s| (s.path.as_str(), s.view.as_deref(), s.zip_eocd_offset)))
+        plan.into_iter().flat_map(|p| p.sources.iter().filter(|s| s.terminal))
     }
 
     pub(crate) fn excluded_heads(&self) -> &[Arc<VolumeAnchor>] {

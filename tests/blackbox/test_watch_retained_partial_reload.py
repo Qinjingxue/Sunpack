@@ -119,7 +119,18 @@ def test_watch_retries_only_discarded_segment_after_volume_change(package, tmp_p
         # A new, still corrupt middle volume triggers a fresh partial extraction.
         changed = bytearray(correct_middle)
         changed[40] ^= 0xFF
-        parts[1].write_bytes(changed)
+        # A producer can truncate the peer and keep writing across a restart.
+        # The other corrupt alias must not satisfy the head in that interval.
+        with parts[1].open("wb") as writer:
+            package.await_watch_event("candidate_busy", path=parts[1].name)
+            assert _retained_blocker(package.watch_display(), head) == owner
+            assert package.json("daemon", "stop")["summary"]["running"] is False
+            assert package.run("--persistent-shutdown").returncode == 0
+            package.json("daemon", "start", "-nt")
+            # Restored live cards receive a fresh task ID on cold start.
+            assert _retained_blocker(package.watch_display(), head) is not None
+            assert not list(output.rglob("a.zip"))
+            writer.write(changed)
     else:
         parts[1].write_bytes(correct_middle)
 

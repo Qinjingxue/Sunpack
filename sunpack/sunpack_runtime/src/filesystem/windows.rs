@@ -141,6 +141,7 @@ impl<T> WatchFileSnapshot<T> {
 pub(crate) enum WatchSnapshotResult<T> {
     Ready(WatchFileSnapshot<T>),
     Busy,
+    Empty,
     Unavailable,
 }
 
@@ -148,7 +149,7 @@ impl<T> WatchSnapshotResult<T> {
     fn into_option(self) -> Option<WatchFileSnapshot<T>> {
         match self {
             Self::Ready(snapshot) => Some(snapshot),
-            Self::Busy | Self::Unavailable => None,
+            Self::Busy | Self::Empty | Self::Unavailable => None,
         }
     }
 }
@@ -231,8 +232,16 @@ fn watch_file_snapshot<T>(
             },
         };
         let metadata = handle.metadata()?;
-        if !metadata.is_file() || metadata.len() == 0 {
+        if !metadata.is_file() {
             return Ok(WatchSnapshotResult::Unavailable);
+        }
+        // The scheduler tracks truncation of a known file through the same
+        // admission gate as any other write. Only a writer-excluding open can
+        // establish that the file was actually left empty.
+        if metadata.len() == 0 && !(since_usn.is_some()
+            && matches!(mode, WatchSnapshotMode::Observe { report_absent: true }))
+        {
+            return Ok(WatchSnapshotResult::Empty);
         }
         let captured = capture(&handle, &metadata)?;
         let (file, volume) = read_watch_observation(&handle, path, since_usn)?;
