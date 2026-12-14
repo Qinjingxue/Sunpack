@@ -1,6 +1,6 @@
 use crate::analysis_native::volume_anchor::{
     probe_volume_anchor_reader_at_offset, CheapAnchor, CheapAnchorCell, VolumeAnchor, EMBEDDED_VOLUME, FIRST,
-    MEMBER, RAR_END_CHECKED, RAR_OLD_NUMBERING, RAR_PART_NUMBERING,
+    MEMBER, RAR_END_CHECKED, RAR_OLD_NUMBERING, RAR_PART_NUMBERING, RAR_PASSWORD_MATCHED_INCOMPLETE,
     SEVEN_ZIP_STUB, SFX_CHECKED, TERMINAL, UNRESOLVED_VOLUME, WINRAR_STUB, ZIP_CARRIER_CHECKED,
     ZIP_DIRECTORY_MEMBER, ZIP_EOCD_HEAD, ZIP_LOCAL_HEADER, ZIP_SINGLE_DISK, ZIP_SPLIT_END,
     ZIP_AWAITING_TAIL, ZIP_SPLIT_START, ZIP_TAIL_CHECKED, ZIP_TAIL_WITHOUT_HEAD,
@@ -110,12 +110,13 @@ impl ProposalValidation {
             .and_then(|path| self.anchor(&path_key(path)))
     }
 
-    fn any_anchor(&self, mut matches: impl FnMut(&VolumeAnchor) -> bool) -> bool {
-        if let Some((path, anchor)) = &self.head_override {
-            matches(anchor) || self.facts.anchors.iter().any(|(key, anchor)| key != path && matches(anchor))
-        } else {
-            self.facts.anchors.values().any(|anchor| matches(anchor))
-        }
+    fn anchors(&self) -> impl Iterator<Item = &VolumeAnchor> {
+        let head = self.head_override.as_ref();
+        head.map(|(_, anchor)| anchor.as_ref()).into_iter().chain(
+            self.facts.anchors.iter().filter_map(move |(key, anchor)| {
+                (!head.is_some_and(|(path, _)| path == key)).then_some(anchor.as_ref())
+            }),
+        )
     }
 
     fn part_paths(&self) -> impl Iterator<Item = &str> {
@@ -331,11 +332,7 @@ impl NativeRelationGroup {
                     }
                 }
                 if data.needs_password {
-                    Some(if anchor.is_some_and(|a| a.wrong_password) {
-                        "wrong_password"
-                    } else {
-                        "needs_password"
-                    })
+                    Some(password_failure(anchor))
                 } else if !data.relation_confirmed
                     && ((data.multivolume && (data.is_split || data.structural_non_head))
                         || anchor
@@ -1128,6 +1125,20 @@ fn validation_relation_confirmed(validation: &ProposalValidation) -> bool {
             }))
 }
 
+fn password_failure<'a>(anchors: impl IntoIterator<Item = &'a VolumeAnchor>) -> &'static str {
+    let mut reason = RelationFailureReason::NeedsPassword.as_str();
+    for anchor in anchors {
+        // A confirmed password with an unreadable RAR5 main header cannot be fixed by retrying.
+        if anchor.has_any(RAR_PASSWORD_MATCHED_INCOMPLETE) {
+            return RelationFailureReason::CorruptArchive.as_str();
+        }
+        if anchor.wrong_password {
+            reason = "wrong_password";
+        }
+    }
+    reason
+}
+
 fn project_proposal(
     validation: &ProposalValidation,
     input: &mut ArchiveInput,
@@ -1202,7 +1213,7 @@ fn project_proposal(
     input.analysis.zip_eocd_offset = zip_eocd_offset;
     let incomplete = missing_disks || validation.status == ProposalStatus::Inconclusive
         || (input.volume_attempts.is_none() && validation.status == ProposalStatus::Valid
-            && validation.any_anchor(|anchor| anchor.has_any(UNRESOLVED_VOLUME)));
+            && validation.anchors().any(|anchor| anchor.has_any(UNRESOLVED_VOLUME)));
     input.analysis.volume_completeness = Some(
         if missing_disks {
             VolumeCompleteness::Missing
@@ -1218,9 +1229,7 @@ fn project_proposal(
     let reason = match validation.status {
         _ if missing_disks => Some("missing_volume"),
         ProposalStatus::Valid => None,
-        ProposalStatus::NeedsPassword => Some(if validation.any_anchor(|a| a.wrong_password) {
-            "wrong_password"
-        } else { RelationFailureReason::NeedsPassword.as_str() }),
+        ProposalStatus::NeedsPassword => Some(password_failure(validation.anchors())),
         ProposalStatus::Inconclusive => validation.reason.map(RelationFailureReason::as_str),
         ProposalStatus::Reject | ProposalStatus::Unsupported => {
             unreachable!("only admitted proposals become relation groups")

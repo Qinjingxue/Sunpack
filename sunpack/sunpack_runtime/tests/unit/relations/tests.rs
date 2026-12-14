@@ -263,6 +263,23 @@ fn parsed_rar_head_extent_keeps_native_volume_scan_layout() {
 }
 
 #[test]
+fn matched_password_with_broken_rar_header_reports_damage_for_file_and_group() {
+    let paths = ["archive.part1.rar", "archive.part2.rar"];
+    let mut validation = validation_with_owned_paths(ProposalStatus::NeedsPassword, &paths);
+    let broken = Arc::new(VolumeAnchor {
+        path: paths[1].into(),
+        format: "rar",
+        needs_password: true,
+        flags: RAR_PASSWORD_MATCHED_INCOMPLETE,
+        ..Default::default()
+    });
+    assert_eq!(NativeRelationGroup::project_standalone(broken.clone()).failure_reason, Some("corrupt_archive"));
+    Arc::make_mut(&mut validation.facts).anchors.insert(paths[1].into(), broken);
+    let group = NativeRelationGroup::Proposal(Box::new(validation));
+    assert_eq!(group.project().failure_reason, Some("corrupt_archive"));
+}
+
+#[test]
 fn encrypted_relations_require_readable_anchors_even_with_existing_failure() {
     for reason in [None, Some(RelationFailureReason::MissingVolume)] {
         let path = "archive.part1.rar";
