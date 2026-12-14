@@ -6,7 +6,7 @@ use crate::analysis_native::volume_anchor::{
     SEVEN_ZIP_CARRIER_INTERRUPTED, ZIP_CARRIER_CHECKED, ZIP_LOCAL_HEADER, ZIP_LOCAL_INTERIOR, ZIP_SPLIT_START,
     ZIP_TAIL_CHECKED,
 };
-use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible};
+use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, CD_SIG};
 #[cfg(windows)]
 use crate::io::iocp;
 use crate::io::reader::{
@@ -307,7 +307,9 @@ impl NativeScanResult {
                             structure_offset: Some(first.offset),
                             flags: ZIP_LOCAL_HEADER | match first.kind {
                                 CandidateKind::SplitZipLocal => FIRST | ZIP_SPLIT_START,
-                                CandidateKind::InteriorZipLocal => ZIP_LOCAL_INTERIOR,
+                                // A pending directory blocks delivery, but does not
+                                // by itself nominate another disk.
+                                CandidateKind::InteriorZipLocal | CandidateKind::ZipAwaitingTail => ZIP_LOCAL_INTERIOR,
                                 _ => 0,
                             },
                             ..VolumeAnchor::default()
@@ -871,9 +873,9 @@ fn validate_raw_hits(
     let mut covered_until = leading_end;
     candidates.extend(leading_tar);
     let mut previous_xz: Option<usize> = None;
-    // Only the first unmarked ZIP local nominates a volume. Carry the end
-    // along contiguous members so a later cut still belongs to that head.
-    let mut zip_chain: Option<(usize, u64)> = None;
+    // Follow contiguous, sized locals outside proven ranges. Only the last
+    // chain can reach EOF through its directory. Payload hits cannot reset it.
+    let mut zip_chain: Option<(usize, u64, usize)> = None;
     let mut zip_bzip2_ends = BTreeMap::new();
     let mut cursor = raw_hits.iter_mask(!((1 << Signature::ZipEocd as u8) | (1 << Signature::Zip64Eocd as u8)));
     if covered_until != 0 {
@@ -914,11 +916,15 @@ fn validate_raw_hits(
             let Some((local, end)) = validate_zip(reader, file_size, hit.offset(), &mut zip_bzip2_ends)? else {
                 continue;
             };
-            let (head, next) = zip_chain.get_or_insert((candidates.len(), local.offset));
+            if zip_chain.is_some_and(|(_, next, _)| local.offset > next) {
+                zip_chain = None;
+            }
+            let (head, next, count) = zip_chain.get_or_insert((candidates.len(), local.offset, 0));
             if local.offset == *next {
                 if local.kind == CandidateKind::InteriorZipLocal {
                     *next = end;
-                } else if *head < candidates.len() && local.kind == CandidateKind::Anchor {
+                    *count += 1;
+                } else if *count != 0 && local.kind == CandidateKind::Anchor {
                     candidates[*head].kind = CandidateKind::Anchor;
                 }
             }
@@ -969,6 +975,17 @@ fn validate_raw_hits(
             previous_xz = Some(candidates.len());
         }
         candidates.push(candidate);
+    }
+    if let Some((head, start, entries)) = zip_chain {
+        let local = &mut candidates[head];
+        if local.kind == CandidateKind::InteriorZipLocal
+            && local.offset >= covered_until
+            // A local directly after an EOCD already deferred that archive.
+            && seeded_ranges.last().is_none_or(|&(_, end)| end < local.offset)
+            && zip_directory_cut(reader, local.offset, start, entries)?
+        {
+            local.kind = CandidateKind::ZipAwaitingTail;
+        }
     }
     Ok(candidates)
 }
@@ -1477,15 +1494,14 @@ fn find_directory_suffix(suffixes: &[DirectorySuffix], start: u64) -> Option<Dir
         .map(|index| suffixes[index])
 }
 
-fn directory_matches(
+fn walk_directory(
     file: &ManagedReader,
     start: u64,
-    first_fixed: &[u8],
-    end: u64,
+    prefix: &[u8],
     entries: usize,
     mut suffixes: Option<&mut Vec<DirectorySuffix>>,
-) -> io::Result<bool> {
-    use crate::formats::zip::{central_directory_complete, central_directory_record_len};
+) -> io::Result<DirectorySuffix> {
+    use crate::formats::zip::central_directory_record_len;
 
     // Only competing EOCDs can reuse directory evidence. Each Rayon task
     // indexes its own walks, so overlapping proposals do not require a lock.
@@ -1505,14 +1521,15 @@ fn directory_matches(
             break (cursor, 0);
         }
         let mut fixed = [0; 46];
-        let header = if visited == 0 {
-            first_fixed
+        let header = if let Some(bytes) = prefix.get((cursor - start) as usize..).filter(|b| b.len() >= 46) {
+            bytes
         } else {
             if let Some(source) = &mut source {
                 source.seek_relative(skip)?;
                 source.read_exact(&mut fixed)?;
             } else {
-                let mut stream = BufReader::with_capacity(64 * 1024, file.stream_cursor());
+                let capacity = (file.len() - cursor).min(64 * 1024) as usize;
+                let mut stream = BufReader::with_capacity(capacity, file.stream_cursor());
                 stream.seek(SeekFrom::Start(cursor))?;
                 stream.read_exact(&mut fixed)?;
                 source = Some(stream);
@@ -1554,10 +1571,82 @@ fn directory_matches(
     } else {
         observed_entries += visited;
     }
-    if observed_entries != entries || observed_end > end {
+    Ok(DirectorySuffix { start, end: observed_end, entries: observed_entries })
+}
+
+// A complete local payload followed by arbitrary bytes is not evidence of a
+// second archive. Require the directory framing to reach the visible cut.
+fn zip_directory_cut(file: &ManagedReader, base: u64, start: u64, entries: usize) -> io::Result<bool> {
+    use crate::formats::zip;
+    use std::borrow::Cow;
+    // Coalesce small directory tails. Larger directories use the same
+    // streaming walk as a complete ZIP, with no directory-sized allocation.
+    let remaining = file.len() - start;
+    let bytes = read_at(file, start, if remaining <= 4096 { remaining as usize } else { 46 })?;
+    let read = |at: u64, len: usize| -> io::Result<Cow<'_, [u8]>> {
+        let n = len.min((file.len() - at) as usize);
+        let i = (at - start) as usize;
+        match bytes.get(i..i + n) {
+            Some(slice) => Ok(Cow::Borrowed(slice)),
+            None => file.read_at(at, n).map(Cow::Owned),
+        }
+    };
+    let prefix = |bytes: &[u8], sig: &[u8]| bytes.starts_with(sig) || sig.starts_with(bytes);
+    if !prefix(&bytes, CD_SIG) {
         return Ok(false);
     }
-    central_directory_complete(observed_end, end, |offset, length| read_at(file, offset, length))
+    // A later disk can contain the last local followed by the FIRST
+    // directory entry of the set. Require that entry to link to this chain.
+    let Some(len) = zip::central_directory_record_len(&bytes) else { return Ok(true); };
+    if len as u64 > remaining {
+        return Ok(true);
+    }
+    let first = read(start, len)?;
+    let Some(record) = zip::parse_central_directory_record(&first) else { return Ok(false); };
+    let Some(values) = zip::zip64::central_entry_values(&first, record.extra) else { return Ok(false); };
+    if values.disk != 0 || zip::relation_member_end(file, base, start, &record, &values)?
+        .is_none_or(|end| end > start)
+    {
+        return Ok(false);
+    }
+    drop(first);
+    let dir = walk_directory(file, start, &bytes, entries, None)?;
+    if dir.end == file.len() {
+        return Ok(true);
+    }
+    let mut at = dir.end;
+    let mut tail = read(at, 22)?;
+    if dir.entries < entries {
+        return Ok(prefix(&tail, CD_SIG));
+    }
+    // ZIP64 inserts a variable-length end record and a 20-byte locator
+    // between the directory and the classic EOCD. Skip only declared bytes.
+    if prefix(&tail, b"PK\x06\x06") {
+        if tail.len() < 12 {
+            return Ok(true);
+        }
+        let Some(size) = zip::zip64::record_size(&tail) else {
+            return Ok(false);
+        };
+        if size + 12 >= file.len() - at {
+            return Ok(true);
+        }
+        at += size + 12;
+        let locator = read(at, 20)?;
+        if !prefix(&locator, b"PK\x06\x07") {
+            return Ok(false);
+        }
+        if file.len() - at <= 20 {
+            return Ok(true);
+        }
+        at += 20;
+        tail = read(at, 22)?;
+    }
+    // Junk following a broken EOCD must not invent a long ZIP comment.
+    if tail.len() < 22 {
+        return Ok(prefix(&tail, ZIP_EOCD) && tail.iter().skip(4).take(4).all(|&b| b == 0));
+    }
+    Ok(zip_eocd_fixed_plausible(&tail) && eocd_len(&tail).is_some_and(|len| len > file.len() - at))
 }
 
 fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>) -> io::Result<Option<EmbeddedCandidate>> {
@@ -1584,6 +1673,11 @@ fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>
 
 type Zip64Records = BTreeMap<u64, Vec<(u64, crate::formats::zip::zip64::EndRecord)>>;
 
+fn eocd_len(header: &[u8]) -> Option<u64> {
+    (header.len() >= 22 && header.starts_with(ZIP_EOCD))
+        .then(|| 22 + u16::from_le_bytes([header[20], header[21]]) as u64)
+}
+
 fn validate_zip_eocd(
     file: &ManagedReader,
     size: u64,
@@ -1592,11 +1686,7 @@ fn validate_zip_eocd(
     suffixes: Option<&mut Vec<DirectorySuffix>>,
 ) -> std::io::Result<Option<EmbeddedCandidate>> {
     let header = read_at(file, eocd_offset, 22)?;
-    if header.len() < 22 || &header[..4] != ZIP_EOCD {
-        return Ok(None);
-    }
-    let comment_len = u16::from_le_bytes([header[20], header[21]]) as u64;
-    let Some(end) = eocd_offset.checked_add(22 + comment_len) else {
+    let Some(end) = eocd_len(&header).and_then(|len| eocd_offset.checked_add(len)) else {
         return Ok(None);
     };
     if end > size {
@@ -1757,14 +1847,12 @@ fn validate_zip_boundary_evidence(
         return Ok(start == end);
     }
     let fixed = read_at(file, start, 46)?;
-    if fixed.len() != 46 || &fixed[..4] != b"PK\x01\x02" {
+    if fixed.len() != 46 || !fixed.starts_with(CD_SIG) {
         return Ok(false);
     }
     let name_len = u16::from_le_bytes(fixed[28..30].try_into().unwrap()) as u64;
     let extra_len = u16::from_le_bytes(fixed[30..32].try_into().unwrap()) as u64;
 
-    let compressed = u32::from_le_bytes(fixed[20..24].try_into().unwrap());
-    let uncompressed = u32::from_le_bytes(fixed[24..28].try_into().unwrap());
     let disk_start = u16::from_le_bytes(fixed[34..36].try_into().unwrap());
     if disk_start != 0 && disk_start != u16::MAX {
         return Ok(false);
@@ -1772,15 +1860,10 @@ fn validate_zip_boundary_evidence(
     let local_32 = u32::from_le_bytes(fixed[42..46].try_into().unwrap());
     let local_offset = if local_32 == u32::MAX {
         let extra = read_at(file, start + 46 + name_len, extra_len as usize)?;
-        let Some(value) = zip64_central_local_offset(
-            &extra,
-            uncompressed == u32::MAX,
-            compressed == u32::MAX,
-            disk_start == u16::MAX,
-        ) else {
+        let Some(values) = crate::formats::zip::zip64::central_entry_values(&fixed, &extra) else {
             return Ok(false);
         };
-        value
+        values.local_offset
     } else {
         u64::from(local_32)
     };
@@ -1790,39 +1873,11 @@ fn validate_zip_boundary_evidence(
     if absolute_local >= start || read_at(file, absolute_local, 4)?.as_slice() != ZIP_LOCAL {
         return Ok(false);
     }
-    directory_matches(file, start, &fixed, end, entries, suffixes)
-}
-
-fn zip64_central_local_offset(
-    extra: &[u8],
-    has_uncompressed: bool,
-    has_compressed: bool,
-    has_disk: bool,
-) -> Option<u64> {
-    let mut field = 0usize;
-    while field + 4 <= extra.len() {
-        let id = u16::from_le_bytes(extra[field..field + 2].try_into().ok()?);
-        let len = u16::from_le_bytes(extra[field + 2..field + 4].try_into().ok()?) as usize;
-        field += 4;
-        let values = extra.get(field..field.checked_add(len)?)?;
-        if id == 0x0001 {
-            let mut cursor = 0usize;
-            if has_uncompressed {
-                cursor = cursor.checked_add(8)?;
-            }
-            if has_compressed {
-                cursor = cursor.checked_add(8)?;
-            }
-            let value = u64::from_le_bytes(values.get(cursor..cursor + 8)?.try_into().ok()?);
-            cursor += 8;
-            if has_disk && values.len() < cursor + 4 {
-                return None;
-            }
-            return Some(value);
-        }
-        field += len;
+    let dir = walk_directory(file, start, &fixed, entries, suffixes)?;
+    if dir.entries != entries || dir.end > end {
+        return Ok(false);
     }
-    None
+    crate::formats::zip::central_directory_complete(dir.end, end, |offset, length| read_at(file, offset, length))
 }
 
 fn read_at(file: &ManagedReader, offset: u64, len: usize) -> std::io::Result<CachedBytes> {

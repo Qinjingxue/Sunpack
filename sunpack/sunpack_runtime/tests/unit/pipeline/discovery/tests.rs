@@ -38,7 +38,7 @@ fn raw_zip_disjoint_heads_keep_only_compatible_tails() {
 }
 
 #[test]
-fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
+fn zip_local_chain_distinguishes_an_orphan_from_a_cut_member_or_directory() {
     let mut bytes = b"prefix".to_vec();
     bytes.extend_from_slice(&STORED_ZIP[..STORED_ZIP.len() - 12]);
     bytes.extend_from_slice(b"gap");
@@ -48,6 +48,13 @@ fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
     // One full local record followed by a second cut inside its payload.
     cut.extend_from_slice(&STORED_ZIP[..45]);
     cut.extend_from_slice(&STORED_ZIP[..42]);
+    // The same orphan at EOF is a pending sibling when its directory
+    // reaches the cut, even though all local payloads are already present.
+    let mut pending = b"prefix".to_vec();
+    pending.extend_from_slice(STORED_ZIP);
+    pending.extend_from_slice(b"gap");
+    let pending_offset = pending.len() as u64;
+    pending.extend_from_slice(&STORED_ZIP[..STORED_ZIP.len() - 1]);
     let root = crate::test_support::temp_file("zip_locals", &[]);
     std::fs::remove_file(&root).unwrap();
     std::fs::create_dir(&root).unwrap();
@@ -57,7 +64,7 @@ fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
     for view in ["plain", "apate:1"] {
         Arc::make_mut(&mut request.config).filesystem.read_views =
             crate::io::view::ConfiguredViews::parse([Some(view)].into_iter()).unwrap();
-        for (name, data) in [("mixed.001", &bytes), ("cut.001", &cut)] {
+        for (name, data) in [("mixed.001", &bytes), ("cut.001", &cut), ("pending.wrapped", &pending)] {
             let mut physical = data.clone();
             if view != "plain" {
                 physical[..32].fill(b'X');
@@ -71,8 +78,11 @@ fn zip_local_chain_distinguishes_an_orphan_from_a_cut_second_member() {
         assert!(result.errors.is_empty());
         let mut hits: Vec<_> = result.tasks.iter().flat_map(|task| &task.inputs)
             .map(|i| (i.input.parts[0].extent.start, i.failure.as_ref().map(|f| f.kind))).collect();
-        hits.sort_by_key(|hit| hit.0);
-        assert_eq!(hits, [(6, Some(FailureKind::MissingVolume)), (offset, None)], "{view}");
+        hits.sort_by_key(|hit| (hit.0, hit.1.is_some()));
+        assert_eq!(hits, [
+            (6, None), (6, Some(FailureKind::MissingVolume)), (offset, None),
+            (pending_offset, Some(FailureKind::Damaged)),
+        ], "{view}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }

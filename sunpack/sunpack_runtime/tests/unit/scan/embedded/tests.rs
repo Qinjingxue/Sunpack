@@ -789,6 +789,10 @@ fn aggregates_embedded_zip64_from_locator_eocd_and_local_links() {
     assert_eq!(zip.offset, start);
     assert_eq!(zip.end_offset, Some(end));
     assert_eq!(zip.zip_eocd_offset, Some(end - 22));
+    // Losing the final byte must not turn the fully sized local into junk.
+    fs::write(&path, &data[..data.len() - 1]).unwrap();
+    let cut = scan_embedded_path(path.to_str().unwrap()).unwrap();
+    assert!(cut.candidates.iter().any(|c| c.offset == start && c.awaits_zip_tail()));
     let _ = fs::remove_file(path);
 }
 

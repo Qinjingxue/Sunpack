@@ -113,21 +113,20 @@ struct LocalHeader<'a> {
     method: u16,
     crc32: u32,
     name: &'a [u8],
-    extra: &'a [u8],
+    len: usize,
 }
 
-fn parse_local_header(data: &[u8]) -> Option<LocalHeader<'_>> {
-    if data.len() < LOCAL_HEADER_LEN || !data.starts_with(LFH_SIG) {
-        return None;
-    }
+// The directory already supplies sizes, so linking a member only needs
+// the prefix through its name. The full extent still includes extra fields.
+fn parse_local_prefix(data: &[u8]) -> Option<LocalHeader<'_>> {
+    let len = relation_local_header_len(data, 0)?;
     let name_end = LOCAL_HEADER_LEN + usize::from(u16_le(data, 26));
-    let extra_end = name_end + usize::from(u16_le(data, 28));
     Some(LocalHeader {
         flags: u16_le(data, 6),
         method: u16_le(data, 8),
         crc32: u32_le(data, 14),
         name: data.get(LOCAL_HEADER_LEN..name_end)?,
-        extra: data.get(name_end..extra_end)?,
+        len,
     })
 }
 

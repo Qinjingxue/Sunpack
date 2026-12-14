@@ -148,7 +148,7 @@ pub(crate) fn relation_local_key(
         return Ok(None);
     };
     let bytes = reader.read_cached_at(offset, len)?;
-    let Some(local) = super::parse_local_header(&bytes) else {
+    let Some(local) = super::parse_local_prefix(&bytes) else {
         return Ok(None);
     };
     // Central-directory encryption may deliberately mask local names.
@@ -157,7 +157,10 @@ pub(crate) fn relation_local_key(
     }
     let mut central = [0u8; 46];
     central[20..28].copy_from_slice(&bytes[18..26]);
-    let Some(values) = super::zip64::central_entry_values(&central, local.extra) else {
+    let Some(extra) = bytes.get(super::LOCAL_HEADER_LEN + local.name.len()..local.len) else {
+        return Ok(None);
+    };
+    let Some(values) = super::zip64::central_entry_values(&central, extra) else {
         return Ok(None);
     };
     Ok(Some(RelationLocalKey {
@@ -184,30 +187,24 @@ pub(crate) fn relation_member_end(
     let Some(start) = base.checked_add(values.local_offset) else {
         return Ok(None);
     };
-    if start.checked_add(30).is_none_or(|end| end > limit) {
+    let prefix_len = super::LOCAL_HEADER_LEN + record.name.len();
+    if start.checked_add(prefix_len as u64).is_none_or(|end| end > limit) {
         return Ok(None);
     }
-    let fixed = reader.read_cached_at(start, 30)?;
-    let Some(len) = super::relation_local_header_len(&fixed, 0) else {
-        return Ok(None);
-    };
-    let Some(end) = start
-        .checked_add(len as u64)
-        .and_then(|n| n.checked_add(values.compressed))
-        .filter(|end| *end <= limit || record.flags & 8 == 0)
-    else {
-        return Ok(None);
-    };
-    if start.checked_add(len as u64).is_none_or(|end| end > limit) {
-        return Ok(None);
-    }
-    let bytes = reader.read_cached_at(start, len)?;
-    let Some(local) = super::parse_local_header(&bytes) else {
+    let bytes = reader.read_cached_at(start, prefix_len)?;
+    let Some(local) = super::parse_local_prefix(&bytes) else {
         return Ok(None);
     };
     if local.name != record.name || local.method != record.method || local.flags != record.flags {
         return Ok(None);
     }
+    let Some(end) = start.checked_add(local.len as u64)
+        .filter(|&n| n <= limit)
+        .and_then(|n| n.checked_add(values.compressed))
+        .filter(|&end| end <= limit || record.flags & 8 == 0)
+    else {
+        return Ok(None);
+    };
     if record.flags & 8 == 0 {
         return Ok(Some(end));
     }

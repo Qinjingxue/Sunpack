@@ -28,12 +28,20 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+pub(crate) fn record_size(bytes: &[u8]) -> Option<u64> {
+    if bytes.len() < 12 || !bytes.starts_with(b"PK\x06\x06") {
+        return None;
+    }
+    let size = u64_at(bytes, 4);
+    (44..1 << 62).contains(&size).then_some(size)
+}
+
 pub(crate) fn parse_record(bytes: &[u8]) -> Option<EndRecord> {
-    if bytes.len() < 56 || !bytes.starts_with(b"PK\x06\x06") {
+    if bytes.len() < 56 {
         return None;
     }
     let record = EndRecord {
-        record_size: u64_at(bytes, 4),
+        record_size: record_size(bytes)?,
         disk: u32_at(bytes, 16),
         cd_disk: u32_at(bytes, 20),
         disk_entries: u64_at(bytes, 24),
@@ -41,9 +49,6 @@ pub(crate) fn parse_record(bytes: &[u8]) -> Option<EndRecord> {
         cd_size: u64_at(bytes, 40),
         cd_offset: u64_at(bytes, 48),
     };
-    if record.record_size < 44 || record.record_size >= 1 << 62 {
-        return None;
-    }
     if record.cd_size >= OFFSET_LIMIT
         || record.cd_offset >= OFFSET_LIMIT
         || record
