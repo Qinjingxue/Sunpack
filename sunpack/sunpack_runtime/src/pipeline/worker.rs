@@ -375,7 +375,9 @@ impl Process {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            // All three streams are pipes. Avoid starting a hidden console host
+            // on the worker handshake path. Job ownership is unchanged.
+            command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
         }
         if let Some(directory) = path.parent().filter(|path| path.is_absolute()) {
             command.current_dir(directory);

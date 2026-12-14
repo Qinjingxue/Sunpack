@@ -3106,6 +3106,12 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
                 observations.push(None);
             }
+            // Plain scans only need to detect a departed member after the lease.
+            // Keep the tracked open for missing or ambiguous paths so promotion
+            // and sharing errors still follow the same admission rules.
+            if !retain_generations && matches!(Path::new(path).try_exists(), Ok(true)) {
+                continue;
+            }
             match capture_file_generation(Path::new(path)) {
                 Ok(generation) if retain_generations => { generations.insert(path_key(path), generation); }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(PathBuf::from(path)),
