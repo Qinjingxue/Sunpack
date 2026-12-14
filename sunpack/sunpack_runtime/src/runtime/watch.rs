@@ -2489,12 +2489,15 @@ impl ClaimedSources {
         let mut observations = observations.into_iter();
         for member in members {
             let id = watch_path_key(member);
-            let observed = observations.next();
-            // Cancellation bookkeeping must not fail an unrelated archive.
-            // Retain failed/missing observations too: sampling again on a later
-            // claim could mistake a replacement for this request's generation.
-            self.candidates.entry(id).or_insert_with(|| observed.unwrap_or_else(||
-                watch_candidate_for_path(Path::new(member), None).ok().flatten()));
+            // A volume retry acquires a new lease. Only the observation taken
+            // on that lease's handle can supersede a previous claim. A missing
+            // sample or bookkeeping-only claim must never resample a replacement.
+            match observations.next() {
+                Some(Some(row)) => { self.candidates.insert(id, Some(row)); }
+                Some(None) => { self.candidates.entry(id).or_insert(None); }
+                None => { self.candidates.entry(id).or_insert_with(||
+                    watch_candidate_for_path(Path::new(member), None).ok().flatten()); }
+            }
         }
         Ok(())
     }
@@ -8167,7 +8170,7 @@ impl Observer for WatchObserver {
         });
         {
             let mut claimed = self.claimed.lock().unwrap();
-            // Seal the original generations, never resample on cancellation.
+            // Serialize the execution snapshot with cancellation.
             claimed.capture(&group.members, observations)?;
             let mut aliases = self.groups.lock().unwrap();
             aliases.insert(Arc::clone(&group));

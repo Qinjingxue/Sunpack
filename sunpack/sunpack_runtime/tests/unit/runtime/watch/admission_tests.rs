@@ -1132,6 +1132,53 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
 }
 
 #[test]
+fn volume_retry_retires_only_the_tail_version_it_extracted() {
+    let marker = crate::test_support::temp_file("watch_volume_retry", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let dir = base.join("input");
+    let head = dir.join("split.001");
+    let tail = dir.join("split.003");
+    let snapshot = |path: &Path, bytes: &[u8]| {
+        fs::write(path, bytes).unwrap();
+        watch_candidate_for_path(path, None).unwrap().unwrap()
+    };
+    let first = snapshot(&head, b"head");
+    let group = Arc::new(SourceGroup { path: head.clone(),
+        members: vec![first.path.clone(), tail.to_string_lossy().into_owned()] });
+    for later_write in [false, true] {
+        let mut claimed = ClaimedSources::default();
+        let partial = snapshot(&tail, b"part");
+        claimed.capture(&group.members, vec![Some(first.clone()), Some(partial)]).unwrap();
+        // A queued write predates the replacement's lease. A subsequent
+        // write, if any, belongs to another delivery.
+        let queued = snapshot(&tail, b"partial");
+        scheduler.pending.insert(key(&tail), Pending {
+            candidate: queued, root: key(&dir), quiet: quiet::Activity::default(),
+            due: Instant::now(), busy_retry: BusyRetry::default(), force: false, recovery: None,
+        });
+        let final_tail = snapshot(&tail, b"partial plus end");
+        claimed.capture(&group.members, vec![Some(first.clone()), Some(final_tail)]).unwrap();
+        if later_write { snapshot(&tail, b"a different later version"); }
+        let mut archive = super::tests::completion_archive(&first.path, 1, None);
+        archive.source_paths.push(tail.clone());
+        let mut outcome = Outcome::default();
+        outcome.archives.push(archive);
+        scheduler.apply_completion("retry", CompletionContext {
+            max_depth: 1, deep: false, root: key(&dir), recovery: None, password_scope: dir.clone(),
+            password_signature: Arc::default(), inputs: vec![first.clone()], quiet: HashMap::new(),
+            dirty: HashMap::from([(key(&tail), false)]), claimed: Arc::new(Mutex::new(claimed)),
+            groups: HashMap::from([(key(&head), group.clone()), (key(&tail), group.clone())]),
+            toast: None, task: None,
+        }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+        assert_eq!(scheduler.pending.contains_key(&key(&tail)), later_write);
+    }
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn completing_volume_alias_preserves_independently_admitted_head() {
     let marker = crate::test_support::temp_file("watch_alias_owner", b"");
     let base = marker.with_extension("watch");
