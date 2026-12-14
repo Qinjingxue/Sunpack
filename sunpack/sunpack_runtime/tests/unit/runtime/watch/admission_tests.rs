@@ -651,6 +651,46 @@ fn run_isolated(name: &str, child: &str) {
 }
 
 #[test]
+fn rename_after_admission_keeps_the_undelivered_input_runnable() {
+    let Ok(worker) = crate::test_support::built_worker() else { return; };
+    let marker = crate::test_support::temp_file("watch_rename_admitted", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, worker);
+    let watched = base.join("input");
+    let root = key(&watched);
+    let old = watched.join("sample.zip.part");
+    let new = watched.join("sample.zip");
+    fs::write(&old, b"download").unwrap();
+    scheduler.options.as_ref().unwrap().catalog_refresh(&scheduler.catalog, &scheduler.roots[&root].1, None).unwrap();
+    scheduler.enqueue(&root, old.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+    // The writer closes and renames after admission. Discovery loses the
+    // old path before the scheduler receives the directory notification.
+    let paths = (old.clone(), new.clone());
+    scheduler.admission_checkpoint = Some(Box::new(move |_| fs::rename(paths.0, paths.1)));
+    scheduler.dispatch_ready().unwrap();
+    // Shutdown would first checkpoint the rename and mask the race.
+    while !scheduler.active.is_empty() {
+        let completed = scheduler.hub.wait_drain();
+        scheduler.complete_roots(completed.roots).unwrap();
+        scheduler.complete_requests(completed.completed).unwrap();
+    }
+    assert!(new.is_file());
+    // A missing broker conservatively treats a new USN as a content change.
+    // The old observation must also be gone when the rename is known to be pure.
+    assert!(scheduler.catalog.observation_by_key(&key(&old)).is_none());
+    let mut signals = Signals::default();
+    signals.changes.root_changed(&root, [
+        (old.clone(), PathChange::default()),
+        (new.clone(), PathChange { event: Some(CandidateEvent::Moved(old)), ..PathChange::default() }),
+    ]);
+    scheduler.observe_root_changes(&mut signals.changes).unwrap();
+    assert!(scheduler.pending.contains_key(&key(&new)));
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn watch_discovery_read_failure_retries_only_its_archive() {
     // Use the actual native worker at the same executable boundary as Watch.
     // Its installation is optional for standalone Rust library test runs.

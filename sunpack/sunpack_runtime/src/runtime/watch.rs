@@ -6681,6 +6681,22 @@ impl Scheduler {
             self.arm_idle_cleanup();
             return Ok((Outcome::default(), finish));
         }
+        // A producer can rename an admitted file before discovery opens it.
+        // Do not transfer the old name's observation as a settled delivery.
+        // Use the same absence check as for sources consumed by cleanup.
+        let sources = match &completed.result {
+            Ok(outcome) => outcome.archives.iter()
+                .flat_map(|archive| archive.source_paths.iter().map(PathBuf::as_path))
+                .chain(outcome.errors.iter().map(|error| error.path.as_path()))
+                .collect::<HashSet<_>>(),
+            Err(_) if !completed.cancelled => active.inputs.iter().map(|input| Path::new(&input.path)).collect(),
+            Err(_) => HashSet::new(),
+        };
+        let consumed = self.catalog.retire_consumed(sources.into_iter());
+        if !consumed.is_empty() {
+            let mut index = self.hub.completed_families.0.lock().unwrap();
+            for path in consumed { CompletedFamilies::take(&mut index, &path, false); }
+        }
         let outcome = match completed.result {
             Ok(outcome) => outcome,
             Err(error) if completed.cancelled => {
@@ -6702,15 +6718,6 @@ impl Scheduler {
                 return Ok((Outcome::default(), finish));
             }
         };
-        let consumed = self.catalog.retire_consumed(outcome.archives.iter()
-            .flat_map(|archive| archive.source_paths.iter().map(PathBuf::as_path))
-            .collect::<HashSet<_>>().into_iter());
-        // Source cleanup can precede its native notification. Release the
-        // consumed membership here, without scheduling work on deleted inputs.
-        if !consumed.is_empty() {
-            let mut index = self.hub.completed_families.0.lock().unwrap();
-            for path in consumed { CompletedFamilies::take(&mut index, &path, false); }
-        }
         let input_failures = outcome.input_failures();
         let (by_path, success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
         for archive in &outcome.archives {
