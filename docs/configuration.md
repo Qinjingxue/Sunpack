@@ -50,7 +50,9 @@ The worker's final result determines extraction success after decoding, writing 
 
 `extraction.content_requirement` in `sunpack_config.json` controls partial acceptance. `"complete"` is the default. `"allow_partial"` accepts damaged or missing-volume results only when the final worker report identifies at least one completed file, including a zero-byte file. Written bytes, unfinished members and unreported files do not establish completion. Authentication, process and output I/O failures remain failures. Partial acceptance retains the extraction output; it does not repair or independently validate damaged files.
 
-Coordinator owns this decision, per-input checkpoints and recovery. Complete siblings survive retries of failed inputs. Only complete success authorizes source cleanup, including the existing shared-carrier ownership checks. CLI, Watch and nested extraction share this behavior.
+With `"complete"`, CLI, Watch and nested extraction discard failed segments individually and keep the output directories of successful siblings. Cleanup of a shared source requires every segment to succeed completely.
+
+When a segment fails, Watch keeps checkpoints for successful siblings. After the source grows, Watch reuses a delivered segment only if the USN journal confirms an append and the segment range and output directory identity still match. Watch removes the record when the source leaves the watched scope or all segments succeed. Changing `content_requirement` alone does not trigger a rescan. Subsequent file changes and manual retries use the new policy.
 
 The verification framework, method settings, completeness thresholds and quality scores have been removed. Installation upgrades discard the old `verification` configuration section. The partial-success setting remains available in the GUI; ordinary configuration takes precedence over an older advanced setting.
 

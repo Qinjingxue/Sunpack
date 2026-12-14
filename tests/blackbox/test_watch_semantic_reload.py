@@ -50,13 +50,13 @@ def test_semantic_reload_retries_unchanged_missing_volume_blocker(package, tmp_p
     before = [(path.name, path.stat().st_size, path.stat().st_mtime_ns)
               for path in watched.iterdir()]
     output = tmp_path / "out"
-    package.configure(extraction={"content_requirement": "complete"})
+    package.configure(post_extract={"flatten_single_directory": False})
     package.json("watch", "add", watched, "-o", output)
     package.json("daemon", "start", "-nt")
     events = package.data / ".sunpack_watch" / "events.json"
     completion = _wait_for_blocker(events, parts[0])
     if policy == "config":
-        package.configure(extraction={"content_requirement": "allow_partial"})
+        package.configure(post_extract={"flatten_single_directory": True})
     else:
         # No Config change and no input event: root policy alone must run
         # the same recovery lifecycle as main's scheduler restart.

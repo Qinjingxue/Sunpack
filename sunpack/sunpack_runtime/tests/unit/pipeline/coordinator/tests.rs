@@ -2839,7 +2839,7 @@ fn completed_failures_are_carried_until_their_dependencies_change() {
 
 #[test]
 #[cfg(windows)]
-fn complete_carrier_keeps_salvage_only_with_a_complete_sibling() {
+fn complete_carrier_discards_only_failed_segments() {
     for (complete_sibling, damaged) in [(false, true), (true, true), (true, false)] {
         let source = crate::test_support::temp_file("carrier_salvage", &[0; 16]);
         let container = source.with_extension("output");
@@ -2894,7 +2894,10 @@ fn complete_carrier_keeps_salvage_only_with_a_complete_sibling() {
         assert!(outcome.archives.iter().all(|result| !result.partial));
         assert!(source.is_file());
         for index in 0..2 {
-            assert_eq!(container.join(format!("segment-{index}/payload")).is_file(), complete_sibling);
+            let keep = complete_sibling && (index == 0 || !damaged);
+            assert_eq!(container.join(format!("segment-{index}/payload")).is_file(), keep);
+            assert_eq!(outcome.archives[index].output.is_some(), keep);
+            if damaged { assert_eq!(outcome.checkpoints[index].has_output(), keep); }
         }
         release_reader_resources_under_roots(vec![container.to_string_lossy().into_owned()]).unwrap();
         if container.exists() { fs::remove_dir_all(container).unwrap(); }
@@ -2904,7 +2907,7 @@ fn complete_carrier_keeps_salvage_only_with_a_complete_sibling() {
 
 #[test]
 fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
-    // Exercise the real receipt/aggregate path in both policy directions.
+    // Exercise the real receipt/aggregate path before and after rejection.
     // Missing-volume reload must not freeze the previous acceptance flag;
     // password and unsupported failures never become accepted partials.
     for kind in [FailureKind::Damaged, FailureKind::MissingVolume,
@@ -2938,7 +2941,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                 if index == 1 {
                     result.failure = Some(Failure::new(kind, "retained failure"));
                     result.recovered_complete_files = complete_files;
-                    if !has_output { result.output = None; }
+                    if !has_output { result.output = None; result.files = 0; result.bytes = 0; }
                 }
                 let mut checkpoint = InputCheckpoint::create(&source, Arc::new((input).clone()), &result, &generations, Some(&container)).unwrap();
                 checkpoint.set_password_signature(|| CandidateSet::new(
@@ -2946,8 +2949,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                 ).signature(&input.entry_path));
                 request.checkpoints.push(checkpoint);
             }
-            for requirement in [ContentRequirement::Complete,
-                                ContentRequirement::AllowPartial, ContentRequirement::Complete] {
+            for requirement in [ContentRequirement::AllowPartial, ContentRequirement::Complete] {
                 Arc::make_mut(&mut request.config).extraction.content_requirement = requirement;
                 let outcome = {
                     struct RetainedOnly(Mutex<Option<PathBuf>>);
@@ -2992,9 +2994,9 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                 assert_eq!(outcome.failed(), usize::from(!accepted));
                 assert!(outcome.archives.iter().all(|result| result.retained));
                 assert!(outcome.errors.is_empty());
-                for index in 0..2 {
-                    assert_eq!(fs::read(container.join(format!("segment-{index}/payload"))).unwrap(), b"keep");
-                }
+                assert_eq!(fs::read(container.join("segment-0/payload")).unwrap(), b"keep");
+                assert_eq!(container.join("segment-1/payload").exists(),
+                    !has_output || requirement == ContentRequirement::AllowPartial);
                 request.checkpoints = outcome.checkpoints.into_vec();
             }
             release_reader_resources_under_roots(vec![container.to_string_lossy().into_owned()]).unwrap();
@@ -3080,7 +3082,6 @@ fn changed_id_replacement_without_output_clears_rejected_recovery() {
         Some(&output), None, 1, 1)];
     let mut parent_outputs = vec![(second, None, Some(Arc::new(replacement)), 1)];
     run.apply_complete_content_policy(&mut parent_outputs, &mut states, Some(&mut checkpoint), &mut outcome).unwrap();
-    assert!(!checkpoint.has_recovered_members());
     assert!(!checkpoint.has_output());
     outcome.checkpoints.push(checkpoint);
     let (second, _, input, ..) = &parent_outputs[0];

@@ -889,7 +889,7 @@ fn published_policy_keeps_full_scan_obligation_across_retirement_and_scan_failur
 }
 
 #[test]
-fn reload_scheduler_policy_excludes_only_tray_and_process_priority() {
+fn reload_scheduler_policy_skips_live_settings() {
     let previous = Config::parse(&json!({})).unwrap();
     let mut next = previous.clone();
     next.runtime.process_mode = if previous.runtime.process_mode == config::ProcessMode::Normal {
@@ -900,6 +900,8 @@ fn reload_scheduler_policy_excludes_only_tray_and_process_priority() {
     assert!(previous != next);
     assert!(!scheduler_configuration_changed(&previous, &next));
     next.watch.tray_enabled = !previous.watch.tray_enabled;
+    assert!(!scheduler_configuration_changed(&previous, &next));
+    next.extraction.content_requirement = config::ContentRequirement::AllowPartial;
     assert!(!scheduler_configuration_changed(&previous, &next));
     next.watch.toast_enabled = !previous.watch.toast_enabled;
     assert!(scheduler_configuration_changed(&previous, &next));
@@ -1343,8 +1345,7 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
             layout_checked_at: 0, selections: Box::default(),
             last_attempt_at: 1.0,
         };
-        blocker.failure_payload.insert("input_checkpoints".into(), serde_json::to_value(
-            RecoveryReceipts::new(&checkpoints).select([carrier.as_path()])).unwrap());
+        store_checkpoints(&mut blocker, &RecoveryReceipts::new(&checkpoints).select([carrier.as_path()]));
         journal.commit(true, |_| {
             let mut operations = NativeWatchOperations::empty();
             operations.put_entry(Arc::new(blocker));
@@ -1355,8 +1356,8 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
     }
     {
         let journal = journal::Journal::open(&root, 7).unwrap();
-        assert!(input_checkpoints(journal.state().entry(owner_text).as_deref()).next().is_none());
-        let retained = input_checkpoints(journal.state().entry(carrier_text).as_deref()).collect::<io::Result<Vec<_>>>().unwrap();
+        assert!(journal.state().entry(owner_text).is_none());
+        let retained = input_checkpoints(journal.state().entry(carrier_text).as_deref()).unwrap();
         // The deeper receipt is covered by both output roots and is handed
         // off once, in original checkpoint order.
         assert_eq!(retained.iter().map(|checkpoint| checkpoint.carrier()).collect::<Vec<_>>(),
@@ -2160,7 +2161,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 container.to_str().unwrap().to_owned(), OutputAction::Finish(true))?.unwrap();
             let candidate = watch_candidate_for_path(&source, None)?.unwrap();
             let mut blocker = observed_entry(&candidate, "failed_password");
-            blocker.failure_payload.insert("input_checkpoints".into(), json!([{
+            blocker.failure_payload.insert("input_checkpoints".into(), Value::String(json!([{
                 "schema_version":1,"carrier":source,
                 "input":crate::io::archive_state::ArchiveInput::file(
                     source.to_string_lossy().into_owned(), "zip".into(), "logical-input".into(),
@@ -2169,7 +2170,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 "output":output,
                 "container":container,
                 "files":1,"bytes":9,"encrypted":false,"discovery_source":"embedded",
-            }]));
+            }]).to_string()));
             operations.put_entry(Arc::new(blocker));
             Ok(operations)
         }).unwrap();
@@ -2178,7 +2179,8 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
     {
         let journal = Arc::new(journal::Journal::open(&directory, 7).unwrap());
         let mut outputs = BTreeMap::new();
-        let checkpoints = restore_checkpoints(journal.state(), owner, &mut outputs, &mut Vec::new()).unwrap();
+        let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
+        let checkpoints = restore_checkpoints(journal.state(), &candidate, &mut outputs, &mut Vec::new()).unwrap();
         assert_eq!(checkpoints.len(), 1);
         let observer = WatchObserver {
             dedup: None,

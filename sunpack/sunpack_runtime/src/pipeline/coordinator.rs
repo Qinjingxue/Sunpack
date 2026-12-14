@@ -2597,7 +2597,10 @@ impl<'run, O: Observer> Run<'run, O> {
                         outcome.deferred_flatten.append(&mut descendants.deferred_flatten);
                         carrier_children_complete &= children_complete;
                         let mut checkpoint = parent_checkpoints.get_mut(index).and_then(Option::take);
-                        if let Some(checkpoint) = &mut checkpoint { checkpoint.settle_result(&result); }
+                        if let Some(checkpoint) = &mut checkpoint {
+                            checkpoint.settle_result(&result);
+                            if watch_root && multi && !physical_complete { checkpoint.bind_segment_output(); }
+                        }
                         // A cancelled newly created root remains uncommitted until
                         // request-level rollback has joined all recursive writers.
                         let commit_completed = !cancel.cancelled();
@@ -3323,8 +3326,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut subtree = SegmentState::Pending;
         if multi {
             self.notify(|| Event::Finished { id, result: super::TaskCompletion::from_result(&executed.result) });
-            // Complete-policy rejection can discard a failed segment's output
-            // when every sibling failed. Other inventories are already final.
+            // Failed segments under Complete are discarded before publication.
             let independent = executed.result.failure.is_none()
                 || self.request.config.extraction.content_requirement != ContentRequirement::Complete;
             if independent {
@@ -3830,35 +3832,23 @@ impl<'run, O: Observer> Run<'run, O> {
         &self, parent_outputs: &mut [ParentOutput], report_states: &mut [Option<ReportState>],
         replacement_retained: Option<&mut InputCheckpoint>, outcome: &mut Outcome,
     ) -> io::Result<()> {
-        // Main retains best-effort bytes per input before applying the
-        // physical carrier's content policy. A complete sibling keeps
-        // failed siblings' salvage, without accepting them for recursion.
-        if self.request.config.extraction.content_requirement == ContentRequirement::Complete
-            && !parent_outputs.iter().any(|(result, ..)| result.failure.is_none())
-        {
-            // A replacement can have no output after password/open failure,
-            // while main still counts the first attempt's retained complete
-            // members as partial output. Do not let its deleted slot survive
-            // a Complete-policy rejection in the recovery report.
-            let rejected_output = parent_outputs.iter().any(|(result, ..)| result.output.is_some())
-                || replacement_retained.as_deref().is_some_and(InputCheckpoint::has_recovered_members);
-            for (index, (result, inventory, ..)) in parent_outputs.iter_mut().enumerate() {
-                if let Some(output) = result.output.clone() {
-                    if self.discard_failed_output(result, &output, outcome)? {
-                        result.output = None;
-                        result.files = 0;
-                        result.bytes = 0;
-                        result.recovered_complete_files = 0;
-                        if let Some(state) = report_states.get_mut(index) {
-                            InputCheckpoint::clear_report_output(state);
-                        }
-                    }
-                }
-                *inventory = None;
+        if self.request.config.extraction.content_requirement != ContentRequirement::Complete {
+            return Ok(());
+        }
+        // A replacement already discarded the first attempt's physical slot.
+        if let Some(checkpoint) = replacement_retained { checkpoint.clear_recovery_output(); }
+        for (index, (result, inventory, ..)) in parent_outputs.iter_mut().enumerate() {
+            if result.failure.is_none() { continue; }
+            *inventory = None;
+            if let Some(output) = result.output.as_deref() {
+                if !self.discard_failed_output(result, output, outcome)? { continue; }
+                result.output = None;
+                result.files = 0;
+                result.bytes = 0;
+                result.recovered_complete_files = 0;
             }
-            if rejected_output && parent_outputs.iter().all(|(result, ..)| result.output.is_none()) {
-                for state in report_states.iter_mut() { InputCheckpoint::clear_report_output(state); }
-                if let Some(checkpoint) = replacement_retained { checkpoint.clear_recovery_output(); }
+            if let Some(state) = report_states.get_mut(index) {
+                InputCheckpoint::clear_report_output(state);
             }
         }
         Ok(())

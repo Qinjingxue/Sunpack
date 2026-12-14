@@ -89,6 +89,66 @@ def test_extract_password_retry_resumes_one_logical_input_in_a_carrier(package, 
     assert not carrier.exists()
 
 
+def _kill_watch(package):
+    state, = package.data.glob("runtime-*.state")
+    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    workers = owner.children(recursive=True)
+    owner.kill()
+    owner.wait(timeout=30)
+    for worker in workers:
+        worker.wait(timeout=30)
+
+
+@pytest.mark.requires_watch_broker
+def test_watch_appended_carrier_reuses_only_unchanged_segments_across_crash(package, tmp_path):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    output = tmp_path / "out"
+    package.configure(extraction={"content_requirement": "complete"},
+                      post_extract={"archive_cleanup_mode": "d"})
+    first = _zip_bytes({"first.txt": b"before"})
+    changed = _zip_bytes({"first.txt": b"after!"})
+    assert len(first) == len(changed)
+    tail = _zip_bytes({"second.txt": b"second"})
+    prefix = b"prefix"
+    paths = [watched / f"{name}.wrapped" for name in ("append", "rewrite", "removed")]
+    for path in paths:
+        path.write_bytes(prefix + first + b"between" + tail[:-1])
+    package.json("watch", "add", watched, "-d", "-o", output)
+    package.json("daemon", "start", "-nt")
+    for path in paths:
+        package.await_watch_event("failed_terminal", path=path.name)
+        assert path.is_file()
+    package.json("watch", "reload")
+    outputs = [_only_output(output / path.stem, "first.txt", b"before") for path in paths]
+    before = outputs[0].stat()
+    _kill_watch(package)
+
+    # Same path, file ID, growth and ZIP boundaries. Only one prior delivery
+    # still has both the unchanged prefix and the original output directory.
+    outputs[2].parent.rename(tmp_path / "removed-output")
+    for path in paths:
+        with path.open("r+b") as stream:
+            if path == paths[1]:
+                stream.seek(len(prefix))
+                stream.write(changed)
+            stream.seek(0, os.SEEK_END)
+            stream.write(tail[-1:])
+    with package.watch_session():
+        for path in paths:
+            package.await_watch_event("done", path=path.name)
+    assert not any(path.exists() for path in paths)
+    after = _only_output(output / "append", "first.txt", b"before").stat()
+    assert (before.st_ino, before.st_mtime_ns) == (after.st_ino, after.st_mtime_ns)
+    assert outputs[1].read_bytes() == b"before"
+    assert (tmp_path / "removed-output" / "first.txt").read_bytes() == b"before"
+    for path, expected in zip(paths, (b"before", b"after!", b"before")):
+        second, = [p for p in output.rglob("second.txt") if p.relative_to(output).parts[0].startswith(path.stem)]
+        assert second.read_bytes() == b"second"
+        _only_output(second.parent.parent, "first.txt", expected)
+    assert len(list(output.rglob("first.txt"))) == 4
+
+
 @pytest.mark.requires_watch_broker
 @pytest.mark.parametrize("nested", [False, True], ids=["root-carrier", "retained-carrier"])
 def test_watch_password_retry_recovers_the_failed_sibling_after_hard_crash(package, tmp_path, nested):
@@ -129,13 +189,7 @@ def test_watch_password_retry_recovers_the_failed_sibling_after_hard_crash(packa
 
     # Unlike graceful shutdown, TerminateProcess cannot flush or retire state.
     # The completed sibling and the password blocker must already be durable.
-    state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
-    workers = owner.children(recursive=True)
-    owner.kill()
-    owner.wait(timeout=30)
-    for worker in workers:
-        worker.wait(timeout=30)
+    _kill_watch(package)
     # Reopening the successful sibling would now fail its password probe.
     passwords.write_text(json.dumps({"passwords": [{"enabled": True, "value": "second-key"}], "recent_success_history": []}), encoding="utf-8")
     with package.watch_session():

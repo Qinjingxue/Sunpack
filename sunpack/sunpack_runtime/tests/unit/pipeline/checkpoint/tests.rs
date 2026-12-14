@@ -149,6 +149,7 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
             path: source.clone(), generation: generations[&key].clone(),
         }].into(),
         output: output.clone(),
+        output_id: None,
         planned_output: None,
         container: None, files: 1, bytes: 7, encrypted: None,
         discovery_source: DiscoverySource::Embedded, failure: None,

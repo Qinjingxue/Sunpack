@@ -2037,6 +2037,7 @@ fn scheduler_configuration_changed(previous: &Config, next: &Config) -> bool {
     let mut normalized = next.clone();
     normalized.watch.tray_enabled = previous.watch.tray_enabled;
     normalized.runtime.process_mode = previous.runtime.process_mode;
+    normalized.extraction.content_requirement = previous.extraction.content_requirement;
     previous != &normalized
 }
 
@@ -3486,8 +3487,8 @@ impl Scheduler {
         }
     }
 
-    fn reload(&mut self) -> io::Result<bool> {
-        let result = self.reload_loaded();
+    fn reload(&mut self, retry: &mut Option<Instant>) -> io::Result<bool> {
+        let result = self.reload_loaded(retry);
         // Invalid config/root policy or rollback failures may follow a resume.
         // The rootless shell releases that temporary state on every exit path.
         let suspended = self.suspend_empty_scheduler();
@@ -3497,10 +3498,22 @@ impl Scheduler {
         }))
     }
 
-    fn reload_loaded(&mut self) -> io::Result<bool> {
+    fn reload_loaded(&mut self, retry: &mut Option<Instant>) -> io::Result<bool> {
+        let confirmation = retry.take();
         let snapshot = self.engine.run_stage("watch_config_reload", Origin::Watch, || config::reload_snapshot(&self.cwd))??;
         let config_changed = *self.settings != snapshot.config;
         let scheduler_changed = scheduler_configuration_changed(&self.settings, &snapshot.config);
+        // ReplaceFileW can briefly hide the user file. A replacement event
+        // applies immediately. Only a deletion needs confirmation before
+        // defaults can restart the scheduler and replay volume blockers.
+        if scheduler_changed && snapshot.sources.simple.is_none() {
+            let now = Instant::now();
+            let due = confirmation.unwrap_or(now + EDITABLE_FILE_RETRY);
+            if due > now {
+                *retry = Some(due);
+                return Ok(false);
+            }
+        }
         let tray_changed = self.settings.watch.tray_enabled != snapshot.config.watch.tray_enabled
             || self.settings.cli.language != snapshot.config.cli.language;
         let process_mode_changed = self.settings.runtime.process_mode != snapshot.config.runtime.process_mode;
@@ -3899,10 +3912,11 @@ impl Scheduler {
                 }
             }
             if signals.reload || reload_retry.is_some_and(|deadline| deadline <= Instant::now()) {
-                let reload = self.reload();
+                let retrying = reload_retry.is_some();
+                let reload = self.reload(&mut reload_retry);
                 let retry = reload.as_ref().is_err_and(crate::io::atomic_file::sharing_conflict);
                 if let Err(error) = &reload {
-                    if reload_retry.is_none() || !retry {
+                    if !retrying || !retry {
                         self.journal
                             .log(json!({"event":"watch_reload_failed","error":error.to_string()}));
                     }
@@ -3919,7 +3933,7 @@ impl Scheduler {
                 }
                 // The new name may be visible before the replacement writer
                 // releases its handle. Closing it need not produce an event.
-                reload_retry = retry.then(|| Instant::now() + EDITABLE_FILE_RETRY);
+                if retry { reload_retry = Some(Instant::now() + EDITABLE_FILE_RETRY); }
             }
             let enabled = self.enabled();
             if enabled && !signals.volumes.is_empty() {
@@ -4060,7 +4074,9 @@ impl Scheduler {
             let path = path.into();
             let key = watch_path_key(&path);
             let Some(entry) = self.journal.state().entry_by_key(&key) else { continue; };
-            if self.claimed_continuation(&entry, &key) { continue; }
+            // Ordinary carriers go through observe_candidate_with_event and
+            // departed. Don't rescan their entire USN interval on every write.
+            if self.claimed_continuation(&entry, &key) || has_segment_receipts(&entry) { continue; }
             let changed = match watch_candidate_for_path(Path::new(path.as_ref()), Some(entry.change_usn)) {
                 Ok(Some(current)) => crate::postprocess::watch_source_changed(entry.size.max(0) as u64,
                     entry.mtime, &entry.file_id, entry.change_usn, &current),
@@ -4579,7 +4595,7 @@ impl Scheduler {
                     // checking identity; a replaced parent can reuse every name.
                     if self.catalog.observation(&path).is_some()
                         || self.journal.state().entry(&path).is_some_and(|entry| {
-                            entry.status == "failed_password" || entry.waits_for_volume()
+                            entry.status == "failed_password" || entry.waits_for_volume() || has_segment_receipts(&entry)
                         })
                     {
                         CandidateAdmission::Observe
@@ -5015,7 +5031,8 @@ impl Scheduler {
         }
         // Retire blockers from the replaced generation before peer recovery
         // can invalidate that old input and discard this new pending arrival.
-        if let Some(retired) = interrupted.or_else(|| blocked.as_ref().filter(|_| !blocked_unchanged)) {
+        if let Some(retired) = interrupted.or_else(|| blocked.as_ref().filter(|before|
+            !blocked_unchanged && (returned || !may_append(before, &candidate)))) {
             self.journal.commit(false, |state| {
                 Ok(if state.entry_by_key(&id).is_some_and(|current| Arc::ptr_eq(retired, &current)) {
                     crate::watch_store::NativeWatchOperations::retire_entries(std::iter::once(id.clone()))
@@ -5346,8 +5363,7 @@ impl Scheduler {
         for entry in self.journal.state().entry_items("missing_volume") {
             let Some(route) = self.blocker_route(&entry) else { continue; };
             if roots.is_none_or(|roots| roots.contains(&route.0)) {
-                // Startup/policy reconciliation deliberately retries incomplete
-                // inputs too: a changed content policy may accept retained work.
+                // Startup and scheduler restarts also reconcile incomplete layouts.
                 self.check_volume_waiter(&entry, Some(route))?;
             }
         }
@@ -5448,8 +5464,8 @@ impl Scheduler {
             // Failure recovery may retain a carrier across a retry. Successful
             // work is recovered through the pending output records below.
             let mut retained_containers = HashSet::new();
-            for checkpoint in input_checkpoints(entry.as_deref()) {
-                if let Some(container) = checkpoint?.retained_container() {
+            for checkpoint in input_checkpoints(entry.as_deref())? {
+                if let Some(container) = checkpoint.retained_container() {
                     retained_containers.insert(key(container));
                 }
             }
@@ -6149,7 +6165,7 @@ impl Scheduler {
         let mut outputs = BTreeMap::new();
         for (_, input) in &candidates {
             request.checkpoints.extend(restore_checkpoints(
-                self.journal.state(), &input.candidate.path, &mut outputs, &mut request.generated_sources,
+                self.journal.state(), &input.candidate, &mut outputs, &mut request.generated_sources,
             )?);
         }
         let layout_checked_at = self.journal.state().take_prepared_volumes(candidates.iter().map(|(key, _)| key.as_str()),
@@ -6848,12 +6864,12 @@ impl Scheduler {
                 Some(&recovery),
                 &active.password_scope,
             );
-            Arc::make_mut(&mut entry).layout_checked_at = layout_checked_at;
-            let payload = &mut Arc::make_mut(&mut entry).failure_payload;
+            let record = Arc::make_mut(&mut entry);
+            record.layout_checked_at = layout_checked_at;
+            store_checkpoints(record, &recovery_receipts().select(archive.source_paths.iter().map(PathBuf::as_path)));
+            let payload = &mut record.failure_payload;
             payload.insert("generated_sources".into(), serde_json::to_value(archive.source_paths.iter()
                 .filter_map(|path| sources.get(&key(path))).collect::<Vec<_>>())?);
-            payload.insert("input_checkpoints".into(), serde_json::to_value(
-                recovery_receipts().select(archive.source_paths.iter().map(PathBuf::as_path)))?);
             let route_root = &active.root;
             let (root, scope) = &self.roots[route_root];
             payload.insert("source_input_root".into(), json!(scope.root));
@@ -7114,25 +7130,34 @@ impl Scheduler {
                         self.hub.completed_families.resolve(record, active.deep);
                     }
                     if let Some(segments) = segments.take() {
-                        Arc::make_mut(&mut entry).failure_payload.insert("segments".into(), segments);
+                        record.failure_payload.insert("segments".into(), segments);
                     }
-                    Arc::make_mut(&mut entry).failure_payload.insert("input_checkpoints".into(),
-                        serde_json::to_value(recovery_receipts().select([Path::new(canonical.as_ref())]))
-                            .expect("serializable input checkpoints"));
+                    store_checkpoints(record, &recovery_receipts().select([Path::new(canonical.as_ref())]));
                     if recovery.is_some() {
                         if let Some(previous) = self.journal.state().entry(&canonical) {
                             if let Some(sources) = previous.failure_payload.get("generated_sources") {
-                                Arc::make_mut(&mut entry).failure_payload.insert("generated_sources".into(), sources.clone());
+                                record.failure_payload.insert("generated_sources".into(), sources.clone());
                             }
                         }
                         if let Some((root, _)) = self.roots.get(&active.root) {
-                            Arc::make_mut(&mut entry)
-                                .failure_payload
-                                .insert("source_input_root".into(), json!(root.path));
+                            record.failure_payload.insert("source_input_root".into(), json!(root.path));
                         }
                     }
                     if regrouped_recovery.is_some() { regrouped_recoveries.push(candidate.path.clone()); }
                     entry
+                })
+            } else if segments.is_some() && active.recovery.is_none() && candidate.observation.change_usn > 0
+                && failed_archive.is_some_and(|archive| archive.depth == start_depth)
+            {
+                // A terminal failure has no password/layout waiter. Keep only
+                // successful siblings for a subsequent write at this path.
+                let path = Path::new(&candidate.path);
+                let receipts: Vec<_> = recovery_receipts().direct(path)
+                    .filter(|checkpoint| checkpoint.bound_segment(path)).collect();
+                (!receipts.is_empty()).then(|| {
+                    let mut entry = observed_entry(&candidate, "failed_terminal");
+                    store_checkpoints(&mut entry, &receipts);
+                    Arc::new(entry)
                 })
             } else {
                 None
@@ -7414,6 +7439,10 @@ impl<'a> RecoveryReceipts<'a> {
             if prefix { path.starts_with(key) } else { path == key }
         });
         start..start + len
+    }
+
+    fn direct(&self, path: &Path) -> impl Iterator<Item = &'a crate::pipeline::InputCheckpoint> + '_ {
+        self.paths[self.path_range(&key(path), false)].iter().map(|&(_, index, _)| &self.checkpoints[index])
     }
 
     fn select<'s>(&self, sources: impl IntoIterator<Item = &'s Path>) -> Vec<&'a crate::pipeline::InputCheckpoint> {
@@ -8442,17 +8471,44 @@ fn flatten_work_paths(record: &Value) -> io::Result<impl Iterator<Item = &str> +
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid flatten work paths"))
 }
 
+fn has_segment_receipts(entry: &crate::watch_store::EntryRecord) -> bool {
+    let payload = &entry.failure_payload;
+    payload.contains_key("input_checkpoints") && !payload.contains_key("discovery_scope")
+        && (payload.contains_key("segments") || !payload.contains_key("source_group"))
+}
+
+// Growth only defers retirement. Prove the entire interval once, after the
+// writer closes, even across coalesced notifications and process restart.
+fn may_append(entry: &crate::watch_store::EntryRecord, current: &WatchCandidateRow) -> bool {
+    entry.size > 0 && current.size > entry.size as u64 && entry.change_usn > 0
+        && entry.file_id == current.observation.file_id && has_segment_receipts(entry)
+}
+
 fn restore_checkpoints(
     state: &crate::watch_store::NativeWatchState,
-    owner: &str,
+    candidate: &WatchCandidateRow,
     outputs: &mut BTreeMap<String, String>,
     generated: &mut Vec<GeneratedSource>,
 ) -> io::Result<Vec<crate::pipeline::InputCheckpoint>> {
+    let owner = candidate.path.as_str();
     let entry = state.entry(owner);
     if let Some(rows) = entry.as_ref().and_then(|e| e.failure_payload.get("generated_sources")).and_then(Value::as_array) {
         for row in rows { generated.push(GeneratedSource::deserialize(row).map_err(io::Error::other)?); }
     }
-    let checkpoints = input_checkpoints(entry.as_deref()).collect::<io::Result<Vec<_>>>()?;
+    let mut checkpoints = input_checkpoints(entry.as_deref())?;
+    if let Some(entry) = entry.filter(|entry| may_append(entry, candidate)) {
+        // Include CLOSE records: they can carry accumulated reasons.
+        const DATA_EXTEND: u32 = 0x02;
+        const DATA_OR_LIFETIME: u32 = 0x07 | 0x300 | 0x3000;
+        let path = Path::new(owner);
+        let append = filesystem::watch_ready_file_snapshot(path, Some(entry.change_usn),
+            crate::io::reader::physical_file_generation_from_metadata).ok().flatten().filter(|snapshot|
+            snapshot.change_usn() == candidate.observation.change_usn
+                && snapshot.captured.len == candidate.size
+                && snapshot.change_reasons.is_some_and(|r| r.all & DATA_OR_LIFETIME == DATA_EXTEND));
+        checkpoints.retain_mut(|checkpoint| append.as_ref().is_some_and(|snapshot|
+            checkpoint.rebase_append(path, entry.size as u64, &snapshot.captured)));
+    }
     // Reusing a receipt deliberately skips register_output's exclusive create.
     // Restore its routing separately, before the engine discovers children.
     for checkpoint in &checkpoints {
@@ -8470,14 +8526,19 @@ fn restore_checkpoints(
     Ok(checkpoints)
 }
 
-fn input_checkpoints(
-    entry: Option<&crate::watch_store::EntryRecord>,
-) -> impl Iterator<Item = io::Result<crate::pipeline::InputCheckpoint>> + '_ {
-    entry.and_then(|entry| entry.failure_payload.get("input_checkpoints"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|record| crate::pipeline::InputCheckpoint::deserialize(record).map_err(io::Error::other))
+// A single packed payload avoids holding a JSON object tree for every
+// dormant receipt. Named fields preserve optional layout facts across replay.
+fn store_checkpoints(entry: &mut crate::watch_store::EntryRecord, checkpoints: &[&crate::pipeline::InputCheckpoint]) {
+    if checkpoints.is_empty() { return; }
+    entry.failure_payload.insert("input_checkpoints".into(),
+        Value::String(serde_json::to_string(checkpoints).expect("serializable input checkpoints")));
+}
+
+fn input_checkpoints(entry: Option<&crate::watch_store::EntryRecord>) -> io::Result<Vec<crate::pipeline::InputCheckpoint>> {
+    match entry.and_then(|entry| entry.failure_payload.get("input_checkpoints")).and_then(Value::as_str) {
+        Some(data) => serde_json::from_str(data).map_err(io::Error::other),
+        None => Ok(Vec::new()),
+    }
 }
 
 fn recover_flattens(

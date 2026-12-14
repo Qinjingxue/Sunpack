@@ -26,6 +26,8 @@ pub struct InputCheckpoint {
     sources: Arc<[SourceGeneration]>,
     output: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_id: Option<Arc<str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     planned_output: Option<PathBuf>,
     container: Option<PathBuf>,
     files: u64,
@@ -158,6 +160,7 @@ impl InputCheckpoint {
             report: None,
             sources: sources.into(),
             output: result.output.clone().unwrap_or_default(),
+            output_id: None,
             planned_output: None,
             container: container.map(Path::to_path_buf),
             files: result.files,
@@ -222,10 +225,6 @@ impl InputCheckpoint {
         report.input_id.as_ref() == checkpoint_input_id(input)
     }
 
-    pub(super) fn has_recovered_members(&self) -> bool {
-        self.failure.as_ref().is_some_and(|failure| failure.complete_files > 0)
-    }
-
     pub(super) fn clear_recovery_output(&mut self) {
         Self::clear_report_output(&mut self.report);
         self.output.clear();
@@ -259,6 +258,8 @@ impl InputCheckpoint {
             // A worker or output device failure says nothing about this input. Keep
             // its output slot and sibling receipts, but run the input again.
             && self.failure.as_ref().is_none_or(|receipt| !receipt.failure.worker_lost() && !receipt.failure.output_filesystem_error()
+                    // A discarded extraction can keep its planned slot only.
+                    && (self.has_output() || self.report.as_ref().is_none_or(|state| state.files == 0))
                     && self.input.logical_name == input.logical_name
                     && self.input.volume_style == input.volume_style
                     && self.input.analysis == input.analysis
@@ -390,6 +391,40 @@ impl InputCheckpoint {
     }
 
     pub(crate) fn has_output(&self) -> bool { !self.output.as_os_str().is_empty() }
+
+    /// Only a closed segment can remain unchanged when EOF moves. A mapped
+    /// view depends on the physical length and must be discovered afresh.
+    pub(super) fn bind_segment_output(&mut self) {
+        if self.failure.is_some() || !self.has_output() || self.container.is_none()
+            || self.input.volume_attempts.is_some() { return; }
+        let Some(source) = self.sources.iter().find(|s| s.path == self.carrier) else { return; };
+        let mut found = false;
+        for extent in self.input.physical_extents().filter(|e| Path::new(&e.path) == self.carrier) {
+            if extent.view.is_some() || !extent.end.is_some_and(|end| extent.start < end && end <= source.generation.len) {
+                return;
+            }
+            found = true;
+        }
+        if found {
+            self.output_id = crate::filesystem::directory_identity(&self.output.to_string_lossy()).ok().map(Into::into);
+        }
+    }
+
+    pub(crate) fn bound_segment(&self, carrier: &Path) -> bool {
+        self.output_id.is_some() && self.carrier == carrier
+    }
+
+    pub(crate) fn rebase_append(&mut self, carrier: &Path, size: u64, current: &PhysicalFileGeneration) -> bool {
+        let Some(id) = self.output_id.as_deref().filter(|_| self.carrier == carrier) else { return false; };
+        let Some(source) = Arc::make_mut(&mut self.sources).iter_mut().find(|s| s.path == carrier) else { return false; };
+        if source.generation.len != size || current.len <= size || source.generation.object_id() != current.object_id()
+            || !crate::filesystem::directory_identity(&self.output.to_string_lossy()).is_ok_and(|now| now == id)
+        { return false; }
+        // Other volumes, current layout and destination still pass valid_for
+        // and checkpoint_for. Never relax the source cleanup generation check.
+        source.generation.clone_from(current);
+        true
+    }
 
     pub(super) fn set_password_signature(&mut self, signature: impl FnOnce() -> String) {
         if let Some(receipt) = self.failure.as_mut().filter(|receipt| receipt.failure.is_password_retry()) {

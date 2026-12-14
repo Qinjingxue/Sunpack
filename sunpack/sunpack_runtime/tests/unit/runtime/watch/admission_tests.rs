@@ -395,12 +395,22 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
         OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap())).unwrap();
     fs::write(&paths[2], b"not yet committed").unwrap();
     scheduler.enqueue(&root, paths[2].to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+    // A settled mixed carrier has no pending admission or volume waiter.
+    let carrier = directory.join("settled.bin");
+    fs::write(&carrier, b"carrier").unwrap();
+    let candidate = watch_candidate_for_path(&carrier, None).unwrap().unwrap();
+    scheduler.journal.commit(true, |_| {
+        let mut operations = crate::watch_store::NativeWatchOperations::empty();
+        operations.put_entry(Arc::new(observed_entry(&candidate, "failed_terminal")));
+        Ok(operations)
+    }).unwrap();
     fs::remove_dir_all(&directory).unwrap();
     let before = scheduler.journal.frontier_seq_for_test();
     scheduler.departed(directory.to_str().unwrap(), true, None).unwrap();
     assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
     assert_eq!(scheduler.journal.frontier_seq_for_test(), before + 1);
     assert!(scheduler.journal.state().pending(paths[0].to_str().unwrap()).is_none());
+    assert!(scheduler.journal.state().entry(&candidate.path).is_none());
     assert!(scheduler.journal.state().pending(owner).unwrap().has_output_work());
 }
 
@@ -895,7 +905,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         // Its fallback scan can admit this source before WAL recovery runs.
         scheduler.rearm_root_observers(None).unwrap();
         fs::write(&configuration, br#"{"cli":{"language":"zh"}}"#).unwrap();
-        assert!(scheduler.reload().unwrap());
+        assert!(scheduler.reload(&mut Some(Instant::now())).unwrap());
         assert!(!output.exists(), "semantic restart must retry interrupted cleanup");
         assert!(scheduler.pending.contains_key(&key(&source)), "unchanged durable work must be admitted again");
 
@@ -904,7 +914,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         let original = Arc::clone(&scheduler.root_observers[&root_id].observer.changes);
         fs::write(&scheduler.root_file, format!("{} | | invalid\n", watched.display())).unwrap();
         fs::write(&configuration, br#"{"cli":{"language":"en"}}"#).unwrap();
-        assert!(scheduler.reload().is_err());
+        assert!(scheduler.reload(&mut Some(Instant::now())).is_err());
         let observer = &scheduler.root_observers[&root_id].observer;
         assert!(observer.alive() && Arc::ptr_eq(&observer.changes, &original));
 
@@ -923,7 +933,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         let receipt = Arc::downgrade(&scheduler.journal.state().pending(owner).unwrap());
         let broker = Arc::downgrade(scheduler.broker_lease.as_ref().unwrap());
         write_roots(&scheduler.root_file, &[]).unwrap();
-        scheduler.reload().unwrap();
+        scheduler.reload(&mut Some(Instant::now())).unwrap();
         assert!(scheduler.journal.suspended());
         assert!(broker.upgrade().is_none(), "rootless shell retained the Broker lease");
         assert!(scheduler.pending.is_empty() && scheduler.journal.state().pending_items().is_empty());
@@ -945,7 +955,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         scheduler.journal.flush().unwrap();
         drop(held);
         write_roots(&scheduler.root_file, &[root]).unwrap();
-        scheduler.reload().unwrap();
+        scheduler.reload(&mut Some(Instant::now())).unwrap();
         assert!(!scheduler.journal.suspended());
         assert!(scheduler.broker_lease.is_some());
         assert!(!held_output.exists(), "re-attached scheduler lost output cleanup intent");
