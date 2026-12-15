@@ -527,7 +527,16 @@ Assert-PeMachine -LiteralPath $launcherBuildPath -BuildArch $buildArch -Descript
 Assert-PeMachine -LiteralPath $toastHostPath -BuildArch $buildArch -Description "Built toast DLL"
 if (-not $SkipTests) {
     Write-Step "Running GUI tests"
-    & $guiScript -Arch $buildArch -CMakeCommand $cmakeCommand -BuildDir $guiBuildDir -TestsOnly
+    $originalTestArch = $env:SUNPACK_TEST_ARCH
+    $originalTestProfile = $env:SUNPACK_TEST_BUILD_PROFILE
+    try {
+        $env:SUNPACK_TEST_ARCH = $buildArch
+        $env:SUNPACK_TEST_BUILD_PROFILE = "release"
+        & $guiScript -Arch $buildArch -CMakeCommand $cmakeCommand -BuildDir $guiBuildDir -TestsOnly
+    } finally {
+        $env:SUNPACK_TEST_ARCH = $originalTestArch
+        $env:SUNPACK_TEST_BUILD_PROFILE = $originalTestProfile
+    }
 }
 
 Write-Step "Staging native executables"
