@@ -28,7 +28,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $packageIdentifier = "Qinjingxue.SunPack"
-$manifestVersion = "1.12.0"
+$manifestVersion = "1.28.0"
 # Inno Setup AppId from installer/SunPack.iss. Inno escapes a literal leading
 # brace by doubling it, so the registry uninstall key is "<AppId>_is1" and the
 # Add/Remove Programs product code is this full uninstall key name. Both
@@ -64,7 +64,8 @@ function Write-Utf8NoBom {
         throw "Refusing to overwrite an existing manifest. Re-run with -Force: $Path"
     }
     $encoding = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText($Path, $Content, $encoding)
+    # Keep the generated files identical across LF and CRLF script checkouts.
+    [System.IO.File]::WriteAllText($Path, $Content.Replace("`r`n", "`n").TrimEnd() + "`n", $encoding)
 }
 
 $packageVersion = Normalize-PackageVersion -Value $Version
@@ -76,7 +77,7 @@ $tag = if ([string]::IsNullOrWhiteSpace($ReleaseTag)) { $packageVersion } else {
 if ($tag -notmatch '^[^/\\]+$') {
     throw "ReleaseTag must not contain path separators: $tag"
 }
-if ($tag -ne $packageVersion) {
+if ($tag -cne $packageVersion) {
     throw "ReleaseTag must match Version because the package version and the release tag are the same value: Version=$packageVersion ReleaseTag=$tag"
 }
 if ($Repository -notmatch '^[^/\\]+/[^/\\]+$') {
@@ -92,7 +93,8 @@ $manifestRoot = Join-Path $normalizedOutputRoot "q\Qinjingxue\SunPack\$packageVe
 New-Item -ItemType Directory -Path $manifestRoot -Force | Out-Null
 
 $encodedTag = [System.Uri]::EscapeDataString($tag)
-$releaseBaseUrl = "https://github.com/$Repository/releases/download/$encodedTag"
+$projectUrl = "https://github.com/$Repository"
+$releaseBaseUrl = "$projectUrl/releases/download/$encodedTag"
 $x64InstallerUrl = "$releaseBaseUrl/sunpack-windows-x64-$tag-setup.exe"
 $arm64InstallerUrl = "$releaseBaseUrl/sunpack-windows-arm64-$tag-setup.exe"
 $x64Hash = $X64Sha256.ToUpperInvariant()
@@ -102,8 +104,8 @@ $arm64Hash = $Arm64Sha256.ToUpperInvariant()
 # optional and belongs to the installer manifest.
 $releaseDateLine = ""
 if ($ReleaseDate) {
-    $parsedReleaseDate = [datetime]::ParseExact($ReleaseDate, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
-    $releaseDateLine = "ReleaseDate: $($parsedReleaseDate.ToString('yyyy-MM-dd'))"
+    [void][datetime]::ParseExact($ReleaseDate, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
+    $releaseDateLine = "`nReleaseDate: $ReleaseDate"
 }
 
 $versionManifest = @"
@@ -119,12 +121,11 @@ $installerManifest = @"
 # yaml-language-server: `$schema=https://aka.ms/winget-manifest.installer.$manifestVersion.schema.json
 PackageIdentifier: $packageIdentifier
 PackageVersion: $packageVersion
-MinimumOSVersion: 10.0.14393.0
+MinimumOSVersion: 10.0.16299.0
 InstallerType: inno
 Scope: machine
 ElevationRequirement: elevationRequired
-UpgradeBehavior: install
-$releaseDateLine
+UpgradeBehavior: install$releaseDateLine
 InstallerSwitches:
   Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
   SilentWithProgress: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-
@@ -155,13 +156,13 @@ PackageIdentifier: $packageIdentifier
 PackageVersion: $packageVersion
 PackageLocale: en-US
 Publisher: SunPack
-PublisherUrl: https://github.com/Qinjingxue/Sunpack
-PublisherSupportUrl: https://github.com/Qinjingxue/Sunpack/issues
+PublisherUrl: $projectUrl
+PublisherSupportUrl: $projectUrl/issues
 PackageName: SunPack
-PackageUrl: https://github.com/Qinjingxue/Sunpack
-License: MIT and third-party licenses
-LicenseUrl: https://github.com/$Repository/blob/main/docs/licensing.md
-ShortDescription: Windows archive detection, extraction, and recovery tool
+PackageUrl: $projectUrl
+License: MIT
+LicenseUrl: $projectUrl/blob/main/LICENSE
+ShortDescription: Windows archive detection, extraction, and verification tool
 Description: SunPack identifies and processes archives by binary features, including disguised extensions, nested archives, encrypted archives, split volumes, and embedded archives.
 Tags:
   - archive
@@ -170,6 +171,7 @@ Tags:
   - 7zip
   - rar
   - zip
+ReleaseNotesUrl: $projectUrl/releases/tag/$encodedTag
 ManifestType: defaultLocale
 ManifestVersion: $manifestVersion
 "@

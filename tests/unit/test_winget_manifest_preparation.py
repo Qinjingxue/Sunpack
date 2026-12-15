@@ -26,13 +26,24 @@ def _check_complete_multifile_set(tmp_path, result):
         encoding="utf-8"
     )
 
-    assert "PackageVersion: 9.8.7" in version
+    for kind, manifest in (("version", version), ("installer", installer), ("defaultLocale", locale)):
+        assert manifest.startswith(
+            f"# yaml-language-server: $schema=https://aka.ms/winget-manifest.{kind}.1.28.0.schema.json\n"
+        )
+        assert "PackageVersion: 9.8.7" in manifest.splitlines()
+        assert manifest.endswith(f"ManifestType: {kind}\nManifestVersion: 1.28.0\n")
+
+    setup = (ROOT / "installer" / "SunPack.iss").read_text(encoding="utf-8-sig")
+    minimum = next(line.split("=", 1)[1] for line in setup.splitlines() if line.startswith("MinVersion="))
+    assert f"MinimumOSVersion: {minimum}.0" in installer.splitlines()
     assert "DisplayName: SunPack 9.8.7 (x64)" in installer
     assert "DisplayName: SunPack 9.8.7 (arm64)" in installer
     assert "InstallerSha256: " + "A" * 64 in installer
     assert "InstallerSha256: " + "B" * 64 in installer
     assert "  SilentWithProgress: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-" in installer.splitlines()
-    assert "PackageVersion: 9.8.7" in locale
+    assert "License: MIT" in locale.splitlines()
+    assert "LicenseUrl: https://github.com/Qinjingxue/Sunpack/blob/main/LICENSE" in locale
+    assert "ReleaseNotesUrl: https://github.com/Qinjingxue/Sunpack/releases/tag/9.8.7" in locale
 
 
 def _check_package_version(tmp_path, result):
@@ -102,7 +113,7 @@ def _check_does_not_overwrite(tmp_path, first, second):
 CASES = [
     ("complete_multifile", _check_complete_multifile_set, {}),
     ("package_version", _check_package_version, {"Version": "v0.5.1"}),
-    ("release_tag_differs", _check_release_tag_differs, {"ReleaseTag": "v9.8.7"}),
+    ("release_tag_differs", _check_release_tag_differs, {"Version": "v9.8.7", "ReleaseTag": "V9.8.7"}),
     ("published_date", _check_published_date, {"ReleaseDate": "2026-10-03"}),
     ("unspecified_date", _check_unspecified_date, {}),
     ("invalid_calendar_date", _check_invalid_calendar_date, {"ReleaseDate": "2026-02-30"}),
