@@ -424,10 +424,15 @@ fn control_self_wakes_do_not_starve_new_requests() {
 }
 
 #[test]
-fn stage_pool_keeps_main_minimum_capacity_and_nested_rayon_progress() {
+fn stage_pool_respects_available_cores_and_allows_nested_rayon_progress() {
+    const CAPACITY: usize = 4;
+    let expected_threads = CAPACITY.min(crate::core::available_parallelism());
     let small_host = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let scheduler = small_host.install(|| Scheduler::with_capacity(4));
-    assert_eq!(scheduler.pool().unwrap().current_num_threads(), 4);
+    let scheduler = small_host.install(|| {
+        let scheduler = Scheduler::with_capacity(CAPACITY);
+        assert_eq!(scheduler.pool().unwrap().current_num_threads(), expected_threads);
+        scheduler
+    });
     let (entered, entered_rx) = mpsc::channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let held = Arc::clone(&gate);
@@ -444,7 +449,8 @@ fn stage_pool_keeps_main_minimum_capacity_and_nested_rayon_progress() {
             })
         }).await
     }));
-    let progress = (0..4).try_for_each(|_| entered_rx.recv_timeout(Duration::from_secs(10)));
+    // Each task holds a worker until the gate opens. Remaining tasks run afterwards.
+    let progress = (0..expected_threads).try_for_each(|_| entered_rx.recv_timeout(Duration::from_secs(10)));
     *gate.0.lock().unwrap() = true;
     gate.1.notify_all();
     assert_eq!(request.blocking_wait(), vec![3, 5, 7, 9]);
