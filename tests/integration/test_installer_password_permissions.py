@@ -23,12 +23,14 @@ def test_installer_applies_upgrade_policy_before_replacing_application(tmp_path,
         "PathWithoutEntry", "AddMachinePath", "RemoveMachinePath",
         "PowerShellSingleQuotedString", "InstalledVersion",
         "RemoveDataDirectory", "ExistingApplicationDirectory",
-        "ExistingLauncherPath", "UpgradeConfigurationFields", "PrepareToInstall",
+        "ExistingLauncherPath", "QueryWatchRestoreAction", "RestoreWatchAfterUpgrade",
+        "UpgradeConfigurationFields", "PrepareToInstall",
     ):
         match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", source, re.M | re.S)
         assert match is not None, name
         routines.append(match.group().replace("HKLM64", "HKCU").replace("HKLM", "HKCU").replace(uninstall_key, registry_key)
-                        .replace(r"{commonappdata}\SunPack", r"{param:Data}"))
+                        .replace(r"{commonappdata}\SunPack", r"{param:Data}")
+                        .replace("sunpack.exe", "sunpack.cmd"))
     default_files = [line.replace("{#SourceDir}", str(repo_root))
                      .replace(r"{commonappdata}\SunPack", r"{param:Data}")
                      for line in source.splitlines() if line.startswith('Source: "{#SourceDir}\\')
@@ -70,7 +72,8 @@ const
   PathMarkerName = 'PathAddedByInstaller';
 var
   StopStage: Integer;
-  ExistingWatchStateCaptured, RestartWatchAfterUpgrade: Boolean;
+  ExistingWatchStateCaptured: Boolean;
+  WatchRestoreAction: string;
   InitializeLanguageOnInstall, UpgradePrepared: Boolean;
 {{ Task defaults consult the real desktop user's registry. }}
 procedure ApplyStartupTaskDefault;
@@ -79,9 +82,10 @@ end;
 procedure ApplyContextMenuTaskDefault;
 begin
 end;
-function QueryExistingWatchRunning: Boolean;
+function RunInstallerIntegration(const Action: string; var ResultCode: Integer): Boolean;
 begin
-  Result := False;
+  ResultCode := 0;
+  Result := SaveStringToFile(ExpandConstant('{{param:Fixture}}\\watch-action'), Action, True);
 end;
 function StopExistingProcessesAndWait: Boolean;
 begin
@@ -100,6 +104,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     if StopStage <> 2 then RaiseException('Installed before runtime/broker stop');
+    RestoreWatchAfterUpgrade;
     if ExpandConstant('{{param:AddPath|1}}') = '1' then
       if not AddMachinePath then RaiseException('Cannot add PATH');
     if InitializeLanguageOnInstall then
@@ -125,7 +130,7 @@ end;
     cases = [("v1.2.5", False, False), ("v1.2.6", True, False),
              ("v1.3.5-2-gabcdef0", True, False), ("1.4.0", True, False),
              ("1.10.0", True, False), (None, False, True), ("f0df1e68", False, True),
-             ("1.3.5", True, True)]
+             ("1.3.5", True, True), ("v1.5.4", True, False)]
     try:
         for index, (version, migrate, failure) in enumerate(cases):
             fixture = tmp_path / f"case {index} ' [data]"
@@ -135,7 +140,13 @@ end;
                 directory.mkdir(parents=True)
                 (directory / "unrelated.txt").write_bytes(b"user owned")
             (installed / "bin").mkdir()
-            (installed / "bin/sunpack.exe").write_bytes(b"stub")
+            # Reuse the upgrade matrix to exercise the actual status query before
+            # cleanup. An active daemon can be paused even when running is true.
+            status = {"1.4.0": {"running": True}, "1.10.0": {"running": False, "enabled": False},
+                      "v1.5.4": {"running": True, "enabled": False}}.get(version)
+            if status:
+                (installed / "bin/sunpack.cmd").write_text(
+                    '@echo ' + json.dumps({"summary": status}) + '\n@exit /b 0\n', encoding="ascii")
             (custom / "state.snapshot").write_bytes(b"old state")
             (data / ".sunpack_watch").mkdir()
             (data / ".sunpack_watch/state.snapshot").write_bytes(b"old state")
@@ -178,6 +189,9 @@ end;
             else:
                 assert result.returncode == 0, log.read_text(encoding="utf-8-sig", errors="replace")
                 assert (fixture / "completed").read_text() == ("ok" if migrate else "initialize language")
+                action = fixture / "watch-action"
+                expected_action = {"1.4.0": "StartDaemon", "v1.5.4": "DisableWatch"}.get(version)
+                assert (action.read_text() if action.exists() else None) == expected_action
                 assert not installed.exists()
                 assert not (app / "unrelated.txt").exists()
                 assert (app / "sunpack_advanced_config.json").read_bytes() == (

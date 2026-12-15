@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('RegisterToast', 'EnableContextMenu', 'DisableContextMenu', 'EnableStartup',
-        'DisableStartup', 'StartDaemon', 'UninstallToast', 'RemoveGuiPreferences', 'GetContextMenuState')]
+        'DisableStartup', 'StartDaemon', 'DisableWatch', 'UninstallToast', 'RemoveGuiPreferences', 'GetContextMenuState')]
     [string]$Action,
     [switch]$ShellUser,
     [switch]$MigrateContextMenu
@@ -43,9 +43,9 @@ function Invoke-ContextMenu([string]$Mode) {
     finally { $process.Dispose() }
 }
 
-function Invoke-Daemon([string[]]$Arguments) {
-    & $launcher daemon @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "SunPack daemon exited with code $LASTEXITCODE" }
+function Invoke-Launcher([string[]]$Arguments) {
+    & $launcher @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "SunPack $Arguments exited with code $LASTEXITCODE" }
 }
 
 function Invoke-AsShellUser([string]$UserAction) {
@@ -222,9 +222,11 @@ switch ($Action) {
     }
     'EnableContextMenu' { exit (Invoke-ContextMenu 'enable') }
     'DisableContextMenu' { exit (Invoke-ContextMenu 'disable') }
-    'EnableStartup' { Invoke-Daemon @('startup', 'enable') }
-    'DisableStartup' { Invoke-Daemon @('startup', 'disable') }
-    'StartDaemon' { Invoke-Daemon @('start') }
+    'EnableStartup' { Invoke-Launcher @('daemon', 'startup', 'enable') }
+    'DisableStartup' { Invoke-Launcher @('daemon', 'startup', 'disable') }
+    'StartDaemon' { Invoke-Launcher @('daemon', 'start') }
+    # Cold disable starts paused and persists the setting before any Watch recovery.
+    'DisableWatch' { Invoke-Launcher @('watch', 'disable') }
     'UninstallToast' { Remove-Registration $toastAppId }
     'RemoveGuiPreferences' { Remove-Registration 'HKCU:\Software\SunPack\GUI' }
     default { throw "Invalid shell-user action: $Action" }
