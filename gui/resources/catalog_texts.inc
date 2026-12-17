@@ -1219,14 +1219,14 @@ constexpr Message ui_messages[] = {
         "시작 실패({stage}): {detail}",
     }},
     {"startupOff", {
-        "关闭开机自启",
+        "关闭",
         "Turn off",
         "關閉",
         "オフにする",
         "끄기",
     }},
     {"startupOn", {
-        "开启开机自启",
+        "开启",
         "Turn on",
         "開啟",
         "オンにする",
