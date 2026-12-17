@@ -1,10 +1,11 @@
 use super::windows;
 use crate::core::{config::Config, i18n::Language, resources};
+use crate::path_keys::path_key;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 fn check(name: &str, status: &str, detail: impl Into<String>) -> Value {
     let mut row = json!({"name":name,"status":status});
@@ -51,37 +52,18 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
     ];
     if let Some(root) = resources::package_root() {
         checks.push(checked("data_dir", data_directory()));
-        checks.push(checked(
-            "broker_service",
-            machine_command(
-                r"SYSTEM\CurrentControlSet\Services\SunPackWatchBroker",
-                "ImagePath",
-                &root.join("service/sunpack-watch-broker.exe"),
-                None,
-                language,
-            ),
-        ));
-        checks.push(checked(
-            "toast_registration",
-            machine_command(
-                r"Software\Classes\CLSID\{C5A6B4E9-3184-44E2-9F15-6A71804F7A36}\LocalServer32",
-                "",
-                &root.join("bin/sunpack.exe"),
-                Some("--toast-activated"),
-                language,
-            ),
-        ));
+        checks.push(checked("broker_service", broker_service(root, language)));
         checks.push(
-            machine_path(&root, language)
+            machine_path(root, language)
                 .unwrap_or_else(|error| check("machine_path", "fail", error.to_string())),
         );
         checks.push(
-            context_menu(&root, language)
+            context_menu(root, language)
                 .unwrap_or_else(|error| check("context_menu", "fail", error.to_string())),
         );
         checks.push(match windows::startup_status() {
             Ok(Some(command)) => match windows::startup_command() {
-                Ok(expected) if normalize_command(&expected) == normalize_command(&command) => {
+                Ok(expected) if command_matches(&command, &expected) => {
                     check("startup", "ok", command)
                 }
                 _ => check(
@@ -95,15 +77,11 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
         });
     }
     checks.push(match settings {
-        _ if !config_valid => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
-        Ok((_, settings)) if settings.watch.toast_enabled => checked(
-            "toast",
-            windows::ToastLibrary::load(cwd)
-                .and_then(|library| library.presenter().map(drop))
-                .map(|_| String::new()),
-        ),
-        Ok(_) => check("toast", "skip", language.text("cli.doctor.detail.disabled")),
-        Err(_) => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
+        Ok((_, settings)) if config_valid && settings.watch.toast_enabled => {
+            checked("toast", toast(cwd, language))
+        }
+        _ if config_valid => check("toast", "skip", language.text("cli.doctor.detail.disabled")),
+        _ => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
     });
     match super::watch::diagnostic_roots(cwd) {
         Ok(roots) => {
@@ -144,50 +122,71 @@ fn data_directory() -> io::Result<String> {
 }
 
 fn normalized_path(value: &str) -> String {
-    value
-        .trim()
-        .trim_matches('"')
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    path_key(value.trim().trim_matches('"').trim_end_matches(['\\', '/']))
 }
 
-fn normalize_command(value: &str) -> String {
-    value
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
-}
-
-fn machine_command(
-    key: &str,
-    name: &str,
-    target: &Path,
-    argument: Option<&str>,
-    language: Language,
-) -> io::Result<String> {
-    registration_detail(windows::registry_text(HKEY_LOCAL_MACHINE, key, name)?, target, argument, language)
-}
-
-fn registration_detail(text: Option<String>, target: &Path, argument: Option<&str>, language: Language) -> io::Result<String> {
-    let text = text.ok_or_else(|| io::Error::other(language.text(if argument.is_some() {
-        "cli.doctor.detail.com_missing"
-    } else {
-        "cli.doctor.detail.service_missing"
-    })))?;
-    let normalized = text.replace('/', "\\").to_lowercase();
-    if !normalized.contains(&normalized_path(&target.to_string_lossy()))
-        || argument.is_some_and(|argument| !text.contains(argument))
-    {
-        let key = if argument.is_some() {
-            "cli.doctor.detail.activation_stale"
-        } else {
-            "cli.doctor.detail.service_wrong_path"
-        };
-        return Err(io::Error::other(language.translate(key, &[("command", &text)])));
+// SunPack quotes its paths. Match those as Windows paths, and everything
+// else literally (including Explorer placeholders and case-sensitive flags).
+fn command_matches(actual: &str, expected: &str) -> bool {
+    let mut fields = actual.split('"');
+    for (i, wanted) in expected.split('"').enumerate() {
+        let Some(field) = fields.next() else { return false };
+        if field != wanted && (i % 2 == 0 || wanted.starts_with('%') || path_key(field) != path_key(wanted)) {
+            return false;
+        }
     }
-    Ok(if argument.is_some() { text } else { target.display().to_string() })
+    fields.next().is_none()
+}
+
+fn required_file(path: &Path, language: Language) -> io::Result<String> {
+    let path_text = path.display().to_string();
+    if !path.is_file() {
+        return Err(io::Error::other(language.translate("cli.doctor.detail.file_missing", &[("path", &path_text)])));
+    }
+    Ok(path_text)
+}
+
+fn broker_service(root: &Path, language: Language) -> io::Result<String> {
+    let command = windows::registry_text(
+        HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services\SunPackWatchBroker", "ImagePath",
+    )?.ok_or_else(|| io::Error::other(language.text("cli.doctor.detail.service_missing")))?;
+    let target = root.join(r"service\sunpack-watch-broker.exe");
+    if !command_matches(&command, &format!(r#""{}""#, target.display())) {
+        return Err(io::Error::other(language.translate("cli.doctor.detail.service_wrong_path", &[("command", &command)])));
+    }
+    required_file(&target, language)
+}
+
+fn toast(cwd: &Path, language: Language) -> io::Result<String> {
+    windows::ToastLibrary::load(cwd)
+        .and_then(|library| library.presenter().map(drop))
+        .map_err(|error| io::Error::other(language.translate(
+            "cli.doctor.detail.presenter_failed", &[("error", &error.to_string())],
+        )))?;
+    if resources::package_root().is_some() {
+        const CLSID: &str = "{C5A6B4E9-3184-44E2-9F15-6A71804F7A36}";
+        let server = format!(r"Software\Classes\CLSID\{CLSID}\LocalServer32");
+        let launcher = resources::launcher_path(cwd)?;
+        for name in ["", "ServerExecutable"] {
+            let value = windows::registry_text(HKEY_LOCAL_MACHINE, &server, name)?
+                .ok_or_else(|| io::Error::other(language.text("cli.doctor.detail.com_missing")))?;
+            let valid = if name.is_empty() {
+                command_matches(&value, &format!(r#""{}" --toast-activated"#, launcher.display()))
+            } else {
+                path_key(&value) == path_key(&launcher.to_string_lossy())
+            };
+            if !valid {
+                return Err(io::Error::other(language.translate("cli.doctor.detail.activation_stale", &[("command", &value)])));
+            }
+        }
+        let activator = windows::registry_text(
+            HKEY_CURRENT_USER, r"Software\Classes\AppUserModelId\SunPack.Watch.Toast", "CustomActivator",
+        )?;
+        if !activator.is_some_and(|value| value.eq_ignore_ascii_case(CLSID)) {
+            return Err(io::Error::other(language.text("cli.doctor.detail.activator_invalid")));
+        }
+    }
+    Ok(String::new())
 }
 
 fn machine_path(root: &Path, language: Language) -> io::Result<Value> {
@@ -234,44 +233,61 @@ fn machine_path(root: &Path, language: Language) -> io::Result<Value> {
     ))
 }
 
+// Match the three entry points published by gui/src/context_menu.cpp.
+// A leftover class or a parent without its link is a partial installation.
 fn context_menu(root: &Path, language: Language) -> io::Result<Value> {
-    let parents = [
-        r"Software\Classes\Directory\shell\SunPack",
-        r"Software\Classes\Directory\Background\shell\SunPack",
-        r"Software\Classes\*\shell\SunPack",
+    let menus = [
+        (r"Directory", "SunPack.FolderContextMenu", r#""%1\.""#),
+        (r"Directory\Background", "SunPack.BackgroundContextMenu", r#""%V\.""#),
+        ("*", "SunPack.FileContextMenu", r#""%1""#),
     ];
-    let mut count = 0;
-    for parent in parents {
-        count += usize::from(windows::registry_key_exists(HKEY_LOCAL_MACHINE, parent)?);
-    }
-    if count == 0 {
-        return Ok(check("context_menu", "skip", language.text("cli.doctor.detail.not_installed")));
-    }
-    if count != parents.len() {
-        return Ok(check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete")));
-    }
-    let target = normalized_path(&root.join("bin/sunpack.exe").to_string_lossy());
-    for class in [
-        "SunPack.FolderContextMenu",
-        "SunPack.BackgroundContextMenu",
-        "SunPack.FileContextMenu",
-    ] {
-        let key = format!(r"Software\Classes\{class}\shell\DirectExtract\command");
-        let command = windows::registry_text(HKEY_LOCAL_MACHINE, &key, "")?
-            .ok_or_else(|| io::Error::other(language.translate("cli.doctor.detail.command_missing", &[("key", &key)])))?;
-        if !command.replace('/', "\\").to_lowercase().contains(&target) {
-            return Ok(check(
-                "context_menu",
-                "fail",
-                language.translate("cli.doctor.detail.command_wrong_launcher", &[("command", &command)]),
-            ));
+    let mut installed = 0;
+    for (surface, class, _) in menus {
+        let parent = format!(r"Software\Classes\{surface}\shell\SunPack");
+        match windows::registry_text(HKEY_CURRENT_USER, &parent, "ExtendedSubCommandsKey")? {
+            Some(link) if link.eq_ignore_ascii_case(class) => installed += 1,
+            None if !windows::registry_key_exists(HKEY_CURRENT_USER, &parent)?
+                && !windows::registry_key_exists(HKEY_CURRENT_USER, &format!(r"Software\Classes\{class}"))? => {}
+            _ => return Ok(check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete"))),
         }
     }
-    Ok(check(
-        "context_menu",
-        "ok",
-        root.join("bin/sunpack.exe").display().to_string(),
-    ))
+    if installed == 0 {
+        return Ok(check("context_menu", "skip", language.text("cli.doctor.detail.not_installed")));
+    }
+    if installed != menus.len() {
+        return Ok(check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete")));
+    }
+
+    let cli = required_file(&root.join(r"bin\sunpack.exe"), language)?;
+    let gui = required_file(&root.join("SunPackGUI.exe"), language)?;
+    let watch = format!(r#""{gui}" --cli "{cli}" --app-root "{}" --shell-watch"#, root.display());
+    for (surface, class, target) in menus {
+        let verify = |verb: &str, expected: String| -> io::Result<()> {
+            let key = format!(r"Software\Classes\{class}\shell\{verb}\command");
+            let command = windows::registry_text(HKEY_CURRENT_USER, &key, "")?
+                .ok_or_else(|| io::Error::other(language.translate("cli.doctor.detail.command_missing", &[("key", &key)])))?;
+            if !command_matches(&command, &expected) {
+                return Err(io::Error::other(language.translate(
+                    "cli.doctor.detail.command_invalid", &[("key", &key), ("command", &command)],
+                )));
+            }
+            Ok(())
+        };
+        let extract = format!(r#""{cli}" extract {target}"#);
+        if surface == "*" {
+            verify("DirectExtract", format!("{extract} -d -pa"))?;
+            verify("PromptPassword", format!("{extract} -a -d -pa"))?;
+        } else {
+            let base = format!("{extract} -o {target}");
+            verify("DirectExtract", format!("{base} -pa"))?;
+            verify("PromptPassword", format!("{base} -a -pa"))?;
+            verify("RecursiveExtract", format!("{base} -R -pa"))?;
+            verify("WatchFolder", format!("{watch} add {target}"))?;
+            verify("WatchFolderRecursive", format!("{watch} add {target} -R"))?;
+            verify("UnwatchFolder", format!("{watch} remove {target}"))?;
+        }
+    }
+    Ok(check("context_menu", "ok", ""))
 }
 
 pub(super) fn label(name: &str, language: Language) -> String {

@@ -38,13 +38,31 @@ def test_config_reload_and_literal_password_sources(package, tmp_path):
 
 
 def test_doctor_uses_the_packaged_toast_presenter(package, repo_root):
+    def toast_check(report):
+        assert report["summary"]["checks"] == len(report["items"])
+        row, = [item for item in report["items"] if item["name"].startswith("toast")]
+        assert row["name"] == "toast"
+        return row
+
+    disabled = toast_check(json.loads(package.run("doc", "-j").stdout))
+    assert disabled == {"name": "toast", "status": "skip", "detail": "disabled"}
+    package.configure(watch={"toast_enabled": True})
+    missing = toast_check(package.json("doctor", code=1))
+    assert missing["status"] == "fail" and "sunpack_toast.dll" in missing["detail"]
+
+    # This temporary package has a working presenter but no COM registration
+    # pointing to it, even if a different SunPack is installed on the host.
     toast = native_build_dir(repo_root, *selected_build(), "toast_host") / "sunpack_toast.dll"
     shutil.copyfile(toast, package.launcher.parents[1] / "tools" / toast.name)
-    package.configure(live=False, watch={"toast_enabled": True})
-
-    result = package.run("doctor", "-j")
-    check = next(row for row in json.loads(result.stdout)["items"] if row["name"] == "toast")
-    assert check["status"] == "ok", check
+    report = package.json("doctor", code=1)
+    check = toast_check(report)
+    assert check["status"] == "fail" and check["detail"] in report["errors"]
+    assert check["detail"].startswith(("machine COM registration is missing", "activation command is stale:"))
+    text = package.run("doc")
+    assert text.returncode == 1
+    assert [line for line in (text.stdout + text.stderr).splitlines() if "] Toast" in line] == [
+        f"[FAIL] Toast: {check['detail']}"
+    ]
 
 
 def test_cli_and_watch_localization_after_config_reload(package):
@@ -101,6 +119,7 @@ def test_invalid_config_diagnostics_preserve_last_good_request_settings(package,
             ]
     doctor = package.json("doctor", code=1)
     assert next(row for row in doctor["items"] if row["name"] == "config")["status"] == "fail"
+    assert next(row for row in doctor["items"] if row["name"] == "toast")["detail"] == "configuration is invalid"
     assert package.json("scan", archive)["summary"]["archive_count"] == 1
 
     good["embedded_scan"] = {"enabled": False}

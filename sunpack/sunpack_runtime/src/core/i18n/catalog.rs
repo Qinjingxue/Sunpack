@@ -420,7 +420,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
     ]),
     ("cli.doctor.check.data_dir", ["Program data", "程序数据目录", "程式資料目錄", "プログラムデータフォルダー", "프로그램 데이터 폴더"]),
     ("cli.doctor.check.machine_path", ["Machine PATH", "系统 PATH", "系統 PATH", "システムの PATH", "시스템 PATH"]),
-    ("cli.doctor.check.native", ["Native module", "Native 模块", "原生模組", "ネイティブモジュール", "네이티브 모듈"]),
+    ("cli.doctor.check.native", ["Runtime", "运行时", "執行階段", "ランタイム", "런타임"]),
     ("cli.doctor.check.sevenzip_worker", [
         "SevenZip worker",
         "SevenZip worker",
@@ -436,7 +436,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "Windows 자동 시작",
     ]),
     ("cli.doctor.check.toast", ["Toast", "Toast", "桌面通知", "デスクトップ通知", "바탕 화면 알림"]),
-    ("cli.doctor.check.toast_registration", ["Toast registration", "Toast 注册", "通知註冊", "通知の登録", "알림 등록"]),
     ("cli.doctor.check.watch_root", ["Watch root", "监控目录", "監控資料夾", "監視フォルダー", "모니터링 폴더"]),
     ("cli.doctor.detail.activation_stale", [
         "activation command is stale: {command}",
@@ -445,6 +444,13 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "アクティブ化コマンドが古くなっています：{command}",
         "활성화 명령이 오래되었습니다: {command}",
     ]),
+    ("cli.doctor.detail.activator_invalid", [
+        "current user's CustomActivator is missing or incorrect",
+        "当前用户的 CustomActivator 缺失或不正确",
+        "目前使用者的 CustomActivator 遺失或不正確",
+        "現在のユーザーの CustomActivator が未登録または無効です",
+        "현재 사용자의 CustomActivator가 없거나 올바르지 않습니다",
+    ]),
     ("cli.doctor.detail.com_missing", [
         "machine COM registration is missing",
         "缺少系统 COM 注册",
@@ -452,19 +458,19 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "システムの COM 登録が見つかりません",
         "시스템 COM 등록이 없습니다",
     ]),
+    ("cli.doctor.detail.command_invalid", [
+        "invalid command at {key}: {command}",
+        "命令不正确（{key}）：{command}",
+        "指令不正確（{key}）：{command}",
+        "{key} のコマンドが正しくありません：{command}",
+        "{key}의 명령이 올바르지 않습니다: {command}",
+    ]),
     ("cli.doctor.detail.command_missing", [
         "missing command: {key}",
         "缺少命令：{key}",
         "缺少指令：{key}",
         "コマンドが見つかりません：{key}",
         "명령이 없습니다: {key}",
-    ]),
-    ("cli.doctor.detail.command_wrong_launcher", [
-        "command points to another launcher: {command}",
-        "命令指向其他启动器：{command}",
-        "指令指向其他啟動器：{command}",
-        "コマンドが別のランチャーを参照しています：{command}",
-        "명령이 다른 런처를 가리킵니다: {command}",
     ]),
     ("cli.doctor.detail.config_invalid", [
         "configuration is invalid",
@@ -474,6 +480,13 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "설정이 올바르지 않습니다",
     ]),
     ("cli.doctor.detail.disabled", ["disabled", "已禁用", "已停用", "無効", "꺼짐"]),
+    ("cli.doctor.detail.file_missing", [
+        "file missing or inaccessible: {path}",
+        "文件不存在或无法访问：{path}",
+        "檔案不存在或無法存取：{path}",
+        "ファイルが存在しないかアクセスできません：{path}",
+        "파일이 없거나 접근할 수 없습니다: {path}",
+    ]),
     ("cli.doctor.detail.install_marker_invalid", [
         "invalid installer marker: {value}",
         "安装程序标记无效：{value}",
@@ -516,6 +529,13 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "無法讀取系統 PATH",
         "システムの PATH を取得できません",
         "시스템 PATH를 읽을 수 없습니다",
+    ]),
+    ("cli.doctor.detail.presenter_failed", [
+        "notification component failed to initialize: {error}",
+        "通知组件初始化失败：{error}",
+        "通知元件初始化失敗：{error}",
+        "通知コンポーネントの初期化に失敗しました：{error}",
+        "알림 구성 요소 초기화 실패: {error}",
     ]),
     ("cli.doctor.detail.root_missing", [
         "directory not found",
@@ -772,7 +792,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "  ユーザー入力：{value}",
         "  사용자 입력: {value}",
     ]),
-    ("cli.pause", ["Wait for Enter before exit (extract only on failure)", "退出前等待回车（解压仅在失败时等待）", "離開前等待 Enter（解壓縮僅在失敗時等待）", "Enter キーを押して終了（展開は失敗時のみ）", "Enter를 눌러 종료 (압축 풀기는 실패한 경우에만 대기)"]),
+    ("cli.pause", ["Wait for Enter before exit", "退出前等待回车", "離開前等待 Enter", "Enter キーを押して終了", "Enter를 눌러 종료"]),
     ("cli.persistent_identity_required", [
         "sunpack persistent process requires the native launcher runtime identity",
         "sunpack 持久进程需要 native 启动器提供运行时标识",

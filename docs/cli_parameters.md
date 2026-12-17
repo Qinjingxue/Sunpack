@@ -264,7 +264,7 @@ sunpack.exe doctor [-j]
 sunpack.exe doc [-j]
 ```
 
-`doctor` performs a read-only check of the configuration, the native extension, `7z.dll`, the SevenZip worker, Windows notification capability, and the configured monitored roots. A monitored root that does not exist is reported as a warning; the command never starts continuous monitoring or a real extraction, and never modifies the registry. The exit code is `1` when any check fails, and `0` when there are only warnings or skipped items.
+`doctor` checks the configuration, runtime, SevenZip worker, Windows notifications and configured watch roots. For installed packages it also checks the data directory, Watch Broker service registration, system PATH, current user’s Explorer menus and Windows startup. Toast reports notification initialization and activation registration as one item. Disabled notifications are skipped. Missing watch roots produce warnings. The command does not start monitoring, extract archives, send notifications or modify the registry. It exits with `1` if any check fails and `0` otherwise.
 
 ## version
 
