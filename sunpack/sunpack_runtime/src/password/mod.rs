@@ -85,7 +85,7 @@ pub(crate) struct PasswordVerification {
     pub(crate) message: String,
     pub(crate) final_confirmation_required: Option<bool>,
     pub(crate) match_evidence: Option<&'static str>,
-    pub(crate) read_fault: Option<ReadFault>,
+    pub(crate) read_fault: Option<Arc<ReadFault>>,
 }
 
 impl PasswordVerification {
@@ -115,14 +115,14 @@ impl PasswordVerification {
     }
 }
 
-fn password_read_fault_status(fault: &ReadFault) -> PasswordVerification {
+fn password_read_fault_status(fault: &Arc<ReadFault>) -> PasswordVerification {
     let status = if fault.possible_missing_volume() {
         "needs_volume_or_tail_damaged"
     } else {
         "damaged"
     };
     PasswordVerification {
-        read_fault: Some(fault.clone()),
+        read_fault: Some(Arc::clone(fault)),
         ..PasswordVerification::status(status, fault.to_string())
     }
 }

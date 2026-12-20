@@ -18,7 +18,6 @@ pub(crate) struct CleanupReceipt<'a> {
 
 // Ok(false) settles an absent or replaced source without touching its namespace.
 // Open without write sharing, then validate and unlink the very same handle.
-#[cfg(windows)]
 pub(crate) fn clean_source(source: &CleanupSource, durable: bool) -> io::Result<bool> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -62,7 +61,6 @@ pub(crate) fn clean_source(source: &CleanupSource, durable: bool) -> io::Result<
     Ok(true)
 }
 
-#[cfg(windows)]
 fn recycle_info_path(payload: &Path) -> Option<PathBuf> {
     let bin = payload.parent()?.parent()?;
     if !bin.file_name()?.eq_ignore_ascii_case("$Recycle.Bin") {
@@ -75,13 +73,12 @@ fn recycle_info_path(payload: &Path) -> Option<PathBuf> {
 // The Shell rename can survive power loss while its separate restore record is
 // still zero-filled. The outstanding cleanup receipt already identifies both
 // the payload and its original name. Look up that object only on a departed path.
-#[cfg(windows)]
 fn repair_recycle_info(source: &CleanupSource) -> io::Result<()> {
     use std::{fs::{File, OpenOptions}, io::{Read, Seek, Write},
         os::windows::{ffi::{OsStrExt, OsStringExt}, fs::{MetadataExt, OpenOptionsExt}, io::{AsRawHandle, FromRawHandle}}};
     use windows_sys::Win32::{Foundation::INVALID_HANDLE_VALUE, Storage::FileSystem::*};
 
-    let (_, id) = source.generation.object_id().unwrap();
+    let (_, id) = source.generation.object_id();
     let descriptor = if id[8..] == [0; 8] {
         FILE_ID_DESCRIPTOR { dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32, Type: FileIdType,
             Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: i64::from_le_bytes(id[..8].try_into().unwrap()) } }
@@ -165,12 +162,6 @@ fn repair_recycle_info(source: &CleanupSource) -> io::Result<()> {
     record.sync_all()
 }
 
-#[cfg(not(windows))]
-pub(crate) fn clean_source(_: &CleanupSource, _: bool) -> io::Result<bool> {
-    Err(io::Error::new(io::ErrorKind::Unsupported, "generation-checked deletion requires Windows"))
-}
-
-#[cfg(windows)]
 pub(super) fn recycle(path: &Path) -> io::Result<()> {
     use std::{ffi::c_void, os::windows::ffi::OsStrExt, ptr::null_mut};
     use windows_sys::core::GUID;
@@ -296,12 +287,4 @@ pub(super) fn recycle(path: &Path) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(not(windows))]
-pub(super) fn recycle(_: &Path) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "recycling requires Windows",
-    ))
 }

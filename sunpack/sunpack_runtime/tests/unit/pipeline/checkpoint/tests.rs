@@ -184,9 +184,8 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
     let interrupted: InputCheckpoint = serde_json::from_value(interrupted).unwrap();
     assert!(!interrupted.valid_for(&input, &generations));
     let mut metadata_only = serde_json::to_value(&partial).unwrap();
-    metadata_only["sources"][0]["generation"]["created"] = serde_json::json!([false, 1, 0]);
-    #[cfg(windows)]
-    { metadata_only["sources"][0]["generation"]["windows"]["change_time"] = serde_json::json!(1); }
+    metadata_only["sources"][0]["generation"]["created"] = serde_json::json!(1);
+    metadata_only["sources"][0]["generation"]["change_time"] = serde_json::json!(1);
     let metadata_only: InputCheckpoint = serde_json::from_value(metadata_only).unwrap();
     assert!(metadata_only.valid_for(&input, &generations));
     let mut changed = input.clone();

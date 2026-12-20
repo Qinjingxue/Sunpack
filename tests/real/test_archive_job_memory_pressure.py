@@ -4,7 +4,6 @@ import random
 import shutil
 from pathlib import Path
 
-import psutil
 import pytest
 
 from tests.helpers.native_fixture import file_inventory
@@ -55,8 +54,7 @@ def decoder_archives(tmp_path_factory):
 
 
 def _assert_runtime_in_job(package, job):
-    state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    owner = package.runtime_owner()
     assert job.contains(owner.pid), owner
     return owner
 

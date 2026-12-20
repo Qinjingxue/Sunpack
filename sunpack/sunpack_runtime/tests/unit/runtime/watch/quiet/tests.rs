@@ -31,18 +31,16 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     assert!(Arc::ptr_eq(&owner.0, &signal.0));
     let now = Instant::now();
     let mut candidate = WatchCandidateRow {
-        path: "path".into(), size: 100, mtime: 0.0,
-        observation: crate::filesystem::WatchFileObservation {
-            file_id: "one".into(), change_usn: 1,
-            change_reasons: Some(sunpack_usn_core::ChangeReasons { all: 1, without_close: 1 }),
-        },
+        path: "path".into(), baseline: FileBaseline { size: 100, mtime: 0.0,
+            file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 1 },
+        change_reasons: Some(sunpack_usn_core::ChangeReasons { all: 1, without_close: 1 }),
     };
     for index in 0..20 {
-        candidate.size += 1;
-        candidate.mtime = index as f64 * 0.2;
-        candidate.observation.change_usn += 1;
+        candidate.baseline.size += 1;
+        candidate.baseline.mtime = index as f64 * 0.2;
+        candidate.baseline.change_usn += 1;
         signal.0.state.lock().unwrap().record(&candidate,
-            after(now, candidate.mtime), candidate.mtime, false, None);
+            after(now, candidate.baseline.mtime), candidate.baseline.mtime, false, None);
     }
     let before = owner.summary();
     assert!((before.seconds - 0.26572734408646687).abs() < 1e-9);
@@ -52,11 +50,11 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
         false, false, None), deadline);
     assert_eq!(owner.summary(), before); // scheduler drain does not relearn
     // An older scheduler probe cannot overwrite a newer callback sample.
-    candidate.size -= 1;
-    candidate.observation.change_usn -= 1;
+    candidate.baseline.size -= 1;
+    candidate.baseline.change_usn -= 1;
     owner.content_deadline(&candidate, now, 0.0, false, false, None);
     assert_eq!(owner.summary(), before);
-    candidate.observation.change_reasons.as_mut().unwrap().all = CLOSE;
+    candidate.change_reasons.as_mut().unwrap().all = CLOSE;
     owner.metadata(&candidate, now);
     owner.boundary_observation(&candidate, now, 0.0, 0.5);
     assert_eq!(owner.summary(), before); // delayed CLOSE/probe cannot reset newer samples
@@ -65,9 +63,9 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     owner.metadata(&candidate, after(now, 101.0));
     owner.accelerate(after(now, 101.0), after(now, 101.0));
     assert_eq!(owner.deadline(), Some(after(now, 101.0)));
-    candidate.size += 2;
-    candidate.observation.change_usn += 2;
-    candidate.observation.change_reasons.as_mut().unwrap().all = 1;
+    candidate.baseline.size += 2;
+    candidate.baseline.change_usn += 2;
+    candidate.change_reasons.as_mut().unwrap().all = 1;
     owner.content_deadline(&candidate, after(now, 102.0), 102.0, false, false, None);
     let latest = owner.deadline();
     owner.accelerate(after(now, 101.0), after(now, 101.0));
@@ -105,17 +103,15 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     let now = Instant::now();
     let mut state = ActivityState::default();
     let mut row = WatchCandidateRow {
-        path: "path".into(), size: 0, mtime: 0.0,
-        observation: crate::filesystem::WatchFileObservation {
-            file_id: "one".into(), change_usn: 0,
-            change_reasons: Some(sunpack_usn_core::ChangeReasons { all: 1, without_close: 1 }),
-        },
+        path: "path".into(), baseline: FileBaseline { size: 0, mtime: 0.0,
+            file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 0 },
+        change_reasons: Some(sunpack_usn_core::ChangeReasons { all: 1, without_close: 1 }),
     };
     let advance = |row: &mut WatchCandidateRow, at: f64, flags: u32| {
-        row.size += 1;
-        row.mtime = at;
-        row.observation.change_usn += 1;
-        row.observation.change_reasons.as_mut().unwrap().all = flags;
+        row.baseline.size += 1;
+        row.baseline.mtime = at;
+        row.baseline.change_usn += 1;
+        row.change_reasons.as_mut().unwrap().all = flags;
     };
     for at in [0.0, 2.0, 4.0] {
         advance(&mut row, at, 1);
@@ -156,7 +152,7 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
 
     // A replacement observed with CLOSE must lose the old file's cadence.
     advance(&mut row, 6.4, 1 | CLOSE);
-    row.observation.file_id = "replacement".into();
+    row.baseline.file_id = crate::filesystem::FileId::from_bytes(&2u64.to_le_bytes());
     let replaced = after(now, 6.4);
     state.record(&row, replaced, 6.4, false, None);
     assert_eq!(state.due, Some(replaced));

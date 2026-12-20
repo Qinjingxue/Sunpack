@@ -482,7 +482,7 @@ impl CandidateSet {
                     failure.evidence = Some(Box::new(super::FailureEvidence {
                         stage: Some("password_preflight".into()),
                         native_kind: Some(result.status.into()),
-                        archive_read_fault: result.read_fault.as_ref().map(Into::into),
+                        archive_read_fault: result.read_fault.as_deref().map(|fault| Arc::new(fault.into())),
                         ..Default::default()
                     }));
                     return Ok(Err(failure));

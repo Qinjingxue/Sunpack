@@ -40,6 +40,21 @@ impl NativeDiscoveryScope {
             && !self.excludes_key(key)
     }
 
+    /// An output may contain the watched root instead of being inside it.
+    pub(crate) fn output_target<'a>(&'a self, key: &'a str) -> Option<&'a str> {
+        if self.contains_key(key) { Some(key) }
+        else if crate::watch_store::is_path_under(self.key(), key) { Some(self.key()) }
+        else { None }
+    }
+
+    /// Explicit dependencies can live outside this scope. Ordinary output
+    /// inventory must respect disabled roots and independently watched children.
+    pub(crate) fn output_inventory(&self, target: &str, dependency: bool) -> Self {
+        let mut view = Self::new(target.to_owned(), None, Vec::new());
+        if !dependency { view.excluded.clone_from(&self.excluded); }
+        view
+    }
+
     fn excludes_key(&self, key: &str) -> bool {
         let Some(excluded) = &self.excluded else {
             return false;

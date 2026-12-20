@@ -7,7 +7,6 @@ fn ascii_password_bytes_are_borrowed_unchanged() {
     assert_eq!(&*encoded, b"secret-123");
 }
 
-#[cfg(windows)]
 #[test]
 fn non_ascii_password_uses_the_ansi_codepage_like_7zip() {
     extern "system" {

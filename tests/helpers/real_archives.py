@@ -8,7 +8,6 @@ import struct
 import subprocess
 import tarfile
 import zipfile
-import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -342,6 +341,19 @@ def create_7z_archive(
             raise FileNotFoundError("7z SFX module is required for SFX samples.")
         cmd.append(f"-sfx{sfx_path}")
     run_cmd(cmd, output_path.parent)
+
+
+def write_zip_member(path, name, content):
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(name, content)
+
+
+def zip_bytes(entries, *, compression=zipfile.ZIP_DEFLATED):
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=compression) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
 
 
 def create_zip_archive(

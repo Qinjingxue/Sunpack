@@ -5,12 +5,6 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
-
-import pytest
-
-
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows process/PowerShell boundary")
 
 
 def test_acceptance_runs_native_commands_and_rejects_incomplete_reports(tmp_path, repo_root):

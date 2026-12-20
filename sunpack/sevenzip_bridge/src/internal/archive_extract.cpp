@@ -13,23 +13,15 @@
 
 #include "sevenzip_streams.hpp"
 
-#ifdef _WIN32
 #include "sevenzip_async_output.hpp"
 #include "sevenzip_space_directory.hpp"
 #include "Windows/PropVariant.h"
-#endif
-
-#ifdef _WIN32
 
 #include <algorithm>
 #include <utility>
 
-#endif
-
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     namespace
     {
@@ -217,8 +209,6 @@ namespace sunpack::sevenzip
 
     } // namespace
 
-#endif
-
     ExtractArchiveResult extract_archive(
         const std::wstring &archive_path,
         const std::vector<std::wstring> &part_paths,
@@ -234,11 +224,10 @@ namespace sunpack::sevenzip
         std::shared_ptr<std::atomic<bool>> cancel_token,
         bool output_inventory)
     {
-#ifdef _WIN32
         ExtractArchiveResult result;
 
 #ifdef SUP7Z_DEBUG
-        auto pipeline_timing = pipeline_timing_enabled() ? std::make_unique<PipelineTiming>(true) : nullptr;
+        auto pipeline_timing = pipeline_timing_enabled() ? std::make_unique<PipelineTiming>() : nullptr;
         result.input_trace.pipeline_timing = pipeline_timing.get();
         struct PipelineTimingCapture final
         {
@@ -264,9 +253,6 @@ namespace sunpack::sevenzip
 
         const std::filesystem::path output_root(win32_extended_path(output_dir));
         {
-            // The space gate must come from the already existing shared_writer: this runs
-            // before ExtractToDiskCallback exists, and the writer is the only gate source.
-            auto *space_gate = shared_writer->volume_state()->space_gate.get();
             // 终态谓词：显式取消（executor stop() 会置真 cancel_tokens_）或
             // writer 整体停止（registry shutdown → AsyncFileWriter::finish()）。
             const TerminalPredicate space_terminal = [&cancel_token, &shared_writer]
@@ -286,7 +272,7 @@ namespace sunpack::sevenzip
 #endif
                 directory_ready = create_directories_with_space_gate(
                     output_root,
-                    space_gate,
+                    *shared_writer->space_gate(),
                     space_terminal,
                     &prepare_error);
             }
@@ -320,7 +306,7 @@ namespace sunpack::sevenzip
         // before the right one gets its turn. Keep search for carrier fallback.
         const UInt64 start_only = 0;
         const bool bounded_composition = current_extraction_replay && current_extraction_replay->volumes.started;
-        OpenedArchiveStream input{};
+        CMyComPtr<IInStream> input;
         for (std::size_t attempt_index = 0; attempt_index < formats.count * (bounded_composition ? 1 : 2); ++attempt_index)
         {
             if (cancel_token && cancel_token->load(std::memory_order_acquire)) {
@@ -374,12 +360,12 @@ namespace sunpack::sevenzip
 #endif
                 // All handlers in this attempt use the same logical input.
                 // Rewind it instead of reopening and restating its volumes.
-                if (!input.stream || input.stream->Seek(0, STREAM_SEEK_SET, nullptr) != S_OK)
+                if (!input || input->Seek(0, STREAM_SEEK_SET, nullptr) != S_OK)
                     input = open_archive_stream(archive_path, part_paths, &result.input_trace,
                         prefetch_config, input_ranges, nullptr, mode);
             }
 
-            if (!input.opened)
+            if (!input)
             {
 
                 const HRESULT error = static_cast<HRESULT>(result.input_trace.read_hresult);
@@ -414,10 +400,10 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
             {
                 PipelinePrepareScope scope(pipeline_timing.get(), PipelinePreparePhase::ArchiveOpen);
-                hr = archive->Open(input.stream.Interface(), search_limit, open_callback.Interface());
+                hr = archive->Open(input.Interface(), search_limit, open_callback.Interface());
             }
 #else
-            hr = archive->Open(input.stream.Interface(), search_limit, open_callback.Interface());
+            hr = archive->Open(input.Interface(), search_limit, open_callback.Interface());
 #endif
             // A later fallback handler cannot erase the encrypted-header
             // evidence observed by an earlier handler for this password.
@@ -563,7 +549,7 @@ namespace sunpack::sevenzip
 #endif
                 archive->Close();
                 archive.Release();
-                input.stream.Release();
+                input.Release();
                 raw_open_callback->retire_volume_lookup();
             }
             {
@@ -727,14 +713,6 @@ namespace sunpack::sevenzip
         }
 
         return result;
-#else
-        ExtractArchiveResult result;
-        result.status = PasswordTestStatus::BackendUnavailable;
-        result.failure_stage = "backend_load";
-        result.failure_kind = "backend_unavailable";
-        result.message = "native archive extraction is only implemented on Windows";
-        return result;
-#endif
     }
 
 } // namespace sunpack::sevenzip

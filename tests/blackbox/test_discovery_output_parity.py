@@ -7,11 +7,12 @@ from ctypes import wintypes
 import io
 import subprocess
 import tarfile
-import time
 import zipfile
 
-import psutil
 import pytest
+
+from tests.helpers.package import wait_for
+
 
 def test_deep_rejects_unproven_streams(package, tmp_path):
     # Offset-zero prefix facts and partial walks must not become tasks. Check
@@ -297,8 +298,7 @@ def test_nested_mixed_carrier_survives_cancel_during_successful_sibling_recursio
             # commits, without sleeps, huge archives, or production test hooks.
             assert reader.submit(wait_for_round, process.stdout, 3).result(timeout=60)
             assert list(output.rglob("hello.txt"))
-            state, = package.data.glob("runtime-*.state")
-            owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+            owner = package.runtime_owner()
             # Kill only the CLI client. The existing IPC disconnect path cancels
             # its request in the still-running host and performs normal rollback.
             process.kill()
@@ -308,10 +308,7 @@ def test_nested_mixed_carrier_survives_cancel_during_successful_sibling_recursio
                 process.kill()
                 process.wait(timeout=30)
 
-    deadline = time.monotonic() + 30
-    while (output / "outer").exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert not (output / "outer").exists(), "cancelled request did not roll back its uncommitted output"
+    wait_for(lambda: not (output / "outer").exists(), "rollback of cancelled output", timeout=30, interval=0.05)
     assert outer.is_file()
     assert not (tmp_path / "carrier.bin").exists()
     # A successful second connection proves this was request cancellation, not

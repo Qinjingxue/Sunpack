@@ -70,27 +70,6 @@ fn read_error(fault: &crate::pipeline::ArchiveReadFault) -> Value {
     })
 }
 
-pub(in crate::runtime) fn recovery(failure: &Failure) -> Option<&crate::pipeline::InputRecovery> {
-    failure.recovery.as_deref()
-}
-
-fn kind_name(kind: FailureKind) -> &'static str {
-    match kind {
-        FailureKind::Cancelled => "cancelled",
-        FailureKind::InvalidInput => "invalid_input",
-        FailureKind::FilesystemError => "filesystem_error",
-        FailureKind::ProcessError => "process_error",
-        FailureKind::BackendUnavailable => "backend_unavailable",
-        FailureKind::Unsupported => "unsupported",
-        FailureKind::MissingVolume => "missing_volume",
-        FailureKind::WrongPassword => "wrong_password",
-        FailureKind::PasswordInconclusive => "password_inconclusive",
-        FailureKind::Damaged => "damaged",
-        FailureKind::ResourceUnavailable => "resource_unavailable",
-        FailureKind::Unknown => "unknown",
-    }
-}
-
 impl<'a> Report<'a> {
     fn attach_recovery(&mut self, recovery: &'a crate::pipeline::InputRecovery, language: Language) {
         self.recovery = Some((recovery, language));
@@ -123,9 +102,6 @@ impl<'a> Report<'a> {
             Some(FailureContext::PasswordResolution) => {
                 stage = "password_resolution";
                 if failure.kind == FailureKind::MissingVolume { user_action = "wait_for_volume"; }
-                if failure.kind == FailureKind::BackendUnavailable {
-                    spec = super::Message::key("failure.password_verifier_unavailable");
-                }
                 let evidence = failure.evidence.as_deref()
                     .filter(|e| e.stage.as_deref() == Some("password_preflight"));
                 let diagnostic = if evidence.is_some() {
@@ -134,7 +110,7 @@ impl<'a> Report<'a> {
                     ""
                 };
                 let read_error = evidence
-                    .and_then(|evidence| evidence.archive_read_fault.as_ref())
+                    .and_then(|evidence| evidence.archive_read_fault.as_deref())
                     .map(read_error);
                 details = json!({"diagnostic": diagnostic, "read_error": read_error});
             }
@@ -188,7 +164,7 @@ impl<'a> Report<'a> {
         }
         let params = serde_json::to_value(&spec.params).expect("failure parameters serialize");
         Self {
-            kind: kind_name(failure.kind), stage,
+            kind: failure.kind.as_str(), stage,
             message: raw_message.unwrap_or_else(|| spec.render(message_language).into_owned()),
             message_key: spec.key.into(), message_params: params, user_action,
             causes: Vec::new(),
@@ -286,7 +262,7 @@ pub(in crate::runtime) fn has_recovery_warning(entries: &[&ArchiveResult]) -> bo
 pub(in crate::runtime) fn archive_report<'a>(entries: &[&'a ArchiveResult], language: Language) -> Option<Report<'a>> {
     let mut failures = entries.iter().filter_map(|entry| entry.failure.as_ref());
     let first = failures.next()?;
-    let recovery = recovery(first).or_else(|| failures.clone().find_map(recovery));
+    let recovery = first.recovery.as_deref().or_else(|| failures.clone().find_map(|f| f.recovery.as_deref()));
     let report_count = recovery.map_or(entries.len(), |recovery| recovery.input_count());
     let aggregated = entries.len() > 1 || recovery.is_some_and(|recovery| recovery.aggregated());
     // Admission inspects the physical task before per-input execution.

@@ -3,28 +3,39 @@ import os
 import shutil
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 
-import pytest
 import psutil
-
+import pytest
 
 from tests.helpers.marker_utils import replace_shared_file
 from tests.helpers.native_build import native_build_dir, rust_build_dir, selected_build
 from tests.helpers.native_fixture import native_fixture
 
 
-def wait_for(condition, description, timeout=60):
+def wait_for(condition, description, timeout=60, *, interval=0.025):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = condition()
         if value:
             return value
-        time.sleep(0.025)
+        time.sleep(interval)
     pytest.fail(f"Did not observe {description}")
+
+
+def wait_for_output(output, name, expected, *, timeout=30, interval=0.05):
+    def ready():
+        try:
+            paths = list(output.rglob(name))
+            return len(paths) == 1 and paths[0].read_bytes() == expected
+        except OSError:
+            return False  # The worker may still be writing or moving the file.
+
+    wait_for(ready, f"Watch extraction of {name} in {output}", timeout, interval=interval)
 
 
 @dataclass
@@ -51,6 +62,38 @@ class Package:
         assert result.returncode == code, (result.stdout, result.stderr)
         return json.loads(result.stdout)
 
+    def runtime_owner(self, state=None):
+        if state is None:
+            state, = self.data.glob("runtime-*.state")
+        return psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+
+    @contextmanager
+    def extract_at_password_prompt(self, *arguments, reply):
+        # The prompt is not line-terminated. Keep the timeout and unblock the
+        # reader before joining its executor if the command or assertion fails.
+        def read_prompt(stream):
+            marker = "Enter new passwords and retry extraction?"
+            tail = ""
+            while character := stream.read(1):
+                tail = (tail + character)[-len(marker):]
+                if tail == marker:
+                    return True
+            return False
+
+        with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
+            [str(self.launcher), "extract", *map(str, arguments)],
+            cwd=self.data, env=self.env, encoding="utf-8",
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                assert executor.submit(read_prompt, process.stdout).result(timeout=60)
+                yield
+                stdout, stderr = process.communicate(reply, timeout=60)
+                assert process.returncode == 0, (stdout, stderr)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+
     @contextmanager
     def watch_session(self, *, cwd=None):
         self.json("daemon", "start", "-nt", cwd=cwd)
@@ -74,20 +117,26 @@ class Package:
         return self.data / ".sunpack_watch" / "events.json"
 
     def try_watch_display(self):
+        events = self.watch_event_file
+        if not events.is_file():
+            return None
         try:
-            return native_fixture("display_events", path=str(self.watch_event_file))
+            return native_fixture("display_events", path=str(events))
         except subprocess.CalledProcessError as error:
             # A manifest or run can be replaced between the reader's opens.
             if error.returncode in (2, 32):
                 return None
             raise
 
-    def watch_display(self):
-        return wait_for(self.try_watch_display, "readable Watch event snapshot")
+    def watch_display(self, select=None, description="readable Watch event snapshot", *,
+                      timeout=60, interval=0.025):
+        def read():
+            display = self.try_watch_display()
+            return display if display is None or select is None else select(display)
+
+        return wait_for(read, description, timeout, interval=interval)
 
     def watch_event(self, *kinds, path=None, after=None, root=None, raw=False):
-        if not self.watch_event_file.is_file():
-            return None
         display = self.try_watch_display()
         if display is None:
             return None
@@ -176,13 +225,17 @@ def package(tmp_path, repo_root):
     try:
         yield app
     finally:
-        owners = []
-        for state in data.glob("runtime-*.state"):
-            try:
-                owners.append(psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3])))
-            except (OSError, ValueError, IndexError, psutil.NoSuchProcess):
-                pass
-        result = app.run("--persistent-shutdown")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        for owner in owners:
-            owner.wait(timeout=30)
+        # The launcher needs the endpoint to deliver a shutdown request.
+        # A completed daemon stop already waited for the owner to exit.
+        states = list(data.glob("runtime-*.state"))
+        if states:
+            owners = []
+            for state in states:
+                try:
+                    owners.append(app.runtime_owner(state))
+                except (OSError, ValueError, IndexError, psutil.NoSuchProcess):
+                    pass
+            result = app.run("--persistent-shutdown")
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            for owner in owners:
+                owner.wait(timeout=30)

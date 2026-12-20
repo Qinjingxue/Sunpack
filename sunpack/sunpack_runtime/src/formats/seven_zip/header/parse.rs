@@ -272,7 +272,7 @@ fn parse_seven_zip_folder(
         if id_size == 0 || id_end > data.len() {
             return Err("folder_coder_id_truncated");
         }
-        let method_id = data[*pos..id_end].to_vec();
+        let method_id = SevenZipMethod::new(&data[*pos..id_end]);
         *pos = id_end;
         let (num_in_streams, num_out_streams) = if flags & 0x10 != 0 {
             (
@@ -330,62 +330,59 @@ fn parse_seven_zip_folder(
     if total_out == 0 || total_in < total_out.saturating_sub(1) {
         return Err("folder_stream_graph_counts_invalid");
     }
+    // Each Folder has at most 64 input and 64 output streams. Keep validation
+    // local even when the caller needs no decoder graph after the parse.
     let num_bind_pairs = total_out - 1;
-    let mut bind_pairs = Vec::with_capacity(usize::try_from(num_bind_pairs).unwrap_or(0));
+    let mut upstream = [None; SEVEN_Z_MAX_FOLDER_STREAMS as usize];
+    let mut inputs = 0u64;
+    let mut outputs = 0u64;
     for _ in 0..num_bind_pairs {
         let input = read_sz_vint(data, pos).ok_or("folder_bind_pair_input_truncated")?;
         let output = read_sz_vint(data, pos).ok_or("folder_bind_pair_output_truncated")?;
-        if input >= total_in
-            || output >= total_out
-            || bind_pairs
-                .iter()
-                .any(|(old_in, old_out)| *old_in == input || *old_out == output)
+        if input >= total_in || output >= total_out
+            || inputs & (1 << input) != 0 || outputs & (1 << output) != 0
         {
             return Err("folder_bind_pair_invalid");
         }
-        bind_pairs.push((input, output));
+        inputs |= 1 << input;
+        outputs |= 1 << output;
+        upstream[input as usize] = Some(output as u8);
     }
     let num_packed_streams = total_in - num_bind_pairs;
     if num_packed_streams == 0 {
         return Err("folder_packed_stream_missing");
     }
-    let mut packed_streams = Vec::new();
-    if retain_decode_data {
-        packed_streams.reserve_exact(num_packed_streams as usize);
-    }
-    if num_packed_streams == 1 {
-        if retain_decode_data {
-            // Every bind pair has a unique in-range input. Exactly one input
-            // remains when the packed stream count is one.
-            packed_streams.push(
-                (0..total_in)
-                    .find(|candidate| !bind_pairs.iter().any(|(input, _)| input == candidate))
-                    .expect("unique unbound packed input"),
-            );
+    // Unique in-range pairs leave exactly one output and, for a single
+    // packed stream, exactly one input. The first clear bit is its index.
+    let main_output_stream = u64::from(outputs.trailing_ones());
+    let packed_streams: Cow<'static, [u64]> = if num_packed_streams == 1 {
+        match (retain_decode_data, inputs.trailing_ones()) {
+            (false, _) => Cow::Borrowed(&[]),
+            (_, 0) => Cow::Borrowed(&[0]),
+            (_, input) => Cow::Owned(vec![u64::from(input)]),
         }
     } else {
-        let mut seen = 0u64;
+        let mut packed = Vec::with_capacity(if retain_decode_data { num_packed_streams as usize } else { 0 });
         for _ in 0..num_packed_streams {
             let input = read_sz_vint(data, pos).ok_or("folder_packed_stream_index_truncated")?;
-            if input >= total_in
-                || bind_pairs.iter().any(|(bound, _)| *bound == input)
-                || seen & (1 << input) != 0
-            {
+            if input >= total_in || inputs & (1 << input) != 0 {
                 return Err("folder_packed_stream_index_invalid");
             }
-            seen |= 1 << input;
-            if retain_decode_data {
-                packed_streams.push(input);
-            }
+            inputs |= 1 << input;
+            if retain_decode_data { packed.push(input); }
         }
+        Cow::Owned(packed)
+    };
+    if num_bind_pairs != 0 {
+        validate_seven_zip_folder_graph(&coders, &upstream, main_output_stream)?;
     }
-    let main_output_stream = (0..total_out)
-        .find(|candidate| !bind_pairs.iter().any(|(_, output)| output == candidate))
-        .ok_or("folder_main_output_missing")?;
-    validate_seven_zip_folder_graph(&coders, &bind_pairs, main_output_stream, total_out)?;
     Ok(SevenZipFolderAst {
         coders,
-        bind_pairs,
+        upstream: if retain_decode_data && num_bind_pairs != 0 {
+            Box::from(&upstream[..total_in as usize])
+        } else {
+            Box::default()
+        },
         packed_streams,
         main_output_stream,
         unpack_sizes: SevenZipUnpackSizes::Main(0),
@@ -395,52 +392,40 @@ fn parse_seven_zip_folder(
 
 fn validate_seven_zip_folder_graph(
     coders: &[SevenZipCoderAst],
-    bind_pairs: &[(u64, u64)],
+    upstream: &[Option<u8>],
     main_output_stream: u64,
-    total_out: u64,
 ) -> Result<(), &'static str> {
     fn visit(
-        output: u64,
-        coders: &[SevenZipCoderAst],
-        bind_pairs: &[(u64, u64)],
-        states: &mut [u8],
+        coder: usize, owners: &[u8], input_bases: &[u8], upstream: &[Option<u8>], states: &mut [u8],
     ) -> Result<(), &'static str> {
-        let output_index = usize::try_from(output).map_err(|_| "folder_output_index_too_large")?;
-        match states.get(output_index).copied() {
-            Some(1) => return Err("folder_bind_pair_cycle"),
-            Some(2) => return Ok(()),
-            Some(_) => states[output_index] = 1,
-            None => return Err("folder_output_index_invalid"),
+        match states[coder] {
+            1 => return Err("folder_bind_pair_cycle"),
+            2 => return Ok(()),
+            _ => states[coder] = 1,
         }
-        let mut input_base = 0u64;
-        let mut output_base = 0u64;
-        let mut owner = None;
-        for coder in coders {
-            if output >= output_base && output < output_base + coder.num_out_streams {
-                owner = Some((input_base, coder.num_in_streams));
-                break;
-            }
-            input_base = input_base
-                .checked_add(coder.num_in_streams)
-                .ok_or("folder_input_stream_count_overflow")?;
-            output_base = output_base
-                .checked_add(coder.num_out_streams)
-                .ok_or("folder_output_stream_count_overflow")?;
+        let inputs = &upstream[input_bases[coder] as usize..input_bases[coder + 1] as usize];
+        for &output in inputs.iter().flatten() {
+            visit(owners[output as usize] as usize, owners, input_bases, upstream, states)?;
         }
-        let (input_base, input_count) = owner.ok_or("folder_output_owner_missing")?;
-        for input in input_base..input_base + input_count {
-            if let Some((_, upstream)) = bind_pairs.iter().find(|(bound, _)| *bound == input) {
-                visit(*upstream, coders, bind_pairs, states)?;
-            }
-        }
-        states[output_index] = 2;
+        states[coder] = 2;
         Ok(())
     }
 
-    let mut states = [0; SEVEN_Z_MAX_FOLDER_STREAMS as usize];
-    let states = &mut states[..total_out as usize];
-    visit(main_output_stream, coders, bind_pairs, states)?;
-    if states.iter().any(|state| *state != 2) {
+    // Every non-main output is bound to exactly one input. Following all
+    // inputs once per reachable coder therefore covers every reachable output.
+    let mut owners = [0; SEVEN_Z_MAX_FOLDER_STREAMS as usize];
+    let mut input_bases = [0; SEVEN_Z_MAX_FOLDER_CODERS + 1];
+    let mut output = 0;
+    for (index, coder) in coders.iter().enumerate() {
+        input_bases[index + 1] = input_bases[index] + coder.num_in_streams as u8;
+        let end = output + coder.num_out_streams as usize;
+        owners[output..end].fill(index as u8);
+        output = end;
+    }
+    let mut states = [0; SEVEN_Z_MAX_FOLDER_CODERS];
+    let states = &mut states[..coders.len()];
+    visit(owners[main_output_stream as usize] as usize, &owners, &input_bases, upstream, states)?;
+    if states.contains(&0) {
         return Err("folder_graph_disconnected");
     }
     Ok(())

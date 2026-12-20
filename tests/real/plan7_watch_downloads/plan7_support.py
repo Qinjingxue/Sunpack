@@ -9,8 +9,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
-import psutil
-
 from tests.helpers.marker_utils import marker_was_extracted, open_shared_file, replace_shared_file
 from tests.helpers.native_fixture import file_inventory
 from tests.helpers.package import wait_for as wait_for
@@ -38,7 +36,6 @@ class Watch:
 
     def restart(self):
         self.stop()
-        assert self.package.run("--persistent-shutdown").returncode == 0
         return self.start()
 
     def passwords(self, passwords):
@@ -67,8 +64,7 @@ class Watch:
         assert not failures, failures
 
     def memory(self):
-        state, = self.package.data.glob("runtime-*.state")
-        owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+        owner = self.package.runtime_owner()
         children = [child for child in owner.children(recursive=True)
                     if child.name() == "sunpack_sevenzip_worker.exe"]
         return owner.memory_info().rss, sum(child.memory_info().rss for child in children), len(children)

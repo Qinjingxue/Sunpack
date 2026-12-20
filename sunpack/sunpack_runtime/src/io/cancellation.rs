@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 thread_local! {
-    static SCOPES: RefCell<Vec<Cancellation>> = const { RefCell::new(Vec::new()) };
+    static CURRENT: RefCell<Cancellation> = const { RefCell::new(Cancellation(None)) };
 }
 
 type Wake = Box<dyn Fn() + Send + Sync>;
@@ -46,7 +46,7 @@ pub(crate) struct Cancellation(Option<Arc<State>>);
 
 impl Cancellation {
     pub(crate) fn current() -> Self {
-        SCOPES.with(|scopes| scopes.borrow().last().cloned().unwrap_or_default())
+        CURRENT.with_borrow(Clone::clone)
     }
 
     pub(crate) fn cancelled(&self) -> bool {
@@ -60,8 +60,7 @@ impl Cancellation {
     }
 
     pub(crate) fn run<T>(&self, operation: impl FnOnce() -> T) -> T {
-        SCOPES.with(|scopes| scopes.borrow_mut().push(self.clone()));
-        let _scope = Scope;
+        let _scope = Scope(CURRENT.replace(self.clone()));
         operation()
     }
 
@@ -85,12 +84,7 @@ impl Cancellation {
 
     // Reads check the TLS scope without cloning an Arc for every small field.
     pub(crate) fn check_current_io() -> io::Result<()> {
-        let cancelled = SCOPES.with(|scopes| scopes.borrow().last().is_some_and(Self::cancelled));
-        if cancelled {
-            Err(cancelled_io())
-        } else {
-            Ok(())
-        }
+        CURRENT.with_borrow(Self::check_io)
     }
 
     pub(crate) fn subscribe(
@@ -189,12 +183,11 @@ impl<T> CancellableOnce<T> {
     }
 }
 
-struct Scope;
+// Nested operations keep the previous token on their own stack, including on unwind.
+struct Scope(Cancellation);
 impl Drop for Scope {
     fn drop(&mut self) {
-        SCOPES.with(|scopes| {
-            scopes.borrow_mut().pop();
-        });
+        CURRENT.set(std::mem::take(&mut self.0));
     }
 }
 

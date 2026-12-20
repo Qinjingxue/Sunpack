@@ -7,8 +7,6 @@
 namespace sunpack::sevenzip
 {
 
-#ifdef _WIN32
-
     bool prop_bool(const PROPVARIANT &value);
 
     UInt64 prop_u64(const PROPVARIANT &value);
@@ -35,7 +33,5 @@ namespace sunpack::sevenzip
         clear_prop(flags);
         return invalid;
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

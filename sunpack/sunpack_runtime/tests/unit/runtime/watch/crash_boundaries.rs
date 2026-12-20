@@ -1,11 +1,11 @@
 use super::*;
+use crate::postprocess::FileBaseline;
 use crate::io::reader::capture_file_generation;
-use crate::watch_store::{NativeWatchOperations, PendingObservation};
+use crate::watch_store::NativeWatchOperations;
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-#[cfg(windows)]
 #[test]
 fn recycle_replay_preserves_replacement_and_ordinary_recycle_named_directory() {
     let original = crate::test_support::temp_file("recycle_replay_identity", b"archive");
@@ -52,7 +52,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         let owner_text = owner.to_str().unwrap();
         journal.commit(true, |_| {
             Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-                [(PendingObservation(owner_text.into(), 13, 1.0, String::new(), 0),
+                [(owner_text.into(), FileBaseline { size: 13, mtime: 1.0, ..Default::default() },
                     String::new(), None)], false, "", false,
             ))
         }).unwrap();
@@ -71,7 +71,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             Ok(operations)
         }).unwrap();
         let deletes = [CleanupSource { recycle: false, path: owner.clone(), generation: capture_file_generation(&owner).unwrap() }];
-        prepare_flatten(&journal, owner_text, &root, &work, &leaf, &destination, None,
+        FlattenPlan::new(&root, &work, &leaf, &destination).unwrap().prepare(&journal, owner_text, None,
             Some(("crashed", Some(CleanupReceipt { id: 1, sources: &deletes })))).unwrap();
         let phase = std::env::var(PHASE).unwrap();
         if phase == "prepared" {
@@ -80,7 +80,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             // output must leave both recovery intent and its source intact.
             let _reader = fs::File::open(&nested).unwrap();
             assert!(crate::io::atomic_file::rename_no_replace(&root, &work).is_err());
-            finish_flatten(&journal, root.to_str().unwrap(), None).unwrap();
+            finish_flatten(&journal, root.to_str().unwrap()).unwrap();
             recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")), SOURCE_DELETE_PREFIX,
                 std::iter::once(base.as_path()), |_, _| true).unwrap();
             assert!(owner.exists());
@@ -94,7 +94,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         if phase == "rebased" {
             // The wrappers are still present, so the durable intent remains
             // with outputs_rebased=true until the recovery cleanup completes.
-            finish_flatten(&journal, root.to_str().unwrap(), Some(&destination)).unwrap();
+            finish_flatten(&journal, root.to_str().unwrap()).unwrap();
             let record = journal.state().runtime_record(&format!("flatten|{}", key(&root))).unwrap();
             assert_eq!(record["outputs_rebased"], true);
         }
@@ -180,20 +180,22 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         let deletes = [CleanupSource { recycle: false, path: source.clone(), generation: capture_file_generation(&source).unwrap() }];
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
         journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-            [(PendingObservation(path.into(), 7, 1.0, String::new(), 0), String::new(), None)],
+            [(path.into(), FileBaseline { size: 7, mtime: 1.0, ..Default::default() }, String::new(), None)],
             false, "", false,
         ))).unwrap();
         let catalog = Arc::new(NativeWatchCatalog::new(journal.state(), None));
         let observer = WatchObserver {
-            deep: false, dedup: None,
+            dedup: None,
             catalog, journal: Arc::clone(&journal),
             outputs: Mutex::new(ObservedOutputs::from(BTreeMap::new())),
-            batch: Arc::from("crashed"), toast: None, hub: Arc::new(Hub::new()),
-            groups: Arc::new(Mutex::new(SourceGroups {
-                owners: HashMap::from([(key(&source), path.into())]),
-                ..SourceGroups::default()
-            })),
-            claimed: Arc::default(),
+            hub: Arc::new(Hub::new()),
+            batch: Arc::new(WatchBatch {
+                groups: Mutex::new(SourceGroups {
+                    owners: HashMap::from([(key(&source), path.into())]),
+                    ..SourceGroups::default()
+                }),
+                ..tests::watch_batch("crashed", source.parent().unwrap())
+            }),
         };
         let mut archive = super::tests::completion_archive(path, 1, None);
         crate::pipeline::block_on(observer.register_output(&archive, &output, true)).unwrap();
@@ -307,8 +309,8 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         fs::write(&sibling, b"unchanged sibling").unwrap();
         let old = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let same = watch_candidate_for_path(&sibling, None).unwrap().unwrap();
-        let captured = Arc::new(Mutex::new(ClaimedSources::default()));
-        captured.lock().unwrap().capture(&[old.path.clone(), same.path.clone()],
+        let mut captured = ClaimedSources::default();
+        captured.capture(&[old.path.clone(), same.path.clone()],
             vec![Some(old.clone()), Some(same.clone())]).unwrap();
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
         let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
@@ -339,23 +341,21 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             };
 
         let mut interrupted = NativeWatchOperations::empty();
-        interrupted.put_entry(Arc::new(observed_entry(&old, "interrupted")));
+        interrupted.put_entry(Arc::new(observed_entry(&old, EntryStatus::Interrupted)));
         scheduler.journal.commit(true, |_| Ok(interrupted)).unwrap();
         fs::write(&source, b"replacement generation with a different size").unwrap();
         let group = Arc::new(SourceGroup { path: source.clone(),
             members: vec![old.path.clone(), same.path.clone()] });
-        let groups: HashMap<_, _> = group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect();
+        let groups: HashMap<_, _> = group.members.iter().map(|path| (key(path), Arc::clone(&group))).collect();
         scheduler.hub.claims.lock().unwrap().extend(groups.keys().map(|path| (path.clone(), SmallOrderedSet::One(Arc::<str>::from("owner")))));
         let dirty = HashMap::from([(key(&source), false), (key(&sibling), false)]);
-        scheduler.apply_completion("owner", CompletionContext {
-            max_depth: usize::MAX,
-            deep: false,
-            root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
-            inputs: tests::admitted_inputs([old, same]), dirty, claimed: captured, groups, toast: None,
+        scheduler.apply_completion(CompletionContext {
+            batch: &WatchBatch { claimed: Mutex::new(captured), ..tests::watch_batch("owner", &watched) },
+            inputs: tests::admitted_inputs([old, same]), dirty, groups,
         }, Completed { cancelled: true, result: Err(io::Error::other("cancelled owner")),
              outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.len(), 1);
-        assert_eq!(scheduler.pending[&key(&source)].candidate.size, fs::metadata(&source).unwrap().len());
+        assert_eq!(scheduler.pending[&key(&source)].candidate.baseline.size, fs::metadata(&source).unwrap().len());
         assert!(!scheduler.pending.contains_key(&key(&sibling)));
         assert!(scheduler.catalog.observation(sibling.to_str().unwrap()).is_some());
         // A late notification no longer carries the sealed claim observation.
@@ -385,12 +385,10 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             archive.source_paths.push(tail.clone());
             let mut outcome = Outcome::default();
             outcome.archives.push(archive);
-            scheduler.apply_completion("claim", CompletionContext {
-                max_depth: usize::MAX, deep: false, root: key(&watched), recovery: None,
-                password_scope: watched.clone(), password_signature: Arc::default(),
+            scheduler.apply_completion(CompletionContext {
+                batch: &WatchBatch { claimed: Mutex::new(claimed), ..tests::watch_batch("claim", &watched) },
                 inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(),
-                claimed: Arc::new(Mutex::new(claimed)), toast: None,
-                groups: group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect(),
+                groups: group.members.iter().map(|path| (key(path), Arc::clone(&group))).collect(),
             }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&head.to_string_lossy()).is_none());
             assert!(!scheduler.pending.contains_key(&key(&head)));
@@ -420,20 +418,18 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             let observer = WatchObserver {
                 dedup: None,
                 catalog: Arc::clone(&scheduler.catalog),
-                deep: false, journal: Arc::clone(&scheduler.journal),
+                journal: Arc::clone(&scheduler.journal),
                 outputs: Mutex::new(ObservedOutputs::from(BTreeMap::new())),
-                batch: Arc::from("new-success"), toast: None, hub: Arc::clone(&scheduler.hub),
-                groups: Arc::default(), claimed: Arc::default(),
+                batch: Arc::new(tests::watch_batch("new-success", &watched)), hub: Arc::clone(&scheduler.hub),
             };
             observer.sources_processed(generations.clone(), 1, &[]);
             assert!(observer.completed_sources(&generations, 1, None));
             let mut outcome = Outcome::default();
             outcome.archives.push(old);
-            scheduler.apply_completion("late-old-failure", CompletionContext {
-            max_depth: usize::MAX,
-                deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
+            scheduler.apply_completion(CompletionContext {
+                batch: &tests::watch_batch("late-old-failure", &watched),
                 inputs: tests::admitted_inputs([candidate.clone()]), dirty: HashMap::new(),
-                claimed: Arc::default(), groups: HashMap::new(), toast: None,
+                groups: HashMap::new(),
             }, Completed { cancelled: false, result: Ok(outcome),
                  outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&candidate.path).is_none());

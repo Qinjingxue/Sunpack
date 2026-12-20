@@ -61,10 +61,10 @@ impl<'a> BucketView<'a> {
     pub(super) fn channel_offset(
         &self,
         head: Option<usize>,
-        channel: &NumberChannel,
+        channel: &NumberChannel<'_>,
         profile: &NameProfile<'_>,
     ) -> i64 {
-        if matches!(channel, NumberChannel::Token { .. })
+        if matches!(channel, NumberChannel::Token(_))
             && matches!(self.format, "7z" | "zip")
             && !self.spanned()
         {
@@ -311,7 +311,7 @@ impl<'a> BucketView<'a> {
         &self,
         fixed: &VolumeAssignment,
         structural: &VolumeAssignment,
-        channel: &NumberChannel,
+        channel: &NumberChannel<'_>,
         generic: bool,
         profile: &NameProfile<'_>,
     ) -> Option<VolumeAssignment> {
@@ -392,7 +392,7 @@ impl<'a> BucketView<'a> {
         for &i in &fixed.unresolved {
             let mut numbers = BTreeMap::<u32, usize>::new();
             if let Some(features) = self.features.get(&i) {
-                for n in &features.numbers {
+                for n in features.numbers.iter() {
                     if n.value <= maximum
                         && profile.active(n)
                         && !fixed.slots.contains_key(&n.value)
@@ -423,7 +423,7 @@ impl<'a> BucketView<'a> {
         &self,
         structural: &VolumeAssignment,
         profile: &NameProfile<'_>,
-    ) -> (Vec<NumberChannel>, Vec<NumberChannel>) {
+    ) -> (Vec<NumberChannel<'_>>, Vec<NumberChannel<'_>>) {
         let numbering_style = self
             .indexes
             .iter()
@@ -432,7 +432,7 @@ impl<'a> BucketView<'a> {
             .indexes
             .iter()
             .flat_map(|i| self.features.get(i))
-            .flat_map(|f| &f.canonical)
+            .flat_map(|f| f.canonical.iter())
             .filter(|p| p.family == self.format)
             .filter(|p| {
                 self.format != "rar"
@@ -484,14 +484,7 @@ impl<'a> BucketView<'a> {
                         .filter(|f| f.numbers.iter().any(|n| n.value > 0 && profile.active(n)))
                 })
             });
-        let tokens: std::collections::BTreeSet<_> = seed
-            .into_iter()
-            .flat_map(|f| NumberChannel::tokens(f).filter(|c| profile.number(c, f).is_some()))
-            .collect();
-        (
-            canonical.into_iter().collect(),
-            tokens.into_iter().collect(),
-        )
+        (canonical.into_iter().collect(), profile.tokens(seed))
     }
 
     fn solve(
@@ -550,7 +543,7 @@ impl<'a> BucketView<'a> {
             }
             if let Some(mapping) = mapping {
                 fixed = mapping;
-                if fixed.unresolved.is_empty() || self.complete(&fixed) {
+                if fixed.unresolved.is_empty() || complete {
                     fixed.unresolved.clear();
                     return (fixed, None);
                 }
@@ -572,6 +565,29 @@ impl<'a> BucketView<'a> {
         match self.solve_loose_numeric(&fixed, &profile) {
             Ok(mapping) => (mapping, None),
             Err(reason) => (fixed, Some(reason)),
+        }
+    }
+}
+
+fn load_names(
+    rows: &[RelationInput],
+    indexes: &[usize],
+    cached: Option<&RelationCache>,
+    features: &mut HashMap<usize, NameFeatures>,
+) {
+    // The carrier expander emits slices of each physical file together.
+    // Their structural facts differ, but the filename is identical.
+    for group in indexes.chunk_by(|&i, &j| rows[i].path == rows[j].path) {
+        let (&first, rest) = group.split_first().unwrap();
+        let row = &rows[first];
+        let name = features.entry(first).or_insert_with(|| cached
+            .and_then(|cache| cache.names.get(&row.path_key)).cloned()
+            .unwrap_or_else(|| NameFeatures::parse(row.name())));
+        if !rest.is_empty() {
+            let name = name.clone();
+            for &i in rest {
+                features.entry(i).or_insert_with(|| name.clone());
+            }
         }
     }
 }
@@ -628,10 +644,9 @@ fn raw_embedded_zip(
                 tails.push((i, a, *directory));
             }
         }
-        features.entry(i).or_insert_with(|| cached
-            .and_then(|cache| cache.names.get(&row.path_key)).cloned()
-            .unwrap_or_else(|| NameFeatures::parse(row.name())));
     }
+    drop(paths);
+    load_names(view.rows, view.indexes, cached, features);
     let first_label = if !tails.is_empty()
         && heads.clone().any(|i| features[&i].numbers.iter().any(|n| n.value == 0))
     {
@@ -1139,7 +1154,6 @@ fn resolve_buckets_inner(
                         || (format == "zip" && slot.is_none()
                             && rows[i].anchor.as_ref().is_some_and(|a| a.has_any(ZIP_LOCAL_HEADER)))
                 };
-                let multiple_heads = members.iter().filter(|i| is_head(i)).nth(1).is_some();
                 // RAR volumes have their own headers. Opaque unrelated files are
                 // not required to complete an otherwise exact RAR assignment.
                 if format == "rar"
@@ -1154,13 +1168,12 @@ fn resolve_buckets_inner(
                 // unique-file assignment solver intentionally cannot express that;
                 // feed the same full structural facts to the existing slot-domain
                 // builder instead, before filename families can collapse a slice.
-                let mut physical = HashSet::new();
-                if locals_cache.is_some() || members.iter().any(|i| !physical.insert(rows[*i].path_key.as_str())) {
-                    for &i in &members {
-                        features.entry(i).or_insert_with(|| cached
-                            .and_then(|cache| cache.names.get(&rows[i].path_key)).cloned()
-                            .unwrap_or_else(|| NameFeatures::parse(rows[i].name())));
-                    }
+                let variants = locals_cache.is_some() || {
+                    let mut physical = HashSet::new();
+                    members.iter().any(|i| !physical.insert(rows[*i].path_key.as_str()))
+                };
+                if variants {
+                    load_names(rows, &members, cached, &mut features);
                     let view = BucketView::new(rows, &members, &facts, &features, format, true);
                     let candidates = attempts::build(&view, None, None, locals_cache);
                     if !candidates.is_empty() {
@@ -1168,18 +1181,12 @@ fn resolve_buckets_inner(
                         continue;
                     }
                 }
+                let multiple_heads = members.iter().filter(|i| is_head(i)).nth(1).is_some();
                 let mut initial_fixed = (!multiple_heads)
                     .then(|| BucketView::new(rows, &members, &facts, &features, format, false).fixed());
-                let need_names = !matches!(&initial_fixed, Some(Ok(a)) if a.unresolved.is_empty());
-                if need_names {
-                    for &i in &members {
-                        features.entry(i).or_insert_with(|| {
-                            cached
-                                .and_then(|c| c.names.get(&rows[i].path_key))
-                                .cloned()
-                                .unwrap_or_else(|| NameFeatures::parse(rows[i].name()))
-                        });
-                    }
+                let need_names = variants || !matches!(&initial_fixed, Some(Ok(a)) if a.unresolved.is_empty());
+                if need_names && !variants {
+                    load_names(rows, &members, cached, &mut features);
                 }
                 // Multiple heads require a strong format-associated family name.
                 // Unknown rows cannot be shared by competing archive families.
@@ -1188,12 +1195,10 @@ fn resolve_buckets_inner(
                 if multiple_heads {
                     let mut head_rows = members.iter().filter(|i| is_head(i));
                     let mut grouped = HashMap::<String, Vec<usize>>::new();
-                    if head_rows.clone().nth(1).is_some() {
-                        competing_families = !head_rows.all(|i| {
-                            features.get(i).and_then(|f| f.family(format))
-                                .is_some_and(|family| grouped.insert(family, Vec::new()).is_none())
-                        });
-                    }
+                    competing_families = !head_rows.all(|i| {
+                        features.get(i).and_then(|f| f.family(format))
+                            .is_some_and(|family| grouped.insert(family, Vec::new()).is_none())
+                    });
                     if !competing_families && !grouped.is_empty() {
                         let mut orphan_owned = false;
                         for &i in &members {
@@ -1276,13 +1281,10 @@ fn resolve_buckets_inner(
                 for (family, indexes) in families.unwrap_or_else(|| vec![(stem.clone(), members)]) {
                     // The display name may use canonical spelling even when every
                     // slot was structural. This never participates in assignment.
-                    if let Some(i) = indexes.iter().find(|i| facts[i].exact_slot == Some(1)) {
-                        features.entry(*i).or_insert_with(|| {
-                            cached
-                                .and_then(|c| c.names.get(&rows[*i].path_key))
-                                .cloned()
-                                .unwrap_or_else(|| NameFeatures::parse(rows[*i].name()))
-                        });
+                    if !need_names {
+                        if let Some(i) = indexes.iter().find(|i| facts[i].exact_slot == Some(1)) {
+                            load_names(rows, std::slice::from_ref(i), cached, &mut features);
+                        }
                     }
                     if indexes.is_empty() {
                         continue;
@@ -1458,28 +1460,24 @@ pub(super) fn materialize(
 
 pub(super) fn proposal_facts(view: &BucketView<'_>, companions: &[usize]) -> Arc<RelationCache> {
     let rows = view.rows;
-    Arc::new(RelationCache {
-        anchors: view
-            .indexes
-            .iter()
-            .chain(companions)
-            .filter_map(|i| {
-                rows[*i]
-                    .anchor
-                    .clone()
-                    .map(|a| (rows[*i].path_key.clone(), a))
-            })
-            .collect(),
-        names: view
-            .indexes
-            .iter()
-            .filter_map(|i| {
-                view.features
-                    .get(i)
-                    .map(|f| (rows[*i].path_key.clone(), f.clone()))
-            })
-            .collect(),
-    })
+    let mut cache = RelationCache::default();
+    // The cache is keyed by physical path. Pick the last available fact
+    // from contiguous slices before cloning the key, independently per field.
+    for group in view.indexes.chunk_by(|&a, &b| rows[a].path_key == rows[b].path_key) {
+        let key = &rows[group[0]].path_key;
+        if let Some(anchor) = group.iter().rev().find_map(|&i| rows[i].anchor.as_ref()) {
+            cache.anchors.insert(key.clone(), Arc::clone(anchor));
+        }
+        if let Some(name) = group.iter().rev().find_map(|i| view.features.get(i)) {
+            cache.names.insert(key.clone(), name.clone());
+        }
+    }
+    for &i in companions {
+        if let Some(anchor) = &rows[i].anchor {
+            cache.anchors.insert(rows[i].path_key.clone(), Arc::clone(anchor));
+        }
+    }
+    Arc::new(cache)
 }
 
 #[cfg(test)]

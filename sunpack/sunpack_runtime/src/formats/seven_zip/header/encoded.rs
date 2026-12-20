@@ -90,7 +90,7 @@ impl SevenZipPasswordProbe {
 
     pub(crate) fn key_properties(&self) -> impl Iterator<Item = &[u8]> {
         self.folder.coders.iter()
-            .filter(|coder| coder.method_id == EncoderMethod::ID_AES256_SHA256)
+            .filter(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
             .map(|coder| coder.properties.as_slice())
     }
 
@@ -544,13 +544,9 @@ fn decode_seven_zip_output<'a>(
     visiting[coder_index] = true;
     let mut read_input = |relative| {
         let input_stream = coder_input_base + relative;
-        if let Some((_, upstream_output)) = folder
-            .bind_pairs
-            .iter()
-            .find(|(input, _)| *input == input_stream)
-        {
+        if let Some(&Some(upstream_output)) = folder.upstream.get(input_stream as usize) {
             decode_seven_zip_output(
-                *upstream_output,
+                u64::from(upstream_output),
                 packed_data,
                 folder,
                 key,
@@ -585,7 +581,7 @@ fn decode_seven_zip_output<'a>(
     }
     let input = read_input(0)?;
     visiting[coder_index] = false;
-    if coder.method_id == EncoderMethod::ID_AES256_SHA256 {
+    if coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256 {
         let key = key(coder_index, &coder.properties)?;
         return decrypt_seven_zip_aes_with_key(input.as_ref(), &key, unpack_size);
     }

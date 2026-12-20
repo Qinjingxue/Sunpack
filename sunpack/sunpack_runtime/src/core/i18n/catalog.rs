@@ -1127,13 +1127,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "アーカイブのフィールド「{field}」を読み取れませんでした（オフセット {offset}、必要 {requested} バイト、読み取り済み {actual} バイト）。分割ボリュームが不足している可能性があります",
         "압축 파일 필드 '{field}'을(를) 읽지 못했습니다(오프셋 {offset}, 예상 {requested}바이트, 읽은 데이터 {actual}바이트). 분할 볼륨이 누락되었을 수 있습니다",
     ]),
-    ("failure.backend_unavailable", [
-        "7z backend is unavailable",
-        "7z后端不可用",
-        "7z 後端無法使用",
-        "7z バックエンドを使用できません",
-        "7z 백엔드를 사용할 수 없습니다",
-    ]),
     ("failure.damaged", ["Archive is damaged", "压缩包损坏", "壓縮檔已損毀", "アーカイブが破損しています", "압축 파일이 손상되었습니다"]),
     ("failure.embedded_extract_failed", [
         "Embedded archive segment extraction failed",
@@ -1191,13 +1184,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "無法確認壓縮檔的密碼狀態",
         "アーカイブのパスワードの状態を確認できませんでした",
         "압축 파일의 암호 상태를 확인하지 못했습니다",
-    ]),
-    ("failure.password_verifier_unavailable", [
-        "Password verification backend is unavailable",
-        "密码验证后端不可用",
-        "密碼驗證後端無法使用",
-        "パスワード検証用のバックエンドを使用できません",
-        "암호 확인 백엔드를 사용할 수 없습니다",
     ]),
     ("failure.possible_missing_volume", [
         "Archive is incomplete and may be missing volumes",

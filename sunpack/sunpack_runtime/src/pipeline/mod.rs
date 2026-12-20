@@ -30,7 +30,7 @@ pub use coordinator::Engine;
 pub(crate) use coordinator::{CommonAncestor, common_ancestor, common_output_base};
 pub(crate) use discovery::scan_options;
 pub(crate) use results::{group_archives, ArchiveGroup};
-pub(crate) use scheduling::{AsyncGate, block_on, in_control_poll, resume_stage, stage, Join as RequestHandle, Scheduler, MAX_PENDING_JOBS};
+pub(crate) use scheduling::{AsyncGate, block_on, in_control_poll, Stage, Join as RequestHandle, Scheduler, MAX_PENDING_JOBS};
 
 // Initialization failures have a distinct CLI boundary in main: closing the
 // failed engine also closes its request broker, so the persistent host reports
@@ -112,10 +112,16 @@ pub(crate) struct PreparedVolume(std::sync::Mutex<Option<discovery::PreparedVolu
 impl Request {
     #[cfg(test)]
     pub(crate) fn new(inputs: Vec<PathBuf>, mode: Mode) -> Self {
-        Self::with_config(inputs, mode, Arc::new(Config::default()))
+        Self::with_config(inputs, mode, Arc::new(Config::default()), Arc::default(), Cancellation::new())
     }
 
-    pub(crate) fn with_config(inputs: Vec<PathBuf>, mode: Mode, config: Arc<Config>) -> Self {
+    pub(crate) fn with_config(
+        inputs: Vec<PathBuf>,
+        mode: Mode,
+        config: Arc<Config>,
+        passwords: Arc<[Arc<str>]>,
+        cancel: Cancellation,
+    ) -> Self {
         Self {
             inputs,
             mode,
@@ -126,7 +132,7 @@ impl Request {
             start_depth: 1,
             recursive: false,
             deep: false,
-            passwords: Arc::from([]),
+            passwords,
             password_snapshot: None,
             password_store: None,
             password_scope: None,
@@ -134,7 +140,7 @@ impl Request {
             checkpoints: Vec::new(),
             generated_sources: Vec::new(),
             cleanup_boundaries: Vec::new(),
-            cancel: Cancellation::new(),
+            cancel,
             discovery_scope: None,
             watch_catalog: None,
             prepared_volumes: Vec::new(),
@@ -158,7 +164,6 @@ pub enum FailureKind {
     InvalidInput,
     FilesystemError,
     ProcessError,
-    BackendUnavailable,
     Unsupported,
     MissingVolume,
     WrongPassword,
@@ -166,6 +171,24 @@ pub enum FailureKind {
     Damaged,
     ResourceUnavailable,
     Unknown,
+}
+
+impl FailureKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::InvalidInput => "invalid_input",
+            Self::FilesystemError => "filesystem_error",
+            Self::ProcessError => "process_error",
+            Self::Unsupported => "unsupported",
+            Self::MissingVolume => "missing_volume",
+            Self::WrongPassword => "wrong_password",
+            Self::PasswordInconclusive => "password_inconclusive",
+            Self::Damaged => "damaged",
+            Self::ResourceUnavailable => "resource_unavailable",
+            Self::Unknown => "unknown",
+        }
+    }
 }
 
 /// The creation boundary of a failure, retained for user-facing reports.
@@ -262,7 +285,7 @@ pub struct FailureEvidence {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub possible_missing_volume: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archive_read_fault: Option<ArchiveReadFault>,
+    pub archive_read_fault: Option<Arc<ArchiveReadFault>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,10 +301,10 @@ pub struct FailureEvidence {
 /// Field-level Rust preflight diagnostics, distinct from worker physical reads.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveReadFault {
-    pub code: String,
-    pub operation: String,
-    pub field: String,
-    pub location: String,
+    pub code: Cow<'static, str>,
+    pub operation: Cow<'static, str>,
+    pub field: Cow<'static, str>,
+    pub location: Cow<'static, str>,
     pub offset: u64,
     pub requested: usize,
     pub actual: usize,
@@ -291,7 +314,7 @@ pub struct ArchiveReadFault {
     pub missing_volume_hint: bool,
     pub io_kind: String,
     pub os_error: Option<i32>,
-    pub detail: String,
+    pub detail: Cow<'static, str>,
 }
 
 impl From<&crate::io::read_fault::ReadFault> for ArchiveReadFault {
@@ -593,12 +616,14 @@ impl TaskCompletion {
             recovery: None,
             password_retry: failure.password_retry,
             // Only the fields used by the common human-facing projection.
-            evidence: failure.evidence.as_deref().map(|e| Box::new(FailureEvidence {
-                possible_missing_volume: e.possible_missing_volume,
-                archive_read_fault: e.archive_read_fault.clone(),
-                native_kind: e.native_kind.clone(),
-                ..FailureEvidence::default()
-            })),
+            evidence: failure.evidence.as_deref()
+                .filter(|e| e.possible_missing_volume || e.archive_read_fault.is_some() || e.native_kind.is_some())
+                .map(|e| Box::new(FailureEvidence {
+                    possible_missing_volume: e.possible_missing_volume,
+                    archive_read_fault: e.archive_read_fault.clone(),
+                    native_kind: e.native_kind.clone(),
+                    ..FailureEvidence::default()
+                })),
         }
     }
 

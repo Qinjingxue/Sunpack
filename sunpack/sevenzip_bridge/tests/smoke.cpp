@@ -15,12 +15,9 @@
 #include <string_view>
 #include <vector>
 
-#ifdef _WIN32
-#ifdef SUP7Z_DEBUG
 namespace sunpack::sevenzip {
     extern thread_local std::size_t observed_read_only_gate_entries;
 }
-#endif
 
 namespace {
 
@@ -150,21 +147,13 @@ bool check_rar5_password_probe_with_unknown_unpacked_size() {
     }
     const std::wstring candidates[]{L"wrong-before", L"out-of-domain", L"evidence-key"};
     const std::size_t domain[]{0, 2};
-#ifdef SUP7Z_DEBUG
     observed_logical_read_bytes = 0;
-#endif
     const auto rejected = test_password_batch(path.wstring(), {}, {}, L"rar", candidates, 1, {}, true);
-#ifdef SUP7Z_DEBUG
     const auto rejected_bytes = observed_logical_read_bytes;
     observed_logical_read_bytes = 0;
-#endif
     const auto deferred = test_password_batch(path.wstring(), {}, {}, L"rar", candidates, 2, {},
         false, false, domain, nullptr, true);
-#ifdef SUP7Z_DEBUG
     const bool read_only_rejected_candidate = rejected_bytes > 0 && observed_logical_read_bytes == rejected_bytes;
-#else
-    const bool read_only_rejected_candidate = true;
-#endif
     const auto accepted = test_password_batch(path.wstring(), {}, {}, L"rar", candidates, 2, {}, true, false, domain);
 
     // The extraction receipt is used on failure. Append a second, damaged
@@ -180,15 +169,9 @@ bool check_rar5_password_probe_with_unknown_unpacked_size() {
         file.write(damaged.data(), damaged.size());
         file.write(archive + end_header, sizeof(archive) - 1 - end_header);
     }
-#ifdef SUP7Z_DEBUG
     observed_read_only_gate_entries = 0;
-#endif
     const auto verified_tail = test_password_batch(path.wstring(), {}, {}, L"rar", candidates + 2, 1, {}, false, true);
-#ifdef SUP7Z_DEBUG
     const bool first_member_opens_final_gate = observed_read_only_gate_entries == 1;
-#else
-    const bool first_member_opens_final_gate = true;
-#endif
     auto output = path;
     output.replace_extension(L".out");
     const auto extracted = extract_archive(path.wstring(), {}, {}, L"rar", candidates[2], output.wstring(), L"",
@@ -237,22 +220,16 @@ bool check_rar5_short_keyed_member_password_proof() {
     const std::string comment(1024, 'C'), acl(1024, 'A');
     fixture.insert(fixture.size() - 8, std::string(acl_header, sizeof(acl_header) - 1) + acl);
     fixture.insert(16, std::string(cmt_header, sizeof(cmt_header) - 1) + comment);
-#ifdef SUP7Z_DEBUG
     observed_logical_read_bytes = 0;
-#endif
     const auto with_metadata = probe(candidates + 1, 1);
-#ifdef SUP7Z_DEBUG
     const bool skipped_payloads = observed_logical_read_bytes > 0 && observed_logical_read_bytes < acl.size();
-#else
-    const bool skipped_payloads = true;
-#endif
     const bool metadata_preserved = [&] {
         auto input = open_archive_stream(path.wstring(), {});
         CMyComPtr<IInArchive> handler;
         CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(candidates[1]));
         const auto formats = extraction_formats_for_hint(L"rar5");
-        if (!input.opened || create_in_archive(formats[0], &handler) != S_OK ||
-            handler->Open(input.stream, nullptr, callback) != S_OK)
+        if (!input || create_in_archive(formats[0], &handler) != S_OK ||
+            handler->Open(input, nullptr, callback) != S_OK)
             return false;
         CMyComPtr<IArchiveGetRawProps> raw;
         const void* acl_data = nullptr;
@@ -339,15 +316,9 @@ bool check_rar5_encrypted_comment_password_fallback() {
     };
     const std::string damaged(1024, '\0');
     write_fixture({corrupt_comment, sizeof(corrupt_comment) - 1}, damaged, true, true);
-#ifdef SUP7Z_DEBUG
     observed_logical_read_bytes = 0;
-#endif
     const auto regular = test_password_batch(path.wstring(), {}, {}, L"rar5", keys + 1, 1, {}, true);
-#ifdef SUP7Z_DEBUG
     const bool skipped_comment = observed_logical_read_bytes > 0 && observed_logical_read_bytes < damaged.size();
-#else
-    const bool skipped_comment = true;
-#endif
     const std::string_view comment_header{good_comment, sizeof(good_comment) - 1};
     write_fixture({padded_comment, sizeof(padded_comment) - 1}, {ciphertext, sizeof(ciphertext) - 1}, false, true);
     const auto comment = test_password_batch(path.wstring(), {}, {}, L"rar5", keys, 2, {}, true);
@@ -358,8 +329,8 @@ bool check_rar5_encrypted_comment_password_fallback() {
         CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(keys[1]));
         const auto formats = extraction_formats_for_hint(L"rar5");
         UInt32 items = 0;
-        if (!input.opened || create_in_archive(formats[0], &handler) != S_OK ||
-            handler->Open(input.stream, nullptr, callback) != S_OK ||
+        if (!input || create_in_archive(formats[0], &handler) != S_OK ||
+            handler->Open(input, nullptr, callback) != S_OK ||
             handler->GetNumberOfItems(&items) != S_OK || items != 0)
             return false;
         PROPVARIANT property{};
@@ -569,10 +540,8 @@ bool check_cpu_context_exchange_propagates_and_restores() {
 }
 
 }  // namespace
-#endif
 
 int wmain(int argc, wchar_t** argv) {
-#ifdef _WIN32
     if (!check_pooled_output_lifetime()) {
         std::cerr << "pooled output retained its decoder allocation context\n";
         return 1;
@@ -626,8 +595,6 @@ int wmain(int argc, wchar_t** argv) {
         std::cerr << "CPU context exchange check failed\n";
         return 32;
     }
-
-#endif
 
     (void)argc;
     (void)argv;

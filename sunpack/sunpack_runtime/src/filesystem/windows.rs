@@ -1,4 +1,5 @@
-use super::WatchFileObservation;
+use super::{FileId, WatchFileObservation};
+use crate::io::resource_lifecycle::TrackedFile;
 use sunpack_usn_core::ChangeReasons;
 use std::ffi::{c_void, OsStr};
 use std::fs::File;
@@ -75,67 +76,80 @@ extern "system" {
     ) -> i32;
 }
 
-struct OwnedHandle {
-    file: File,
-    _resource: crate::io::resource_lifecycle::NativeResourceGuard,
+pub(crate) enum WatchMount {
+    Supported(Vec<u16>),
+    Unsupported(String),
 }
 
-pub(super) fn filesystem_type(path: &Path) -> io::Result<String> {
-    let volume_path = volume_mount_path(path)?;
-    let mut filesystem_name = [0u16; 64];
-    if unsafe {
-        GetVolumeInformationW(
-            volume_path.as_ptr(),
-            null_mut(),
-            0,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            filesystem_name.as_mut_ptr(),
-            filesystem_name.len() as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
+impl WatchMount {
+    pub(crate) fn query(path: &Path) -> io::Result<Self> {
+        use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+        let mount = volume_mount_path(path)?;
+        let mut name = [0u16; 64];
+        let mut flags = 0;
+        if unsafe {
+            GetVolumeInformationW(
+                mount.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags,
+                name.as_mut_ptr(), name.len() as u32,
+            )
+        } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let name = String::from_utf16_lossy(nul_terminated(&name));
+        if !name.eq_ignore_ascii_case("NTFS") && !name.eq_ignore_ascii_case("ReFS") {
+            return Ok(Self::Unsupported(name));
+        }
+        // Keep the configured root on a volume which lacks EA support. It may
+        // be mounted on another drive later, but cannot publish Watch outputs now.
+        if flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES == 0 {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+                "watch mode requires directory extended attributes on '{}': {name}", path.display()
+            )));
+        }
+        Ok(Self::Supported(mount))
     }
-    Ok(String::from_utf16_lossy(nul_terminated(&filesystem_name)))
+
+    pub(crate) fn require(self, path: &Path) -> io::Result<Vec<u16>> {
+        match self {
+            Self::Supported(mount) => Ok(mount),
+            Self::Unsupported(name) => Err(io::Error::new(io::ErrorKind::Unsupported, format!(
+                "watch mode requires NTFS or ReFS: '{}' is on {name}", path.display()
+            ))),
+        }
+    }
+
+    pub(crate) fn validate_input(self, path: &Path, ready: &mut std::collections::HashSet<String>) -> io::Result<()> {
+        let mount = self.require(path)?;
+        // The broker may need to create the journal before the first identity read.
+        let volume = volume_for_mount(&mount)?;
+        if !ready.contains(&volume) {
+            super::watch_volume_cursor(&volume).map_err(|error| io::Error::other(format!(
+                "watch mode requires volume-level USN journal access for '{}': {}", path.display(), error
+            )))?;
+            ready.insert(volume);
+        }
+        path_usn(path, true).map(|_| ()).map_err(|error| io::Error::other(format!(
+            "watch mode requires readable file identity for '{}': {}", path.display(), error
+        )))
+    }
 }
 
-pub(super) fn watch_file_observation(
-    path: &Path,
-    since_usn: Option<i64>,
-) -> io::Result<WatchFileObservation> {
-    let metadata = std::fs::metadata(path)?;
-    watch_file_observation_known_kind(path, since_usn, metadata.is_dir())
+fn path_usn(path: &Path, directory: bool) -> io::Result<WatchFileObservation> {
+    let file = TrackedFile::open_with(path, |options| {
+        options.access_mode(FILE_READ_ATTRIBUTES).share_mode(SHARE_ALL);
+        if directory { options.custom_flags(FILE_FLAG_BACKUP_SEMANTICS); }
+    })?;
+    read_file_usn(file.as_raw_handle())
 }
 
-pub(super) fn watch_file_observation_known_kind(
-    path: &Path,
-    since_usn: Option<i64>,
-    is_directory: bool,
-) -> io::Result<WatchFileObservation> {
-    let (file, volume) = {
-        let handle = open_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, is_directory)?;
-        read_watch_observation(&handle.file, path, since_usn)?
-    };
-    Ok(file.with_reasons(file.change_reasons(volume.as_deref(), since_usn)))
+pub(crate) fn watch_file_observation(path: &Path) -> io::Result<WatchFileObservation> {
+    path_usn(path, false)
 }
 
 pub(crate) struct WatchFileSnapshot<T> {
     pub(crate) metadata: std::fs::Metadata,
-    file: FileUsn,
-    pub(crate) change_reasons: Option<ChangeReasons>,
+    pub(crate) observation: WatchFileObservation,
     pub(crate) captured: T,
-}
-
-impl<T> WatchFileSnapshot<T> {
-    pub(crate) fn change_usn(&self) -> i64 {
-        self.file.usn
-    }
-
-    pub(crate) fn observation(&self) -> WatchFileObservation {
-        self.file.with_reasons(self.change_reasons)
-    }
 }
 
 pub(crate) enum WatchSnapshotResult<T> {
@@ -174,7 +188,7 @@ pub(crate) fn watch_observed_file_snapshot<T>(
     ).map(WatchSnapshotResult::into_option)
 }
 
-/// Sample one file object while its sharing mode excludes writers and renames.
+/// Sample one file object while its sharing mode excludes writers and permits renames.
 pub(crate) fn watch_ready_file_snapshot<T>(
     path: &Path,
     since_usn: Option<i64>,
@@ -199,7 +213,7 @@ fn watch_file_snapshot<T>(
     mode: WatchSnapshotMode,
     capture: impl FnOnce(&File, &std::fs::Metadata) -> io::Result<T>,
 ) -> io::Result<WatchSnapshotResult<T>> {
-    let (metadata, captured, file, volume) = {
+    let (metadata, captured, mut observation, volume) = {
         let _resource = crate::io::resource_lifecycle::NativeResourceGuard::register(
             [path.to_path_buf()],
         )?;
@@ -244,52 +258,58 @@ fn watch_file_snapshot<T>(
             return Ok(WatchSnapshotResult::Empty);
         }
         let captured = capture(&handle, &metadata)?;
-        let (file, volume) = read_watch_observation(&handle, path, since_usn)?;
-        (metadata, captured, file, volume)
+        let observation = read_file_usn(handle.as_raw_handle())?;
+        let volume = since_usn
+            .filter(|previous| *previous > 0 && *previous < observation.change_usn)
+            .and_then(|_| volume_for_handle(&handle, path).ok());
+        (metadata, captured, observation, volume)
     };
-    Ok(WatchSnapshotResult::Ready(WatchFileSnapshot {
-        metadata,
-        change_reasons: file.change_reasons(volume.as_deref(), since_usn),
-        file,
-        captured,
-    }))
+    // Release the handle and promotion guard before a broker request.
+    observation.change_reasons = match since_usn.filter(|previous| *previous > 0) {
+        Some(previous) if previous == observation.change_usn => Some(ChangeReasons::default()),
+        Some(previous) => volume.and_then(|volume| sunpack_usn_core::broker_read_change_reasons(
+            &volume, observation.file_id.bytes, observation.file_id.len, previous, observation.change_usn,
+        ).ok()),
+        None => None,
+    };
+    Ok(WatchSnapshotResult::Ready(WatchFileSnapshot { metadata, observation, captured }))
 }
 
-fn read_watch_observation(
-    handle: &File,
-    path: &Path,
-    since_usn: Option<i64>,
-) -> io::Result<(FileUsn, Option<String>)> {
-    let file = read_file_usn(handle.as_raw_handle())?;
-    let volume = since_usn
-        .filter(|previous| *previous > 0 && *previous < file.usn)
-        .and_then(|_| volume_for_handle(handle, path).ok());
-    Ok((file, volume))
+// Attribute-only handles follow links and share deletion, including during promotion.
+pub(crate) fn open_identity(path: &Path) -> io::Result<File> {
+    open_watch_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, true)
+}
+
+pub(crate) fn directory_identity(path: impl AsRef<Path>) -> io::Result<String> {
+    directory_identity_from(&open_identity(path.as_ref())?)
+}
+
+fn directory_identity_from(file: &File) -> io::Result<String> {
+    if !file.metadata()?.is_dir() {
+        return Err(io::Error::new(io::ErrorKind::NotADirectory, "checkpoint output is not a directory"));
+    }
+    crate::io::reader::windows_file_id(file).map(super::format_object_id)
 }
 
 pub(super) fn directory_file_id(path: &Path, volume: &str) -> io::Result<[u8; 16]> {
-    // Share deletion so promotion can query identity within its publication gate.
-    let file = open_watch_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, true)?;
+    let file = open_identity(path)?;
     let observation = read_file_usn(file.as_raw_handle())?;
     if !volume_for_handle(&file, path)?.eq_ignore_ascii_case(volume) {
         return Err(io::Error::other("directory changed volume"));
     }
-    Ok(observation.id)
+    Ok(observation.file_id.bytes)
 }
 
-pub(super) fn watch_volume_device(path: &Path) -> io::Result<String> {
+pub(crate) fn watch_volume_device(path: &Path) -> io::Result<String> {
     match open_watch_path(path, 0, SHARE_ALL, true) {
         Ok(file) => volume_for_handle(&file, path),
         Err(_) => volume_device(path),
     }
 }
 
-pub(super) fn watch_root_checkpoint(path: &Path) -> (Option<crate::io::reader::DirectoryIdentity>, io::Result<String>) {
-    match open_watch_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, true) {
-        Ok(file) => (
-            crate::io::reader::capture_directory_identity_from(&file, true).ok(),
-            volume_for_handle(&file, path),
-        ),
+pub(crate) fn watch_root_checkpoint(path: &Path) -> (Option<String>, io::Result<String>) {
+    match open_identity(path) {
+        Ok(file) => (directory_identity_from(&file).ok(), volume_for_handle(&file, path)),
         // A volume lookup can still succeed when the directory denies read attributes.
         Err(_) => (None, watch_volume_device(path)),
     }
@@ -312,12 +332,12 @@ fn volume_for_handle(file: &File, path: &Path) -> io::Result<String> {
     .map_or_else(|| volume_device(path), Ok)
 }
 
-pub(super) fn with_readable_watch_file<T>(
+pub(crate) fn with_readable_watch_file<T>(
     path: &Path, allow_writer: bool, capture: impl FnOnce(&File) -> io::Result<T>,
 ) -> io::Result<Option<T>> {
     let share = if allow_writer { SHARE_ALL } else { SHARE_NO_WRITER };
-    match open_path(path, GENERIC_READ, share, false) {
-        Ok(handle) => capture(&handle.file).map(Some),
+    match TrackedFile::open_with(path, |options| { options.access_mode(GENERIC_READ).share_mode(share); }) {
+        Ok(handle) => capture(&handle).map(Some),
         Err(error)
             if matches!(
                 error.raw_os_error(),
@@ -330,22 +350,6 @@ pub(super) fn with_readable_watch_file<T>(
     }
 }
 
-fn open_path(
-    path: &Path,
-    desired_access: u32,
-    share_mode: u32,
-    is_directory: bool,
-) -> io::Result<OwnedHandle> {
-    let resource = crate::io::resource_lifecycle::NativeResourceGuard::register(
-        [path.to_path_buf()],
-    )?;
-    let file = open_watch_path(path, desired_access, share_mode, is_directory)?;
-    Ok(OwnedHandle {
-        file,
-        _resource: resource,
-    })
-}
-
 fn open_watch_path(path: &Path, access: u32, share: u32, is_directory: bool) -> io::Result<File> {
     File::options()
         .access_mode(access)
@@ -354,35 +358,7 @@ fn open_watch_path(path: &Path, access: u32, share: u32, is_directory: bool) -> 
         .open(path)
 }
 
-struct FileUsn {
-    id: [u8; sunpack_usn_core::protocol::FILE_ID_BYTES],
-    id_len: u8,
-    usn: i64,
-}
-
-impl FileUsn {
-    fn with_reasons(&self, change_reasons: Option<ChangeReasons>) -> WatchFileObservation {
-        WatchFileObservation {
-            file_id: sunpack_usn_core::protocol::format_file_id(&self.id[..usize::from(self.id_len)]),
-            change_usn: self.usn,
-            change_reasons,
-        }
-    }
-
-    fn change_reasons(&self, volume: Option<&str>, since_usn: Option<i64>) -> Option<ChangeReasons> {
-        let previous = since_usn.filter(|value| *value > 0)?;
-        if self.usn == previous {
-            Some(ChangeReasons::default())
-        } else {
-            sunpack_usn_core::broker_read_change_reasons(
-                volume?, self.id, self.id_len, previous, self.usn,
-            )
-            .ok()
-        }
-    }
-}
-
-fn read_file_usn(handle: Handle) -> io::Result<FileUsn> {
+fn read_file_usn(handle: Handle) -> io::Result<WatchFileObservation> {
     let request = ReadFileUsnData {
         min_major_version: 2,
         max_major_version: 3,
@@ -407,58 +383,22 @@ fn read_file_usn(handle: Handle) -> io::Result<FileUsn> {
     parse_file_usn_record(&output[..bytes_returned as usize])
 }
 
-fn parse_file_usn_record(bytes: &[u8]) -> io::Result<FileUsn> {
-    if bytes.len() < 32 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "filesystem returned a truncated USN record",
-        ));
-    }
-    let record_length = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize;
-    let major_version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
-    if record_length > bytes.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "filesystem returned an invalid USN record length",
-        ));
-    }
-    let (file_id_end, usn_offset) = match major_version {
-        2 => (16, 24),
-        3 | 4 => (24, 40),
-        version => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unsupported USN record version {version}"),
-            ))
-        }
-    };
-    if record_length < usn_offset + 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "filesystem returned a truncated USN identity",
-        ));
-    }
-    let change_usn = i64::from_le_bytes(bytes[usn_offset..usn_offset + 8].try_into().unwrap());
-    // Zero is a valid per-file USN when no change has been journaled for it.
-    // Journal availability is checked separately on the volume by the broker.
-    if change_usn < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "filesystem returned a negative file USN",
-        ));
-    }
-    let file_id = &bytes[8..file_id_end];
-    let mut id = [0; sunpack_usn_core::protocol::FILE_ID_BYTES];
-    id[..file_id.len()].copy_from_slice(file_id);
-    Ok(FileUsn { id, id_len: file_id.len() as u8, usn: change_usn })
+fn parse_file_usn_record(mut bytes: &[u8]) -> io::Result<WatchFileObservation> {
+    let record = sunpack_usn_core::UsnRecord::read(&mut bytes)?;
+    // Zero is valid for a file with no journaled changes. The broker checks
+    // availability of the volume journal separately.
+    Ok(WatchFileObservation {
+        file_id: FileId::from_bytes(record.file_id),
+        change_usn: record.usn,
+        change_reasons: None,
+    })
 }
 
-pub(super) fn validate_volume_journal(path: &Path) -> io::Result<()> {
-    super::watch_volume_cursor(&volume_device(path)?).map(|_| ())
+fn volume_device(path: &Path) -> io::Result<String> {
+    volume_for_mount(&volume_mount_path(path)?)
 }
 
-pub(super) fn volume_device(path: &Path) -> io::Result<String> {
-    let mount_point = volume_mount_path(path)?;
+fn volume_for_mount(mount_point: &[u16]) -> io::Result<String> {
     let mut volume_name = [0u16; 64];
     if unsafe {
         GetVolumeNameForVolumeMountPointW(
@@ -529,7 +469,7 @@ fn nearest_existing_ancestor(path: &Path) -> io::Result<Option<PathBuf>> {
         if parent == current || parent.as_os_str().is_empty() {
             return Ok(None);
         }
-        if !is_fully_rooted(&parent) {
+        if !is_fully_rooted(parent) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "no existing ancestor inside the target root",

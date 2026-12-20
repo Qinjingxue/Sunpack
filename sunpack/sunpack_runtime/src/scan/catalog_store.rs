@@ -1,5 +1,6 @@
 //! Disposable filename cache. Reuses the Watch journal writer on a separate stream.
-use super::catalog::{CatalogInput, CatalogRowView, FileBaseline, NativeWatchObservation, ScopeCatalog};
+use crate::postprocess::FileBaseline;
+use super::catalog::{CatalogInput, CatalogRowView, NativeWatchObservation, ScopeCatalog};
 use super::directory::DirectoryEntryRecord;
 use crate::io::scratch::Spool;
 use crate::path_keys::path_key;
@@ -110,17 +111,13 @@ pub(super) struct CatalogStore {
 }
 impl CatalogStore {
     pub fn open(folder: &Path, catalogs: &mut HashMap<String, ScopeCatalog>) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
         fs::create_dir_all(folder)?;
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.share_mode(0).custom_flags(0x04000000); // FILE_FLAG_DELETE_ON_CLOSE
-        }
-        let ownership = options.open(folder.join("catalog.lock"))?;
-        #[cfg(not(windows))]
-        ownership.try_lock()?;
+        let ownership = fs::OpenOptions::new()
+            .read(true).write(true).create(true)
+            .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(folder.join("catalog.lock"))?;
         // Only the owner may touch a checkpoint interrupted before publication.
         let _ = fs::remove_file(folder.join("catalog.snapshot.bin.tmp"));
         let mut store = Self {
@@ -155,8 +152,9 @@ impl CatalogStore {
             if wal.exists() {
                 store.wal_bytes = fs::metadata(wal)?.len();
                 let mut reader = wal::Reader::new(File::open(wal)?, Kind::CatalogWal)?;
-                while let Some(seq) = reader.next(Some(store.seq))? {
-                    let deltas: Vec<Delta> = wal::decode(&reader.payload)?;
+                while let Some(transaction) = reader.next(Some(store.seq))? {
+                    let seq = transaction.seq;
+                    let deltas: Vec<Delta> = wal::decode(transaction.payload)?;
                     if deltas.is_empty() {
                         return Err(wal::invalid("empty catalog transaction"));
                     }
@@ -212,7 +210,7 @@ impl CatalogStore {
         Ok(store)
     }
     pub fn append(&mut self, delta: DeltaView<'_>) -> io::Result<()> {
-        let previous_end = self.pending.len()?;
+        let previous_end = self.pending.len();
         if self.pending_deltas == 0 {
             // One array32 header allows borrowed deltas to be encoded in place.
             self.pending.write_all(&[0xdd, 0, 0, 0, 0])?;
@@ -232,7 +230,7 @@ impl CatalogStore {
         self.pending_deltas += 1;
         if cursor_barrier
             || self.pending_deltas >= BATCH_DELTAS
-            || self.pending.len()? >= BATCH_BYTES as u64
+            || self.pending.len() >= BATCH_BYTES as u64
         {
             self.commit()?;
         }

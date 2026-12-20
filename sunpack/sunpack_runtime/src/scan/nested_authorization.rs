@@ -1,5 +1,5 @@
 use crate::core::config::AuthorizationConfig;
-use crate::path_keys::path_key_into;
+use crate::path_keys::{path_key_into, relative_to};
 use crate::scan::directory::NativeDirectorySnapshot;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -20,14 +20,15 @@ pub(crate) fn authorize_nested_candidates<'a, Members: Iterator<Item = &'a str>>
     candidates: impl ExactSizeIterator<Item = (&'a str, Members)>,
     policy: AuthorizationConfig,
 ) -> Vec<bool> {
-    let root_key = path_key(root);
+    let mut root_key = path_key(root);
+    root_key.truncate(root_key.trim_end_matches('\\').len());
     let mut contexts = Vec::with_capacity(candidates.len());
     let mut scope_indices = HashMap::new();
     let mut scopes = Vec::<Scope>::new();
     let mut root_scope = Scope::default();
 
     for (entry_path, raw_members) in candidates {
-        let Some(mut components) = Path::new(entry_path).strip_prefix(root).ok().map(Path::components) else {
+        let Some(mut components) = relative_to(Path::new(entry_path), root).map(Path::components) else {
             contexts.push(None);
             continue;
         };

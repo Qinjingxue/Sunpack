@@ -1,15 +1,11 @@
-use std::path::Path;
-
-#[cfg(windows)]
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 #[derive(Default)]
 pub(super) struct ShellNotifier {
-    #[cfg(windows)]
     shared: OnceLock<Arc<Shared>>,
 }
 
@@ -17,7 +13,6 @@ pub(super) struct ShellNotifier {
 /// callback can merge concurrent branches without keeping a host stage busy.
 pub(super) struct ShellUpdates<'a> {
     notifier: &'a ShellNotifier,
-    #[cfg(windows)]
     directories: HashMap<String, PathBuf>,
 }
 
@@ -25,12 +20,10 @@ impl ShellNotifier {
     pub(super) fn branch(&self) -> ShellUpdates<'_> {
         ShellUpdates {
             notifier: self,
-            #[cfg(windows)]
             directories: HashMap::new(),
         }
     }
 
-    #[cfg(windows)]
     fn enqueue(&self, directories: HashMap<String, PathBuf>) {
         use windows_sys::Win32::System::Threading::TrySubmitThreadpoolCallback;
 
@@ -66,31 +59,28 @@ impl ShellNotifier {
 
 impl ShellUpdates<'_> {
     pub(super) fn output(&mut self, path: &Path) {
-        #[cfg(windows)]
         self.directory(path);
         self.parent(path);
     }
 
     pub(super) fn parent(&mut self, path: &Path) {
-        #[cfg(windows)]
         if let Some(parent) = path.parent() {
             self.directory(parent);
         }
     }
 
     pub(super) fn directory(&mut self, path: &Path) {
-        #[cfg(windows)]
-        {
-            use crate::path_keys::{normalize_windows_extended_prefix, path_key};
-            let path = normalize_windows_extended_prefix(path.to_string_lossy().into_owned());
-            self.directories
-                .entry(path_key(&path))
-                .or_insert_with(|| path.into());
+        use crate::path_keys::{normalize_windows_extended_prefix, path_key};
+        let text = path.to_string_lossy();
+        if text.starts_with(r"\\?\") {
+            let path = normalize_windows_extended_prefix(text.into_owned());
+            self.directories.entry(path_key(&path)).or_insert_with(|| path.into());
+        } else {
+            self.directories.entry(path_key(&text)).or_insert_with(|| path.to_owned());
         }
     }
 }
 
-#[cfg(windows)]
 impl Drop for ShellUpdates<'_> {
     fn drop(&mut self) {
         if !self.directories.is_empty() {
@@ -99,21 +89,18 @@ impl Drop for ShellUpdates<'_> {
     }
 }
 
-#[cfg(windows)]
 #[derive(Default)]
 struct State {
     directories: HashMap<String, PathBuf>,
     scheduled: bool,
 }
 
-#[cfg(windows)]
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     idle: Condvar,
 }
 
-#[cfg(windows)]
 unsafe extern "system" fn notify_shell(
     _: windows_sys::Win32::System::Threading::PTP_CALLBACK_INSTANCE,
     context: *mut std::ffi::c_void,
@@ -122,7 +109,6 @@ unsafe extern "system" fn notify_shell(
     shared.drain();
 }
 
-#[cfg(windows)]
 impl Shared {
     fn drain(&self) {
         use std::os::windows::ffi::OsStrExt;
@@ -167,7 +153,6 @@ impl Shared {
     }
 }
 
-#[cfg(windows)]
 impl Drop for ShellNotifier {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.get() {

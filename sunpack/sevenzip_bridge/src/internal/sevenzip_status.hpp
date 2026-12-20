@@ -1,14 +1,10 @@
 #pragma once
 
 #include "sevenzip_sdk.hpp"
-#ifdef _WIN32
 #include "password_proof_property.hpp"
-#endif
 
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     inline bool is_memory_hresult(HRESULT hr) noexcept
     {
@@ -27,7 +23,5 @@ namespace sunpack::sevenzip
     }
 
     const char *operation_result_name(Int32 op_res);
-
-#endif
 
 }

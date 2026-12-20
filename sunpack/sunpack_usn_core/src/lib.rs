@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 #[cfg(feature = "client")]
 mod client;
 #[cfg(feature = "journal")]
@@ -14,7 +12,7 @@ pub use client::{
 };
 #[cfg(feature = "journal")]
 pub use journal::{DirectoryParents, JournalReader};
-pub use types::ChangeReasons;
+pub use types::{ChangeReasons, UsnRecord};
 
 pub const SERVICE_NAME: &str = "SunPackWatchBroker";
 pub const PIPE_NAME: &str = r"\\.\pipe\SunPack.WatchBroker.v1";

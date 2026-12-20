@@ -106,7 +106,6 @@ def test_plan7_disguised_encrypted_split_nested_carrier(package, tmp_path, scena
         assert_nested_outputs(watch.output, case, leaf_success=False)
         healthy_files = _healthy_branch_file_states(watch.output, case)
         if leaf_recovery == "leaf-restart":
-            assert package.run("--persistent-shutdown").returncode == 0
             watch.start()
             assert retry.is_file()
             assert not marker_present(watch.output, case.blocked.marker_name)

@@ -526,7 +526,7 @@ fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let is_display = matches!(&request, Request::DisplayEvents { .. });
     let result = match run(request) {
         // Publication can replace the manifest or retire a run between opens.
-        Err(error) if is_display && cfg!(windows) && matches!(error.raw_os_error(), Some(2 | 32)) => {
+        Err(error) if is_display && matches!(error.raw_os_error(), Some(2 | 32)) => {
             eprintln!("{error}");
             return Ok(std::process::ExitCode::from(error.raw_os_error().unwrap() as u8));
         }

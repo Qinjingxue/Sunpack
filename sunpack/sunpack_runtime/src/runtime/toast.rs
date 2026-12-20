@@ -1001,7 +1001,7 @@ impl Publisher {
         let cancel = completed.cancellation.clone();
         prepared.submit(id, crate::pipeline::Origin::Watch, &cancel.clone(), move |_| Box::pin(async move {
             let result = async {
-                crate::pipeline::stage("watch_failure_report", &cancel).await?;
+                crate::pipeline::Stage::Work.enter(&cancel).await?;
                 reports.publish(&completed, &shared)
             }.await;
             let report = match result {

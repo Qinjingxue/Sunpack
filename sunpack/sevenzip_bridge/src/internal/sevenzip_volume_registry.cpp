@@ -1,7 +1,4 @@
 #include "sevenzip_volume_registry.hpp"
-#include "sevenzip_space_gate.hpp"
-
-#ifdef _WIN32
 
 #include <algorithm>
 #include <chrono>
@@ -17,19 +14,17 @@ namespace sunpack::sevenzip
         registry_ = nullptr;
         if (registry != nullptr && writer_)
         {
-            registry->release(writer_->volume_state()->key);
+            registry->release(writer_->space_gate()->key);
         }
         writer_.reset();
     }
 
-    VolumeWriterRegistry::VolumeWriterRegistry(AsyncWriterConfig config,
+    VolumeWriterRegistry::VolumeWriterRegistry(AsyncWriterConfig writer_config,
                                                VolumeSpaceChangeSink sink,
                                                std::function<void()> on_reap_change)
-        : config_(config),
+        : config(writer_config),
           sink_(std::move(sink)),
           on_reap_change_(std::move(on_reap_change)) {}
-
-    VolumeWriterRegistry::~VolumeWriterRegistry() { shutdown(); }
 
     VolumeWriterRegistry::Lease VolumeWriterRegistry::acquire(const std::string &key)
     {
@@ -40,11 +35,9 @@ namespace sunpack::sevenzip
             const bool new_volume = found == entries_.end();
             if (new_volume)
             {
-                const bool persistent = key.rfind("job:", 0) != 0;
                 auto gate = std::make_shared<VolumeSpaceGate>(key, sink_);
-                auto state = std::make_shared<VolumeState>(key, persistent, std::move(gate));
-                const std::string_view state_key = state->key;
-                found = entries_.emplace(state_key, Entry{std::move(state)}).first;
+                const std::string_view volume_key = gate->key;
+                found = entries_.emplace(volume_key, Entry{std::move(gate)}).first;
             }
             Entry &entry = found->second;
             if (entry.writer)
@@ -66,7 +59,7 @@ namespace sunpack::sevenzip
             std::shared_ptr<AsyncFileWriter> writer;
             try
             {
-                writer = std::make_shared<AsyncFileWriter>(entry.state, config_);
+                writer = std::make_shared<AsyncFileWriter>(entry.gate, config);
             }
             catch (...)
             {
@@ -95,13 +88,13 @@ namespace sunpack::sevenzip
             if (found == entries_.end()) return;
             Entry &entry = found->second;
             if (entry.leases == 0 || --entry.leases != 0) return;
-            if (!entry.state->persistent)
+            if (key.rfind("job:", 0) == 0)
             {
                 // The caller still owns the writer until Lease::reset returns.
                 entries_.erase(found);
                 if (!index_needs_compaction_locked()) return;
             }
-            else if (config_.idle_timeout == std::chrono::milliseconds::zero())
+            else if (config.idle_timeout == std::chrono::milliseconds::zero())
             {
                 // Keep the physical volume's gate history with no warm writer.
                 entry.writer.reset();
@@ -109,11 +102,11 @@ namespace sunpack::sevenzip
             else
             {
                 released_at = std::chrono::steady_clock::now();
-                entry.reap_deadline = released_at + config_.idle_timeout;
+                entry.reap_deadline = released_at + config.idle_timeout;
                 writer = entry.writer;
             }
         }
-        if (writer) writer->trim_completed_batch(released_at, config_.idle_timeout);
+        if (writer) writer->trim_completed_batch(released_at, config.idle_timeout);
         if (on_reap_change_) on_reap_change_();
     }
 
@@ -125,7 +118,10 @@ namespace sunpack::sevenzip
     std::optional<std::chrono::steady_clock::time_point>
     VolumeWriterRegistry::reap_idle(std::chrono::steady_clock::time_point now, bool *reclaimed)
     {
-        std::vector<std::shared_ptr<AsyncFileWriter>> retired;
+        // One expired volume is the common case. Always make progress even
+        // when the monitor cannot allocate a list of additional writers.
+        std::shared_ptr<AsyncFileWriter> retired;
+        std::vector<std::shared_ptr<AsyncFileWriter>> others;
         std::optional<std::chrono::steady_clock::time_point> earliest;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -154,7 +150,19 @@ namespace sunpack::sevenzip
                     ++it;
                     continue;
                 }
-                retired.push_back(std::move(entry.writer));
+                if (!retired)
+                    retired = std::move(entry.writer);
+                else
+                {
+                    try { others.push_back(std::move(entry.writer)); }
+                    catch (const std::bad_alloc &)
+                    {
+                        // Release the detached writers outside the lock, then
+                        // revisit the already expired deadline.
+                        earliest = now;
+                        break;
+                    }
+                }
                 entry.reap_deadline = {};
                 ++retained_states;
                 ++it;
@@ -192,7 +200,7 @@ namespace sunpack::sevenzip
             }
         }
 
-        if (reclaimed) *reclaimed = !retired.empty();
+        if (reclaimed) *reclaimed = static_cast<bool>(retired);
         return earliest;
     }
 
@@ -210,29 +218,24 @@ namespace sunpack::sevenzip
     }
 #endif
 
-    std::vector<VolumeStatePtr> VolumeWriterRegistry::blocked_volumes(bool require_affected_jobs) const
+    std::vector<VolumeSpaceGatePtr> VolumeWriterRegistry::blocked_volumes() const
     {
-        std::vector<VolumeStatePtr> blocked;
+        std::vector<VolumeSpaceGatePtr> blocked;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto &item : entries_)
             {
-                if (require_affected_jobs && item.second.leases == 0) continue;
-                const VolumeStatePtr &state = item.second.state;
-                // 锁内只取 shared_ptr 快照，绝不调用 gate（blocked() 自身要取 gate mutex_）。
-                if (state && state->space_gate)
-                {
-                    blocked.push_back(state);
-                }
+                if (item.second.leases == 0) continue;
+                blocked.push_back(item.second.gate);
             }
         }
 
         // 锁外过滤，锁序 registry -> gate。
         blocked.erase(
             std::remove_if(blocked.begin(), blocked.end(),
-                           [require_affected_jobs](const VolumeStatePtr &state)
+                           [](const VolumeSpaceGatePtr &gate)
                            {
-                               return !state->space_gate->blocked(require_affected_jobs);
+                               return !gate->needs_space_sample();
                            }),
             blocked.end());
         return blocked;
@@ -255,37 +258,15 @@ namespace sunpack::sevenzip
         }
     }
 
-    void VolumeWriterRegistry::abort_all_space_gates() noexcept
+    void VolumeWriterRegistry::wake_all_writers() noexcept
     {
-        // 关停路径：只唤醒被 blocked 的 gate，不改变任何 gate 状态。
-        for (const auto &state : blocked_volumes(false))
+        // Cancellation only publishes errors and signals CV/IOCP waiters.
+        // Writers never enter the registry. No allocation or joining here.
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &item : entries_)
         {
-            state->space_gate->wake_waiters();
+            const auto &entry = item.second;
+            if (entry.leases && entry.writer) entry.writer->wake_waiters();
         }
     }
-
-    void VolumeWriterRegistry::shutdown() noexcept
-    {
-        std::vector<std::shared_ptr<AsyncFileWriter>> writers;
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            writer_ready_.wait(lock, [this] {
-                return std::none_of(entries_.begin(), entries_.end(), [](const auto &item) {
-                    return !item.second.writer && item.second.leases != 0;
-                });
-            });
-            for (auto &item : entries_)
-            {
-                if (item.second.writer)
-                {
-                    writers.push_back(std::move(item.second.writer));
-                }
-            }
-            entries_.clear();
-        }
-        writers.clear();
-    }
-
 }
-
-#endif

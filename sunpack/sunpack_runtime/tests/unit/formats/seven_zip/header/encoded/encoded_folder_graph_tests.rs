@@ -8,7 +8,7 @@ fn lzma2_encoded_coder_requires_declared_size_and_end_marker() {
         224, 1, 255, 0, 12, 93, 0, 58, 25, 74, 206, 43, 15, 35, 137, 235, 206, 128, 0, 0,
     ];
     let coder = SevenZipCoderAst {
-        method_id: EncoderMethod::ID_LZMA2.to_vec(),
+        method_id: SevenZipMethod::new(EncoderMethod::ID_LZMA2),
         properties: vec![0],
         num_in_streams: 1,
         num_out_streams: 1,
@@ -46,7 +46,7 @@ fn lz4_encoded_coder_checks_size_properties_and_checksum() {
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&crate::formats::lz4::xxh32(b"test").to_le_bytes());
     let mut coder = SevenZipCoderAst {
-        method_id: vec![0x04, 0xf7, 0x11, 0x04],
+        method_id: SevenZipMethod::new(&[0x04, 0xf7, 0x11, 0x04]),
         properties: vec![1, 10, 1, 0, 0],
         num_in_streams: 1,
         num_out_streams: 1,
@@ -132,13 +132,13 @@ fn specialized_7z_kdf_matches_record_by_record_oracle() {
 fn password_probe_accepts_7z_aes_without_salt_or_iv() {
     let mut folder = SevenZipFolderAst {
         coders: vec![SevenZipCoderAst {
-            method_id: EncoderMethod::ID_AES256_SHA256.to_vec(),
+            method_id: SevenZipMethod::new(EncoderMethod::ID_AES256_SHA256),
             properties: Vec::new(),
             num_in_streams: 1,
             num_out_streams: 1,
         }],
-        bind_pairs: Vec::new(),
-        packed_streams: vec![0],
+        upstream: Box::default(),
+        packed_streams: Cow::Borrowed(&[0]),
         main_output_stream: 0,
         unpack_sizes: SevenZipUnpackSizes::Main(1),
         expected_crc: Some(crc32(b"a")),
@@ -184,25 +184,25 @@ fn header_prescreen_and_full_crc_share_one_candidate_scoped_key() {
             .unwrap();
         let mut folder = SevenZipFolderAst {
             coders: vec![SevenZipCoderAst {
-                method_id: EncoderMethod::ID_AES256_SHA256.to_vec(),
+                method_id: SevenZipMethod::new(EncoderMethod::ID_AES256_SHA256),
                 properties,
                 num_in_streams: 1,
                 num_out_streams: 1,
             }],
-            bind_pairs: Vec::new(),
-            packed_streams: vec![0],
+            upstream: Box::default(),
+            packed_streams: Cow::Borrowed(&[0]),
             main_output_stream: 0,
             unpack_sizes: SevenZipUnpackSizes::Main(2),
             expected_crc: Some(crc32(&[SZ_HEADER, SZ_END])),
         };
         if compressed {
             folder.coders.push(SevenZipCoderAst {
-                method_id: EncoderMethod::ID_LZMA2.to_vec(),
+                method_id: SevenZipMethod::new(EncoderMethod::ID_LZMA2),
                 properties: vec![0],
                 num_in_streams: 1,
                 num_out_streams: 1,
             });
-            folder.bind_pairs.push((1, 0));
+            folder.upstream = Box::new([None, Some(0)]);
             folder.main_output_stream = 1;
             folder.unpack_sizes = SevenZipUnpackSizes::All(vec![encoded.len() as u64, 2]);
         }
@@ -227,20 +227,20 @@ fn header_prescreen_and_full_crc_share_one_candidate_scoped_key() {
 fn double_encrypted_header_uses_both_ivs_and_checks_the_header_crc() {
     use aes::cipher::BlockModeEncrypt;
     let coder = |iv| SevenZipCoderAst {
-        method_id: EncoderMethod::ID_AES256_SHA256.to_vec(),
+        method_id: SevenZipMethod::new(EncoderMethod::ID_AES256_SHA256),
         properties: vec![0x41, 0, iv],
         num_in_streams: 1,
         num_out_streams: 1,
     };
     let folder = SevenZipFolderAst {
         coders: vec![coder(11), coder(12), SevenZipCoderAst {
-            method_id: EncoderMethod::ID_LZMA2.to_vec(),
+            method_id: SevenZipMethod::new(EncoderMethod::ID_LZMA2),
             properties: vec![0],
             num_in_streams: 1,
             num_out_streams: 1,
         }],
-        bind_pairs: vec![(1, 0), (2, 1)],
-        packed_streams: vec![0],
+        upstream: Box::new([None, Some(0), Some(1)]),
+        packed_streams: Cow::Borrowed(&[0]),
         main_output_stream: 2,
         unpack_sizes: SevenZipUnpackSizes::All(vec![16, 6, 2]),
         expected_crc: Some(crc32(&[SZ_HEADER, SZ_END])),
@@ -283,7 +283,7 @@ fn double_encrypted_header_uses_both_ivs_and_checks_the_header_crc() {
         packed_size: 60,
         unchanged_prefix: u64::MAX,
         verifier: SevenZipPayloadVerifier::Compressed {
-            method: EncoderMethod::ID_LZMA2.to_vec(),
+            method: SevenZipMethod::new(EncoderMethod::ID_LZMA2),
             unpack_size: 56,
         },
     };
@@ -313,20 +313,20 @@ fn only_the_bound_bcj2_range_input_yields_password_evidence() {
     let mut folder = SevenZipFolderAst {
         coders: vec![
             SevenZipCoderAst {
-                method_id: EncoderMethod::ID_BCJ2.to_vec(),
+                method_id: SevenZipMethod::new(EncoderMethod::ID_BCJ2),
                 properties: Vec::new(),
                 num_in_streams: 4,
                 num_out_streams: 1,
             },
             SevenZipCoderAst {
-                method_id: EncoderMethod::ID_AES256_SHA256.to_vec(),
+                method_id: SevenZipMethod::new(EncoderMethod::ID_AES256_SHA256),
                 properties: vec![0x3f],
                 num_in_streams: 1,
                 num_out_streams: 1,
             },
         ],
-        bind_pairs: vec![(3, 1)],
-        packed_streams: vec![0, 1, 2, 4],
+        upstream: Box::new([None, None, None, Some(1), None]),
+        packed_streams: Cow::Borrowed(&[0, 1, 2, 4]),
         main_output_stream: 0,
         unpack_sizes: SevenZipUnpackSizes::All(vec![2, 5]),
         expected_crc: None,
@@ -338,7 +338,8 @@ fn only_the_bound_bcj2_range_input_yields_password_evidence() {
     assert_eq!(proof.check_prefix(&[0, 0xff, 0xff, 0xff, 0xff]), SevenZipPrefixCheck::Reject);
     assert_eq!(proof.check_prefix(&[1, 0, 0, 0, 0]), SevenZipPrefixCheck::Reject);
     for port in 0..3 {
-        folder.bind_pairs[0].0 = port;
+        folder.upstream.fill(None);
+        folder.upstream[port] = Some(1);
         assert!(seven_zip_payload_plan(&folder, 4, 0, 16, false).is_none());
     }
 }
@@ -348,7 +349,7 @@ fn delta_prefix_evidence_never_reads_beyond_its_unmodified_span() {
     use aes::cipher::BlockModeEncrypt;
 
     let coder = |method: &[u8], properties| SevenZipCoderAst {
-        method_id: method.to_vec(), properties, num_in_streams: 1, num_out_streams: 1,
+        method_id: SevenZipMethod::new(method), properties, num_in_streams: 1, num_out_streams: 1,
     };
     let folder = SevenZipFolderAst {
         coders: vec![
@@ -356,8 +357,8 @@ fn delta_prefix_evidence_never_reads_beyond_its_unmodified_span() {
             coder(EncoderMethod::ID_DELTA, vec![2]),
             coder(EncoderMethod::ID_LZMA2, vec![0]),
         ],
-        bind_pairs: vec![(1, 0), (2, 1)],
-        packed_streams: vec![0],
+        upstream: Box::new([None, Some(0), Some(1)]),
+        packed_streams: Cow::Borrowed(&[0]),
         main_output_stream: 2,
         unpack_sizes: SevenZipUnpackSizes::All(vec![6, 6, 2]),
         expected_crc: Some(crc32(&[SZ_HEADER, SZ_END])),
@@ -389,7 +390,7 @@ fn delta_successor_uses_only_readable_headers_with_full_packed_bounds() {
             packed_size: 36,
             unchanged_prefix: distance,
             verifier: SevenZipPayloadVerifier::Compressed {
-                method: EncoderMethod::ID_LZMA2.to_vec(),
+                method: SevenZipMethod::new(EncoderMethod::ID_LZMA2),
                 unpack_size: 29,
             },
         };
@@ -435,7 +436,7 @@ fn deflate_successor_reads_only_its_cbc_window_and_respects_delta_boundary() {
             packed_size: 145,
             unchanged_prefix: readable,
             verifier: SevenZipPayloadVerifier::Compressed {
-                method: vec![0x04, 0x01, 0x08],
+                method: SevenZipMethod::new(&[0x04, 0x01, 0x08]),
                 unpack_size: 135,
             },
         };
@@ -465,7 +466,7 @@ fn deflate_successor_reads_only_its_cbc_window_and_respects_delta_boundary() {
 #[test]
 fn decoder_follows_bind_pairs_instead_of_coder_declaration_order() {
     let copy = || SevenZipCoderAst {
-        method_id: EncoderMethod::ID_COPY.to_vec(),
+        method_id: SevenZipMethod::new(EncoderMethod::ID_COPY),
         properties: Vec::new(),
         num_in_streams: 1,
         num_out_streams: 1,
@@ -474,8 +475,8 @@ fn decoder_follows_bind_pairs_instead_of_coder_declaration_order() {
     // coder 2/out 2 -> coder 0/in 0 -> main output 0.
     let folder = SevenZipFolderAst {
         coders: vec![copy(), copy(), copy()],
-        bind_pairs: vec![(2, 1), (0, 2)],
-        packed_streams: vec![1],
+        upstream: Box::new([Some(2), None, Some(1)]),
+        packed_streams: Cow::Borrowed(&[1]),
         main_output_stream: 0,
         unpack_sizes: SevenZipUnpackSizes::All(vec![4; 3]),
         expected_crc: None,
@@ -506,7 +507,7 @@ fn unavailable_second_aes_block_keeps_first_block_structure() {
             packed_size: 32,
             unchanged_prefix: u64::MAX,
             verifier: SevenZipPayloadVerifier::Compressed {
-                method: vec![4, 2, 2],
+                method: SevenZipMethod::new(&[4, 2, 2]),
                 unpack_size: 1,
             },
         },
@@ -550,15 +551,15 @@ fn decoder_read_failures_keep_resource_errors_distinct_from_invalid_data() {
 #[test]
 fn decoder_rejects_bind_pair_cycles() {
     let copy = SevenZipCoderAst {
-        method_id: EncoderMethod::ID_COPY.to_vec(),
+        method_id: SevenZipMethod::new(EncoderMethod::ID_COPY),
         properties: Vec::new(),
         num_in_streams: 1,
         num_out_streams: 1,
     };
     let folder = SevenZipFolderAst {
         coders: vec![copy],
-        bind_pairs: vec![(0, 0)],
-        packed_streams: Vec::new(),
+        upstream: Box::new([Some(0)]),
+        packed_streams: Default::default(),
         main_output_stream: 0,
         unpack_sizes: SevenZipUnpackSizes::Main(1),
         expected_crc: None,

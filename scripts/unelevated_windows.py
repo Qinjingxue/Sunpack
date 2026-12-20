@@ -4,17 +4,13 @@ from __future__ import annotations
 import ctypes
 import os
 import subprocess
-import sys
 from ctypes import wintypes
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Mapping, Sequence
 
 
-
 def is_process_elevated() -> bool:
-    if sys.platform != "win32":
-        return False
     try:
         shell32 = ctypes.WinDLL("shell32", use_last_error=True)
         check = shell32.IsUserAnAdmin

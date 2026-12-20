@@ -1,6 +1,5 @@
 //! Real admission methods with a checkpoint-local barrier, not a simulated queue.
 use super::*;
-use crate::watch_store::PendingObservation;
 use std::os::windows::fs::OpenOptionsExt;
 use std::process::Command;
 
@@ -142,7 +141,7 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
     let unchanged = base.join("input/unchanged.zip");
     fs::write(&unchanged, b"unchanged").unwrap();
     let mut replaced = Vec::new();
-    for (index, status) in [None, Some("failed_password"), Some("suspended_missing_volume")].into_iter().enumerate() {
+    for (index, status) in [None, Some(EntryStatus::FailedPassword), Some(EntryStatus::SuspendedMissingVolume)].into_iter().enumerate() {
         let name = format!("archive-{index}.zip");
         let path = directory.join(&name);
         fs::write(&path, b"old bytes").unwrap();
@@ -153,8 +152,8 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
             .set_times(fs::FileTimes::new().set_modified(original.modified().unwrap())).unwrap();
         let before = watch_candidate_for_path(&path, None).unwrap().unwrap();
         let after = watch_candidate_for_path(&replacement, None).unwrap().unwrap();
-        assert_eq!((before.size, before.mtime), (after.size, after.mtime));
-        assert_ne!(before.observation.file_id, after.observation.file_id);
+        assert_eq!((before.baseline.size, before.baseline.mtime), (after.baseline.size, after.baseline.mtime));
+        assert_ne!(before.baseline.file_id, after.baseline.file_id);
         if let Some(status) = status {
             scheduler.journal.commit(false, |_| {
                 let mut operations = crate::watch_store::NativeWatchOperations::empty();
@@ -162,12 +161,12 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
                 Ok(operations)
             }).unwrap();
         }
-        replaced.push((before, after.observation.file_id));
+        replaced.push((before, after.baseline.file_id));
     }
     scheduler.options.as_ref().unwrap().catalog_update(&scheduler.catalog, &scope, None).unwrap();
     let stable = watch_candidate_for_path(&unchanged, None).unwrap().unwrap();
     for before in replaced.iter().map(|(before, _)| before).chain([&stable]) {
-        scheduler.catalog.remember_observation(&before.path, before.into(), true);
+        scheduler.catalog.remember_observation(&before.path, before.baseline, true);
     }
     // An invalid journal forces the full recovery path without relying on a
     // Broker or timing a journal rollover. Ordinary USN replay is black-box tested.
@@ -178,7 +177,7 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
     assert_eq!(scheduler.pending.len(), replaced.len());
     assert!(!scheduler.pending.contains_key(&key(&unchanged)));
     for (before, current_id) in replaced {
-        assert_eq!(scheduler.pending[&watch_path_key(&before.path)].candidate.observation.file_id, current_id);
+        assert_eq!(scheduler.pending[&key(&before.path)].candidate.baseline.file_id, current_id);
     }
 }
 
@@ -262,7 +261,7 @@ fn admission_rejects_capture_during_readiness_without_losing_deadline() {
     // is admitted once, proving rejection did not strand the next generation.
     let ready = scheduler.prepare_ready_blocking(deadline, 1).unwrap();
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].1.candidate.size, fs::metadata(&source).unwrap().len());
+    assert_eq!(ready[0].1.candidate.baseline.size, fs::metadata(&source).unwrap().len());
     assert!(scheduler.pending.is_empty());
 }
 
@@ -318,7 +317,7 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     writer.write_all(b" without notification").unwrap();
     let first = scheduler.pending[&id].due;
     assert!(scheduler.prepare_ready_blocking(first, 1).unwrap().is_empty());
-    assert_eq!(scheduler.pending[&id].candidate.size, b"first chunk without notification".len() as u64);
+    assert_eq!(scheduler.pending[&id].candidate.baseline.size, b"first chunk without notification".len() as u64);
     let retry = scheduler.pending[&id].busy_retry.until.unwrap();
     let first_delay = scheduler.pending[&id].busy_retry.delay_ms;
     assert!(first_delay > 0);
@@ -352,7 +351,7 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
         ready = scheduler.prepare_ready_blocking(due, 1).unwrap();
     }
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].1.candidate.size, b"first chunk without notification more data".len() as u64);
+    assert_eq!(ready[0].1.candidate.baseline.size, b"first chunk without notification more data".len() as u64);
     assert!(ready[0].1.busy_retry.until.is_none());
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.candidate_diagnostics.deadline().is_none());
@@ -404,14 +403,14 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     let ordinary = key(&paths[0]);
     let saved = scheduler.journal.state().pending_by_key(&ordinary).unwrap();
     let forced = key(&paths[1]);
-    scheduler.pending.get_mut(&forced).unwrap().candidate.observation.change_usn += 1;
+    scheduler.pending.get_mut(&forced).unwrap().candidate.baseline.change_usn += 1;
     scheduler.unpublished.extend([ordinary.clone(), forced.clone()]);
     let cursor = crate::watch_store::Cursor { journal_id: 1, next_usn: 33 };
     scheduler.persist_candidates(BTreeMap::from([("volume".to_owned(), cursor)]), true).unwrap();
     let state = scheduler.journal.state();
     assert_eq!(state.watch_cursor("volume"), Some(cursor));
     assert!(Arc::ptr_eq(&saved, &state.pending_by_key(&ordinary).unwrap()));
-    assert!(state.pending_by_key(&forced).unwrap().matches_observation(&scheduler.pending[&forced].candidate));
+    assert!(state.pending_by_key(&forced).unwrap().baseline == scheduler.pending[&forced].candidate.baseline);
     let owner = paths[1].to_str().unwrap();
     let output = base.join("output/recover").to_string_lossy().into_owned();
     scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
@@ -425,7 +424,7 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     let candidate = watch_candidate_for_path(&carrier, None).unwrap().unwrap();
     scheduler.journal.commit(true, |_| {
         let mut operations = crate::watch_store::NativeWatchOperations::empty();
-        operations.put_entry(Arc::new(observed_entry(&candidate, "failed_terminal")));
+        operations.put_entry(Arc::new(observed_entry(&candidate, EntryStatus::FailedTerminal)));
         Ok(operations)
     }).unwrap();
     fs::remove_dir_all(&directory).unwrap();
@@ -541,7 +540,7 @@ fn checkpoint_submits_the_first_ready_generation() {
             fs::create_dir_all(&watched).unwrap();
             let source = watched.join("input.zip");
             fs::write(&source, b"initial archive bytes").unwrap();
-            let id = watch_path_key(source.to_str().unwrap());
+            let id = key(source.to_str().unwrap());
             let root_id = key(&watched);
             let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
             let settings = Arc::new(Config::default());
@@ -575,7 +574,7 @@ fn checkpoint_submits_the_first_ready_generation() {
                 let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
                 scheduler.journal.commit(true, |_| {
                     let mut operations = crate::watch_store::NativeWatchOperations::empty();
-                    operations.put_entry(Arc::new(observed_entry(&candidate, "interrupted")));
+                    operations.put_entry(Arc::new(observed_entry(&candidate, EntryStatus::Interrupted)));
                     Ok(operations)
                 }).unwrap();
                 scheduler.enqueue(&root_id, source_text.to_owned(), CandidateAdmission::Observe).unwrap();
@@ -624,25 +623,25 @@ fn checkpoint_submits_the_first_ready_generation() {
             assert!(scheduler.admission_checkpoint.is_none(), "checkpoint barrier not reached: {case}");
             if matches!(case, "error" | "stop") {
                 assert!(scheduler.active.is_empty());
-                assert!(scheduler.journal.state().pending(source_text).unwrap().matches_observation(&admitted),
+                assert!(scheduler.journal.state().pending(source_text).unwrap().baseline == admitted.baseline,
                     "failed/stopped admission lost its durable generation");
             } else if matches!(case, "owned" | "owned_content") {
                 assert!(scheduler.active.is_empty());
                 assert!(scheduler.journal.state().pending(source_text).is_none());
                 if case == "owned_content" {
-                    assert!(scheduler.pending[&id].candidate.size > admitted.size);
+                    assert!(scheduler.pending[&id].candidate.baseline.size > admitted.baseline.size);
                     assert!(scheduler.unpublished.contains(&id), "retiring old admission cleared new generation's persistence");
                 }
             } else if case == "claim" {
                 assert!(scheduler.active.is_empty());
-                assert_eq!(scheduler.pending[&id].candidate.size, admitted.size);
+                assert_eq!(scheduler.pending[&id].candidate.baseline.size, admitted.baseline.size);
             } else {
                 let active = scheduler.active.values().next().expect("first prepared batch was not submitted");
                 let candidate = &active.inputs[&id].candidate;
-                assert!(candidate.size == admitted.size && candidate.mtime == admitted.mtime,
+                assert!(candidate.baseline.size == admitted.baseline.size && candidate.baseline.mtime == admitted.baseline.mtime,
                     "checkpoint substituted a different generation: {case}");
                 if matches!(case, "content" | "owned_content") {
-                    assert!(scheduler.pending[&id].candidate.size > admitted.size,
+                    assert!(scheduler.pending[&id].candidate.baseline.size > admitted.baseline.size,
                         "checkpoint's new generation was lost");
                 }
             }
@@ -847,8 +846,7 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
             let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
             scheduler.journal.commit(true, |_| {
                 Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-                    [(PendingObservation(owner.into(), candidate.size as i64, candidate.mtime,
-                        candidate.observation.file_id.clone(), candidate.observation.change_usn),
+                    [(owner.into(), candidate.baseline,
                         watched.to_string_lossy().into_owned(), None)],
                     false, watched.to_str().unwrap(), false,
                 ))
@@ -946,8 +944,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
             let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
             scheduler.journal.commit(true, |_| {
                 Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-                    [(PendingObservation(owner.into(), candidate.size as i64, candidate.mtime,
-                        candidate.observation.file_id.clone(), candidate.observation.change_usn),
+                    [(owner.into(), candidate.baseline,
                         watched.to_string_lossy().into_owned(), None)],
                     false, watched.to_str().unwrap(), false,
                 ))
@@ -1043,7 +1040,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         fs::create_dir_all(&watched).unwrap();
         let source = watched.join("input.7z.001");
         fs::write(&source, b"old archive").unwrap();
-        let id = watch_path_key(source.to_str().unwrap());
+        let id = key(source.to_str().unwrap());
         let root_id = key(&watched);
         let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
         let settings = Arc::new(Config::default());
@@ -1074,11 +1071,15 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         };
         let path = source.to_str().unwrap();
         let failed = watch_candidate_for_path(&source, None).unwrap().unwrap();
-        scheduler.journal.commit(true, |_| {
+        let password_failure = |row: &WatchCandidateRow| {
+            let mut entry = observed_entry(row, EntryStatus::FailedPassword);
+            entry.failure_kind = Some(FailureKind::WrongPassword);
+            entry.failure_payload.insert("password_signature".into(), json!(""));
             let mut operations = crate::watch_store::NativeWatchOperations::empty();
-            operations.put_entry(Arc::new(observed_entry(&failed, "password")));
+            operations.put_entry(Arc::new(entry));
             Ok(operations)
-        }).unwrap();
+        };
+        scheduler.journal.commit(true, |_| password_failure(&failed)).unwrap();
         fs::write(&source, b"archive still being downloaded").unwrap();
         scheduler.enqueue(&root_id, path.into(), CandidateAdmission::Observe).unwrap();
         let pending = scheduler.pending.get_mut(&id).unwrap();
@@ -1101,15 +1102,11 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
 
         // A stable, matching password failure with no pending remains immediate.
         let candidate = scheduler.pending[&id].candidate.clone();
-        scheduler.journal.commit(true, |_| {
-            let mut operations = crate::watch_store::NativeWatchOperations::empty();
-            operations.put_entry(Arc::new(observed_entry(&candidate, "password")));
-            Ok(operations)
-        }).unwrap();
+        scheduler.journal.commit(true, |_| password_failure(&candidate)).unwrap();
         let pending = scheduler.pending.remove(&id).unwrap();
         scheduler.due.remove(&(pending.due, id.clone()));
-        scheduler.observe_candidate_with_quiet(&root_id, path.into(),
-            CandidateAdmission::PasswordRetry, None, None, Some(pending.quiet)).unwrap();
+        scheduler.retry_password_failures(&scheduler.passwords.snapshot(), None, "password_retry").unwrap();
+        drop(pending);
         assert!(scheduler.pending[&id].due <= Instant::now());
 
         // A newly arrived volume retries its stable head. This must keep the
@@ -1120,15 +1117,14 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         let (_, scope) = &scheduler.roots[&root_id];
         scheduler.scan_options(false).unwrap()
             .catalog_update(&scheduler.catalog, scope, None).unwrap();
-        scheduler.catalog.remember_observation(path, (&candidate).into(), false);
+        scheduler.catalog.remember_observation(path, candidate.baseline, false);
         let summary = crate::scan::catalog::QuietSummary {
             seconds: 10.0, last: Some(2.0), cadence: 1.0, tentative: 0.0,
         };
         scheduler.catalog.retire_observation(path, summary, true);
         assert_eq!(scheduler.catalog.observation(path).unwrap().quiet, summary);
         scheduler.journal.commit(true, |_| {
-            let mut entry = observed_entry(&candidate, "suspended_missing_volume");
-            entry.failure_payload.insert("blockers".into(), json!(["missing_volume"]));
+            let entry = observed_entry(&candidate, EntryStatus::SuspendedMissingVolume);
             let mut operations = crate::watch_store::NativeWatchOperations::empty();
             operations.put_entry(Arc::new(entry));
             Ok(operations)
@@ -1190,12 +1186,11 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
         archive.source_paths.push(tail.clone());
         let mut outcome = Outcome::default();
         outcome.archives.push(archive);
-        scheduler.apply_completion("retry", CompletionContext {
-            max_depth: 1, deep: false, root: key(&dir), recovery: None, password_scope: dir.clone(),
-            password_signature: Arc::default(), inputs: tests::admitted_inputs([first.clone()]),
-            dirty: HashMap::from([(key(&tail), false)]), claimed: Arc::new(Mutex::new(claimed)),
+        scheduler.apply_completion(CompletionContext {
+            batch: &WatchBatch { max_depth: 1, claimed: Mutex::new(claimed), ..tests::watch_batch("retry", &dir) },
+            inputs: tests::admitted_inputs([first.clone()]),
+            dirty: HashMap::from([(key(&tail), false)]),
             groups: HashMap::from([(key(&head), group.clone()), (key(&tail), group.clone())]),
-            toast: None,
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.contains_key(&key(&tail)), later_write);
     }
@@ -1217,7 +1212,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         watch_candidate_for_path(path, None).unwrap().unwrap()
     });
     scheduler.journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-        candidates.iter().map(|c| (pending_observation(c), directory.to_string_lossy().into_owned(), None)),
+        candidates.iter().map(|c| (c.path.clone(), c.baseline, directory.to_string_lossy().into_owned(), None)),
         false, "", false,
     ))).unwrap();
     let [first, last] = candidates;
@@ -1229,12 +1224,14 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     // Before scheduler completion the output callback only sees this
     // request's admissions. Its selected peer is still another WAL owner.
     let winner = WatchObserver {
-        deep: false, dedup: None, catalog: Arc::clone(&scheduler.catalog),
-        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("tail-request"),
-        toast: None, hub: Arc::clone(&scheduler.hub), claimed: Arc::default(),
-        groups: Arc::new(Mutex::new(SourceGroups {
-            owners: HashMap::from([(key(&tail), SourceOwner::from(last.path.as_str()))]), ..Default::default()
-        })),
+        dedup: None, catalog: Arc::clone(&scheduler.catalog),
+        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), hub: Arc::clone(&scheduler.hub),
+        batch: Arc::new(WatchBatch {
+            groups: Mutex::new(SourceGroups {
+                owners: HashMap::from([(key(&tail), SourceOwner::from(last.path.as_str()))]), ..Default::default()
+            }),
+            ..tests::watch_batch("tail-request", &directory)
+        }),
     };
     winner.claim_sources(&head, &group.members, 1, std::iter::empty(), vec![Some(first.clone()), Some(last.clone())]).unwrap();
     scheduler.hub.claims.lock().unwrap().get_mut(&key(&head)).unwrap().insert(Arc::from("head-request"));
@@ -1245,21 +1242,22 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     drop(winner);
     let mut outcome = Outcome::default();
     outcome.archives.push(archive);
-    let (outcome, _) = scheduler.apply_completion("tail-request", CompletionContext {
-        max_depth: 1, deep: false, root: key(&directory), recovery: None, password_scope: directory.clone(),
-        password_signature: Arc::default(), inputs: tests::admitted_inputs([last]), dirty: HashMap::new(),
+    let (outcome, _) = scheduler.apply_completion(CompletionContext {
+        batch: &WatchBatch { max_depth: 1, ..tests::watch_batch("tail-request", &directory) },
+        inputs: tests::admitted_inputs([last]), dirty: HashMap::new(),
         groups: HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
-        claimed: Arc::default(), toast: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
     assert!(scheduler.hub.claims.lock().unwrap()[&key(&head)].iter().map(AsRef::as_ref).eq(["head-request"]));
     let observer = WatchObserver {
-        deep: false, dedup: None, catalog: Arc::clone(&scheduler.catalog),
-        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), batch: Arc::from("head-request"),
-        toast: None, hub: Arc::clone(&scheduler.hub), claimed: Arc::default(),
-        groups: Arc::new(Mutex::new(SourceGroups {
-            owners: HashMap::from([(key(&head), SourceOwner::from(first.path.as_str()))]), ..Default::default()
-        })),
+        dedup: None, catalog: Arc::clone(&scheduler.catalog),
+        journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), hub: Arc::clone(&scheduler.hub),
+        batch: Arc::new(WatchBatch {
+            groups: Mutex::new(SourceGroups {
+                owners: HashMap::from([(key(&head), SourceOwner::from(first.path.as_str()))]), ..Default::default()
+            }),
+            ..tests::watch_batch("head-request", &directory)
+        }),
     };
     crate::pipeline::block_on(observer.register_output(&outcome.archives[0], &base.join("extracted"), true)).unwrap();
     // An invalidated recovery source can be reported while extraction owns
@@ -1284,20 +1282,18 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
     let signature = password_source_signature(&scheduler.user_password_signature,
         &scheduler.passwords.snapshot().scope_signature(&directory));
     let context = CompletionContext {
-        max_depth: 1, deep: false, root: key(&directory), recovery: None,
-        password_scope: directory, password_signature: Arc::from(signature.as_str()),
+        batch: &WatchBatch { max_depth: 1, password_signature: signature.clone(), ..tests::watch_batch("request", &directory) },
         inputs: tests::admitted_inputs([watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()]), dirty: HashMap::new(), groups: HashMap::new(),
-        claimed: Arc::default(), toast: None,
     };
     scheduler.user_password_signature = user_password_signature(&["added after admission".into()]);
     let mut outcome = Outcome::default();
     outcome.archives.push(super::tests::completion_archive(source, 1, Some(FailureKind::WrongPassword)));
-    scheduler.apply_completion("request", context, Completed {
+    scheduler.apply_completion(context, Completed {
         cancelled: false, result: Ok(outcome), outputs: BTreeMap::new(),
     }).unwrap();
     let entry = scheduler.journal.state().entry(source).unwrap();
     assert_eq!(entry.failure_payload["password_signature"], signature);
-    assert!(scheduler.pending.contains_key(&watch_path_key(source)));
+    assert!(scheduler.pending.contains_key(&key(source)));
     drop(scheduler);
     fs::remove_dir_all(base).unwrap();
     fs::remove_file(marker).unwrap();
@@ -1308,7 +1304,7 @@ mod display_events;
 
 #[test]
 fn watch_display_reader_requires_a_committed_live_revision() {
-    use crate::event_log::gui_contract::Directory;
+    use crate::test_support::Directory;
     use crate::io::display_store::{LiveEvent, Store};
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
@@ -1457,7 +1453,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
         let root = &mut scheduler.roots.get_mut(&root_id).unwrap().0;
         root.scanned = false;
         write_roots(&scheduler.root_file, std::slice::from_ref(root)).unwrap();
-        assert!(filesystem::watch_volume_device(&watched.to_string_lossy())
+        assert!(filesystem::watch_volume_device(&watched)
             .and_then(|volume| filesystem::watch_volume_cursor(&volume))
             .is_err());
         scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
@@ -1569,13 +1565,11 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         let source = watched.join("family.7z.002");
         fs::write(&source, b"follower generation").unwrap();
         let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
-        let id = watch_path_key(&candidate.path);
-        let blocker = Arc::new(observed_entry(&candidate, "failed_password"));
+        let id = key(&candidate.path);
+        let blocker = Arc::new(observed_entry(&candidate, EntryStatus::FailedPassword));
         scheduler.journal.commit(true, |_| {
             let mut operations = crate::watch_store::NativeWatchOperations::pending_fixture(
-                [(PendingObservation(candidate.path.clone(), candidate.size as i64,
-                    candidate.mtime, candidate.observation.file_id.clone(),
-                    candidate.observation.change_usn), String::new(), None)],
+                [(candidate.path.clone(), candidate.baseline, String::new(), None)],
                 false, "", false,
             );
             operations.put_entry(Arc::clone(&blocker));
@@ -1595,17 +1589,17 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
                  outputs: BTreeMap::new(),
             }
         }).unwrap();
-        let claimed = Arc::new(Mutex::new(ClaimedSources { coalesced: true, ..Default::default() }));
         scheduler.active.insert("follower".into(), Active {
-            max_depth: usize::MAX,
-            deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(),
-            password_signature: password_source_signature(&scheduler.user_password_signature,
-                &scheduler.passwords.snapshot().scope_signature(&watched)).into(),
+            batch: Arc::new(WatchBatch {
+                claimed: Mutex::new(ClaimedSources { coalesced: true, ..Default::default() }),
+                password_signature: password_source_signature(&scheduler.user_password_signature,
+                    &scheduler.passwords.snapshot().scope_signature(&watched)),
+                ..tests::watch_batch("follower", &watched)
+            }),
             inputs: HashMap::from([(id.clone(), AdmittedInput {
                 candidate: candidate.clone(), quiet: quiet::Activity::default(),
             })]),
-            dirty: HashMap::new(), claimed,
-            groups: Arc::default(), toast: None, cancel: cancel.clone(), request,
+            dirty: HashMap::new(), cancel: cancel.clone(), request,
         });
         // The leader has already released its physical claim but the follower
         // still awaits request completion. Stop must preserve the blocker.
@@ -1677,11 +1671,10 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
             kind: crate::pipeline::InputErrorKind::WatchInputChanged(Arc::clone(&change)),
         });
     }
-    scheduler.apply_completion("stale", CompletionContext {
-        max_depth: usize::MAX, deep: false, root: root.clone(), recovery: None,
-        password_scope: watched, password_signature: Arc::default(),
-        inputs: tests::admitted_inputs([watch_candidate_for_path(&head, None).unwrap().unwrap()]), dirty: HashMap::new(), claimed: Arc::default(),
-        groups: HashMap::new(), toast: None,
+    scheduler.apply_completion(CompletionContext {
+        batch: &tests::watch_batch("stale", &watched),
+        inputs: tests::admitted_inputs([watch_candidate_for_path(&head, None).unwrap().unwrap()]), dirty: HashMap::new(),
+        groups: HashMap::new(),
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert_eq!(scheduler.pending.len(), 1);
     assert!(scheduler.prepare_ready_blocking(scheduler.pending[&key(&peer)].due, 8).unwrap().is_empty());
@@ -1702,11 +1695,10 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
         candidate: pending.candidate, quiet: pending.quiet,
     })).collect();
     fs::write(&peer, b"the replacement contains more data").unwrap();
-    scheduler.apply_completion("reopened", CompletionContext {
-        max_depth: usize::MAX, deep: false, root, recovery: None,
-        password_scope: base.join("input"), password_signature: Arc::default(),
-        inputs, dirty: HashMap::from([(key(&peer), false)]), claimed: Arc::default(),
-        groups: HashMap::new(), toast: None,
+    scheduler.apply_completion(CompletionContext {
+        batch: &tests::watch_batch("reopened", &watched),
+        inputs, dirty: HashMap::from([(key(&peer), false)]),
+        groups: HashMap::new(),
     }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
@@ -1736,7 +1728,7 @@ fn readiness_seals_post_close_usn_before_discovery_without_reauthorizing_recover
     fs::rename(&partial, &source).unwrap();
     scheduler.enqueue(&root, source.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
     let id = key(&source);
-    let before = scheduler.pending[&id].candidate.observation.change_usn;
+    let before = scheduler.pending[&id].candidate.baseline.change_usn;
     *READINESS_HOOK.lock().unwrap() = Some((scheduler.pending[&id].candidate.path.clone(), Box::new(move || drop(writer))));
     let mut ready = scheduler.prepare_ready_blocking(scheduler.pending[&id].quiet.deadline().unwrap_or(scheduler.pending[&id].due).max(scheduler.pending[&id].due), 1).unwrap();
     assert!(READINESS_HOOK.lock().unwrap().is_none());
@@ -1745,13 +1737,11 @@ fn readiness_seals_post_close_usn_before_discovery_without_reauthorizing_recover
     }
     assert_eq!(ready.len(), 1);
     let current = watch_candidate_for_path(&source, None).unwrap().unwrap();
-    assert_ne!(before, current.observation.change_usn, "fixture must advance the close/rename USN");
+    assert_ne!(before, current.baseline.change_usn, "fixture must advance the close/rename USN");
     let admitted = &ready[0].1.candidate;
-    assert_eq!(admitted.observation.change_usn, current.observation.change_usn);
-    assert_eq!((admitted.size, admitted.mtime), (current.size, current.mtime));
-    let entry = observed_entry(admitted, "suspended_missing_volume");
-    assert!(!crate::postprocess::watch_source_changed(entry.size as u64, entry.mtime,
-        &entry.file_id, entry.change_usn, &current));
+    assert_eq!(admitted.baseline, current.baseline);
+    let entry = observed_entry(admitted, EntryStatus::SuspendedMissingVolume);
+    assert!(!entry.baseline.source_changed(&current));
 
     // A genuine same-size overwrite with restored mtime during the identical
     // boundary must invalidate old recovery, not be blessed as a close event.

@@ -123,27 +123,24 @@ struct Admission {
     active: usize,
     limit: Option<usize>,
     pending: usize,
-    sequence: u64,
-    waiting: VecDeque<(u64, Origin, Grant)>,
+    waiting: VecDeque<(u64, Origin, Stage, Arc<TaskWake>)>,
     foreground: Queue,
     watch: Queue,
 }
 
 #[derive(Default)]
 struct Queue {
+    next: u64,
     order: BTreeMap<u64, u64>,
     requests: HashMap<u64, (u64, StageQueue)>,
 }
 
-struct Grant {
-    id: usize,
-    tx: Signals,
-    priority: usize,
-    sequence: u64,
-}
+impl TaskWake {
+    fn new(id: usize, tx: &Signals) -> Arc<Self> {
+        Arc::new(Self { id, pending: AtomicBool::new(false), tx: tx.clone() })
+    }
 
-impl Grant {
-    fn send(self, scheduler: &Arc<Scheduler>) -> bool {
+    fn grant(&self, scheduler: &Arc<Scheduler>) -> bool {
         let slot = Slot(Some(Arc::clone(scheduler)));
         match self.tx.send(Signal::Granted(self.id, slot)) {
             Ok(()) => true,
@@ -158,23 +155,31 @@ impl Grant {
     }
 }
 
+// Within the first ready batch, finish publication and cleanup ahead of new work.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    Background,
+    Work,
+    Preflight,
+    Commit,
+    Cleanup,
+}
+
 #[derive(Default)]
-struct StageQueue([VecDeque<Grant>; 6]);
+struct StageQueue([VecDeque<Arc<TaskWake>>; Stage::Cleanup as usize + 1]);
 impl StageQueue {
-    fn push(&mut self, grant: Grant) { self.0[grant.priority].push_back(grant); }
     fn is_empty(&self) -> bool { self.0.iter().all(VecDeque::is_empty) }
-    fn pop(&mut self, sequence: u64) -> Grant {
-        let priority = self.0.iter().enumerate().filter_map(|(priority, bucket)| {
-            bucket.front().map(|grant| (priority, priority as u64 * 10 + (sequence - grant.sequence) / 32, grant.sequence))
-        }).max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2))).unwrap().0;
-        let bucket = &mut self.0[priority];
-        let grant = bucket.pop_front().unwrap();
+
+    fn pop(&mut self) -> Arc<TaskWake> {
+        let bucket = self.0.iter_mut().rev().find(|queue| !queue.is_empty()).unwrap();
+        let wake = bucket.pop_front().unwrap();
         if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
-        grant
+        wake
     }
+
     fn remove(&mut self, id: usize) -> bool {
         for bucket in &mut self.0 {
-            if let Some(index) = bucket.iter().position(|grant| grant.id == id) {
+            if let Some(index) = bucket.iter().position(|wake| wake.id == id) {
                 bucket.remove(index);
                 if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
                 return true;
@@ -184,28 +189,22 @@ impl StageQueue {
     }
 }
 
-fn stage_priority(stage: &str) -> usize {
-    if stage.contains("background") { 0 }
-    else if ["cancel", "close", "cleanup"].iter().any(|word| stage.contains(word)) { 5 }
-    else if ["commit", "postprocess", "promotion"].iter().any(|word| stage.contains(word)) { 4 }
-    else if ["verify", "continuation"].iter().any(|word| stage.contains(word)) { 3 }
-    else if ["preflight", "admission", "plan"].iter().any(|word| stage.contains(word)) { 2 }
-    else { 1 }
-}
-
 impl Queue {
-    fn push(&mut self, request: u64, grant: Grant) {
+    fn push(&mut self, request: u64, stage: Stage, wake: Arc<TaskWake>) {
         let (_, tasks) = self.requests.entry(request).or_insert_with(|| {
-            self.order.insert(grant.sequence, request);
-            (grant.sequence, StageQueue::default())
+            let position = self.next;
+            self.next += 1;
+            self.order.insert(position, request);
+            (position, StageQueue::default())
         });
-        tasks.push(grant);
+        tasks.0[stage as usize].push_back(wake);
     }
-    fn pop(&mut self, sequence: u64) -> Option<Grant> {
+
+    fn pop(&mut self) -> Option<Arc<TaskWake>> {
         // Keep the first batch at the head until its ready stages drain.
         let (&position, &request) = self.order.first_key_value()?;
         let (_, tasks) = self.requests.get_mut(&request).unwrap();
-        let grant = tasks.pop(sequence);
+        let grant = tasks.pop();
         if tasks.is_empty() {
             self.requests.remove(&request);
             self.order.remove(&position);
@@ -230,21 +229,20 @@ impl Admission {
         self.pending != self.active || !self.waiting.is_empty()
     }
 
-    fn queue(&mut self, request: u64, origin: Origin, mut grant: Grant) {
-        self.sequence += 1;
-        grant.sequence = self.sequence;
+    fn queue(&mut self, request: u64, origin: Origin, stage: Stage, wake: Arc<TaskWake>) {
         self.pending += 1;
-        match origin { Origin::Foreground => &mut self.foreground, Origin::Watch => &mut self.watch }.push(request, grant);
+        match origin { Origin::Foreground => &mut self.foreground, Origin::Watch => &mut self.watch }
+            .push(request, stage, wake);
     }
     fn promote_waiters(&mut self, limit: usize) {
         while self.pending < limit {
-            let Some((request, origin, grant)) = self.waiting.pop_front() else { break };
-            self.queue(request, origin, grant);
+            let Some((request, origin, stage, wake)) = self.waiting.pop_front() else { break };
+            self.queue(request, origin, stage, wake);
         }
         crate::collections::trim_deque(&mut self.waiting);
     }
-    fn pop(&mut self) -> Option<Grant> {
-        self.foreground.pop(self.sequence).or_else(|| self.watch.pop(self.sequence))
+    fn pop(&mut self) -> Option<Arc<TaskWake>> {
+        self.foreground.pop().or_else(|| self.watch.pop())
     }
 }
 
@@ -323,7 +321,7 @@ impl Scheduler {
     pub(crate) fn next_id(&self) -> u64 { self.next_id.fetch_add(1, Ordering::Relaxed) }
 
     fn acquire_or_queue(
-        self: &Arc<Self>, request: u64, origin: Origin, id: usize, tx: &Signals, stage: &str,
+        self: &Arc<Self>, request: u64, origin: Origin, stage: Stage, wake: &Arc<TaskWake>,
     ) -> Option<Slot> {
         let mut state = self.state.lock().unwrap();
         let spare = state.active < state.limit.unwrap_or(self.capacity);
@@ -331,17 +329,16 @@ impl Scheduler {
             // With no older work, hand the slot straight to the request
             // driver. Queueing would allocate a bucket and send it back to
             // the same driver as a Granted signal.
-            state.sequence += 1;
             state.active += 1;
             state.pending += 1;
             return Some(Slot(Some(Arc::clone(self))));
         }
-        let grant = Grant { id, tx: tx.clone(), priority: stage_priority(stage), sequence: 0 };
+        let wake = Arc::clone(wake);
         if state.pending == MAX_PENDING_JOBS.max(self.capacity) {
-            state.waiting.push_back((request, origin, grant));
+            state.waiting.push_back((request, origin, stage, wake));
             return None;
         }
-        state.queue(request, origin, grant);
+        state.queue(request, origin, stage, wake);
         // A slot release or a capacity increase dispatches pending work.
         // Saturated submissions need only acquire the admission lock once.
         if spare {
@@ -366,15 +363,15 @@ impl Scheduler {
 
     fn dispatch(self: &Arc<Self>) {
         loop {
-            let grant = {
+            let wake = {
                 let mut state = self.state.lock().unwrap();
                 state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
                 if state.active >= state.limit.unwrap_or(self.capacity) { return; }
-                let Some(grant) = state.pop() else { return };
+                let Some(wake) = state.pop() else { return };
                 state.active += 1;
-                grant
+                wake
             };
-            if !grant.send(self) {
+            if !wake.grant(self) {
                 let mut state = self.state.lock().unwrap();
                 state.active -= 1;
                 state.pending -= 1;
@@ -390,7 +387,7 @@ impl Scheduler {
             state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
             return true;
         }
-        if let Some(index) = state.waiting.iter().position(|(owner, _, grant)| *owner == request && grant.id == id) {
+        if let Some(index) = state.waiting.iter().position(|(owner, _, _, wake)| *owner == request && wake.id == id) {
             state.waiting.remove(index);
             crate::collections::trim_deque(&mut state.waiting);
             return true;
@@ -585,7 +582,7 @@ impl<'a> RequestState<'a> {
     fn register(&mut self, future: Task<'a, ()>) -> usize {
         let id = self.next_id;
         self.next_id += 1;
-        let wake = Arc::new(TaskWake { id, pending: AtomicBool::new(false), tx: self.signals.clone() });
+        let wake = TaskWake::new(id, &self.signals);
         self.tasks.insert(id, TaskState { wake,
             future: Arc::new(Mutex::new(Some(future))), status: Status::Parked });
         id
@@ -625,15 +622,15 @@ impl<'a> RequestState<'a> {
             }
             Signal::Granted(id, slot) => {
                 // Dispatch owns the grant once it leaves the queue. Cancellation
-                // before its first poll still skips the operation in stage().
+                // before its first poll still skips the operation in Stage::enter().
                 return Some(self.job(id, Some(slot)));
             }
-            Signal::Parked(id, Some(StageIntent { name, cancel })) => {
+            Signal::Parked(id, Some(StageIntent { stage, cancel })) => {
+                let task = self.tasks.get_mut(&id).unwrap();
                 let cancelled = cancel.cancelled();
                 let slot = if cancelled { None } else {
-                    self.scheduler.acquire_or_queue(self.request, self.origin, id, &self.signals, name)
+                    self.scheduler.acquire_or_queue(self.request, self.origin, stage, &task.wake)
                 };
-                let task = self.tasks.get_mut(&id).unwrap();
                 // Only a queued stage needs a cancellation wake. subscribe also
                 // wakes if cancellation raced with admission.
                 let queued = !cancelled && slot.is_none();
@@ -747,12 +744,6 @@ pub(crate) fn in_control_poll() -> bool {
     CURRENT_TASK.with(|task| task.borrow().as_ref().is_some_and(|task| !task.in_stage))
 }
 
-/// Continue a short blocking phase in the current slot. After an async wait
-/// parks the task, its control poll must reacquire a slot before touching IO.
-pub(crate) async fn resume_stage(name: &'static str, cancel: &Cancellation) -> io::Result<()> {
-    if in_control_poll() { stage(name, cancel).await } else { cancel.check_io() }
-}
-
 pub(super) fn in_stage() -> bool {
     CURRENT_TASK.with(|task| task.borrow().as_ref().is_some_and(|task| task.in_stage))
 }
@@ -761,34 +752,41 @@ impl Drop for CurrentTask {
     fn drop(&mut self) { CURRENT_TASK.with(|task| { task.replace(self.0.take()); }); }
 }
 struct StageIntent {
-    name: &'static str,
+    stage: Stage,
     cancel: Cancellation,
 }
 
-/// The future owns its stack across this boundary. Only the synchronous stage
-/// continuation consumes blocking capacity; ordinary async wakeups do not.
-pub(crate) async fn stage(name: &'static str, cancel: &Cancellation) -> io::Result<()> {
-    let mut requested = false;
-    poll_fn(|_| CURRENT_TASK.with(|task| {
-        cancel.check_io()?;
-        let mut current = task.borrow_mut();
-        let Some(task) = current.as_mut() else {
-            // Synchronous helpers/tests outside a request already own their caller.
-            return Poll::Ready(Ok(()));
-        };
-        if !requested {
-            // Parked delivers the intent to the driver in the same event.
-            task.next = Some(StageIntent { name, cancel: cancel.clone() });
-            requested = true;
-        } else if let Some(error) = task.failure.take() {
-            return Poll::Ready(Err(error));
-        } else if task.in_stage && task.next.is_none() {
-            // A fresh poll owns the grant. A second poll of this future
-            // inside the requesting continuation must still yield.
-            return Poll::Ready(Ok(()));
-        }
-        Poll::Pending
-    })).await
+impl Stage {
+    /// A control poll that resumed after parking must reacquire a slot before IO.
+    pub(crate) async fn resume(self, cancel: &Cancellation) -> io::Result<()> {
+        if in_control_poll() { self.enter(cancel).await } else { cancel.check_io() }
+    }
+
+    /// The future owns its stack across this boundary. Only the synchronous stage
+    /// continuation consumes blocking capacity; ordinary async wakeups do not.
+    pub(crate) async fn enter(self, cancel: &Cancellation) -> io::Result<()> {
+        let mut requested = false;
+        poll_fn(|_| CURRENT_TASK.with(|task| {
+            cancel.check_io()?;
+            let mut current = task.borrow_mut();
+            let Some(task) = current.as_mut() else {
+                // Synchronous helpers/tests outside a request already own their caller.
+                return Poll::Ready(Ok(()));
+            };
+            if !requested {
+                // Parked delivers the intent to the driver in the same event.
+                task.next = Some(StageIntent { stage: self, cancel: cancel.clone() });
+                requested = true;
+            } else if let Some(error) = task.failure.take() {
+                return Poll::Ready(Err(error));
+            } else if task.in_stage && task.next.is_none() {
+                // A fresh poll owns the grant. A second poll of this future
+                // inside the requesting continuation must still yield.
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        })).await
+    }
 }
 
 impl Wake for TaskWake {

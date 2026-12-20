@@ -105,7 +105,7 @@ impl Live {
             self.set_revision(0)?;
             let slot = row.slot;
             zero(
-                &mut self.index,
+                &self.index,
                 slot * ENTRY_BYTES as u64,
                 (slot + 1) * ENTRY_BYTES as u64,
             )?;
@@ -117,7 +117,7 @@ impl Live {
     }
 
     fn release_data(&mut self, row: LiveRow) -> io::Result<()> {
-        zero(&mut self.data, row.offset, row.offset + row.size)?;
+        zero(&self.data, row.offset, row.offset + row.size)?;
         self.bytes -= row.size;
         self.time.remove(&(row.stamp, row.slot));
         Ok(())
@@ -147,7 +147,6 @@ fn open_sparse(path: &Path) -> io::Result<TrackedFile> {
     sparse(&file)?;
     Ok(file)
 }
-#[cfg(windows)]
 fn control(
     file: &TrackedFile,
     code: u32,
@@ -186,35 +185,15 @@ fn control(
     }
     Ok(())
 }
-#[cfg(windows)]
 fn sparse(file: &TrackedFile) -> io::Result<()> {
     control(file, 0x900c4, std::ptr::null(), 0)
 }
-#[cfg(not(windows))]
-fn sparse(_: &TrackedFile) -> io::Result<()> {
-    Ok(())
-}
-fn zero(file: &mut TrackedFile, start: u64, end: u64) -> io::Result<()> {
+fn zero(file: &TrackedFile, start: u64, end: u64) -> io::Result<()> {
     if start >= end {
         return Ok(());
     }
-    #[cfg(windows)]
-    {
-        let range = [start as i64, end as i64];
-        control(file, 0x980c8, range.as_ptr().cast(), 16)
-    }
-    #[cfg(not(windows))]
-    {
-        file.seek(SeekFrom::Start(start))?;
-        let zeros = [0u8; 65536];
-        let mut remaining = end - start;
-        while remaining > 0 {
-            let n = remaining.min(zeros.len() as u64) as usize;
-            file.write_all(&zeros[..n])?;
-            remaining -= n as u64;
-        }
-        Ok(())
-    }
+    let range = [start as i64, end as i64];
+    control(file, 0x980c8, range.as_ptr().cast(), 16)
 }
 fn compress_block<'a>(raw: &[u8], compressed: &'a mut Vec<u8>) -> io::Result<&'a [u8]> {
     let bound = unsafe { LZ4_compressBound(raw.len() as i32) };
@@ -788,14 +767,14 @@ impl Store {
                 }
             }
             let first = entry(&mut index, lo)?;
-            let mut data = open_sparse(&data_path)?;
+            let data = open_sparse(&data_path)?;
             let start = offset(&entry(&mut index, run.head)?);
             zero(
-                &mut index,
+                &index,
                 run.head * ENTRY_BYTES as u64,
                 lo * ENTRY_BYTES as u64,
             )?;
-            zero(&mut data, start, offset(&first))?;
+            zero(&data, start, offset(&first))?;
             run.head = lo;
             run.first = stamp(&first);
         }

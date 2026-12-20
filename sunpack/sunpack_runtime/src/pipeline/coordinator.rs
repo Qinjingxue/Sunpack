@@ -4,7 +4,7 @@ use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
 use super::passwords::CandidateSet;
 use crate::core::passwords::History;
-use super::scheduling::{boxed_phase, resume_stage, stage, Scheduler, Spawner};
+use super::scheduling::{boxed_phase, Stage, Scheduler, Spawner};
 use super::shell_updates::{ShellNotifier, ShellUpdates};
 use super::worker::{self, Process};
 use super::{
@@ -22,12 +22,12 @@ use crate::io::archive_state::OpenMode;
 use crate::io::cancellation::{is_cancellation, Subscription};
 use crate::io::directory_errors::DirectoryReadErrors;
 use crate::io::reader::{
-    capture_directory_identity, capture_file_generation, PhysicalFileGeneration,
+    capture_file_generation, windows_file_id, PhysicalFileGeneration,
 };
 #[cfg(test)]
 use crate::io::reader::release_reader_resources_under_roots;
 use crate::io::resource_lifecycle::Promotion;
-use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_ancestors, path_key, resolved_path_key as output_key};
+use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_ancestors, path_key, relative_to, resolved_path_key as output_key};
 use crate::postprocess::{
     discover_flatten_leaf, flatten_single_branch_directories, remove_owned_tree,
     watch_candidate_with_generation, FlattenLeaf, FlattenOutcome, WatchCandidateRow,
@@ -136,8 +136,8 @@ impl Engine {
 
     /// Synchronous service work uses the same admission and fixed executor as
     /// archive stages. Nested blocking helpers reuse the admitted stage.
-    pub(crate) fn run_stage<T: Send>(
-        &self, name: &'static str, origin: Origin, work: impl FnOnce() -> T + Send,
+    pub(crate) fn run_watch_stage<T: Send>(
+        &self, name: &'static str, work: impl FnOnce() -> T + Send,
     ) -> io::Result<T> {
         if super::scheduling::in_stage() { return Ok(work()); }
         let cancel = Cancellation::default();
@@ -145,8 +145,8 @@ impl Engine {
         // The scoped scheduler joins its tasks before rethrowing. Return that
         // failure to Watch so it can drain active requests and retain recovery intent.
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.scheduler.get_or_init(Scheduler::new).run(id, origin, &cancel, |_| Box::pin(async {
-                stage(name, &cancel).await?;
+            self.scheduler.get_or_init(Scheduler::new).run(id, Origin::Watch, &cancel, |_| Box::pin(async {
+                Stage::Work.enter(&cancel).await?;
                 Ok(work())
             }))
         }))
@@ -192,17 +192,17 @@ impl Engine {
                         let _claim = if reservation.is_some() {
                             reservation
                         } else if request.mode == Mode::Extract {
-                            stage("request_admission", &request.cancel).await?;
+                            Stage::Preflight.enter(&request.cancel).await?;
                             Some(Arc::new(engine.leases.reserve_request_async(request_id, request.origin,
                                 &request.inputs, &request.cancel).await?))
                         } else { None };
-                        stage("discovery", &request.cancel).await?;
+                        Stage::Work.enter(&request.cancel).await?;
                         let run = engine.prepare(request, observer, request_id)?;
                         run.execute_request(spawner).await
                     }.await;
                     // Failure to create the executor is an error completion,
                     // not permission to run normal reporting on the driver.
-                    match stage("report", &Cancellation::default()).await {
+                    match Stage::Work.enter(&Cancellation::default()).await {
                         Ok(()) => complete(result),
                         Err(error) => complete(Err(error)),
                     }
@@ -294,7 +294,7 @@ impl Engine {
         prepared.submit(id, request.origin, &request.cancel.clone(), move |spawner| {
             Box::pin(async move {
                 let result = async {
-                    stage("discovery", &request.cancel).await?;
+                    Stage::Work.enter(&request.cancel).await?;
                     let candidates = CandidateSet::new(Arc::clone(&request.passwords),
                         request.password_snapshot.clone(),
                         request.password_scope.as_deref());
@@ -315,7 +315,7 @@ impl Engine {
                         let cancel = visitor_cancel.clone();
                         let visit = Arc::clone(&visit);
                         Box::pin(async move {
-                            stage("watch_dedup", &cancel).await?;
+                            Stage::Work.enter(&cancel).await?;
                             task.visit_inputs(&*visit)
                         })
                     }).await;
@@ -352,7 +352,7 @@ impl Engine {
             } else {
                 // Replacements after an abandoned handshake resume on the
                 // control driver too. Only creation/reaping uses a stage slot.
-                stage("worker_start", cancel).await?;
+                Stage::Work.enter(cancel).await?;
                 let mut owner = self.worker.lock().unwrap();
                 if let Some(worker) = owner.process.as_ref().filter(|worker| worker.alive()) {
                     Arc::clone(worker)
@@ -548,7 +548,7 @@ impl CleanupOwner {
         // Acquire the entire key set atomically, including intersecting split families.
         let settlement = Cancellation::default();
         let guard = registry.acquire_paths(keys, None, &settlement).await?;
-        resume_stage("output_state", &settlement).await?;
+        Stage::Work.resume(&settlement).await?;
         Ok(Some(guard))
     }
 
@@ -1461,7 +1461,7 @@ impl<'run, O: Observer> Run<'run, O> {
             }
             early = Some(spawner.spawn(Box::pin(async move {
                 owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await?;
-                resume_stage("discovery", &owner.request.cancel).await?;
+                Stage::Work.resume(&owner.request.cancel).await?;
                 owner.execute_batch(Discovered { tasks, ..Default::default() }, owner.request.start_depth,
                     scope, None, children, None, sources).await
             })));
@@ -1492,7 +1492,7 @@ impl<'run, O: Observer> Run<'run, O> {
         // A completed handshake may have resumed this request on the control
         // driver. Generations, leases and batch planning can all touch disk.
         let discovered = match worker.and(discovered) {
-            Ok(batch) => resume_stage("discovery", &self.request.cancel).await.map(|()| batch),
+            Ok(batch) => Stage::Work.resume(&self.request.cancel).await.map(|()| batch),
             Err(error) => Err(error),
         };
         let discovered = match discovered {
@@ -1558,7 +1558,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
             }
         }
-        let object = |key: &str| members.get(key).and_then(PhysicalFileGeneration::object_id);
+        let object = |key: &str| members.get(key).map(PhysicalFileGeneration::object_id);
         let layouts = discovered.tasks.iter().map(|task| completed_source_layout(task, object)).collect();
         Some((Arc::new(members), layouts))
     }
@@ -1576,7 +1576,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let cancelled = self.request.cancel.cancelled();
         let rollback = async {
             if cancelled {
-                stage("cancel_cleanup", &Cancellation::default()).await?;
+                Stage::Cleanup.enter(&Cancellation::default()).await?;
                 let mut discarded = Outcome::default();
                 self.created_outputs.lock().unwrap().rollback(
                     &*self.observer, executed.as_mut().unwrap_or(&mut discarded),
@@ -1595,7 +1595,7 @@ impl<'run, O: Observer> Run<'run, O> {
             if !completed.is_empty() {
                 let limit = self.request.config.passwords.recent_success_max_entries;
                 let values: Vec<_> = completed.keys().map(AsRef::<str>::as_ref).collect();
-                let saved = stage("report", &Cancellation::default()).await
+                let saved = Stage::Work.enter(&Cancellation::default()).await
                     .and_then(|()| store.merge_history(History::RecentSuccess, &values, limit));
                 if let Err(error) = saved {
                     eprintln!("Cannot save recent successful passwords: {error}");
@@ -1747,7 +1747,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 let end_offset = extent.and_then(|extent| extent.end);
                 let discovery_source = task.source;
                 let ready = if this.observer.worker_updates() == super::WorkerUpdates::All {
-                    stage("report", &Cancellation::default()).await
+                    Stage::Work.enter(&Cancellation::default()).await
                 } else {
                     Ok(())
                 };
@@ -1783,7 +1783,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 (result, unowned_errors)
             })
         }).await;
-        stage("report", &Cancellation::default()).await?;
+        Stage::Work.enter(&Cancellation::default()).await?;
         outcome.uncommitted |= executed.len() != task_count;
         let mut first_error = None;
         for (branch, unowned_errors) in executed {
@@ -1814,7 +1814,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let compact = self.request.mode == Mode::Extract;
         let mut outcome = result?;
         if !outcome.settled() { return Ok(outcome); }
-        stage("report", &Cancellation::default()).await?;
+        Stage::Work.enter(&Cancellation::default()).await?;
         if compact && self.request.password_store.is_some() {
             self.record_completed_passwords(outcome.archives.iter());
         }
@@ -1963,13 +1963,13 @@ impl<'run, O: Observer> Run<'run, O> {
             let this = &owner;
             let cancel = &this.request.cancel;
             cancel.check_io()?;
-            stage("preflight", cancel).await?;
+            Stage::Preflight.enter(cancel).await?;
             let watch_root = depth == this.request.start_depth
                 && this.request.origin == Origin::Watch
                 && this.request.mode == Mode::Extract;
             let captured = requested.is_none().then(|| this.requested_generation(&task, watch_root)).flatten();
             let mut lease = this.claim_task(&task, keys).await?;
-            resume_stage("preflight", cancel).await?;
+            Stage::Preflight.resume(cancel).await?;
             // Stage and lease waiters keep the planned input, without the execution frame.
             let execution = boxed_phase(move || async move {
                 let mut outcome = Outcome::default();
@@ -2238,7 +2238,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         if let Some(path) = path.take() { shell.output(&path); }
                     }
                     if executed_inputs.len() != count { cancel.check_io()?; }
-                    resume_stage("output_state", &Cancellation::default()).await?;
+                    Stage::Work.resume(&Cancellation::default()).await?;
                     None
                 } else {
                     let (logical, slot) = inputs.next().expect("a physical task has an input");
@@ -2275,7 +2275,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     };
                     if let Some(context) = retry_context {
                         this.notify(|| Event::ResolvingVolumes { id });
-                        stage("missing_volume", cancel).await?;
+                        Stage::Work.enter(cancel).await?;
                         let missing = match executed.result.failure.as_ref().and_then(|failure| failure.context.as_deref()) {
                             Some(super::FailureContext::InputAdmission { missing_paths }) => missing_paths,
                             _ => &missing,
@@ -2320,7 +2320,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 drop(lease);
                                 let requested = this.requested_generation(&replacement, watch_root);
                                 lease = this.claim_task(&replacement, None).await?;
-                                resume_stage("preflight", cancel).await?;
+                                Stage::Preflight.resume(cancel).await?;
                                 let (current_generations, missing, observations) = this.capture_generations(&replacement, watch_root);
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
@@ -2546,7 +2546,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             })
                         }).await;
                         if results.len() != count { cancel.check_io()?; }
-                        resume_stage("output_state", &Cancellation::default()).await?;
+                        Stage::Work.resume(&Cancellation::default()).await?;
                         for entry in results {
                             let (index, result, state) = entry?;
                             parent_outputs[index].0 = result;
@@ -2589,7 +2589,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 if let Some(output) = result.output.as_deref() {
                                     this.drain_cleanup(Some(output), &mut descendants).await;
                                 }
-                                resume_stage("postprocess", cancel).await?;
+                                Stage::Commit.resume(cancel).await?;
                             }
                         }
                         let source = sources.as_mut().filter(|_| !multi && cleanup_eligible && !cancel.cancelled());
@@ -2673,7 +2673,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     } else { None };
                     if let Some(root) = &flatten_root {
                         this.drain_cleanup(Some(root), &mut children).await;
-                        resume_stage("postprocess", cancel).await?;
+                        Stage::Commit.resume(cancel).await?;
                     }
                     {
                     let source = sources.as_mut().filter(|_| multi && cleanup_eligible && !cancel.cancelled());
@@ -2787,7 +2787,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let mut root_cleanup = None;
                     if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
                         if let Some((family, layout)) = completed_family {
-                            stage("output_state", &Cancellation::default()).await?;
+                            Stage::Work.enter(&Cancellation::default()).await?;
                             this.observer.sources_processed(Arc::unwrap_or_clone(family), layout, &completed);
                         }
                         let SourceCleanup { sources: actions, .. } = cleanup_plan.unwrap_or_else(|| {
@@ -2808,7 +2808,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 // planned owner of each path in this request.
                                 let _sources = lease;
                                 let mut failures = Vec::new();
-                                if stage("background_source_cleanup", &cleanup.request.cancel).await.is_ok() {
+                                if Stage::Background.enter(&cleanup.request.cancel).await.is_ok() {
                                     let mut shell = cleanup.engine.shell.branch();
                                     if cleanup.engine.cleanup_sources(&actions, cleanup.request.origin == Origin::Watch,
                                         |parent| !cleanup.cleanup_boundaries.is_empty()
@@ -3216,7 +3216,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 // cache lookup still use each captured input generation.
                 let layout = requested_layout.filter(|_| version.iter().all(|(key, current)| {
                     requested(key).is_some_and(|previous| current.object_id() == previous.object_id())
-                })).unwrap_or_else(|| completed_source_layout(task, |key| version.get(key).and_then(PhysicalFileGeneration::object_id)));
+                })).unwrap_or_else(|| completed_source_layout(task, |key| version.get(key).map(PhysicalFileGeneration::object_id)));
                 let volume = (missing.is_empty() && self.ordinary_volume_plan(task)).then(|| task.entry());
                 if self.observer.completed_sources(&version, layout, volume) {
                     if self.watch_view_layout() && task.inputs.iter()
@@ -3310,7 +3310,7 @@ impl<'run, O: Observer> Run<'run, O> {
         } else {
             let retry_output = if let SegmentRecovery::RetrySlot(p) = slot.recovery {
                 let previous = &self.request.checkpoints[p];
-                stage("preflight", &self.request.cancel).await?;
+                Stage::Preflight.enter(&self.request.cancel).await?;
                 let result = previous.result(depth);
                 let slot = previous.output_slot().expect("selected retry slot");
                 let cleared = !previous.has_output()
@@ -3357,12 +3357,12 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     async fn settle_output_tree(&self, result: &mut ArchiveResult, descendants: &mut Outcome, scanned: bool) -> io::Result<()> {
-        resume_stage("output_state", &Cancellation::default()).await?;
+        Stage::Work.resume(&Cancellation::default()).await?;
         if result.failure.is_none() && descendants.subtree_complete() && !self.request.cancel.cancelled() {
             if let Some(output) = result.output.as_deref() {
                 if scanned {
                     self.drain_cleanup(Some(output), descendants).await;
-                    resume_stage("postprocess", &self.request.cancel).await?;
+                    Stage::Commit.resume(&self.request.cancel).await?;
                 }
                 if output_is_gone(output, scanned) {
                     self.observer.discard_output(&result.path, &result.source_paths, output)?;
@@ -3451,7 +3451,7 @@ impl<'run, O: Observer> Run<'run, O> {
             return Ok(Executed { planned_output: None, result, inventory: None, input: Arc::new(input) });
         }
         if !super::scheduling::in_stage() {
-            stage("preflight", &self.request.cancel).await?;
+            Stage::Preflight.enter(&self.request.cancel).await?;
         }
         self.notify(|| Event::Extracting { id });
         let mut output = if self.request.mode == Mode::Extract {
@@ -3570,7 +3570,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut input = Arc::new(input);
         let native = match self.engine.worker(&self.request.config.performance.worker, &self.request.cancel).await {
             Ok(worker) => {
-                resume_stage("extract_prepare", &self.request.cancel).await?;
+                Stage::Work.resume(&self.request.cancel).await?;
                 // Materialize the worker request only when it can be sent.
                 // Pending jobs keep their plans without a second JSON copy.
                 let volume_key = if output_string.is_empty() {
@@ -3621,7 +3621,7 @@ impl<'run, O: Observer> Run<'run, O> {
             Err(error) => Err(error),
         };
         if guarded { bind_worker_versions(Arc::make_mut(&mut input), None); }
-        stage("complete_extract", &self.request.cancel).await?;
+        Stage::Work.enter(&self.request.cancel).await?;
         self.notify(|| Event::Finalizing { id });
         let mut inventory = None;
         match native {
@@ -3883,12 +3883,12 @@ impl<'run, O: Observer> Run<'run, O> {
         if depth > self.request.max_depth || self.request.cancel.cancelled() {
             return Ok((Discovered::default(), false));
         }
-        stage("nested_scan", &self.request.cancel).await?;
+        Stage::Work.enter(&self.request.cancel).await?;
         let output = discovery::OutputDiscovery::prepare(inventory, self.filtered_options()?)?;
         let scan_errors = output.scan_errors();
         let scanned = output.has_files() && self.allow_recursive(depth + 1, 1).await;
         let mut nested = if scanned {
-            stage("discovery", &self.request.cancel).await?;
+            Stage::Work.enter(&self.request.cancel).await?;
             match output.discover(candidates, &self.request) {
                 Ok(nested) => nested,
                 Err(error) if is_cancellation(&error) => Discovered::default(),
@@ -4015,7 +4015,7 @@ impl Engine {
             keys.insert(Arc::from(key.as_str()));
             request.add(ClaimedInput {
                 path: source.path.clone(), key, directory: false, alias: false,
-                object: source.generation.object_id(),
+                object: Some(source.generation.object_id()),
             });
         }
         let id = self.next_id();
@@ -4065,7 +4065,7 @@ impl Engine {
         // deletion handles exclude one another, even when the names differ.
         let parallel = rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 && {
             let mut objects = HashSet::with_capacity(sources.len());
-            sources.iter().all(|s| s.generation.object_id().is_some_and(|id| objects.insert(id)))
+            sources.iter().all(|s| objects.insert(s.generation.object_id()))
         };
         let mut parents = BTreeSet::new();
         let mut settled = true;
@@ -4615,9 +4615,7 @@ fn classify_worker_failure(
         FailureKind::Damaged
     } else if flag(result, "unsupported_method") || native == "unsupported" {
         FailureKind::Unsupported
-    } else if native == "backend_unavailable" {
-        FailureKind::BackendUnavailable
-    } else if matches!(native, "cancelled" | "canceled" | "interrupted") {
+    } else if native == "cancelled" {
         FailureKind::Cancelled
     } else {
         FailureKind::Unknown
@@ -4813,25 +4811,6 @@ impl CommonAncestor {
     }
 }
 
-fn relative_to<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
-    if let Ok(relative) = path.strip_prefix(root) {
-        return Some(relative);
-    }
-    let path_key = path_key(&path.to_string_lossy());
-    let root_key = crate::path_keys::path_key(&root.to_string_lossy());
-    let root_key = root_key.trim_end_matches('\\');
-    if path_key != root_key
-        && !path_key
-            .strip_prefix(root_key)
-            .is_some_and(|rest| rest.starts_with('\\'))
-    {
-        return None;
-    }
-    let mut components = path.components();
-    components.nth(root.components().count().checked_sub(1)?)?;
-    Some(components.as_path())
-}
-
 fn output_candidate(preferred: &Path, actual: &Path) -> bool {
     if resolved_key(preferred) == resolved_key(actual) {
         return true;
@@ -4968,14 +4947,11 @@ fn cleanup_owned_output(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other("output root is a reparse point"));
-        }
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("output root is a reparse point"));
     }
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if !metadata.is_dir() {
         return Err(io::Error::other("managed output is no longer a directory"));
     }
     let _promotion = Promotion::begin([path.to_owned()])?;
@@ -5216,18 +5192,17 @@ struct ClaimedInput {
 impl ClaimedInput {
     fn new(path: &Path) -> io::Result<Self> {
         let path = std::path::absolute(path)?;
-        let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        let directory = canonical.is_dir();
-        let object = if directory {
-            capture_directory_identity(&canonical, false)
-                .ok()
-                .map(|identity| identity.object_id())
-        } else {
-            capture_file_generation(&canonical)
-                .ok()
-                .and_then(|generation| generation.object_id())
-        };
-        let key = namespace_key(&canonical);
+        // Resolve the spelling, type and physical identity from one opened object.
+        // A claim needs neither a data reader nor a full content generation.
+        let file = crate::filesystem::open_identity(&path).ok();
+        let canonical = file.as_ref()
+            .and_then(|file| crate::io::resource_lifecycle::resolved_reader_path(file).ok())
+            .or_else(|| fs::canonicalize(&path).ok());
+        let resolved = canonical.as_deref().unwrap_or(&path);
+        let directory = file.as_ref().and_then(|file| file.metadata().ok())
+            .map_or_else(|| resolved.is_dir(), |metadata| metadata.is_dir());
+        let object = file.as_ref().and_then(|file| windows_file_id(file).ok());
+        let key = namespace_key(resolved);
         let spelling = path.to_string_lossy();
         let alias =
             if spelling.is_ascii() && !spelling.starts_with(r"\\?\") && !spelling.contains('/') {

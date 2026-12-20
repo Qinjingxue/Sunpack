@@ -96,7 +96,7 @@ fn inspect(
             let sfx = Arc::new(sfx);
             if (sfx.standalone || resolution.is_some()) && !sfx.format.is_empty() {
                 let relation = crate::relations::NativeRelationGroup::project_standalone(sfx.clone());
-                let mut task = project_task(CandidateProjection::Relation { relation }, DiscoverySource::Relations, &found.verified);
+                let mut task = project_relation(relation, DiscoverySource::Relations, &found.verified);
                 if let Some(result) = resolution {
                     let logical = &mut task.inputs[0];
                     logical.password = result.password;
@@ -141,8 +141,8 @@ fn inspect(
             let anchor = Arc::new(root);
             let relation =
                 crate::relations::NativeRelationGroup::project_standalone(anchor.clone());
-            let task = project_task(
-                CandidateProjection::Relation { relation },
+            let task = project_relation(
+                relation,
                 DiscoverySource::Relations,
                 &found.verified,
             );
@@ -1289,8 +1289,8 @@ pub(super) fn discover<'a>(
             } else {
                 plain_verified
             };
-            let task = project_task(
-                CandidateProjection::Relation { relation },
+            let task = project_relation(
+                relation,
                 DiscoverySource::Relations,
                 evidence,
             );

@@ -5,7 +5,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 pub(crate) const FILE_HEADER_BYTES: u64 = 16;
-pub(crate) const FRAME_HEADER_BYTES: usize = 16;
+const FRAME_HEADER_BYTES: usize = 16;
 pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const BUFFER_BYTES: usize = 1024 * 1024;
 
@@ -27,11 +27,11 @@ pub(crate) fn file_header(kind: Kind) -> [u8; 16] {
     let mut header = [0; 16];
     header[..4].copy_from_slice(b"SPWL");
     let version: u16 = match kind {
-        // Task persistence includes the flatten intent and relocation payload.
-        Kind::TaskWal | Kind::TaskSnapshot => 2,
-        // Dedup derives last-write time from the saved physical generation.
-        Kind::DedupWal => 5,
-        _ => 1,
+        // Task and catalog records share the binary file baseline.
+        Kind::TaskWal | Kind::TaskSnapshot => 3,
+        Kind::CatalogWal | Kind::CatalogSnapshot => 2,
+        // Dedup stores native Windows timestamps and physical identities.
+        Kind::DedupWal => 6,
     };
     header[4..6].copy_from_slice(&version.to_le_bytes());
     header[6..8].copy_from_slice(&(kind as u16).to_le_bytes());
@@ -40,11 +40,10 @@ pub(crate) fn file_header(kind: Kind) -> [u8; 16] {
 
 // MORE fragments share one sequence. Only the final CRC commits the transaction.
 const MORE: u32 = 1 << 31;
-const WRITE_FRAME_BYTES: usize = 1024 * 1024;
+// The complete outgoing fragment fits in one buffer, including its header.
+const WRITE_FRAME_BYTES: usize = BUFFER_BYTES - FRAME_HEADER_BYTES;
 
-fn write_fragment(
-    output: &mut impl Write, seq: u64, bytes: &[u8], more: bool,
-) -> io::Result<()> {
+fn fragment_header(seq: u64, bytes: &[u8], more: bool) -> [u8; FRAME_HEADER_BYTES] {
     let mut header = [0; FRAME_HEADER_BYTES];
     let len = bytes.len() as u32 | if more { MORE } else { 0 };
     header[..4].copy_from_slice(&len.to_le_bytes());
@@ -53,8 +52,7 @@ fn write_fragment(
     hash.update(&header[..12]);
     hash.update(bytes);
     header[12..].copy_from_slice(&hash.finalize().to_le_bytes());
-    output.write_all(&header)?;
-    output.write_all(bytes)
+    header
 }
 
 struct Fragments<'a, W> {
@@ -64,11 +62,15 @@ struct Fragments<'a, W> {
 }
 impl<W: Write> Fragments<'_, W> {
     fn emit(&mut self, more: bool) -> io::Result<()> {
-        if self.buffer.is_empty() {
+        let (header, bytes) = self.buffer.split_at_mut(FRAME_HEADER_BYTES);
+        if bytes.is_empty() {
             return Err(invalid("empty WAL transaction"));
         }
-        write_fragment(self.output, self.seq, self.buffer, more)?;
-        self.buffer.clear();
+        // Reserve the prefix once and fill it in place. Direct file appenders
+        // can now write an entire fragment in one call, even for tiny records.
+        header.copy_from_slice(&fragment_header(self.seq, bytes, more));
+        self.output.write_all(self.buffer)?;
+        self.buffer.truncate(FRAME_HEADER_BYTES);
         Ok(())
     }
 }
@@ -76,10 +78,10 @@ impl<W: Write> Write for Fragments<'_, W> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let length = bytes.len();
         while !bytes.is_empty() {
-            if self.buffer.len() == WRITE_FRAME_BYTES {
+            if self.buffer.len() == BUFFER_BYTES {
                 self.emit(true)?;
             }
-            let take = bytes.len().min(WRITE_FRAME_BYTES - self.buffer.len());
+            let take = bytes.len().min(BUFFER_BYTES - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
         }
@@ -95,7 +97,7 @@ pub(crate) fn append_frame<W: Write>(
     seq: u64,
     encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
-    buffer.clear();
+    buffer.resize(FRAME_HEADER_BYTES, 0);
     let mut writer = Fragments { output, seq, buffer };
     encode(&mut writer)?;
     writer.emit(false)
@@ -112,7 +114,8 @@ pub(crate) fn append_payload(output: &mut impl Write, seq: u64, bytes: &[u8]) ->
     }
     let mut fragments = bytes.chunks(WRITE_FRAME_BYTES);
     while let Some(fragment) = fragments.next() {
-        write_fragment(output, seq, fragment, fragments.len() != 0)?;
+        output.write_all(&fragment_header(seq, fragment, fragments.len() != 0))?;
+        output.write_all(fragment)?;
     }
     Ok(())
 }
@@ -126,14 +129,25 @@ pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     Ok(value)
 }
 
-/// Reuses one input buffer; payloads spill through Spool. Only an incomplete
-/// final frame may be discarded.
+pub(crate) struct Transaction<'a> {
+    pub seq: u64,
+    pub bytes: u64,
+    pub payload: &'a [u8],
+}
+
+// Common single-fragment transactions stay in BufReader until the next call.
+// Only fragmented records or those straddling a refill need a separate copy.
+enum Payload {
+    Buffered(usize),
+    Assembled(Blob),
+}
+
 pub(crate) struct Reader<R> {
     input: BufReader<R>,
     end: u64,
     pub valid_end: u64,
     pub torn: bool,
-    pub payload: Blob,
+    payload: Payload,
 }
 impl<R: Read + Seek> Reader<R> {
     pub fn new(mut input: R, kind: Kind) -> io::Result<Self> {
@@ -151,13 +165,13 @@ impl<R: Read + Seek> Reader<R> {
             end,
             valid_end: if available == 16 { 16 } else { 0 },
             torn: available != 16,
-            payload: Vec::new().into(),
+            payload: Payload::Buffered(0),
         })
     }
-    pub fn next(&mut self, checkpoint: Option<u64>) -> io::Result<Option<u64>> {
-        // The caller consumed the previous transaction. Release its allocation
-        // or mapping before building another, including on EOF and failure.
-        self.payload = Vec::new().into();
+    pub fn next(&mut self, checkpoint: Option<u64>) -> io::Result<Option<Transaction<'_>>> {
+        if let Payload::Buffered(len) = std::mem::replace(&mut self.payload, Payload::Buffered(0)) {
+            self.input.consume(len);
+        }
         if self.torn {
             return Ok(None);
         }
@@ -189,6 +203,7 @@ impl<R: Read + Seek> Reader<R> {
             let mut hash = Hasher::new();
             hash.update(&header[..12]);
             let mut remaining = len;
+            let mut buffered = false;
             while remaining > 0 {
                 let buffer = self.input.fill_buf()?;
                 if buffer.is_empty() {
@@ -200,6 +215,10 @@ impl<R: Read + Seek> Reader<R> {
                 let take = remaining.min(buffer.len());
                 hash.update(&buffer[..take]);
                 if retain {
+                    if take == len && cursor == self.valid_end && framed_len & MORE == 0 {
+                        buffered = true;
+                        break;
+                    }
                     payload.write_all(&buffer[..take])?;
                 }
                 self.input.consume(take);
@@ -210,10 +229,15 @@ impl<R: Read + Seek> Reader<R> {
             }
             cursor += (FRAME_HEADER_BYTES + len) as u64;
             if framed_len & MORE == 0 {
+                let bytes = cursor - self.valid_end;
                 if retain {
-                    self.payload = payload.finish()?;
+                    self.payload = if buffered { Payload::Buffered(len) } else { Payload::Assembled(payload.finish()?) };
                     self.valid_end = cursor;
-                    return Ok(Some(seq));
+                    let payload = match &self.payload {
+                        Payload::Buffered(len) => &self.input.buffer()[..*len],
+                        Payload::Assembled(blob) => &blob[..],
+                    };
+                    return Ok(Some(Transaction { seq, bytes, payload }));
                 }
                 self.valid_end = cursor;
                 sequence = None;

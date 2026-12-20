@@ -379,9 +379,8 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     auto gate = std::make_shared<VolumeSpaceGate>("memory-disk", [&](const auto &event) {
         if (event.kind == VolumeSpaceTransition::Kind::Blocked && !reported.exchange(true)) full.set_value(true);
     });
-    auto state = std::make_shared<VolumeState>("memory-disk", true, std::move(gate));
-    auto writer = std::make_shared<AsyncFileWriter>(state);
-    state->space_gate->register_job("combined");
+    auto writer = std::make_shared<AsyncFileWriter>(gate);
+    gate->register_job("combined");
     writer->set_write_fault_for_test(ERROR_DISK_FULL, 1000, 1);
     manager.begin(memory);
     manager.set_wake(memory, [writer] { writer->wake_waiters(); });
@@ -424,7 +423,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     auto available = resume.get_future();
     manager.park(memory, cancel, [&](bool value) { resume.set_value(value); });
     if (!memory_first) {
-        state->space_gate->poll(64 * MiB);
+        gate->poll(64 * MiB);
         require(cpu.reserved_credits() == 0, "disk recovery revived a memory waiter prematurely");
         capacity = 64 * MiB; manager.changed();
     }
@@ -432,7 +431,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     manager.begin(memory);
     manager.set_wake(memory, [writer] { writer->wake_waiters(); });
     // Disk recovers independently; its real successful write settles the probe.
-    state->space_gate->poll(64 * MiB);
+    gate->poll(64 * MiB);
     {
         auto job = writer->make_job(0, memory.cancel);
         auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
@@ -445,8 +444,8 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
         require(writer->finish_job(job) == S_OK, "recovered resources did not finish output");
         AsyncFileWriter::save_file_receipt(*file, receipt);
     }
-    require(!state->space_gate->blocked() && receipt.complete, "resource gates failed to recover independently");
-    state->space_gate->unregister_job("combined");
+    require(!gate->blocked() && receipt.complete, "resource gates failed to recover independently");
+    gate->unregister_job("combined");
     manager.end(memory);
     manager.stop();
 }

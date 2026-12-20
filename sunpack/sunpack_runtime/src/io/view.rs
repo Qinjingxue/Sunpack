@@ -101,11 +101,8 @@ impl Eq for ReadView {}
 
 impl Serialize for ReadView {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[cfg(windows)]
         let stamp = self.generation.as_ref().filter(|_| serializer.is_human_readable())
             .map(|generation| generation.worker_stamp());
-        #[cfg(not(windows))]
-        let stamp: Option<[u64; 4]> = None;
         // The named worker wire carries the live stamp. Compact checkpoints
         // keep their existing layout and validate their group generations.
         let mut view = serializer.serialize_struct("ReadView", 4 + usize::from(stamp.is_some()))?;
@@ -278,7 +275,6 @@ struct ViewSource {
     len: u64,
 }
 impl ByteSource for ViewSource {
-    #[cfg(windows)]
     fn iocp_path(&self) -> Option<&std::path::Path> {
         // One mapping into a physical file. Composed sources still use read().
         if self.file.read_view().is_some() { return None; }

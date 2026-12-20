@@ -22,24 +22,20 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-
 namespace {
 
 using sunpack::sevenzip::AsyncFileWriter;
 using sunpack::sevenzip::AsyncWriterConfig;
-using sunpack::sevenzip::AttemptResult;
 using sunpack::sevenzip::ExtractOutputTrace;
 using sunpack::sevenzip::ExtractProgressCallback;
 using sunpack::sevenzip::ExtractToDiskCallback;
-using sunpack::sevenzip::VolumeState;
 using sunpack::sevenzip::ProbeLease;
 using sunpack::sevenzip::SpaceJobRegistration;
 using sunpack::sevenzip::TerminalPredicate;
 using sunpack::sevenzip::VolumeSpaceGate;
 using sunpack::sevenzip::VolumeSpacePhase;
 using sunpack::sevenzip::VolumeSpaceTransition;
-using sunpack::sevenzip::VolumeStatePtr;
+using sunpack::sevenzip::VolumeSpaceGatePtr;
 using sunpack::sevenzip::VolumeWriterRegistry;
 
 using namespace std::chrono_literals;
@@ -62,11 +58,6 @@ std::filesystem::path make_test_directory() {
          std::to_wstring(GetTickCount64()));
     std::filesystem::create_directories(directory);
     return directory;
-}
-
-// 空 failed_path：让新鲜查询确定性地失败。resolved 卷忽略这个参数。
-std::wstring_view unresolved_failed_path() {
-    return std::wstring_view{};
 }
 
 bool wait_until(const std::function<bool()> &predicate, std::chrono::milliseconds timeout) {
@@ -118,7 +109,6 @@ std::vector<unsigned char> make_payload(std::size_t size) {
     return payload;
 }
 
-// 每个用例的公共脚手架：一个挂了 gate 的 VolumeState + 一个 writer。
 struct Harness {
     explicit Harness(const std::filesystem::path &query_root,
                      std::size_t threads = 1,
@@ -132,8 +122,7 @@ struct Harness {
         gate = std::make_shared<VolumeSpaceGate>(
             "volume:retry", query_root.wstring(),
             [sink](const VolumeSpaceTransition &transition) { sink->record(transition); });
-        state = std::make_shared<VolumeState>("volume:retry", true, gate);
-        writer = std::make_unique<AsyncFileWriter>(state, config);
+        writer = std::make_unique<AsyncFileWriter>(gate, config);
     }
 
     bool release_probe_and_wait_ready(std::chrono::milliseconds timeout = 5s) {
@@ -167,7 +156,6 @@ struct Harness {
     }
 
     AsyncWriterConfig config;
-    VolumeStatePtr state;
     std::shared_ptr<SinkLog> log = std::make_shared<SinkLog>();
     std::shared_ptr<VolumeSpaceGate> gate;
     std::unique_ptr<AsyncFileWriter> writer;
@@ -315,55 +303,7 @@ void r4_producer_backpressure(const std::filesystem::path &directory) {
     check(read_file(path) == payload, "R-4: 数据必须逐字节完整");
 }
 
-// R-11a 无卷 gate —— Data 路径
-void r11a_no_volume_gate_data_failure(const std::filesystem::path &directory) {
-    // gate == nullptr：无卷身份。
-    AsyncWriterConfig config;
-    config.threads_per_volume = 1;
-    config.buffer_count = 8;
-
-    auto state = std::make_shared<VolumeState>("volume:off", true);
-    check(!state->space_gate, "R-11a: 无卷 gate 时 VolumeState 不得有 gate");
-    AsyncFileWriter writer(state, config);
-
-    constexpr std::size_t kPayload = 1 * kMib;
-    const auto payload = make_payload(kPayload);
-    const auto path = directory / L"r11a-legacy.bin";
-    writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
-
-    const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0);
-    std::uint32_t processed = 0;
-    check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
-                       &processed) == S_OK,
-          "R-11a: 写入必须被接受");
-
-    check(wait_until([&] { return writer.take_file_snapshot(file).hresult != S_OK; }, 5s),
-          "R-11a: 无卷 gate 时空间错误必须成为永久失败");
-
-    const auto snapshot = writer.take_file_snapshot(file);
-    check(snapshot.hresult == HRESULT_FROM_WIN32(ERROR_DISK_FULL),
-          "R-11a: file 必须记录磁盘空间错误");
-    check(writer.current_error(job) == snapshot.hresult, "R-11a: job 必须报告同一错误");
-    const auto metrics = writer.snapshot_meters();
-    check(metrics.discarded_bytes == kPayload,
-          "R-11a: 副作用 3 —— discarded 必须按剩余字节增长");
-    check(metrics.pending_bytes == 0, "R-11a: 副作用 3b —— pending 必须归零");
-
-    // 副作用 4：producer 必须已被唤醒 —— 新的 write() 必须立刻失败而不是阻塞。
-    const auto started = std::chrono::steady_clock::now();
-    std::uint32_t second_processed = 0;
-    const HRESULT second = writer.write(file, payload.data(), 64, &second_processed);
-    check(second != S_OK, "R-11a: 副作用 4 —— producer 必须被唤醒且后续 write() 立即失败");
-    check(std::chrono::steady_clock::now() - started < 1s,
-          "R-11a: 后续 write() 不得阻塞");
-
-    check(writer.finish_job(job) != S_OK, "R-11a: finish_job 必须返回非 S_OK");
-    // 无卷 gate 时绝不能有任何空间事件。
-    check(writer.volume_state()->space_gate == nullptr, "R-11a: 不得创建 gate");
-}
-
-// R-13 关停不被暂停卡住（含 abort_all_space_gates）
+// R-13 关停不被暂停卡住（含 wake_all_writers）
 void r13_abort_then_finish(const std::filesystem::path &directory) {
     AsyncWriterConfig config;
     config.threads_per_volume = 1;
@@ -377,8 +317,7 @@ void r13_abort_then_finish(const std::filesystem::path &directory) {
     const auto key = std::string("volume:r13");
     auto lease = registry->acquire(key);
     check(lease.valid(), "R-13: lease 必须有效");
-    auto gate = lease.writer().volume_state()->space_gate;
-    check(static_cast<bool>(gate), "R-13: 功能开启时必须有 gate");
+    auto gate = lease.writer().space_gate();
     auto &writer = lease.writer();
 
     constexpr std::size_t kPayload = 2 * kMib;
@@ -386,17 +325,19 @@ void r13_abort_then_finish(const std::filesystem::path &directory) {
     const auto path = directory / L"r13-abort.bin";
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
 
-    const auto job = writer.make_job(4 * kMib);
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    const auto job = writer.make_job(4 * kMib, cancel);
     const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()), &processed);
     check(wait_until([&] { return gate->blocked(); }, 5s), "R-13: 必须进入暂停");
-    check(!registry->blocked_volumes(false).empty(), "R-13: 关停快照必须包含该卷");
     check(registry->blocked_volumes().empty(), "R-13: 无 affected job 的卷不应驱动空间采样");
 
     // abort 只是 wake_waiters() 的广播：不改变任何 gate 状态。
     const auto before = gate->episode_id();
-    registry->abort_all_space_gates();
+    cancel->store(true);
+    registry->wake_all_writers();
+    check(job->first_error.load() == E_ABORT, "R-13: shutdown must publish a waiting job's cancellation");
     check(gate->blocked(), "R-13: abort 不得把 gate 伪造成 Ready");
     check(gate->episode_id() == before, "R-13: abort 不得改变 episode");
 
@@ -452,7 +393,7 @@ void r15_space_job_registration(const std::filesystem::path &directory) {
     VolumeWriterRegistry registry(config, VolumeSpaceGate::ChangeSink{});
 
     auto lease = registry.acquire("volume:r15");
-    auto gate = lease.writer().volume_state()->space_gate;
+    auto gate = lease.writer().space_gate();
     check(static_cast<bool>(gate), "R-15: 必须有 gate");
 
     {
@@ -488,14 +429,14 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
         config, VolumeSpaceGate::ChangeSink{});
 
     const auto key = std::string("volume:r16");
-    VolumeStatePtr first_state;
+    VolumeSpaceGatePtr first_gate;
     std::weak_ptr<AsyncFileWriter> first_writer;
     {
         auto lease = registry->acquire(key);
-        first_state = lease.writer().volume_state();
+        first_gate = lease.writer().space_gate();
         first_writer = lease.writer_pointer();
         auto &writer = lease.writer();
-        auto gate = first_state->space_gate;
+        auto gate = first_gate;
         check(static_cast<bool>(gate), "R-16: 必须有 gate");
 
         constexpr std::size_t kPayload = 1 * kMib;
@@ -516,7 +457,7 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
         check(writer.finish_job(job) == S_OK, "R-16: 第一次 job 必须成功");
     }
 
-    // 让 facility 进入 idle 并被回收（persistent 卷的 VolumeState 必须存活）。
+    // 让 facility 进入 idle 并被回收（卷的 gate 必须存活）。
     const auto deadline = registry->reap_idle({});
     check(deadline.has_value(), "R-16: 空闲 facility 必须安排回收");
     if (!deadline) return;
@@ -527,9 +468,9 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
     // 重建 writer 后必须仍能正常等待与恢复。
     {
         auto lease = registry->acquire(key);
-        check(lease.writer().volume_state().get() == first_state.get(),
-              "R-16: 必须是同一个 VolumeState（因此同一个 gate）");
-        auto gate = lease.writer().volume_state()->space_gate;
+        check(lease.writer().space_gate() == first_gate,
+              "R-16: 必须是同一个 gate");
+        auto gate = lease.writer().space_gate();
         check(static_cast<bool>(gate), "R-16: gate 必须仍在");
         check(gate->phase() == VolumeSpacePhase::Ready,
               "R-16: 回收不得改变 gate 状态（没有 aborted_ 永久闩锁）");
@@ -555,7 +496,6 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
             // 恢复失败时先取消，否则 finish_job 会一直等卷恢复和文件关闭。
             writer.cancel_job(job);
             writer.finish_job(job);
-            registry->shutdown();
             return;
         }
         writer.record_operation_result(file, 0);
@@ -656,9 +596,14 @@ void r10_directory_retry_and_memo(const std::filesystem::path &directory) {
     check(static_cast<bool>(reference),
           "R-10: 前提 —— 目标位置上有一个普通文件时 create_directories 必须失败");
 
+    auto log = std::make_shared<SinkLog>();
+    auto gate = std::make_shared<VolumeSpaceGate>(
+        "volume:r10", directory.wstring(),
+        [log](const VolumeSpaceTransition &transition) { log->record(transition); });
+
     std::error_code helper_error;
     check(!create_directories_with_space_gate(
-              blocked_path, nullptr, TerminalPredicate{}, &helper_error),
+              blocked_path, *gate, TerminalPredicate{}, &helper_error),
           "R-10: 目录创建失败必须返回 false");
     check(helper_error == reference,
           "R-10: 必须透传原始的 std::error_code（旧代码 catch(...) 把它丢掉了）");
@@ -673,16 +618,11 @@ void r10_directory_retry_and_memo(const std::filesystem::path &directory) {
                    sunpack::sevenzip::is_space_exhaustion_error(error);
         });
 
-    auto log = std::make_shared<SinkLog>();
-    auto gate = std::make_shared<VolumeSpaceGate>(
-        "volume:r10", directory.wstring(),
-        [log](const VolumeSpaceTransition &transition) { log->record(transition); });
-
     std::error_code retry_error;
     std::atomic<bool> helper_ready{false};
     std::thread helper([&] {
         helper_ready.store(create_directories_with_space_gate(
-            blocked_path, gate.get(), TerminalPredicate{}, &retry_error));
+            blocked_path, *gate, TerminalPredicate{}, &retry_error));
     });
     check(wait_until([&] { return gate->blocked(); }, 5s),
           "R-10: 空间类目录失败必须让卷进入暂停（而不是永久失败）");
@@ -732,91 +672,47 @@ void r10_directory_retry_and_memo(const std::filesystem::path &directory) {
     }
 }
 
-// R-11b 无卷 gate —— Open / Flush 路径
-void r11b_no_volume_gate_open_and_flush(const std::filesystem::path &directory) {
-    // ① Open 的空间类错误：标记 file/job 失败 + 置 open_attempted，并且只尝试一次。
+void permanent_open_failure(const std::filesystem::path &directory) {
+    AsyncWriterConfig config;
+    config.threads_per_volume = 1;
+    config.buffer_count = 4;
+
+    AsyncFileWriter writer(config);
+
+    std::atomic<int> open_calls{0};
+    writer.set_open_probe_for_test(
+        [&open_calls](const std::wstring &) { open_calls.fetch_add(1); });
+
+    // 目标位置已存在一个文件 → CreateFileW(CREATE_NEW) 失败（真实的永久错误）。
+    const auto path = directory / L"r11b-open.bin";
     {
-        AsyncWriterConfig config;
-        config.threads_per_volume = 1;
-        config.buffer_count = 4;
-
-        auto state = std::make_shared<VolumeState>("volume:off-open", true);
-        AsyncFileWriter writer(state, config);
-        check(!state->space_gate, "R-11b: 无卷 gate 时不得有 gate");
-
-        std::atomic<int> open_calls{0};
-        writer.set_open_probe_for_test(
-            [&open_calls](const std::wstring &) { open_calls.fetch_add(1); });
-
-        // 目标位置已存在一个文件 → CreateFileW(CREATE_NEW) 失败（真实的永久错误）。
-        const auto path = directory / L"r11b-open.bin";
-        {
-            std::ofstream existing(path, std::ios::binary);
-            existing << "existing";
-        }
-        const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0);
-        const unsigned char byte = 0xA5;
-        std::uint32_t processed = 0;
-        writer.write(file, &byte, 1, &processed);
-        writer.record_operation_result(file, 0);
-        writer.close_file(file);
-        check(writer.finish_job(job) != S_OK, "R-11b: open 失败必须让 job 失败");
-
-        const auto snapshot = writer.take_file_snapshot(file);
-        check(snapshot.hresult != S_OK, "R-11b: ① 文件必须报告 open 失败");
-        check(writer.current_error(job) != S_OK, "R-11b: ① open 失败必须置 job->first_error");
-        check(open_calls.load() == 1,
-              "R-11b: ① open 失败必须只尝试一次（open_attempted 的\"不再尝试\"语义）");
-        const auto metrics = writer.snapshot_meters();
-        check(metrics.accepted_bytes == metrics.written_bytes + metrics.discarded_bytes,
-              "R-11b: ① 记账不变量必须保持");
-        check(metrics.discarded_bytes == 1,
-              "R-11b: ① 未写入的字节必须记入 discarded（旧语义）");
+        std::ofstream existing(path, std::ios::binary);
+        existing << "existing";
     }
+    const auto job = writer.make_job(2 * kMib);
+    const auto file = writer.make_file(job, path.wstring(), 0);
+    const unsigned char byte = 0xA5;
+    std::uint32_t processed = 0;
+    writer.write(file, &byte, 1, &processed);
+    writer.record_operation_result(file, 0);
+    writer.close_file(file);
+    check(writer.finish_job(job) != S_OK, "R-11b: open 失败必须让 job 失败");
 
-    // ② Flush 的空间类错误（write_through）：record_failure(file, hr, err, 0) 的副作用，
-    //    且 discarded 不由该路径增长。
-    {
-        AsyncWriterConfig config;
-        config.threads_per_volume = 1;
-        config.buffer_count = 4;
-        config.write_through = true;
-
-        auto state = std::make_shared<VolumeState>("volume:off-flush", true);
-        AsyncFileWriter writer(state, config);
-
-        constexpr std::size_t kPayload = 1 * kMib;
-        const auto payload = make_payload(kPayload);
-        const auto path = directory / L"r11b-flush.bin";
-        writer.set_flush_fault_for_test(ERROR_DISK_FULL, 1);
-
-        const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0);
-        std::uint32_t processed = 0;
-        writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
-                     &processed);
-        writer.record_operation_result(file, 0);
-        writer.close_file(file);
-        check(writer.finish_job(job) != S_OK, "R-11b: ② flush 空间错误必须让 job 失败");
-
-        const auto snapshot = writer.take_file_snapshot(file);
-        check(snapshot.hresult == HRESULT_FROM_WIN32(ERROR_DISK_FULL),
-              "R-11b: ② 文件必须报告 flush 的磁盘空间错误");
-        check(writer.current_error(job) != S_OK, "R-11b: ② 必须置 job->first_error");
-        const auto metrics = writer.snapshot_meters();
-        check(metrics.discarded_bytes == 0,
-              "R-11b: ② Flush 路径**不得**增长 discarded（剩余字节由 writer_loop 收尾）");
-        check(metrics.accepted_bytes == metrics.written_bytes + metrics.discarded_bytes,
-              "R-11b: ② 记账不变量必须保持");
-    }
+    const auto snapshot = writer.take_file_snapshot(file);
+    check(snapshot.hresult != S_OK, "R-11b: 文件必须报告 open 失败");
+    check(writer.current_error(job) != S_OK, "R-11b: open 失败必须置 job->first_error");
+    check(open_calls.load() == 1,
+          "R-11b: open 失败必须只尝试一次");
+    const auto metrics = writer.snapshot_meters();
+    check(metrics.accepted_bytes == metrics.written_bytes + metrics.discarded_bytes,
+          "R-11b: 记账不变量必须保持");
+    check(metrics.discarded_bytes == 1,
+          "R-11b: 未写入的字节必须记入 discarded");
 }
 
-// R-11c 无卷 gate —— Directory 路径
-void r11c_no_volume_gate_directory(const std::filesystem::path &directory) {
+void output_root_errors(const std::filesystem::path &directory) {
     using sunpack::sevenzip::create_directories_with_space_gate;
 
-    // gate == nullptr 时：只尝试一次，原样返回原始 std::error_code，绝不重试。
     const auto blocked_path = directory / L"r11c-blocked-dir";
     {
         std::ofstream blocker(blocked_path, std::ios::binary);
@@ -834,15 +730,13 @@ void r11c_no_volume_gate_directory(const std::filesystem::path &directory) {
           "R-11c: 失败时不得创建出目录");
 
     // Terminal：有 gate 且谓词为真时必须放弃，且不能把 0 当成"成功"的错误码。
-    // （gate == nullptr 时骨架按定义只尝试一次、不求值谓词 —— 见 error_code_contract 的
-    // 四态语义断言。）
     auto terminal_gate = std::make_shared<VolumeSpaceGate>(
         "volume:r11c", directory.wstring(), VolumeSpaceGate::ChangeSink{});
-    terminal_gate->report_space_failure(ERROR_DISK_FULL, std::wstring_view{});
+    terminal_gate->report_space_failure(ERROR_DISK_FULL, {});
     const auto terminal_dir = directory / L"r11c-terminal-dir";
     std::error_code terminal_error;
     const bool terminal_ready = create_directories_with_space_gate(
-        terminal_dir, terminal_gate.get(), [] { return true; }, &terminal_error);
+        terminal_dir, *terminal_gate, [] { return true; }, &terminal_error);
     check(!terminal_ready, "R-11c: 谓词为真时必须放弃");
     check(terminal_error == std::errc::operation_canceled,
           "R-11c: Terminal 必须映射成 operation_canceled（而不是 0）");
@@ -1112,33 +1006,11 @@ void error_code_contract() {
     check(is_space_exhaustion_error(space_code),
           "契约: std::error_code(system_category, 112) 必须被识别（目录创建路径依赖它）");
     check(!is_space_exhaustion_error(std::error_code{}), "契约: 空的 error_code 不是空间错误");
-
-    // 骨架的四态语义（gate == nullptr 时 SpaceFailure 必须原样外泄）。
-    //
-    // 注意"先尝试、后求值谓词"：契约用例里的谓词工厂不得被调用
-    // （gate == nullptr 时骨架连 SpaceFailure 之后的冷路径都不进）。
-    std::atomic<int> factory_calls{0};
-    AttemptResult straight = sunpack::sevenzip::retry_with_space_gate(
-        nullptr,
-        [&factory_calls]
-        {
-            factory_calls.fetch_add(1);
-            return TerminalPredicate{};
-        },
-        L"x",
-        [] { return AttemptResult{AttemptResult::Kind::SpaceFailure, 112UL}; });
-    check(straight.kind == AttemptResult::Kind::SpaceFailure && straight.win32_error == 112,
-          "契约: gate == nullptr 时 SpaceFailure 必须原样返回（由调用方转旧语义）");
-    check(factory_calls.load() == 0,
-          "契约: gate == nullptr 时终态谓词工厂绝不能被调用（连冷路径都不进）");
 }
 
 }  // namespace
 
-#endif
-
 int main(int argc, char **argv) {
-#ifdef _WIN32
     struct Case {
         const char *name;
         std::function<void()> test;
@@ -1151,9 +1023,8 @@ int main(int argc, char **argv) {
         {"R-4  producer backpressure", [&] { r4_producer_backpressure(directory); }},
         {"R-9  flush space error", [&] { r9_flush_space_error(directory); }},
         {"R-10 directory retry and memo", [&] { r10_directory_retry_and_memo(directory); }},
-        {"R-11a flag off data legacy", [&] { r11a_no_volume_gate_data_failure(directory); }},
-        {"R-11b flag off open and flush", [&] { r11b_no_volume_gate_open_and_flush(directory); }},
-        {"R-11c flag off directory", [&] { r11c_no_volume_gate_directory(directory); }},
+        {"R-11b permanent open failure", [&] { permanent_open_failure(directory); }},
+        {"R-11c output root errors", [&] { output_root_errors(directory); }},
         {"R-13 abort then finish", [&] { r13_abort_then_finish(directory); }},
         {"R-14 terminal records discarded", [&] { r14_terminal_records_discarded(directory); }},
         {"R-15 space job registration", [&] { r15_space_job_registration(directory); }},
@@ -1200,6 +1071,5 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::cerr << "space retry check passed\n";
-#endif
     return 0;
 }

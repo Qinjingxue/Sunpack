@@ -60,7 +60,7 @@ void save_theme_choice(ThemeChoice choice) {
 }
 fs::path resolve_path(const fs::path& path, const fs::path& base) {
     fs::path p = path;
-    auto s = p.wstring();
+    const auto& s = path.native();
     if (s == L"~" || s.rfind(L"~\\", 0) == 0 || s.rfind(L"~/", 0) == 0) {
         wchar_t* home = nullptr; size_t length = 0;
         _wdupenv_s(&home, &length, L"USERPROFILE");
@@ -75,21 +75,16 @@ fs::path resolve_path(const fs::path& path, const fs::path& base) {
     }
     return normalized;
 }
-std::wstring nt_case_key(std::string_view value) {
-    auto text = wide(value);
-    for (auto& unit : text) unit = nt_case_key_unit(unit);
+std::wstring fold_path(std::wstring text) {
+    for (auto& c : text) {
+        if (c == L'/') c = L'\\';
+        // Match Rust: preserve supplementary code points, NT-map each BMP unit.
+        else if (c < 0xD800 || c > 0xDFFF) c = nt_case_key_unit(c);
+    }
     return text;
 }
 std::wstring path_key(const fs::path& p) {
-    auto s = resolve_path(p).wstring();
-    for (size_t i = 0; i < s.size(); ++i) {
-        auto& c = s[i];
-        if (c == L'/') c = L'\\';
-        // Match Rust: preserve supplementary code points, NT-map each BMP unit.
-        else if (c >= 0xD800 && c <= 0xDBFF && i + 1 < s.size() && s[i+1] >= 0xDC00 && s[i+1] <= 0xDFFF) ++i;
-        else c = nt_case_key_unit(c);
-    }
-    return s;
+    return fold_path(resolve_path(p).wstring());
 }
 bool is_under(const std::wstring& p, const std::wstring& root) {
     const auto end = root.find_last_not_of(L"\\/");

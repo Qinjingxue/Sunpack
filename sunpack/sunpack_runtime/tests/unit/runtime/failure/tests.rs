@@ -69,7 +69,7 @@ fn human_projection_keeps_distinct_causes_and_raw_diagnostics() {
     fault.volume_number = Some(2);
     let mut failure = Failure::new(FailureKind::Damaged, fault.to_string());
     failure.evidence = Some(Box::new(FailureEvidence {
-        archive_read_fault: Some(ArchiveReadFault::from(&fault)), ..Default::default()
+        archive_read_fault: Some(ArchiveReadFault::from(&fault).into()), ..Default::default()
     }));
     assert_eq!(message(&failure, Language::Zh), "无法读取压缩包字段“7z 尾部 Next Header”（偏移 42，应读取 16 字节，实际读取 3 字节）；可能缺少分卷");
     let json = serde_json::to_value(&failure).unwrap();

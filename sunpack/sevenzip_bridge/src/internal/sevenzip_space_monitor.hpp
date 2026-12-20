@@ -1,9 +1,6 @@
 #pragma once
 
 #include "sevenzip_space_gate.hpp"
-#include "sevenzip_volume_state.hpp"
-
-#ifdef _WIN32
 
 #include <algorithm>
 #include <atomic>
@@ -33,7 +30,9 @@ namespace sunpack::sevenzip
             std::chrono::milliseconds status_report_interval{15000};
         };
 
-        using BlockedProvider = std::function<std::vector<VolumeStatePtr>()>;
+        static Options configured_options() noexcept;
+
+        using BlockedProvider = std::function<std::vector<VolumeSpaceGatePtr>()>;
 #ifdef SUP7Z_DEBUG
         using Query = std::function<void(VolumeSpaceSample &)>;
 #endif
@@ -99,10 +98,10 @@ namespace sunpack::sevenzip
             while (completed)
             {
                 const auto result = pop(completed);
-                if (auto state = result->volume.lock())
+                if (auto gate = result->volume.lock())
                 {
-                    state->space_sample_pending = false;
-                    publish(*state->space_gate, result->sample, now);
+                    gate->space_sample_pending = false;
+                    publish(*gate, result->sample, now);
                 }
             }
 
@@ -111,11 +110,11 @@ namespace sunpack::sevenzip
             if ((generation & 1) == 0 || now < next_poll_at_) return;
             next_poll_at_ = now + options_.poll_interval;
 
-            std::vector<VolumeStatePtr> states;
-            try { states = provider_(); }
+            std::vector<VolumeSpaceGatePtr> gates;
+            try { gates = provider_(); }
             catch (...) { return; }
 
-            if (states.empty())
+            if (gates.empty())
             {
                 next_poll_at_ = {};
                 sampling_generation_.compare_exchange_strong(
@@ -123,26 +122,26 @@ namespace sunpack::sevenzip
                 return;
             }
 
-            for (const auto &state : states)
+            for (const auto &gate : gates)
             {
                 if (notifications_->stopping.load(std::memory_order_relaxed)) return;
-                if (!state || !state->space_gate || state->space_sample_pending) continue;
+                if (gate->space_sample_pending) continue;
                 try
                 {
-                    auto sample = state->space_gate->space_sample();
+                    auto sample = gate->space_sample();
                     // An unresolved volume has no filesystem query to run.
                     if (sample.root.empty())
                     {
-                        publish(*state->space_gate, sample, now);
+                        publish(*gate, sample, now);
                         continue;
                     }
-                    auto *request = new Request{state, notifications_, std::move(sample), {}
+                    auto *request = new Request{gate, notifications_, std::move(sample), {}
 #ifdef SUP7Z_DEBUG
                                                 , query_
 #endif
                                                 };
                     if (TrySubmitThreadpoolCallback(read_sample, request, nullptr))
-                        state->space_sample_pending = true;
+                        gate->space_sample_pending = true;
                     else
                         delete request;
                 }
@@ -168,7 +167,7 @@ namespace sunpack::sevenzip
         struct Notifications;
         struct Request
         {
-            std::weak_ptr<VolumeState> volume;
+            std::weak_ptr<VolumeSpaceGate> volume;
             std::weak_ptr<Notifications> notifications;
             VolumeSpaceSample sample;
             std::unique_ptr<Request> next;
@@ -247,5 +246,3 @@ namespace sunpack::sevenzip
         Clock::time_point next_poll_at_{};
     };
 }
-
-#endif

@@ -4,7 +4,7 @@ use super::*;
 fn history_expiration_trims_overlapping_runs_and_reopens_the_surviving_run() {
     use std::io::Write;
 
-    let root = gui_contract::Directory::new("history_overlap");
+    let root = crate::test_support::Directory::new("history_overlap");
     let path = root.0.join("events.json");
     let mut store = Store::open(path.clone()).unwrap();
     let row = json!({"event":"done","path":"archive.zip"});
@@ -46,7 +46,7 @@ fn history_expiration_trims_overlapping_runs_and_reopens_the_surviving_run() {
 
 #[test]
 fn a_failed_manifest_publication_preserves_appended_history() {
-    let root = gui_contract::Directory::new("manifest_retry");
+    let root = crate::test_support::Directory::new("manifest_retry");
     let path = root.0.join("events.json");
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
     log.write(json!({"event":"pipeline_request_started","owner":"run","path":"x.zip"})).unwrap();
@@ -67,7 +67,7 @@ fn a_failed_manifest_publication_preserves_appended_history() {
 fn history_cleanup_retries_a_locked_run_without_pinning_other_runs() {
     use std::os::windows::fs::OpenOptionsExt;
 
-    let root = gui_contract::Directory::new("history_cleanup");
+    let root = crate::test_support::Directory::new("history_cleanup");
     let mut store = Store::open(root.0.join("events.json")).unwrap();
     let row = json!({"event":"done","path":"archive.zip"});
     for ts in [2000, 1000] {

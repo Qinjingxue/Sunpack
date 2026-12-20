@@ -249,16 +249,6 @@ impl Response {
     }
 }
 
-pub fn format_file_id(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes.iter().rev() {
-        text.push(HEX[usize::from(byte >> 4)] as char);
-        text.push(HEX[usize::from(byte & 15)] as char);
-    }
-    text
-}
-
 #[cfg(test)]
 #[path = "../tests/unit/protocol/tests.rs"]
 mod tests;

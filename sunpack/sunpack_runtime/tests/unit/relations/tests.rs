@@ -141,8 +141,8 @@ fn zipx_aliases_share_only_the_standard_zip_spanned_size_family() {
 
 #[test]
 fn decorated_rar_sfx_head_keeps_exe_token_before_part_marker() {
-    let first = parse_numbered_volume_name("shared.bundle.exe.part1.useless.fake").unwrap();
-    let second = parse_numbered_volume_name("shared.bundle.rar.part2.useless.fake").unwrap();
+    let first = &filename::NameFeatures::parse("shared.bundle.exe.part1.useless.fake").canonical[0];
+    let second = &filename::NameFeatures::parse("shared.bundle.rar.part2.useless.fake").canonical[0];
 
     assert_eq!(first.family, "rar");
     assert_eq!(first.style, "rar_sfx_part");
@@ -158,7 +158,7 @@ fn decorated_rar_sfx_head_keeps_exe_token_before_part_marker() {
 fn filename_features_preserve_loose_channels_and_case_folded_contexts() {
     let plain = filename::NameFeatures::parse("Backup2");
     assert_eq!(plain.numbers[0].value, 2);
-    assert_eq!(plain.numbers[0].left, "backup");
+    assert_eq!(plain.numbers[0].left.as_ref(), "backup");
     assert!(plain.canonical.is_empty());
 
     let ordinary = filename::NameFeatures::parse("Backup2.照片");
@@ -185,20 +185,15 @@ fn structural_part_marker_outranks_numeric_camouflage_suffix() {
 }
 
 #[test]
-fn marker_parser_keeps_apparent_format_before_or_after_marker() {
-    let before = parse_numbered_volume_name("payload.7z.part0002.photo").unwrap();
-    let after = parse_numbered_volume_name("payload.part0002.7z.photo").unwrap();
-    for parsed in [before, after] {
+fn marker_parser_preserves_adjacent_formats_and_skips_partition_words() {
+    for name in ["payload.7z.part0002.photo", "payload.part0002.7z.photo"] {
+        let parsed = &filename::NameFeatures::parse(name).canonical[0];
         assert_eq!(parsed.prefix, "payload");
         assert_eq!(parsed.number, 2);
         assert_eq!(parsed.style, "part_numbered");
         assert_eq!(parsed.family, "7z");
     }
-}
-
-#[test]
-fn marker_parser_does_not_treat_partition_words_as_volumes() {
-    let parsed = parse_numbered_volume_name("report.partition1.2024").unwrap();
+    let parsed = &filename::NameFeatures::parse("report.partition1.2024").canonical[0];
     assert_eq!(parsed.style, "plain_numeric_suffix");
     assert_eq!(parsed.number, 2024);
 }

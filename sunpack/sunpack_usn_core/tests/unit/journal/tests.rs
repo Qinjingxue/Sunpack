@@ -13,7 +13,6 @@ fn record(major: u16, file_id: u128, usn: i64, reason: u32) -> Vec<u8> {
     let (length, file_id_end, usn_offset, reason_offset) = match major {
         2 => (60usize, 16usize, 24usize, 40usize),
         3 => (80usize, 24usize, 40usize, 56usize),
-        4 => (64usize, 24usize, 40usize, 48usize),
         _ => unreachable!(),
     };
     let mut record = vec![0u8; length];
@@ -128,15 +127,11 @@ fn compares_v2_and_zero_extended_v3_file_ids() {
     let mut record = [0u8; FILE_ID_BYTES];
     record[..8].copy_from_slice(&expected[..8]);
     assert_eq!(file_id_value(&record), file_id_value(&expected[..8]));
-    assert_eq!(
-        crate::protocol::format_file_id(&record),
-        "00000000000000000807060504030201"
-    );
 }
 
 #[test]
-fn scans_v2_v3_and_v4_reasons_between_usn_bounds() {
-    for major in [2u16, 3, 4] {
+fn scans_v2_and_v3_reasons_between_usn_bounds() {
+    for major in [2u16, 3] {
         let expected = if major == 2 { 0x1234 } else { (7u128 << 64) | 0x1234 };
         let mut page = 104i64.to_le_bytes().to_vec();
         page.extend(record(major, expected, 100, 0x01));
@@ -189,15 +184,17 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
             row[length_offset + 2..length_offset + 4]
                 .copy_from_slice(&(base as u16).to_le_bytes());
             row.extend_from_slice(&encoded);
-            let changes = record_directory_changes(&row, &parents, 100, 101, &mut scratch)
+            let size = row.len() as u32;
+            row[..4].copy_from_slice(&size.to_le_bytes());
+            let changes = record_directory_changes(&mut row.as_slice(), &parents, 100, 101, &mut scratch)
                 .unwrap().changes;
             assert_eq!(changes, [Some((1, "")), Some((0, name))]);
-            let changes = record_directory_changes(&row, &parents, 99, 100, &mut scratch)
+            let changes = record_directory_changes(&mut row.as_slice(), &parents, 99, 100, &mut scratch)
                 .unwrap().changes;
             assert_eq!(changes, [None; 2]);
             row[base..base + 2].copy_from_slice(&0xdc00u16.to_le_bytes());
             assert!(record_directory_changes(
-                &row,
+                &mut row.as_slice(),
                 &parents,
                 100,
                 101,
@@ -206,7 +203,7 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
             .is_err());
             row[length_offset..length_offset + 2].copy_from_slice(&1u16.to_le_bytes());
             assert!(record_directory_changes(
-                &row,
+                &mut row.as_slice(),
                 &parents,
                 100,
                 101,
@@ -216,25 +213,12 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
         }
     }
     let parents = directory_parents([(11, 0)]);
-    let mut nameless = record(4, 33, 100, 1);
-    nameless[24..40].copy_from_slice(&11u128.to_le_bytes());
-    assert!(record_directory_changes(
-        &nameless,
-        &parents,
-        100,
-        101,
-        &mut scratch,
-    )
-    .is_err());
-    nameless[4..6].copy_from_slice(&5u16.to_le_bytes());
-    assert!(record_directory_changes(
-        &nameless,
-        &parents,
-        100,
-        101,
-        &mut scratch,
-    )
-    .is_err());
+    let mut unsupported = record(3, 33, 100, 1);
+    unsupported[4..6].copy_from_slice(&4u16.to_le_bytes());
+    assert!(matches!(
+        record_directory_changes(&mut unsupported.as_slice(), &parents, 100, 101, &mut scratch),
+        Err(error) if error.kind() == io::ErrorKind::Unsupported
+    ));
 }
 
 #[test]

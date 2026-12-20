@@ -1,32 +1,22 @@
 """Policy reload reconsiders durable blockers without requiring new file events."""
 import random
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.native_fixture import native_fixture
-
-
 pytestmark = pytest.mark.requires_watch_broker
 
 
-def _wait_for_blocker(events, source, previous_completion=0):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        try:
-            display = native_fixture("display_events", path=str(events))
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            for row in display["live"]:
-                if (row.get("event") == "suspended_missing_volume"
-                        and Path(row.get("path", "")) == source
-                        and row["ts"] > previous_completion):
-                    return row["ts"]
-        time.sleep(0.05)
-    pytest.fail("Semantic reload did not retry the unchanged missing-volume blocker")
+def _wait_for_blocker(package, source, previous_completion=0):
+    def completed(display):
+        for row in display["live"]:
+            if (row.get("event") == "suspended_missing_volume"
+                    and Path(row.get("path", "")) == source
+                    and row["ts"] > previous_completion):
+                return row["ts"]
+
+    return package.watch_display(completed, f"new missing-volume blocker for {source}", timeout=30, interval=0.05)
 
 
 @pytest.mark.parametrize("policy", ["config", "root_output"])
@@ -53,8 +43,7 @@ def test_semantic_reload_retries_unchanged_missing_volume_blocker(package, tmp_p
     package.configure(post_extract={"flatten_single_directory": False})
     package.json("watch", "add", watched, "-o", output)
     package.json("daemon", "start", "-nt")
-    events = package.data / ".sunpack_watch" / "events.json"
-    completion = _wait_for_blocker(events, parts[0])
+    completion = _wait_for_blocker(package, parts[0])
     if policy == "config":
         package.configure(post_extract={"flatten_single_directory": True})
     else:
@@ -66,7 +55,7 @@ def test_semantic_reload_retries_unchanged_missing_volume_blocker(package, tmp_p
         pending.write_text(f"{watched} | {replacement_output} | false | true | false | true\n", encoding="utf-8")
         pending.replace(roots)
     package.json("watch", "reload")
-    _wait_for_blocker(events, parts[0], completion)
+    _wait_for_blocker(package, parts[0], completion)
     assert package.json("daemon", "stop")["summary"]["running"] is False
     assert before == [(path.name, path.stat().st_size, path.stat().st_mtime_ns)
                       for path in watched.iterdir()]
@@ -98,25 +87,19 @@ def test_watch_restart_keeps_carrier_outputs_and_retries_retained_child(package,
                       post_extract={"flatten_single_directory": True})
     package.json("watch", "add", watched, "-d", "-o", output)
     package.json("daemon", "start", "-nt")
-    events = package.data / ".sunpack_watch" / "events.json"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        try:
-            display = native_fixture("display_events", path=str(events))
-            blocked = next((row for row in display["live"] if row.get("event") == "failed_password"), None)
-            ordinary_files = list(output.rglob("ordinary.txt"))
-            if blocked and len(ordinary_files) == 1:
-                ordinary, = ordinary_files
-                break
-        except subprocess.CalledProcessError:
-            pass
-        time.sleep(0.05)
-    else:
-        pytest.fail("Carrier did not finish flattening beside its retained password blocker")
+
+    def flattened(display):
+        if any(row.get("event") == "failed_password" for row in display["live"]):
+            files = list(output.rglob("ordinary.txt"))
+            if len(files) == 1:
+                return files[0]
+
+    ordinary = package.watch_display(
+        flattened, "flattened carrier beside its retained password blocker", timeout=30, interval=0.05,
+    )
     assert package.json("daemon", "stop")["summary"]["running"] is False
     identity = (ordinary.stat().st_ino, ordinary.stat().st_mtime_ns)
     assert ordinary.read_bytes() == b"retained ordinary"
-    assert package.run("--persistent-shutdown").returncode == 0
     package.configure(user_passwords=["recovered-key"])
     with package.watch_session():
         package.await_watch_event("done", path=source.name)

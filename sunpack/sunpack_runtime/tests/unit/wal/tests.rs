@@ -7,16 +7,17 @@ use super::*;
 fn frames_reject_corruption_and_recover_only_incomplete_tails() {
     let mut bytes = file_header(Kind::TaskWal).to_vec();
     let mut previous_header = file_header(Kind::TaskWal);
-    previous_header[4..6].copy_from_slice(&1u16.to_le_bytes());
+    previous_header[4..6].copy_from_slice(&2u16.to_le_bytes());
     assert!(Reader::new(Cursor::new(previous_header), Kind::TaskWal).is_err());
     append_frame(&mut bytes, &mut Vec::new(), 7, |out| {
         rmp_serde::encode::write(out, &vec!["雪", "payload"]).map_err(invalid)
     })
     .unwrap();
     let mut reader = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();
-    assert_eq!(reader.next(None).unwrap(), Some(7));
+    let transaction = reader.next(None).unwrap().unwrap();
+    assert_eq!(transaction.seq, 7);
     assert_eq!(
-        decode::<Vec<String>>(&reader.payload).unwrap(),
+        decode::<Vec<String>>(transaction.payload).unwrap(),
         ["雪", "payload"]
     );
     assert!(reader.next(None).unwrap().is_none());
@@ -25,7 +26,7 @@ fn frames_reject_corruption_and_recover_only_incomplete_tails() {
         let mut damaged = bytes.clone();
         damaged[offset] ^= 1;
         let result =
-            Reader::new(Cursor::new(damaged), Kind::TaskWal).and_then(|mut r| r.next(None));
+            Reader::new(Cursor::new(damaged), Kind::TaskWal).and_then(|mut r| r.next(None).map(drop));
         assert!(result.is_err(), "undetected corruption at {offset}");
     }
     assert!(Reader::new(Cursor::new(&bytes), Kind::CatalogWal).is_err());
@@ -63,33 +64,36 @@ fn fragmented_replay_releases_consumed_payload_and_commits_only_complete_transac
     append_frame(&mut bytes, &mut buffer, 3, |out| out.write_all(b"last")).unwrap();
 
     let mut reader = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();
-    assert_eq!(reader.next(None).unwrap(), Some(1));
-    assert_eq!(&*reader.payload, b"first");
-    assert_eq!(reader.next(None).unwrap(), Some(2));
-    assert_eq!(&*reader.payload, large.as_slice());
-    assert_eq!(reader.next(None).unwrap(), Some(3));
-    assert_eq!(&*reader.payload, b"last");
-    assert_eq!(reader.next(None).unwrap(), None);
-    assert!(reader.payload.is_empty());
+    let first = reader.next(None).unwrap().unwrap();
+    assert_eq!((first.seq, first.payload), (1, b"first".as_slice()));
+    let second = reader.next(None).unwrap().unwrap();
+    assert_eq!(second.seq, 2);
+    assert_eq!(second.bytes, (large_end - first_end) as u64);
+    assert_eq!(second.payload, large.as_slice());
+    let last = reader.next(None).unwrap().unwrap();
+    assert_eq!((last.seq, last.payload), (3, b"last".as_slice()));
+    assert!(reader.next(None).unwrap().is_none());
+    assert!(matches!(reader.payload, super::Payload::Buffered(0)));
     assert!(!reader.torn);
     assert_eq!(reader.valid_end, bytes.len() as u64);
 
     let mut checkpointed = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();
-    assert_eq!(checkpointed.next(Some(2)).unwrap(), Some(3));
-    assert_eq!(&*checkpointed.payload, b"last");
+    let last = checkpointed.next(Some(2)).unwrap().unwrap();
+    assert_eq!((last.seq, last.payload), (3, b"last".as_slice()));
+    assert_eq!(last.bytes, (bytes.len() - large_end) as u64);
 
     let mut torn = Reader::new(Cursor::new(&bytes[..large_end - 1]), Kind::TaskWal).unwrap();
-    assert_eq!(torn.next(None).unwrap(), Some(1));
-    assert_eq!(torn.next(None).unwrap(), None);
+    assert_eq!(torn.next(None).unwrap().unwrap().seq, 1);
+    assert!(torn.next(None).unwrap().is_none());
     assert!(torn.torn);
-    assert!(torn.payload.is_empty());
+    assert!(matches!(torn.payload, super::Payload::Buffered(0)));
     assert_eq!(torn.valid_end, first_end as u64);
 
     bytes[large_end - 1] ^= 1;
     let mut corrupt = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();
-    assert_eq!(corrupt.next(None).unwrap(), Some(1));
+    assert_eq!(corrupt.next(None).unwrap().unwrap().seq, 1);
     assert!(corrupt.next(Some(2)).is_err());
-    assert!(corrupt.payload.is_empty());
+    assert!(matches!(corrupt.payload, super::Payload::Buffered(0)));
     assert_eq!(corrupt.valid_end, first_end as u64);
 }
 

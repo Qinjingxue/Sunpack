@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn directory_rules_keep_member_case_across_windows_root_aliases() {
+    for (root, file) in [
+        (r"C:\ÄrChive\", r"c:/ärchive/./MiXeD/File.zip"),
+        (r"\\SERVER\Share", r"\\server\SHARE\MiXeD\File.zip"),
+        (r"\\?\UNC\SERVER\Share", r"\\?\UNC\SERVER\Share\MiXeD\File.zip"),
+        (r"\\?\UNC\SERVER\Share", r"\\?\UNC\server\SHARE\MiXeD\File.zip"),
+        (r"\\?\C:\Foo", r"\\?\c:\FOO\MiXeD\File.zip"),
+    ] {
+        let candidate = FilterPath::new(Path::new(file), Path::new(root));
+        assert_eq!(candidate.relative_directory(false), "MiXeD");
+    }
+}
+
+#[test]
 fn regex_cache_pressure_keeps_concurrent_batch_results() {
     let rule = PathRule::compile(
         vec![],

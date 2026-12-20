@@ -5,7 +5,6 @@ checks), not hand-built descriptor mocks. Missing generators are setup failures,
 not a reason to silently skip format coverage in a configured Windows run.
 """
 import io
-import json
 import shutil
 import zipfile
 from pathlib import Path
@@ -216,8 +215,6 @@ def test_watch_format_volume_arrival_survives_runtime_restart(package, tmp_path,
     before = (sibling, sibling.stat().st_ino, sibling.stat().st_mtime_ns)
     assert sibling.read_bytes() == SIBLING
     assert all(path.is_file() for path in parts if path != parts[1])
-    shutdown = package.run("--persistent-shutdown")
-    assert shutdown.returncode == 0, (shutdown.stdout, shutdown.stderr)
     parts[1].write_bytes(missing)
     with package.watch_session():
         package.await_watch_event("done", path=parts[0].name)

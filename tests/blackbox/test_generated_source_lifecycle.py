@@ -1,23 +1,13 @@
 """Generated inventory is a dependency, not a permanent admission permission."""
-from concurrent.futures import ThreadPoolExecutor
-from io import BytesIO
 from pathlib import Path
 import random
 import subprocess
-from zipfile import ZipFile
+from zipfile import ZIP_STORED
 
 import pytest
-import psutil
 
+from tests.helpers.real_archives import zip_bytes
 from tests.real.plan7_watch_downloads.plan7_support import download, wait_for, watch_setup
-
-
-def zip_bytes(entries):
-    buffer = BytesIO()
-    with ZipFile(buffer, "w") as archive:
-        for name, data in entries.items():
-            archive.writestr(name, data)
-    return buffer.getvalue()
 
 
 @pytest.mark.requires_watch_broker
@@ -28,9 +18,9 @@ def test_unchanged_generated_inventory_does_not_enqueue_children(package, tmp_pa
                       recursive_authorization={"enabled": gate == "authorization",
                           "byte_ratio_exponent": 1, "project_ratio_exponent": 1,
                           "minimum_authorization_score": 0.99})
-    inner = zip_bytes({"forbidden.txt": b"must remain archived"})
+    inner = zip_bytes({"forbidden.txt": b"must remain archived"}, compression=ZIP_STORED)
     outer = tmp_path / "outer.zip"
-    outer.write_bytes(zip_bytes({"inner.zip": inner, "ordinary.bin": b"x" * 100_000}))
+    outer.write_bytes(zip_bytes({"inner.zip": inner, "ordinary.bin": b"x" * 100_000}, compression=ZIP_STORED))
     watch.start()
     source = download(watch, outer)
     watch.await_event("done", path=source.name)
@@ -56,7 +46,7 @@ def test_raw_tail_arrival_resolves_generated_head_without_inheriting_its_old_gat
     parts = [part.rename(part.with_name(part.name + ".blob")) for part in sorted(fixtures.glob("raw.7z.*"))]
     assert all(not part.read_bytes().startswith(b"7z\xbc\xaf\x27\x1c") for part in parts[1:])
     outer = fixtures / "outer.zip"
-    outer.write_bytes(zip_bytes({parts[0].name: parts[0].read_bytes(), "ordinary.bin": b"x" * 100_000}))
+    outer.write_bytes(zip_bytes({parts[0].name: parts[0].read_bytes(), "ordinary.bin": b"x" * 100_000}, compression=ZIP_STORED))
     watch = watch_setup(package, tmp_path, passwords=["wrong"], recursive=recursive, output_inside=recursive, start=False)
     package.configure(recursive_extract=1 if gate == "depth" else "*",
                       recursive_authorization={"enabled": gate == "authorization",
@@ -84,12 +74,12 @@ def test_raw_tail_arrival_resolves_generated_head_without_inheriting_its_old_gat
 def test_in_place_recovery_expires_with_its_source(package, tmp_path, mutation):
     fixtures = tmp_path / "fixtures"
     fixtures.mkdir()
-    (fixtures / "leaf.zip").write_bytes(zip_bytes({"third-level.txt": b"no extra recursive grant"}))
+    (fixtures / "leaf.zip").write_bytes(zip_bytes({"third-level.txt": b"no extra recursive grant"}, compression=ZIP_STORED))
     locked = fixtures / "locked.7z"
     subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mhe=on", "-psecret-key",
                     str(locked), "leaf.zip"], cwd=fixtures, check=True, capture_output=True)
     outer = fixtures / "outer.zip"
-    outer.write_bytes(zip_bytes({locked.name: locked.read_bytes()}))
+    outer.write_bytes(zip_bytes({locked.name: locked.read_bytes()}, compression=ZIP_STORED))
     watch = watch_setup(package, tmp_path, passwords=["wrong"], recursive=False,
                         output_inside=False, start=False)
     package.configure(recursive_extract=2)
@@ -116,12 +106,8 @@ def test_in_place_recovery_expires_with_its_source(package, tmp_path, mutation):
     elif mutation == "rewrite":
         retained.write_bytes(locked.read_bytes())
     elif mutation == "directory":
-        state, = package.data.glob("runtime-*.state")
-        owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
-        workers = owner.children(recursive=True)
+        workers = package.runtime_owner().children(recursive=True)
         watch.stop()
-        assert package.run("--persistent-shutdown").returncode == 0
-        owner.wait(timeout=30)
         for worker in workers:
             worker.wait(timeout=30)
         retained.parent.rename(retained.parent.with_name("moved-directory"))
@@ -129,13 +115,10 @@ def test_in_place_recovery_expires_with_its_source(package, tmp_path, mutation):
     if mutation:
         # This barrier precedes password changes/restart: invalidation must be
         # driven by the live observer, not deferred until the next retry.
-        def recovery_retired():
-            try:
-                live = watch.display()["live"]
-            except subprocess.CalledProcessError:
-                return False  # The display store can be publishing its manifest.
-            return not any(Path(row.get("path", "")) == retained for row in live)
-        wait_for(recovery_retired, "live recovery retirement before retry")
+        package.watch_display(
+            lambda display: not any(Path(row.get("path", "")) == retained for row in display["live"]),
+            "live recovery retirement before retry",
+        )
     watch.passwords(["secret-key"])
     if mutation is None:
         watch.await_event("done", path=source.name)
@@ -158,7 +141,7 @@ def test_source_cleanup_removes_only_its_empty_direct_parent(package, tmp_path, 
     folder = ancestor / "source"
     folder.mkdir(parents=True)
     archive = folder / "archive.zip"
-    archive.write_bytes(zip_bytes({"payload.txt": b"verified"}))
+    archive.write_bytes(zip_bytes({"payload.txt": b"verified"}, compression=ZIP_STORED))
     package.json("extract", "-c", cleanup, "-o", tmp_path / "out", archive)
     assert archive.exists() == (cleanup == "k")
     assert folder.exists() == (cleanup == "k")
@@ -175,32 +158,13 @@ def test_source_cleanup_preserves_a_concurrent_parent_arrival(package, tmp_path,
     subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mhe=on", "-psecret-key",
                     str(source), str(payload)], check=True, capture_output=True)
 
-    def await_password_prompt(stream):
-        marker = "Enter new passwords and retry extraction?"
-        tail = ""
-        while character := stream.read(1):
-            tail = (tail + character)[-len(marker):]
-            if tail == marker:
-                return True
-        return False
-
     # A live task has already opened the archive in a single-file parent. Add
     # an unrelated child while that task is awaiting its password, then let
     # the same task finish cleanup. Parent emptiness cannot be cached early.
-    command = [str(package.launcher), "extract", "-c", cleanup, "-o", str(tmp_path / "out"),
-               "-npa", "-p", "wrong", str(source)]
-    with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
-        command, cwd=package.data, env=package.env, encoding="utf-8",
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            assert executor.submit(await_password_prompt, process.stdout).result(timeout=60)
-            arrival = folder / "new-user-file.txt"
-            arrival.write_bytes(b"external arrival")
-            stdout, stderr = process.communicate("y\nsecret-key\n\n", timeout=60)
-            assert process.returncode == 0, (stdout, stderr)
-        finally:
-            if process.poll() is None:
-                process.kill()
+    with package.extract_at_password_prompt(
+        "-c", cleanup, "-o", tmp_path / "out", "-npa", "-p", "wrong", source, reply="y\nsecret-key\n\n",
+    ):
+        arrival = folder / "new-user-file.txt"
+        arrival.write_bytes(b"external arrival")
     assert arrival.read_bytes() == b"external arrival"
     assert not source.exists()

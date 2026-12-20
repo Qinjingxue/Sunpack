@@ -12,12 +12,15 @@ fn cancellation_marker_preserves_io_errors_and_stops_read_retry_helpers() {
     cancel.cancel();
     for error in [
         cancel.check_io().unwrap_err(),
-        cancel.check_io().unwrap_err(),
-        cancel.run(Cancellation::check_current_io).unwrap_err(),
+        cancel.run(|| {
+            Cancellation::default().run(Cancellation::check_current_io).unwrap();
+            Cancellation::check_current_io().unwrap_err()
+        }),
     ] {
         assert_eq!(error.kind(), io::ErrorKind::Other);
         assert!(is_cancellation(&error));
     }
+    Cancellation::check_current_io().unwrap();
     for kind in [io::ErrorKind::Other, io::ErrorKind::Interrupted] {
         assert!(!is_cancellation(&io::Error::new(kind, "native operation cancelled")));
     }

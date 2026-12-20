@@ -5,9 +5,29 @@ struct SevenZipPackInfoAst {
     crcs: Vec<Option<u32>>,
 }
 
+// The low nibble of the coder flags encodes the entire identifier length.
+// Keep even unknown method IDs intact without an allocation per coder.
+#[derive(Clone, Copy)]
+struct SevenZipMethod {
+    bytes: [u8; 15],
+    len: u8,
+}
+
+impl SevenZipMethod {
+    fn new(id: &[u8]) -> Self {
+        let mut bytes = [0; 15];
+        bytes[..id.len()].copy_from_slice(id);
+        Self { bytes, len: id.len() as u8 }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len as usize]
+    }
+}
+
 #[derive(Clone)]
 struct SevenZipCoderAst {
-    method_id: Vec<u8>,
+    method_id: SevenZipMethod,
     properties: Vec<u8>,
     num_in_streams: u64,
     num_out_streams: u64,
@@ -15,8 +35,9 @@ struct SevenZipCoderAst {
 
 struct SevenZipFolderAst {
     coders: Vec<SevenZipCoderAst>,
-    bind_pairs: Vec<(u64, u64)>,
-    packed_streams: Vec<u64>,
+    // Bound inputs point directly to an output. No table for a single coder.
+    upstream: Box<[Option<u8>]>,
+    packed_streams: Cow<'static, [u64]>,
     main_output_stream: u64,
     unpack_sizes: SevenZipUnpackSizes,
     expected_crc: Option<u32>,

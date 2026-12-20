@@ -53,22 +53,24 @@ fn reclaim_only_abandoned_empty_output() {
 
 #[test]
 fn file_usn_observation_preserves_identity_without_a_journal_record() {
-    for (version, length, usn_offset, expected_file_id) in [
-        (2u16, 64usize, 24usize, "0000000000001234"),
-        (3, 80, 40, "00000000000000070000000000001234"),
-        (4, 64, 40, "00000000000000070000000000001234"),
+    for (version, length, usn_offset, width) in [
+        (2u16, 64usize, 24usize, 8),
+        (3, 80, 40, 16),
     ] {
         let mut record = vec![0u8; length];
         record[..4].copy_from_slice(&(length as u32).to_le_bytes());
         record[4..6].copy_from_slice(&version.to_le_bytes());
         record[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
-        if version >= 3 { record[16..24].copy_from_slice(&7u64.to_le_bytes()); }
+        if version == 3 { record[16..24].copy_from_slice(&7u64.to_le_bytes()); }
         for usn in [0i64, 127] {
             record[usn_offset..usn_offset + 8].copy_from_slice(&usn.to_le_bytes());
             let observation = parse_file_usn_record(&record)
-                .expect("zero USN is valid for an unchanged pre-existing file or directory")
-                .with_reasons(None);
-            assert_eq!(observation.file_id, expected_file_id);
+                .expect("zero USN is valid for an unchanged pre-existing file or directory");
+            let encoded = rmp_serde::to_vec(&observation.file_id).unwrap();
+            let saved: FileId = rmp_serde::from_slice(&encoded).unwrap();
+            assert_eq!(saved, observation.file_id);
+            assert_eq!(&saved.bytes[..width], &record[8..8 + width]);
+            assert_eq!(usize::from(saved.len), width);
             assert_eq!(observation.change_usn, usn);
         }
         record[..4].copy_from_slice(&(usn_offset as u32).to_le_bytes());

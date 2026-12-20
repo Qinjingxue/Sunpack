@@ -985,11 +985,35 @@ impl NativeEventLog {
             shared.schedule(&mut state);
         });
     }
-    pub(crate) fn rebuild(&self) {
+    pub(crate) fn rebuild(&self, watch: Option<&NativeWatchState>) {
         let shared = self.shared();
-        let mut state = shared.state.lock().unwrap();
-        state.rebuild = true;
-        shared.schedule(&mut state);
+        let rebuild = |rows: Option<Vec<Value>>| {
+            let mut state = shared.state.lock().unwrap();
+            if let Some(rows) = rows {
+                // The WAL owns settled blockers. In-flight claims and late
+                // completion routes only exist in the live projection.
+                let projection = &mut state.projection;
+                projection.mark_all();
+                let settled: Vec<_> = projection.tasks.iter()
+                    .filter(|(_, task)| task.blocked && task.owners.is_empty())
+                    .map(|(id, _)| Arc::clone(id)).collect();
+                for id in settled { projection.remove(&id); }
+                for mut row in rows {
+                    let claimed = |path: &str| !path.is_empty() && projection.alias_id(&key(path))
+                        .and_then(|id| projection.tasks.get(id))
+                        .is_some_and(|task| !task.blocked || !task.owners.is_empty());
+                    if !claimed(field(&row, "path")) && !claimed(field(&row["group"], "path")) {
+                        projection.apply(&mut row);
+                    }
+                }
+            }
+            state.rebuild = true;
+            shared.schedule(&mut state);
+        };
+        match watch {
+            Some(watch) => watch.with_event_projection(|rows| rebuild(Some(rows))),
+            None => rebuild(None),
+        }
     }
     pub(crate) fn flush(&self) -> std::io::Result<()> {
         let shared = self.shared();

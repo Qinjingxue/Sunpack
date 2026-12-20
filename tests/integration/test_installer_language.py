@@ -6,12 +6,13 @@ import subprocess
 import pytest
 
 
+POWERSHELL = shutil.which("powershell.exe")
+pytestmark = pytest.mark.skipif(not POWERSHELL, reason="Requires Windows PowerShell (installer runtime)")
+
+
 def _run_initializer(repo_root, simple, advanced, language, *, first_install):
-    powershell = shutil.which("powershell.exe")
-    if not powershell:
-        pytest.skip("Requires Windows PowerShell (installer runtime)")
     command = [
-        powershell, "-NoLogo", "-NoProfile", "-NonInteractive",
+        POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive",
         "-ExecutionPolicy", "Bypass", "-File",
         str(repo_root / "scripts" / "initialize_config_language.ps1"),
         "-UserConfig", str(simple), "-AdvancedConfig", str(advanced),
@@ -60,9 +61,6 @@ def test_upgrade_preserves_user_language(tmp_path, repo_root, stored_language, i
 def test_uninstall_removes_only_gui_preferences(tmp_path, repo_root):
     # The GUI registry tests do not execute the uninstall helper. Run its real
     # shell-user action against a unique test key and retain a sibling value.
-    powershell = shutil.which("powershell.exe")
-    if not powershell:
-        pytest.skip("Requires Windows PowerShell (installer runtime)")
     import uuid
     import winreg
 
@@ -77,7 +75,7 @@ def test_uninstall_removes_only_gui_preferences(tmp_path, repo_root):
             winreg.SetValueEx(key, "Keep", 0, winreg.REG_DWORD, 1)
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path + "\\GUI") as key:
             winreg.SetValueEx(key, "Theme", 0, winreg.REG_DWORD, 2)
-        command = [powershell, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        command = [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                    "-File", str(helper), "-Action", "RemoveGuiPreferences", "-ShellUser"]
         for _ in range(2):  # Already absent preferences must not fail uninstall.
             result = subprocess.run(command, capture_output=True, text=True)

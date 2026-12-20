@@ -5,7 +5,7 @@ use crate::io::view::ViewProbes;
 use crate::path_keys::{case_key, case_key_into, path_key, path_key_into};
 use crate::relations::{
     build_native_candidate_groups_from_snapshot, collect_relation_cache, resolve_embedded_volumes,
-    NativeRelationGroup, RelationCache, RelationProjection,
+    NativeRelationGroup, RelationCache,
 };
 use crate::scan::catalog::{catalog_stem, catalog_stem_into};
 use crate::scan::directory::{
@@ -23,17 +23,6 @@ use std::io;
 use std::sync::Arc;
 
 use super::dispatch;
-
-pub(crate) enum CandidateProjection<'a> {
-    File {
-        path: &'a str,
-        format_hint: &'a str,
-        standalone_truncated: bool,
-    },
-    Relation {
-        relation: RelationProjection,
-    },
-}
 
 pub(crate) struct EmbeddedPageRow {
     pub(crate) index: usize,
@@ -53,7 +42,7 @@ impl EmbeddedVolumeOutcome {
     }
 }
 
-enum Candidate {
+pub(crate) enum Candidate {
     File(Arc<DirectorySnapshotTable>, usize),
     Relation(NativeRelationGroup),
 }
@@ -63,6 +52,16 @@ impl Candidate {
         match self {
             Self::File(table, row) => &table.paths[*row],
             Self::Relation(group) => group.entry_path(),
+        }
+    }
+
+    pub(crate) fn summary(&self) -> (&str, &str) {
+        match self {
+            Self::File(table, index) => (
+                &table.paths[*index],
+                table.relation_anchors[*index].as_ref().and_then(CheapAnchor::anchor).map_or("", |a| a.format),
+            ),
+            Self::Relation(group) => (group.entry_path(), group.format_hint()),
         }
     }
 
@@ -1211,37 +1210,8 @@ impl NativeCandidateTable {
         self.rows.truncate(unique_len);
     }
 
-    pub(crate) fn project(&self, index: usize) -> io::Result<CandidateProjection<'_>> {
-        let row = self
-            .rows
-            .get(index)
-            .ok_or_else(|| io::Error::other(index.to_string()))?;
-        Ok(match row {
-            Candidate::File(table, index) => {
-                let path = &table.paths[*index];
-                let anchor = table.relation_anchors[*index].as_ref().and_then(CheapAnchor::anchor);
-                CandidateProjection::File {
-                    path,
-                    format_hint: anchor.map_or("", |anchor| anchor.format),
-                    standalone_truncated: anchor.is_some_and(VolumeAnchor::standalone_truncated),
-                }
-            }
-            Candidate::Relation(group) => {
-                CandidateProjection::Relation { relation: group.project() }
-            }
-        })
-    }
-
-    pub(crate) fn summary(&self, index: usize) -> (&str, &str) {
-        let row = &self.rows[index];
-        let format = match row {
-            Candidate::File(table, index) => table.relation_anchors[*index]
-                .as_ref()
-                .and_then(CheapAnchor::anchor)
-                .map_or("", |anchor| anchor.format),
-            Candidate::Relation(group) => group.format_hint(),
-        };
-        (row.path(), format)
+    pub(crate) fn candidate(&self, index: usize) -> io::Result<&Candidate> {
+        self.rows.get(index).ok_or_else(|| io::Error::other(index.to_string()))
     }
 
     pub(crate) fn extend_path_keys(&self, index: usize, paths: &mut HashSet<String>, file_key: Option<String>) {

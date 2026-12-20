@@ -1,5 +1,6 @@
 //! Offline input adapter for the real Watch capture and admission methods.
 use super::*;
+use crate::postprocess::FileBaseline;
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
@@ -72,7 +73,7 @@ fn snapshot(path: &Path, since: Option<i64>, loose: bool) -> Option<(Option<Watc
     VIRTUAL.with_borrow_mut(|state| {
         let state = state.as_mut()?;
         let path = path.to_str().unwrap();
-        let index = state.indices[&watch_path_key(path)];
+        let index = state.indices[&key(path)];
         state.metrics.metadata_probes += usize::from(loose);
         let at = state.at.duration_since(state.epoch).as_secs_f64();
         let file = &state.files[index];
@@ -97,13 +98,15 @@ fn snapshot(path: &Path, since: Option<i64>, loose: bool) -> Option<(Option<Watc
             });
             Some(WatchCandidateRow {
                 path: path.to_owned(),
-                size: current.size,
-                mtime: current.mtime,
-                observation: filesystem::WatchFileObservation {
-                    file_id: format!("{index}/{}", state.identities[index][end - 1]),
+                baseline: FileBaseline {
+                    size: current.size,
+                    mtime: current.mtime,
+                    file_id: filesystem::FileId::from_bytes(
+                        &(((index as u128) << 64) | state.identities[index][end - 1] as u128).to_le_bytes(),
+                    ),
                     change_usn: current.usn,
-                    change_reasons,
                 },
+                change_reasons,
             })
         } else {
             None
@@ -116,7 +119,7 @@ pub(super) fn readable(path: &str) -> Option<bool> {
     VIRTUAL.with_borrow_mut(|state| {
         let state = state.as_mut()?;
         state.metrics.readiness_probes += 1;
-        let id = watch_path_key(path);
+        let id = key(path);
         let file = &state.files[state.indices[&id]];
         Some(!file.blocked.iter().any(|&(start, end)| {
             quiet::after(state.epoch, start) <= state.at

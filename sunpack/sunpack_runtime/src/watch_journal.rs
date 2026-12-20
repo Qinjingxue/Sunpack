@@ -551,14 +551,6 @@ fn open_segment(path: &Path, kind: Kind) -> io::Result<TrackedFile> {
     }
     let mut file = TrackedFile::open_with(path, |options| {
         options.create(true).append(true).read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            const FILE_SHARE_READ: u32 = 0x0000_0001;
-            const FILE_SHARE_WRITE: u32 = 0x0000_0002;
-            const FILE_SHARE_DELETE: u32 = 0x0000_0004;
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-        }
     })?;
     let length = file.metadata()?.len();
     if length == 0 {
@@ -685,7 +677,7 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
         &first.segment,
         first.operations.kind(),
     )?;
-    let written_bytes = payload.len()?;
+    let written_bytes = payload.len();
     file.write_shared(&payload.finish()?)?;
 
     let mut state = lock_state(shared);
@@ -838,12 +830,6 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
     }
 }
 
-struct FlushWork {
-    stream: Arc<StreamId>,
-    target: u64,
-    files: Vec<Arc<TrackedFile>>,
-}
-
 fn close_ready_segments(stream: &mut StreamState) {
     let frontier = &mut stream.frontier;
     stream.segments.retain(|_, segment| {
@@ -858,7 +844,8 @@ fn close_ready_segments(stream: &mut StreamState) {
     });
 }
 
-fn next_flush_work(shared: &Shared) -> FlushWork {
+fn next_flush_work(shared: &Shared, files: &mut Vec<Arc<TrackedFile>>) -> (Arc<StreamId>, u64) {
+    debug_assert!(files.is_empty());
     let mut state = lock_state(shared);
     loop {
         if let Some(id) = state.flush_queue.pop_front() {
@@ -874,27 +861,21 @@ fn next_flush_work(shared: &Shared) -> FlushWork {
             let target = frontier.written_seq;
             // Coalesce the records already written through this snapshot.
             // Appends published during I/O have a higher sequence than target.
-            let files: Vec<_> = stream
+            files.extend(stream
                 .segments
                 .values()
                 .filter(|segment| segment.last_seq > frontier.durable_seq)
-                .map(|segment| segment.file.clone())
-                .collect();
+                .map(|segment| Arc::clone(&segment.file)));
 
             if files.is_empty() {
                 frontier.durable_seq = frontier.durable_seq.max(target);
                 close_ready_segments(stream);
-                let key = Arc::clone(&stream.id.key);
-                publish_frontier(state, &key);
+                publish_frontier(state, &id.key);
                 state = lock_state(shared);
                 continue;
             }
 
-            return FlushWork {
-                stream: id,
-                target,
-                files,
-            };
+            return (id, target);
         }
 
         state = shared
@@ -905,16 +886,14 @@ fn next_flush_work(shared: &Shared) -> FlushWork {
 }
 
 fn flusher_loop(shared: Arc<Shared>) {
+    let mut files = Vec::new();
     loop {
-        let work = next_flush_work(&shared);
-        let FlushWork {
-            stream,
-            target,
-            files,
-        } = work;
+        let (stream, target) = next_flush_work(&shared, &mut files);
         #[cfg(test)]
         let flush_calls = files.len() as u64;
-        let result = files.into_iter().try_for_each(|file| file.sync_all());
+        // Drop every file before publishing durability, including on a failed sync.
+        let result = files.drain(..).try_for_each(|file| file.sync_all());
+        if files.capacity() > 256 { crate::collections::trim_vec(&mut files); }
 
         let mut state = lock_state(&shared);
         let Some(stream_state) = state.streams.get_mut(stream.key.as_ref()) else {

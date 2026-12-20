@@ -187,7 +187,7 @@ fn queued_appends_batch_by_stream_and_share_flush_turns() {
     }
     drop(state);
     // Both stay dirty, as when a new append overtakes an in-flight sync.
-    let first = next_flush_work(&shared).stream;
+    let (first, _) = next_flush_work(&shared, &mut Vec::new());
     {
         let mut state = lock_state(&shared);
         let RuntimeState { streams, flush_queue } = &mut *state;
@@ -197,7 +197,7 @@ fn queued_appends_batch_by_stream_and_share_flush_turns() {
         stream.request_flush(flush_queue, &shared, 33);
         assert_eq!(flush_queue.len(), 2);
     }
-    let second = next_flush_work(&shared).stream;
+    let (second, _) = next_flush_work(&shared, &mut Vec::new());
     assert!(!Arc::ptr_eq(&first, &second));
     drop(shared);
     for path in paths { fs::remove_file(path).unwrap(); }

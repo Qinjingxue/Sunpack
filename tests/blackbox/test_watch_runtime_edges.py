@@ -1,6 +1,5 @@
 import json
 import subprocess
-import time
 import zipfile
 from contextlib import ExitStack
 from pathlib import Path
@@ -9,8 +8,8 @@ import pytest
 import psutil
 
 from tests.helpers.marker_utils import open_shared_file, rename_over_shared_file
-from tests.helpers.native_fixture import native_fixture
-from tests.helpers.package import wait_for
+from tests.helpers.package import wait_for, wait_for_output
+from tests.helpers.real_archives import write_zip_member
 
 
 pytestmark = pytest.mark.requires_watch_broker
@@ -20,30 +19,10 @@ def test_rootless_watch_restores_foreground_process_priority(package, tmp_path):
     package.configure(runtime={"process_mode": "normal"})
     package.json("daemon", "start", "-nt")
     source = tmp_path / "archive.zip"
-    _zip(source, "payload.txt", b"payload")
+    write_zip_member(source, "payload.txt", b"payload")
     assert package.json("scan", source)["summary"]["archive_count"] == 1
 
-    state = next(package.data.glob("runtime-*.state"))
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
-    assert owner.nice() == psutil.NORMAL_PRIORITY_CLASS
-
-
-def _zip(path, name, content):
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(name, content)
-
-
-def _wait_for_output(output, name, expected):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        paths = list(output.rglob(name))
-        try:
-            if len(paths) == 1 and paths[0].read_bytes() == expected:
-                return
-        except OSError:
-            pass  # The worker can still hold the output open while writing.
-        time.sleep(0.05)
-    pytest.fail(f"Watch did not produce {name} in {output}")
+    assert package.runtime_owner().nice() == psutil.NORMAL_PRIORITY_CLASS
 
 
 def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_path):
@@ -77,10 +56,8 @@ def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_pat
             file_id = first.stat().st_ino
             event = package.await_watch_event("pipeline_cleanup_failed", raw=True)
             assert event["cleanup"]["mode"] == "flatten" and archive.exists()
-        assert package.run("--persistent-shutdown").returncode == 0
         with package.watch_session():
             assert first.is_file() and archive.exists()
-        assert package.run("--persistent-shutdown").returncode == 0
 
     with package.watch_session():
         wait_for(lambda: not archive.exists(), "recovered layout and source retirement", timeout=20)
@@ -94,24 +71,19 @@ def test_watch_rearms_the_root_object_after_rename_and_recreation(package, tmp_p
     output = tmp_path / "out"
     package.json("watch", "add", watched, "-R", "-o", output)
     package.json("daemon", "start", "-nt")
-    events = package.data / ".sunpack_watch" / "events.json"
 
     def wait_for_rebuild(previous):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                history = native_fixture("display_events", path=str(events))["history"]
-            except subprocess.CalledProcessError:
-                pass  # The display store may still be publishing its manifest.
-            else:
-                count = sum(
-                    row["event"] == "catalog_rebuilt" and Path(row.get("root", "")) == watched
-                    for row in history
-                )
-                if count > previous:
-                    return count
-            time.sleep(0.05)
-        pytest.fail("Watch did not rebuild the configured root after its directory changed")
+        def rebuilt_count(display):
+            count = sum(
+                row["event"] == "catalog_rebuilt" and Path(row.get("root", "")) == watched
+                for row in display["history"]
+            )
+            if count > previous:
+                return count
+
+        return package.watch_display(
+            rebuilt_count, "catalog rebuild after root replacement", timeout=30, interval=0.05,
+        )
 
     rebuilt = wait_for_rebuild(0)
     # The old directory remains alive, so an old handle can remain healthy
@@ -119,19 +91,19 @@ def test_watch_rearms_the_root_object_after_rename_and_recreation(package, tmp_p
     replacement = tmp_path / "replacement"
     nested = replacement / "nested"
     nested.mkdir(parents=True)
-    _zip(nested / "first.zip", "first.txt", b"replacement root")
+    write_zip_member(nested / "first.zip", "first.txt", b"replacement root")
     watched.rename(tmp_path / "old-root")
     replacement.rename(watched)
     nested = watched / "nested"
     # Runtime directory arrival must enumerate archives already present in
     # the new object, unlike startup's missing-catalog conservative baseline.
     wait_for_rebuild(rebuilt)
-    _wait_for_output(output, "first.txt", b"replacement root")
+    wait_for_output(output, "first.txt", b"replacement root")
 
     # A later change below an already existing subdirectory cannot be rescued
     # by a nonrecursive parent sentinel. The root itself must be reattached.
-    _zip(nested / "later.zip", "later.txt", b"reattached subscription")
-    _wait_for_output(output, "later.txt", b"reattached subscription")
+    write_zip_member(nested / "later.zip", "later.txt", b"reattached subscription")
+    wait_for_output(output, "later.txt", b"reattached subscription")
     assert package.json("daemon", "stop")["summary"]["running"] is False
 
 
@@ -143,16 +115,16 @@ def test_watch_output_home_expansion_in_add_and_roots_file(package, tmp_path):
     loaded = tmp_path / "loaded"
     added.mkdir()
     loaded.mkdir()
-    _zip(added / "first.zip", "first.txt", b"added output")
-    _zip(loaded / "second.zip", "second.txt", b"roots file output")
+    write_zip_member(added / "first.zip", "first.txt", b"added output")
+    write_zip_member(loaded / "second.zip", "second.txt", b"roots file output")
     package.json("watch", "add", added, "-o", "~/added-output")
     roots = package.data / "sunpack_watch_roots.txt"
     assert str(home / "added-output") in roots.read_text(encoding="utf-8")
     with roots.open("a", encoding="utf-8") as stream:
         stream.write(f"{loaded} | ~\\loaded-output | false | false | false | true\n")
     with package.watch_session():
-        _wait_for_output(home / "added-output", "first.txt", b"added output")
-        _wait_for_output(home / "loaded-output", "second.txt", b"roots file output")
+        wait_for_output(home / "added-output", "first.txt", b"added output")
+        wait_for_output(home / "loaded-output", "second.txt", b"roots file output")
     assert [p.read_bytes() for p in (home / "added-output").rglob("first.txt")] == [b"added output"]
     assert [p.read_bytes() for p in (home / "loaded-output").rglob("second.txt")] == [b"roots file output"]
     assert not (added / "~").exists()
@@ -192,12 +164,12 @@ def test_watch_uses_new_success_history_to_retry_another_root(package, tmp_path)
     with package.watch_session():
         package.await_watch_event("failed_password", path="waiting.opaque")
         (tmp_path / "learning.opaque").replace(learning / "learning.opaque")
-        _wait_for_output(learn_output, "learning.txt", b"learning")
-        _wait_for_output(wait_output, "waiting.txt", b"waiting")
+        wait_for_output(learn_output, "learning.txt", b"learning")
+        wait_for_output(wait_output, "waiting.txt", b"waiting")
         package.configure(passwords={"recent_success_enabled": False})
         package.json("watch", "reload")
         (tmp_path / "suppressed.opaque").replace(learning / "suppressed.opaque")
-        _wait_for_output(learn_output, "suppressed.txt", b"suppressed")
+        wait_for_output(learn_output, "suppressed.txt", b"suppressed")
     assert json.loads(passwords.read_text(encoding="utf-8"))["recent_success_history"] == [key]
 
 
@@ -223,7 +195,64 @@ def test_watch_reloads_password_after_startup_sharing_conflict(package, tmp_path
         package.await_watch_event("watch_password_reload_failed")
         assert not list(output.rglob(member.name))
         locked.close()
-        _wait_for_output(output, member.name, content)
+        wait_for_output(output, member.name, content)
+
+
+def _run_clipboard_script(package, script, **variables):
+    """Start the STA owner and Watch on the same noninteractive window station."""
+    import ctypes as ct
+    import shutil
+    from ctypes.wintypes import HANDLE
+    from scripts.unelevated_windows import (
+        CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+        NativeProcess, _environment_block,
+    )
+
+    user = ct.WinDLL("user32", use_last_error=True)
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    user.GetProcessWindowStation.restype = user.CreateWindowStationW.restype = HANDLE
+    user.CreateDesktopW.restype = HANDLE
+
+    def checked(value):
+        if not value:
+            raise ct.WinError(ct.get_last_error())
+        return value
+
+    with ExitStack() as cleanup:
+        # A desktop alone still shares WinSta0's clipboard. NULL selects the
+        # current logon's noninteractive station without requiring elevation.
+        original = HANDLE(checked(user.GetProcessWindowStation()))
+        station = HANDLE(checked(user.CreateWindowStationW(None, 0, 0xF037F, None)))
+        cleanup.callback(user.CloseWindowStation, station)
+        name = ct.create_unicode_buffer(256)
+        checked(user.GetUserObjectInformationW(station, 2, name, ct.sizeof(name), None))
+        assert name.value and name.value.lower() != "winsta0"
+        checked(user.SetProcessWindowStation(station))
+        try:
+            desktop = HANDLE(checked(user.CreateDesktopW("Default", None, None, 0, 0xF01FF, None)))
+            cleanup.callback(user.CloseDesktop, desktop)
+        finally:
+            checked(user.SetProcessWindowStation(original))
+
+        startup = STARTUPINFOW(cb=ct.sizeof(STARTUPINFOW), lpDesktop=name.value + r"\Default")
+        process = PROCESS_INFORMATION()
+        command = ct.create_unicode_buffer(subprocess.list2cmdline([
+            shutil.which("powershell.exe"), "-NoProfile", "-NonInteractive", "-STA", "-Command", script,
+        ]))
+        environment = _environment_block({**package.env, **variables})
+        checked(kernel.CreateProcessW(
+            None, command, None, None, False, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment, str(package.data), ct.byref(startup), ct.byref(process),
+        ))
+        kernel.CloseHandle(HANDLE(process.hThread))
+        child = NativeProcess(process.hProcess, process.dwProcessId)
+        cleanup.callback(child.close)
+        result = child.wait(60)
+        if result is None:
+            child.terminate()
+            pytest.fail("Clipboard test process did not exit")
+        error = package.data / "clipboard-error.txt"
+        assert result == 0, error.read_text(encoding="utf-8-sig") if error.exists() else result
 
 
 def test_watch_imports_clipboard_passwords_after_adding_a_root(package, tmp_path):
@@ -243,11 +272,12 @@ def test_watch_imports_clipboard_passwords_after_adding_a_root(package, tmp_path
             check=True, capture_output=True,
         )
     package.configure(watch={"clipboard_monitor_enabled": True, "clipboard_builtin_max_entries": 2})
-    # Keep the STA owner alive while Watch reads the real clipboard, then
-    # restore all formats captured before the test changed it.
     script = r"""
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+trap {
+    ($_ | Out-String) + $_.ScriptStackTrace | Set-Content -LiteralPath 'clipboard-error.txt' -Encoding UTF8
+    exit 1
+}
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type @'
 using System;
@@ -286,13 +316,6 @@ public static class ClipboardContention {
     }
 }
 '@
-$previous = [System.Windows.Forms.Clipboard]::GetDataObject()
-$saved = New-Object System.Windows.Forms.DataObject
-if ($null -ne $previous) {
-    foreach ($format in $previous.GetFormats($false)) {
-        $saved.SetData($format, $false, $previous.GetData($format, $false))
-    }
-}
 try {
     [System.Windows.Forms.Clipboard]::SetText("rootless-value")
     # A rootless Watch has no clipboard monitor until its first root is added.
@@ -309,10 +332,8 @@ try {
     # leaves the clipboard unchanged, so there is no second copy to trigger recovery.
     $lockWindow = New-Object System.Windows.Forms.Form
     try {
-        $lockDeadline = [DateTime]::UtcNow.AddSeconds(5)
-        while (-not [ClipboardContention]::OpenClipboard($lockWindow.Handle)) {
-            if ([DateTime]::UtcNow -ge $lockDeadline) { throw "Could not acquire the test clipboard lock" }
-            Start-Sleep -Milliseconds 10
+        if (-not [ClipboardContention]::OpenClipboard($lockWindow.Handle)) {
+            throw "Could not acquire the test clipboard lock"
         }
         try {
             & $env:SUNPACK_CLIPBOARD_TEST_LAUNCHER watch add $env:SUNPACK_CLIPBOARD_TEST_ROOT -o $env:SUNPACK_CLIPBOARD_TEST_OUTPUT -j
@@ -337,24 +358,14 @@ try {
 } finally {
     & $env:SUNPACK_CLIPBOARD_TEST_LAUNCHER daemon stop -j
     $result = $LASTEXITCODE
-    if ($saved.GetFormats($false).Count -gt 0) {
-        [System.Windows.Forms.Clipboard]::SetDataObject($saved, $true)
-    } else {
-        [System.Windows.Forms.Clipboard]::Clear()
-    }
 }
 exit $result
 """
-    result = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-        cwd=package.data,
-        env={**package.env, "SUNPACK_CLIPBOARD_TEST_LAUNCHER": str(package.launcher),
-             "SUNPACK_CLIPBOARD_TEST_ROOT": str(watched),
-             "SUNPACK_CLIPBOARD_TEST_OUTPUT": str(output),
-             "SUNPACK_CLIPBOARD_TEST_PASSWORDS": str(package.data / "builtin_passwords.json")},
-        text=True, encoding="utf-8", errors="backslashreplace", capture_output=True, timeout=60,
+    _run_clipboard_script(
+        package, script, SUNPACK_CLIPBOARD_TEST_LAUNCHER=str(package.launcher),
+        SUNPACK_CLIPBOARD_TEST_ROOT=str(watched), SUNPACK_CLIPBOARD_TEST_OUTPUT=str(output),
+        SUNPACK_CLIPBOARD_TEST_PASSWORDS=str(package.data / "builtin_passwords.json"),
     )
-    assert result.returncode == 0, (result.stdout, result.stderr)
     for name, (_, content) in payloads.items():
         assert [p.read_bytes() for p in output.rglob(name)] == [content]
     document = json.loads((package.data / "builtin_passwords.json").read_text(encoding="utf-8"))
@@ -369,8 +380,8 @@ def test_watch_stop_leaves_busy_pending_file_for_restart(package, tmp_path):
     watched.mkdir()
     output = tmp_path / "out"
     busy = watched / "busy.zip"
-    _zip(busy, "busy.txt", b"recover after unlock")
-    _zip(watched / "ready.zip", "ready.txt", b"drain this round")
+    write_zip_member(busy, "busy.txt", b"recover after unlock")
+    write_zip_member(watched / "ready.zip", "ready.txt", b"drain this round")
     package.json("watch", "add", watched, "-o", output)
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -385,7 +396,7 @@ def test_watch_stop_leaves_busy_pending_file_for_restart(package, tmp_path):
     assert handle != wintypes.HANDLE(-1).value, ctypes.get_last_error()
     try:
         with package.watch_session():
-            _wait_for_output(output, "ready.txt", b"drain this round")
+            wait_for_output(output, "ready.txt", b"drain this round")
         assert [path.read_bytes() for path in output.rglob("ready.txt")] == [b"drain this round"]
         assert not list(output.rglob("busy.txt"))
         assert not package.json("watch", "status")["summary"]["running"]
@@ -395,7 +406,7 @@ def test_watch_stop_leaves_busy_pending_file_for_restart(package, tmp_path):
     finally:
         assert kernel.CloseHandle(handle), ctypes.get_last_error()
     with package.watch_session():
-        _wait_for_output(output, "busy.txt", b"recover after unlock")
+        wait_for_output(output, "busy.txt", b"recover after unlock")
     assert [path.read_bytes() for path in output.rglob("busy.txt")] == [b"recover after unlock"]
     assert [path.read_bytes() for path in output.rglob("ready.txt")] == [b"drain this round"]
 
@@ -418,8 +429,8 @@ def test_watch_observes_edits_to_config_symlink_target(package, tmp_path):
     package.json("daemon", "start", "-nt")
 
     first = watched / "keep.zip"
-    _zip(first, "kept.txt", b"keep the first source")
-    _wait_for_output(output, "kept.txt", b"keep the first source")
+    write_zip_member(first, "kept.txt", b"keep the first source")
+    wait_for_output(output, "kept.txt", b"keep the first source")
     assert first.is_file()
 
     payload = json.loads(real_config.read_text(encoding="utf-8"))
@@ -429,22 +440,13 @@ def test_watch_observes_edits_to_config_symlink_target(package, tmp_path):
     replacement.replace(real_config)
     # Use the real reload signal so an explicit config command cannot mask a
     # missing subscription on the link's destination.
-    events = package.data / ".sunpack_watch" / "events.json"
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        try:
-            history = native_fixture("display_events", path=str(events))["history"]
-        except subprocess.CalledProcessError:
-            pass  # The display store may still be publishing its manifest.
-        else:
-            if any(row["event"] == "service_reloaded" for row in history):
-                break
-        time.sleep(0.05)
-    else:
-        pytest.fail("Watch did not reload after editing the config symlink target")
+    package.watch_display(
+        lambda display: any(row["event"] == "service_reloaded" for row in display["history"]),
+        "reload after editing the config symlink target", timeout=30, interval=0.05,
+    )
     second = watched / "delete.zip"
-    _zip(second, "deleted.txt", b"delete the second source")
-    _wait_for_output(output, "deleted.txt", b"delete the second source")
+    write_zip_member(second, "deleted.txt", b"delete the second source")
+    wait_for_output(output, "deleted.txt", b"delete the second source")
     package.json("daemon", "stop")
     assert not second.exists()
 
@@ -467,9 +469,9 @@ def test_settled_outputs_ignore_old_writes_but_admit_changes_after_restart(
             check=True, capture_output=True,
         )
     inner = tmp_path / "inner.zip"
-    _zip(inner, "generated.txt", b"must stay inside the nested archive")
+    write_zip_member(inner, "generated.txt", b"must stay inside the nested archive")
     source = tmp_path / "outer.zip"
-    _zip(source, inner.name, inner.read_bytes())
+    write_zip_member(source, inner.name, inner.read_bytes())
     package.configure(recursive_extract=1, post_extract={"flatten_single_directory": False})
     package.json("watch", "add", watched, "-R", "-o", alias / "results")
     try:
@@ -478,10 +480,9 @@ def test_settled_outputs_ignore_old_writes_but_admit_changes_after_restart(
             package.json("extract", "-r", "1", "-o", alias / "results", source)
         else:
             source.replace(watched / source.name)
-        _wait_for_output(real, inner.name, inner.read_bytes())
+        wait_for_output(real, inner.name, inner.read_bytes())
         assert package.json("daemon", "stop")["summary"]["running"] is False
         assert not list(real.rglob("generated.txt"))
-        assert package.run("--persistent-shutdown").returncode == 0
         package.json("daemon", "start", "-nt")
         package.await_watch_admission()
         assert not list(real.rglob("generated.txt"))
@@ -491,13 +492,13 @@ def test_settled_outputs_ignore_old_writes_but_admit_changes_after_restart(
         nested, = real.rglob(inner.name)
         output = nested.parent
         incoming = tmp_path / "external.zip"
-        _zip(incoming, "external.txt", b"new input at the old output path")
+        write_zip_member(incoming, "external.txt", b"new input at the old output path")
         incoming.replace(output / incoming.name)
-        _wait_for_output(real, "external.txt", b"new input at the old output path")
+        wait_for_output(real, "external.txt", b"new input at the old output path")
         replacement = tmp_path / "replacement.zip"
-        _zip(replacement, "changed.txt", b"changed nested archive is now an input")
+        write_zip_member(replacement, "changed.txt", b"changed nested archive is now an input")
         rename_over_shared_file(replacement, nested)
-        _wait_for_output(real, "changed.txt", b"changed nested archive is now an input")
+        wait_for_output(real, "changed.txt", b"changed nested archive is now an input")
         assert package.json("daemon", "stop")["summary"]["running"] is False
         assert not list(real.rglob("generated.txt"))
     finally:
@@ -516,7 +517,7 @@ def test_watch_retries_unobserved_candidate_after_acl_only_recovery(package, tmp
     watched.mkdir()
     output = tmp_path / "out"
     source = watched / "restricted.zip"
-    _zip(source, "restored.txt", b"ACL-only arrival recovery")
+    write_zip_member(source, "restored.txt", b"ACL-only arrival recovery")
     acl_script = tmp_path / "candidate-acl.ps1"
     acl_script.write_text(r"""
 param([string]$Path, [string]$Saved, [switch]$Restore)
@@ -557,7 +558,6 @@ if ($Restore) {
         assert result.returncode == 0, (result.stdout, result.stderr)
 
     package.json("watch", "add", watched, "-R", "-o", output)
-    events = package.data / ".sunpack_watch" / "events.json"
     current = source
     try:
         acl(source)
@@ -576,26 +576,20 @@ if ($Restore) {
             kernel.CloseHandle(ctypes.c_void_p(handle))
             pytest.fail("ACL fixture did not deny FILE_READ_ATTRIBUTES")
         assert error == 5, error
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                history = native_fixture("display_events", path=str(events))["history"]
-                if any(item.get("event") == "candidate_ignored"
-                       and item.get("reason") == "observation_error"
-                       and Path(item.get("path", "")) == current for item in history):
-                    break
-            except (OSError, subprocess.CalledProcessError):
-                pass
-            time.sleep(0.01)
-        else:
-            pytest.fail("Watch did not observe the identity denial during its initial scan")
+        package.watch_display(
+            lambda display: any(
+                item.get("event") == "candidate_ignored" and item.get("reason") == "observation_error"
+                and Path(item.get("path", "")) == current for item in display["history"]
+            ),
+            "identity denial during the initial Watch scan", timeout=30, interval=0.01,
+        )
         assert package.json("watch", "status")["summary"]["pending"] == 0
         # The failed observation has drained from the queue. Completed readers
         # are now released with their owners, so retaining one until idle
         # maintenance is no longer a valid synchronization condition.
         assert not list(output.rglob("restored.txt"))
         acl(current, restore=True)
-        _wait_for_output(output, "restored.txt", b"ACL-only arrival recovery")
+        wait_for_output(output, "restored.txt", b"ACL-only arrival recovery")
         assert len(list(output.rglob("restored.txt"))) == 1
     finally:
         if saved.exists():
@@ -619,24 +613,20 @@ def test_password_blocked_split_group_retires_departed_non_head_member(package, 
     assert len(parts) >= 3
     package.json("watch", "add", watched, "-o", tmp_path / "out")
     package.json("daemon", "start", "-nt")
-    events = package.data / ".sunpack_watch" / "events.json"
 
     def wait_members(expected, status):
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                rows = native_fixture("display_events", path=str(events))["live"]
-            except subprocess.CalledProcessError:
-                pass
-            else:
-                blocked = [row for row in rows if row.get("event") in {"failed_password", "suspended_missing_volume"}
-                           and Path(row.get("path", "")) == parts[0]]
-                if len(blocked) == 1 and blocked[0]["event"] == status and {
-                    Path(member) for member in blocked[0].get("group", {}).get("members", [])
-                } == expected:
-                    return blocked[0]["ts"]
-            time.sleep(0.05)
-        pytest.fail(f"Expected {status} for the current member set, got {rows!r}")
+        def confirmed(display):
+            blocked = [row for row in display["live"]
+                       if row.get("event") in {"failed_password", "suspended_missing_volume"}
+                       and Path(row.get("path", "")) == parts[0]]
+            if len(blocked) == 1 and blocked[0]["event"] == status and {
+                Path(member) for member in blocked[0].get("group", {}).get("members", [])
+            } == expected:
+                return blocked[0]["ts"]
+
+        return package.watch_display(
+            confirmed, f"{status} for members {expected!r}", timeout=30, interval=0.05,
+        )
 
     try:
         attempt = wait_members(set(parts), "failed_password")

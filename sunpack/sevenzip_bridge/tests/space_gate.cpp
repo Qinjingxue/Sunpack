@@ -19,8 +19,6 @@
 #include <thread>
 #include <vector>
 
-#ifdef _WIN32
-
 namespace {
 
 using sunpack::sevenzip::ProbeLease;
@@ -29,7 +27,7 @@ using sunpack::sevenzip::VolumeSpaceGate;
 using sunpack::sevenzip::VolumeSpaceMonitor;
 using sunpack::sevenzip::VolumeSpacePhase;
 using sunpack::sevenzip::VolumeSpaceTransition;
-using sunpack::sevenzip::VolumeStatePtr;
+using sunpack::sevenzip::VolumeSpaceGatePtr;
 
 using namespace std::chrono_literals;
 
@@ -56,7 +54,7 @@ sunpack::sevenzip::VolumeSpaceSample read_space_sample(const VolumeSpaceGate &ga
     return sample;
 }
 
-bool finish_space_sample(VolumeSpaceMonitor &monitor, const VolumeStatePtr &state,
+bool finish_space_sample(VolumeSpaceMonitor &monitor, const VolumeSpaceGatePtr &state,
                          std::chrono::steady_clock::time_point now) {
     while (state->space_sample_pending) {
         if (!monitor.wait_for_work(std::nullopt)) return false;
@@ -691,9 +689,8 @@ void g24_sticky_hint_survives_recovery() {
     auto log = std::make_shared<SinkLog>();
     auto gate = make_gate("job:g24", log);
 
-    auto states = std::make_shared<std::vector<VolumeStatePtr>>();
-    auto state = std::make_shared<sunpack::sevenzip::VolumeState>("job:g24", false, gate);
-    states->push_back(state);
+    auto states = std::make_shared<std::vector<VolumeSpaceGatePtr>>();
+    states->push_back(gate);
 
     // 统计 provider 被调用的次数，用于测出"未满盘时 monitor 零开销"。
     auto provider_calls = std::make_shared<std::atomic<int>>(0);
@@ -747,12 +744,10 @@ void g25_two_volumes_recover_independently() {
     gate_a->register_job("A");
     gate_b->register_job("B");
 
-    auto state_a = std::make_shared<sunpack::sevenzip::VolumeState>("job:g25-a", false, gate_a);
-    auto state_b = std::make_shared<sunpack::sevenzip::VolumeState>("job:g25-b", false, gate_b);
 
-    auto blocked = std::make_shared<std::vector<VolumeStatePtr>>();
-    blocked->push_back(state_a);
-    blocked->push_back(state_b);
+    auto blocked = std::make_shared<std::vector<VolumeSpaceGatePtr>>();
+    blocked->push_back(gate_a);
+    blocked->push_back(gate_b);
 
     auto status_seen_b = std::make_shared<std::atomic<bool>>(false);
     auto status_calls = std::make_shared<std::atomic<int>>(0);
@@ -786,7 +781,7 @@ void g25_two_volumes_recover_independently() {
 
     // A 离开 blocked 集合，只剩 B。
     blocked->clear();
-    blocked->push_back(state_b);
+    blocked->push_back(gate_b);
     status_seen_b->store(false);
     status_calls->store(0);
 
@@ -848,9 +843,7 @@ void slow_space_query_does_not_hold_maintenance_or_volume_state() {
     auto fast_gate = std::make_shared<VolumeSpaceGate>("fast", L"fast", VolumeSpaceGate::ChangeSink{});
     slow_gate->register_job("slow");
     fast_gate->register_job("fast");
-    auto slow_state = std::make_shared<sunpack::sevenzip::VolumeState>("slow", true, slow_gate);
-    auto fast_state = std::make_shared<sunpack::sevenzip::VolumeState>("fast", true, fast_gate);
-    std::vector<VolumeStatePtr> blocked{slow_state, fast_state};
+    std::vector<VolumeSpaceGatePtr> blocked{slow_gate, fast_gate};
     auto monitor = std::make_unique<VolumeSpaceMonitor>(
         VolumeSpaceMonitor::Options{5ms, 5ms}, [&] { return blocked; }, VolumeSpaceGate::ChangeSink{}, query);
 
@@ -859,11 +852,11 @@ void slow_space_query_does_not_hold_maintenance_or_volume_state() {
     const auto now = std::chrono::steady_clock::now();
     monitor->note_blocked();
     monitor->tick(now);
-    if (!check(slow_state->space_sample_pending, "slow volume query was submitted")) return;
+    if (!check(slow_gate->space_sample_pending, "slow volume query was submitted")) return;
     slow->wait_started(1);
-    check(finish_space_sample(*monitor, fast_state, now) && fast_gate->phase() == VolumeSpacePhase::Probing,
+    check(finish_space_sample(*monitor, fast_gate, now) && fast_gate->phase() == VolumeSpacePhase::Probing,
           "fast volume receives its permit while the slow query is held");
-    check(slow_state->space_sample_pending && slow_gate->phase() == VolumeSpacePhase::Blocked,
+    check(slow_gate->space_sample_pending && slow_gate->phase() == VolumeSpacePhase::Blocked,
           "slow query is still outstanding");
 
     sunpack::sevenzip::AsyncWriterConfig config;
@@ -883,19 +876,17 @@ void slow_space_query_does_not_hold_maintenance_or_volume_state() {
     monitor->note_blocked();
     monitor->tick(now + 5ms);
     slow->release(1);
-    check(finish_space_sample(*monitor, slow_state, now + 5ms) && slow_gate->phase() == VolumeSpacePhase::Blocked,
+    check(finish_space_sample(*monitor, slow_gate, now + 5ms) && slow_gate->phase() == VolumeSpacePhase::Blocked,
           "late positive sample cannot authorize a probe for a new episode");
 
     monitor->tick(now + 10ms);
-    if (!check(slow_state->space_sample_pending, "new episode can submit its own query")) return;
+    if (!check(slow_gate->space_sample_pending, "new episode can submit its own query")) return;
     slow->wait_started(2);
-    const std::weak_ptr<sunpack::sevenzip::VolumeState> retired_state = slow_state;
     const std::weak_ptr<VolumeSpaceGate> retired_gate = slow_gate;
     blocked.clear();
-    slow_state.reset();
     slow_gate.reset();
     monitor->stop();
-    check(!monitor->wait_for_work(std::nullopt) && retired_state.expired() && retired_gate.expired(),
+    check(!monitor->wait_for_work(std::nullopt) && retired_gate.expired(),
           "stop and volume retirement do not wait for a running query");
     monitor.reset();
     slow->release(2);
@@ -1036,8 +1027,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
     auto gate = make_gate("job:g31", log);
     gate->register_job("main");
 
-    auto blocked = std::make_shared<std::vector<VolumeStatePtr>>();
-    auto state = std::make_shared<sunpack::sevenzip::VolumeState>("job:g31", false, gate);
+    auto blocked = std::make_shared<std::vector<VolumeSpaceGatePtr>>();
 
     std::vector<VolumeSpaceTransition> reports;
     int snapshots = 0;
@@ -1054,7 +1044,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
 
     // ① episode 1：满盘 → 采样 → 必须发出诊断。
     gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    blocked->push_back(state);
+    blocked->push_back(gate);
     monitor.note_blocked();
     monitor.tick(now);
     check(reports.size() == 1 && reports.back().kind == VolumeSpaceTransition::Kind::Status &&
@@ -1081,16 +1071,15 @@ void g31_monitor_drops_episode_history_after_recovery() {
     // 一个卷持续阻塞，其他卷被 registry 回收后又以相同 key 创建。
     // 旧实现只在 provider 全空时清理，既会残留历史，也会吞掉新对象的首次诊断。
     for (int index = 0; index < 8; ++index) {
-        auto transient = std::make_shared<sunpack::sevenzip::VolumeState>(
-            "job:g31-transient", false, make_gate("job:g31-transient", log));
-        transient->space_gate->register_job("transient");
-        transient->space_gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
+        auto transient = make_gate("job:g31-transient", log);
+        transient->register_job("transient");
+        transient->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
         blocked->push_back(transient);
         monitor.note_blocked();
         monitor.tick(now + 30ms + index * 10ms);
         check(reports.size() == 3 + static_cast<std::size_t>(index),
               "G-31: 持续阻塞不能保留已回收卷的诊断历史");
-        std::weak_ptr<sunpack::sevenzip::VolumeState> retired = transient;
+        std::weak_ptr<VolumeSpaceGate> retired = transient;
         blocked->pop_back();
         transient.reset();
         check(retired.expired(), "G-31: monitor 不得保活已退出的卷");
@@ -1106,7 +1095,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
 
     // 停止采样后再次满盘，也立即报告首次诊断。
     gate->report_space_failure(ERROR_DISK_FULL, unresolved_failed_path());
-    blocked->push_back(state);
+    blocked->push_back(gate);
     monitor.note_blocked();
     monitor.tick(now + 200ms);
     check(reports.size() == 11 && reports.back().episode_id == 3,
@@ -1122,7 +1111,7 @@ void g31_monitor_drops_episode_history_after_recovery() {
             std::thread blocked_event([&] { racing_ptr->note_blocked(); });
             blocked_event.join();
         }
-        return std::vector<VolumeStatePtr>{};
+        return std::vector<VolumeSpaceGatePtr>{};
     }, {});
     racing_ptr = &racing;
     racing.note_blocked();
@@ -1268,7 +1257,6 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
         });
     gate->register_job("cancelled");
     gate->register_job("survivor");
-    auto state = std::make_shared<sunpack::sevenzip::VolumeState>("job:vhd-recovery", false, gate);
     bool stale_empty_snapshot = true;
     int provider_calls = 0;
     VolumeSpaceMonitor monitor({1ms, 1ms}, [&] {
@@ -1278,10 +1266,10 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
             // The empty snapshot predates the new failure on another thread.
             std::thread failure([&] { gate->report_space_failure(error, path); });
             failure.join();
-            return std::vector<VolumeStatePtr>{};
+            return std::vector<VolumeSpaceGatePtr>{};
         }
-        return gate->phase() == VolumeSpacePhase::Ready ? std::vector<VolumeStatePtr>{}
-                                                       : std::vector<VolumeStatePtr>{state};
+        return gate->phase() == VolumeSpacePhase::Ready ? std::vector<VolumeSpaceGatePtr>{}
+                                                       : std::vector<VolumeSpaceGatePtr>{gate};
     }, {});
     monitor_ptr = &monitor;
     const auto now = std::chrono::steady_clock::now();
@@ -1290,7 +1278,7 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
     if (!check(monitor.next_poll_deadline().has_value(), "VHD: stale empty snapshot must preserve new blocked event")) return;
 
     monitor.tick(now + 1s);
-    if (!check(finish_space_sample(monitor, state, now + 1s), "VHD: initial space sample completes")) return;
+    if (!check(finish_space_sample(monitor, gate, now + 1s), "VHD: initial space sample completes")) return;
     auto initial = gate->try_wait({});
     if (initial.kind == VolumeSpaceGate::WaitResult::Kind::Pending) {
         // 真实满盘可能报告 0；模拟陈旧的正数空间采样，验证实际写入仍失败时的结算。
@@ -1304,7 +1292,7 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
     if (!check(DeleteFileW(filler.c_str()) != 0, "VHD: release filler")) return;
 
     monitor.tick(now + 2s);
-    if (!check(finish_space_sample(monitor, state, now + 2s), "VHD: recovery space sample completes")) return;
+    if (!check(finish_space_sample(monitor, gate, now + 2s), "VHD: recovery space sample completes")) return;
     auto cancelled = gate->try_wait({});
     if (!check(cancelled.kind == VolumeSpaceGate::WaitResult::Kind::Probe, "VHD: restored space probe")) return;
     sunpack::sevenzip::settle_space_attempt(cancelled.lease, {AttemptResult::Kind::Terminal, 0}, path);
@@ -1327,10 +1315,7 @@ void vhd_recovery(const std::filesystem::path &root, const std::filesystem::path
 
 }  // namespace
 
-#endif
-
 int main(int argc, char **argv) {
-#ifdef _WIN32
     if (argc == 4 && std::string(argv[1]) == "--vhd-recovery") {
         vhd_recovery(std::filesystem::u8path(argv[2]), std::filesystem::u8path(argv[3]));
         return g_failures.load() == 0 ? 0 : 1;
@@ -1406,6 +1391,5 @@ int main(int argc, char **argv) {
         return 1;
     }
     std::cerr << "space gate check passed\n";
-#endif
     return 0;
 }

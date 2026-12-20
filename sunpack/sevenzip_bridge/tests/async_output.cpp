@@ -1,7 +1,6 @@
 #include "internal/sevenzip_async_output.hpp"
 #include "internal/sevenzip_callbacks.hpp"
 #include "internal/sevenzip_volume_registry.hpp"
-#include "internal/sevenzip_volume_state.hpp"
 
 #include <chrono>
 #include <array>
@@ -39,14 +38,12 @@ void operator delete[](void* address) noexcept { std::free(address); }
 void operator delete(void* address, std::size_t) noexcept { std::free(address); }
 void operator delete[](void* address, std::size_t) noexcept { std::free(address); }
 
-#ifdef _WIN32
 namespace {
 
 using sunpack::sevenzip::AsyncFileWriter;
 using sunpack::sevenzip::AsyncFileOutStream;
 using sunpack::sevenzip::ArchiveItemMetadata;
 using sunpack::sevenzip::AsyncWriterConfig;
-using sunpack::sevenzip::VolumeState;
 using sunpack::sevenzip::VolumeWriterRegistry;
 
 std::filesystem::path make_test_directory() {
@@ -87,10 +84,7 @@ bool write_same_file_concurrently(const std::filesystem::path& directory) {
     config.threads_per_volume = 4;
     config.buffer_count = 8;
     std::atomic<int> open_calls{0};
-    const std::string volume = "test:parallel";
-    auto writer = std::make_shared<AsyncFileWriter>(
-        std::make_shared<VolumeState>(volume, false,
-            std::make_shared<sunpack::sevenzip::VolumeSpaceGate>(volume, nullptr)), config);
+    auto writer = std::make_shared<AsyncFileWriter>(config);
     writer->set_open_probe_for_test([&open_calls](const std::wstring &) { open_calls.fetch_add(1); });
     const auto job = writer->make_job();
     auto times = historical_times();
@@ -199,7 +193,7 @@ bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directo
     // verifies cancellation can settle while an unrelated open is stalled.
     AsyncWriterConfig config;
     config.threads_per_volume = 4;
-    AsyncFileWriter writer(std::make_shared<VolumeState>("test:open", false), config);
+    AsyncFileWriter writer(config);
     std::promise<void> entered, release;
     auto entered_future = entered.get_future();
     auto released = release.get_future().share();
@@ -238,7 +232,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
     AsyncWriterConfig config;
     config.threads_per_volume = 2;
     config.buffer_count = 4;
-    AsyncFileWriter writer(std::make_shared<VolumeState>("test:close-slots", false), config);
+    AsyncFileWriter writer(config);
     writer.set_open_probe_for_test([&](const std::wstring& path) {
         if (path.find(L"close-latch-") == std::wstring::npos) return;
         std::unique_lock<std::mutex> lock(gate_mutex);
@@ -286,7 +280,7 @@ bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::pa
     using sunpack::sevenzip::NativeCpuJobContext;
     AsyncWriterConfig config;
     config.threads_per_volume = 1;
-    AsyncFileWriter writer(std::make_shared<VolumeState>("test:handoff", false), config);
+    AsyncFileWriter writer(config);
     struct Latch {
         std::promise<void> proceed;
         unsigned began = 0;
@@ -326,7 +320,7 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     std::promise<void> entered, release;
     auto entering = entered.get_future();
     auto released = release.get_future();
-    AsyncFileWriter writer(std::make_shared<VolumeState>("test:queue", false), config);
+    AsyncFileWriter writer(config);
     const auto job = writer.make_job();
     const auto first = writer.make_file(job, first_path, 0);
     const auto queued = writer.make_file(job, (directory / L"queue-close.bin").wstring(), 1);
@@ -501,7 +495,7 @@ bool cancelled_job_returns_pending_to_zero(const std::filesystem::path& director
 bool cleanup_survives_allocation_failure(const std::filesystem::path& directory) {
     AsyncWriterConfig config;
     config.buffer_count = 8;
-    AsyncFileWriter writer(std::make_shared<VolumeState>("oom:", false), config);
+    AsyncFileWriter writer(config);
     const auto first = writer.make_job();
     const auto sibling = writer.make_job();
     std::array<AsyncFileWriter::FileStatePtr, 8> files;
@@ -591,7 +585,7 @@ bool registry_routes_by_volume_and_releases_leases() {
         VolumeWriterRegistry::Lease lease;
         lease = std::move(moved);
         if (!lease.valid() || original.valid() || moved.valid() ||
-            lease.writer().volume_state()->key != "volume-a") {
+            lease.writer().space_gate()->key != "volume-a") {
             std::cerr << "registry did not route volume-a\n";
             return false;
         }
@@ -606,7 +600,7 @@ bool registry_routes_by_volume_and_releases_leases() {
     }
     {
         auto other = registry.acquire("volume-b");
-        if (&other.writer() == first || other.writer().volume_state()->key != "volume-b") {
+        if (&other.writer() == first || other.writer().space_gate()->key != "volume-b") {
             std::cerr << "distinct keys shared a facility\n";
             return false;
         }
@@ -616,20 +610,14 @@ bool registry_routes_by_volume_and_releases_leases() {
         return false;
     }
 
+    // Shutdown must also succeed while the global allocator rejects requests.
+    reject_cleanup_allocations = true;
     registry.shutdown();
+    reject_cleanup_allocations = false;
     if (registry.volume_count() != 0) {
         std::cerr << "registry still holds entries after shutdown\n";
         return false;
     }
-    // A facility can be recreated after shutdown.
-    {
-        auto lease = registry.acquire("volume-a");
-        if (!lease.valid() || !lease.writer().is_quiescent()) {
-            std::cerr << "registry did not recreate a usable facility\n";
-            return false;
-        }
-    }
-    registry.shutdown();
     return true;
 }
 
@@ -741,10 +729,6 @@ bool registry_reclaims_idle_facilities() {
     {
         auto lease = registry.acquire("job:probe-1");
         synthetic_writer = lease.writer_pointer();
-        if (!lease.valid() || lease.writer().volume_state()->persistent) {
-            std::cerr << "synthetic key was not marked non-persistent\n";
-            return false;
-        }
     }
     if (registry.volume_count() != 0 || registry.reap_idle({}) || !synthetic_writer.expired()) {
         std::cerr << "synthetic writer survived its last lease\n";
@@ -757,10 +741,6 @@ bool registry_reclaims_idle_facilities() {
     {
         auto lease = registry.acquire("volume-p");
         persistent_writer = lease.writer_pointer();
-        if (!lease.writer().volume_state()->persistent) {
-            std::cerr << "physical key was not marked persistent\n";
-            return false;
-        }
     }
     const auto deadline = registry.reap_idle({});
     if (!deadline) {
@@ -775,7 +755,10 @@ bool registry_reclaims_idle_facilities() {
         std::cerr << "persistent entry disappeared before reclamation\n";
         return false;
     }
-    if (registry.reap_idle(*deadline)) {
+    reject_cleanup_allocations = true;
+    const auto next = registry.reap_idle(*deadline);
+    reject_cleanup_allocations = false;
+    if (next) {
         std::cerr << "reclaimed facility still schedules idle maintenance\n";
         return false;
     }
@@ -796,7 +779,16 @@ bool registry_reclaims_idle_facilities() {
             return false;
         }
     }
-    registry.reap_idle(std::chrono::steady_clock::now() + config.idle_timeout);
+    const auto expired = std::chrono::steady_clock::now() + config.idle_timeout;
+    reject_cleanup_allocations = true;
+    bool reclaimed = false;
+    const auto pending = registry.reap_idle(expired, &reclaimed);
+    reject_cleanup_allocations = false;
+    if (!reclaimed || !pending || *pending > expired) {
+        std::cerr << "low-memory reaping failed to release a writer and preserve due work\n";
+        return false;
+    }
+    registry.reap_idle(expired);
     if (registry.volume_count() > 64) {
         std::cerr << "persistent volume retention cap was exceeded\n";
         return false;
@@ -882,10 +874,8 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
 }
 
 }  // namespace
-#endif
 
 int main() {
-#ifdef _WIN32
     const auto directory = make_test_directory();
     const bool passed = write_same_file_concurrently(directory) &&
         write_zero_length_file(directory) &&
@@ -911,6 +901,5 @@ int main() {
         std::cerr << "async output check failed\n";
         return 1;
     }
-#endif
     return 0;
 }

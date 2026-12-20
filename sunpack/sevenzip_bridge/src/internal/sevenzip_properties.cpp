@@ -3,8 +3,6 @@
 namespace sunpack::sevenzip
 {
 
-#ifdef _WIN32
-
     bool prop_bool(const PROPVARIANT &value)
     {
         if (value.vt == VT_BOOL)
@@ -78,7 +76,5 @@ namespace sunpack::sevenzip
         value.vt = VT_EMPTY;
         return archive->GetProperty(index, prop_id, &value) == S_OK && value.vt != VT_EMPTY;
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

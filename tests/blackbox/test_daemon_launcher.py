@@ -1,12 +1,7 @@
+import json
 import subprocess
 
 import pytest
-
-import json
-
-import psutil
-
-from tests.helpers.package import package
 
 
 def test_daemon_stop_waits_and_absent_controls_do_not_start(package):
@@ -19,8 +14,7 @@ def test_daemon_stop_waits_and_absent_controls_do_not_start(package):
     assert not list(package.data.glob('runtime-*.state'))
 
     assert package.json('config', 'show')['items']
-    state, = package.data.glob('runtime-*.state')
-    owner = psutil.Process(int(state.read_text(encoding='utf-8').splitlines()[3]))
+    owner = package.runtime_owner()
     stopped = package.run('d', '-j', 'stop')
     assert stopped.returncode == 0, stopped.stderr
     assert json.loads(stopped.stdout)['summary'] == {'running': False}

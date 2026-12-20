@@ -113,8 +113,6 @@ def test_watch_shared_head_recovers_only_the_blocked_split_input(package, tmp_pa
 
     # Drop the successful branch's password as the other input becomes ready.
     # Its previous result must survive both live reload and persisted recovery.
-    if restart:
-        assert package.run("--persistent-shutdown").returncode == 0
     if blocker == "volume":
         withheld.rename(sources / withheld.name)
     else:

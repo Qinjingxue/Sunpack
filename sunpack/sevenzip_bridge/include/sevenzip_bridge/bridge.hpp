@@ -45,7 +45,6 @@ enum class PasswordTestStatus {
     WrongPassword,
     Damaged,
     Unsupported,
-    BackendUnavailable,
     Error,
     NeedsVolumeOrTailDamaged,
 };
@@ -54,7 +53,7 @@ enum class PasswordTestStatus {
 inline constexpr bool strong_member_crc(unsigned long long bytes) { return bytes >= 4; }
 
 struct PasswordTestResult {
-    PasswordTestStatus status = PasswordTestStatus::BackendUnavailable;
+    PasswordTestStatus status = PasswordTestStatus::Error;
     bool encrypted = false;
     bool missing_volume = false;
     bool weak_match = false;
@@ -122,7 +121,7 @@ struct ExtractArchiveResult {
     unsigned long long resolution_volume_compositions = 0;
     unsigned long long resolution_volume_probes = 0;
 #endif
-    PasswordTestStatus status = PasswordTestStatus::BackendUnavailable;
+    PasswordTestStatus status = PasswordTestStatus::Error;
     bool encrypted = false;
     bool damaged = false;
     bool checksum_error = false;

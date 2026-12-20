@@ -60,12 +60,31 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     let head = head_path.as_path();
     let tail = tail_path.as_path();
     let other = other_path.as_path();
-    for path in [head, tail, other, &shared] { fs::write(path, b"archive").unwrap(); }
-    let group = Arc::new(SourceGroup {
+    let mixed = base.join("mixed.001");
+    let peer = base.join("mixed.002");
+    let paths = [head, tail, other, &shared, &mixed, &peer];
+    for path in paths { fs::write(path, b"archive").unwrap(); }
+    let inputs = tests::admitted_inputs(paths.into_iter().map(|path|
+        watch_candidate_for_path(path, None).unwrap().unwrap()));
+    let group = |head: &Path, tail: &Path| Arc::new(SourceGroup {
         path: head.into(),
         members: vec![head.to_string_lossy().into(), tail.to_string_lossy().into()],
     });
-    let groups = HashMap::from([(key(head), Arc::clone(&group)), (key(tail), group)]);
+    let outer = group(head, tail);
+    let carrier = group(&mixed, &peer);
+    // Retiring the provisional tail must not republish the terminal head
+    // as a live blocker. Both segments still belong in history exactly once.
+    scheduler.journal.commit(false, |_| {
+        let mut old = observed_entry(&inputs[&key(&peer)].candidate, EntryStatus::SuspendedMissingVolume);
+        old.failure_payload.insert("source_group".into(), json!(carrier.record()));
+        let mut changes = crate::watch_store::NativeWatchOperations::empty();
+        changes.put_entry(Arc::new(old));
+        Ok(changes)
+    }).unwrap();
+    let groups = HashMap::from([
+        (key(head), Arc::clone(&outer)), (key(tail), outer),
+        (key(&mixed), Arc::clone(&carrier)), (key(&peer), carrier),
+    ]);
     let outputs = BTreeMap::from([(key(&base.join("outer")), tail.to_string_lossy().into_owned())]);
     let mut full = completion_archive(head.to_str().unwrap(), 1, None);
     full.source_paths.push(tail.into());
@@ -77,26 +96,35 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     // Shared discovery aliases have no unique group until actual selection.
     let mut selected = completion_archive(other.to_str().unwrap(), 1, None);
     selected.source_paths.push(shared.clone());
+    let mut damaged = completion_archive(mixed.to_str().unwrap(), 1, Some(FailureKind::Damaged));
+    damaged.offset = 100;
+    damaged.source_paths.push(peer.clone());
     outcome.archives = vec![full, partial,
-        completion_archive(base.join("outer/inner.zip").to_str().unwrap(), 2, None), selected];
+        completion_archive(base.join("outer/inner.zip").to_str().unwrap(), 2, None), selected,
+        completion_archive(mixed.to_str().unwrap(), 1, None), damaged];
     let context = CompletionContext {
-            max_depth: usize::MAX,
-        deep: true, root: key(&base), recovery: None, password_scope: base.clone(),
-        password_signature: password_source_signature(&scheduler.user_password_signature,
-            &scheduler.passwords.snapshot().scope_signature(&base)).into(),
-        inputs: tests::admitted_inputs([head, tail, &shared, other].into_iter().map(|path|
-            watch_candidate_for_path(path, None).unwrap().unwrap())),
-        dirty: HashMap::new(), claimed: Arc::default(),
-        groups, toast: None,
+        batch: &WatchBatch {
+            deep: true,
+            password_signature: password_source_signature(&scheduler.user_password_signature,
+                &scheduler.passwords.snapshot().scope_signature(&base)),
+            ..tests::watch_batch("one-batch", &base)
+        },
+        inputs,
+        dirty: HashMap::new(), groups,
     };
-    scheduler.apply_completion("one-batch", context, Completed {
+    scheduler.apply_completion(context, Completed {
         cancelled: false, result: Ok(outcome),  outputs,
     }).unwrap();
     scheduler.journal.flush().unwrap();
+    let retained = scheduler.journal.state().entry_by_key(&key(&mixed)).unwrap();
+    assert_eq!(retained.status, EntryStatus::FailedTerminal);
+    assert!(retained.waits_for_layout());
+    assert!(scheduler.journal.state().entry_by_key(&key(&peer)).is_none());
     // Read the actual compressed disk records, not the in-memory submitted JSON.
     let manifest: crate::io::display_store::Manifest = serde_json::from_slice(
         &fs::read(directory.join("events.json")).unwrap()).unwrap();
     let mut recorded = HashMap::new();
+    let mut mixed_events = Vec::new();
     unsafe extern "C" {
         fn LZ4_decompress_safe(src: *const u8, dst: *mut u8, size: i32, capacity: i32) -> i32;
     }
@@ -115,10 +143,16 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
             let block = &data[offset..offset + packed];
             assert_eq!(unsafe { LZ4_decompress_safe(block.as_ptr(), raw.as_mut_ptr(), packed as i32, size as i32) }, size as i32);
             let value: Value = rmp_serde::from_slice(&raw).unwrap();
+            if value["path"].as_str() == mixed.to_str() && value.get("members").is_some() {
+                assert_eq!(value["owner"], "one-batch");
+                mixed_events.push(value["event"].as_str().unwrap().to_owned());
+            }
             if value["event"] != "done" || value.get("members").is_some() { continue; }
-            recorded.insert(watch_path_key(value["path"].as_str().unwrap()), value);
+            recorded.insert(key(value["path"].as_str().unwrap()), value);
         }
     }
+    mixed_events.sort_unstable();
+    assert_eq!(mixed_events, ["done", "failed_terminal"]);
     assert_eq!(recorded.len(), 2);
     assert_eq!(recorded[&key(head)]["success_count"], 2);
     assert_eq!(recorded[&key(head)]["partial_success_count"], 1);
@@ -130,7 +164,8 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
 #[test]
 #[ignore = "requires the real sunpack_gui_tests.exe; run by GUI/runtime CI"]
 fn carrier_segments_keep_individual_cards_and_volume_sets() {
-    use crate::event_log::{gui_contract::{gui_binary, project, Directory}, NativeEventLog};
+    use crate::event_log::{gui_contract::{gui_binary, project}, NativeEventLog};
+    use crate::test_support::Directory;
     use crate::watch_store::{NativeWatchOperations, NativeWatchState};
 
     let binary = gui_binary();
@@ -185,7 +220,7 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
 
     let watch = NativeWatchState::new();
     let candidate = watch_candidate_for_path(&primary, None).unwrap().unwrap();
-    let mut entry = observed_entry(&candidate, "suspended_missing_volume");
+    let mut entry = observed_entry(&candidate, EntryStatus::SuspendedMissingVolume);
     entry.failure_payload.insert("source_group".into(), json!(group.record()));
     entry.failure_payload.insert("segments".into(), blocked);
     let mut changes = NativeWatchOperations::empty();

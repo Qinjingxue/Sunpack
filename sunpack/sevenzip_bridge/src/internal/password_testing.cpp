@@ -2,6 +2,7 @@
 #include "sevenzip_bridge/enc.h"
 
 #include <algorithm>
+#include <new>
 #include <optional>
 
 #include "password_parallel.hpp"
@@ -17,14 +18,10 @@
 #include "sevenzip_status.hpp"
 
 #include "sevenzip_streams.hpp"
-#ifdef _WIN32
 #include "password_proof_property.hpp"
-#endif
 
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
 #ifdef SUP7Z_DEBUG
     thread_local std::size_t observed_read_only_gate_entries = 0;
@@ -454,10 +451,9 @@ namespace sunpack::sevenzip
         struct PasswordProbeCache
         {
             ExtractInputTrace input_trace;
-            OpenedArchiveStream input{};
+            CMyComPtr<IInStream> input;
             CMyComPtr<IInArchive> archive;
-            CMyComPtr<IArchiveOpenCallback> callback;
-            OpenCallback *callback_state = nullptr;
+            CMyComPtr2<IArchiveOpenCallback, OpenCallback> callback;
             bool open_incomplete = false;
             BoundedPasswordProbeSelection selection;
             PasswordTestResult evidence;
@@ -492,12 +488,11 @@ namespace sunpack::sevenzip
                 return alternatives[index];
             }
 
-            void remember(IInArchive* input, IArchiveOpenCallback* open, OpenCallback* state,
+            void remember(IInArchive* input, OpenCallback* open,
                           BoundedPasswordProbeSelection selected, const PasswordTestResult& result)
             {
                 archive = input;
-                callback = open;
-                callback_state = state;
+                callback.SetFromCls(open);
                 selection = selected;
                 evidence = result;
             }
@@ -506,8 +501,7 @@ namespace sunpack::sevenzip
             {
                 if (archive) archive->Close();
                 archive.Release();
-                callback.Release();
-                callback_state = nullptr;
+                callback.SetFromCls(nullptr);
                 open_incomplete = false;
                 clear_alternatives();
             }
@@ -517,6 +511,9 @@ namespace sunpack::sevenzip
         HRESULT probe_read_error(const OpenCallback& open, const ExtractInputTrace& trace, HRESULT operation) {
             auto error = open.input_error();
             if (!FAILED(error)) error = static_cast<HRESULT>(trace.read_hresult);
+            // Return allocation failures to the worker's memory scheduler
+            // before treating an HRESULT as evidence about the archive.
+            if (is_memory_hresult(operation) || is_memory_hresult(error)) throw std::bad_alloc();
             if (!FAILED(error) && open.volume_open_failed()) return FAILED(operation) ? operation : E_FAIL;
             return error;
         }
@@ -609,7 +606,7 @@ namespace sunpack::sevenzip
                 }
             };
             const auto interrupted = [&] {
-                return frontier.passed() || native_job_cancelled() || hr == E_ABORT || hr == E_OUTOFMEMORY;
+                return frontier.passed() || native_job_cancelled() || hr == E_ABORT;
             };
             const auto accepted = [&] { return hr == S_OK && operation == kOpOk; };
             const auto can_try_another = [&] {
@@ -745,28 +742,28 @@ namespace sunpack::sevenzip
             HRESULT hr = S_OK;
             Int32 operation = kOpOk;
             auto selection = cache.selection;
-            probe_available_member(cache.archive, selection, *cache.callback_state, cache, result.archive_type, volumes,
+            probe_available_member(cache.archive, selection, *cache.callback.ClsPtr(), cache, result.archive_type, volumes,
                 password, encrypted, final_read_only, frontier, hr, operation);
             if (frontier.passed()) return {};
             result.operation_result = operation;
-            result.missing_volume = cache.callback_state->missing_volume_requested();
-            if (cache.callback_state->missing_volume_requested() && (hr != S_OK || operation != kOpOk) &&
+            result.missing_volume = cache.callback->missing_volume_requested();
+            if (result.missing_volume && (hr != S_OK || operation != kOpOk) &&
                 !((result.archive_type == L"rar4" || result.archive_type == L"rar5") &&
                   selection.index && looks_wrong_password(hr, operation, encrypted)))
-                return needs_volume_or_tail_damaged_result("probe_volume_callback_not_found", cache.callback_state->missing_volume_name(),
-                    cache.callback_state->password_requested());
+                return needs_volume_or_tail_damaged_result("probe_volume_callback_not_found", cache.callback->missing_volume_name(),
+                    cache.callback->password_requested());
             if (FAILED(hr) && hr != E_NOTIMPL) {
                 result.status = PasswordTestStatus::Error;
                 result.message = "password probe could not read or decode the selected member";
-                result.password_independent_failure = hr == E_ABORT || hr == E_OUTOFMEMORY;
+                result.password_independent_failure = hr == E_ABORT;
                 cache.reset();
-                cache.input.stream.Release();
+                cache.input.Release();
                 return result;
             }
             if (hr == E_NOTIMPL || unsupported_method(operation)) {
-                return unsupported_decoder_result(std::move(result), *cache.callback_state);
+                return unsupported_decoder_result(std::move(result), *cache.callback.ClsPtr());
             }
-            if (!cache.callback_state->password_requested())
+            if (!cache.callback->password_requested())
             {
                 if (hr == S_OK && operation == kOpOk)
                 {
@@ -814,6 +811,7 @@ namespace sunpack::sevenzip
             CMyComPtr<IInArchive> archive;
 
             HRESULT hr = create_in_archive(format, &archive);
+            if (is_memory_hresult(hr)) throw std::bad_alloc();
 
             if (hr != S_OK || !archive)
             {
@@ -826,18 +824,16 @@ namespace sunpack::sevenzip
             auto& input = cache.input;
             // A lane always probes the same logical input. Only its handler
             // and password change as it tries keys or alternate formats.
-            if (!input.stream || input.stream->Seek(0, STREAM_SEEK_SET, nullptr) != S_OK) {
+            if (!input || input->Seek(0, STREAM_SEEK_SET, nullptr) != S_OK) {
                 input = open_archive_stream(archive_path, part_paths, &cache.input_trace,
                     InputPrefetchConfig{false}, input_ranges, volumes.observer(), mode);
             }
 
-            if (!input.opened)
+            if (!input)
             {
-                input.stream.Release();
-
                 const HRESULT error = static_cast<HRESULT>(cache.input_trace.read_hresult);
-                if (mode == ArchiveOpenMode::SfxWithVolumes &&
-                    (error == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || error == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)))
+                if (is_memory_hresult(error)) throw std::bad_alloc();
+                if (mode == ArchiveOpenMode::SfxWithVolumes && is_missing_input_file(error))
                 {
                     result.status = PasswordTestStatus::NeedsVolumeOrTailDamaged;
                     result.message = "split self-extracting archive stub is missing";
@@ -858,7 +854,7 @@ namespace sunpack::sevenzip
                 volumes.observer(), !final_read_only);
             CMyComPtr<IArchiveOpenCallback> open_callback(raw_open_callback);
 
-            hr = archive->Open(input.stream.Interface(), search_limit, open_callback.Interface());
+            hr = archive->Open(input.Interface(), search_limit, open_callback.Interface());
             cache.open_incomplete = FAILED(probe_read_error(*raw_open_callback, cache.input_trace, hr));
             if (cache.open_incomplete) volumes.incomplete_read.store(true, std::memory_order_relaxed);
             // A later handler/search attempt cannot erase an earlier
@@ -876,7 +872,7 @@ namespace sunpack::sevenzip
 
             if (hr != S_OK && cache.open_incomplete)
             {
-                input.stream.Release();
+                input.Release();
                 result.status = PasswordTestStatus::Error;
                 result.message = "archive split volume could not be opened";
                 result.password_independent_failure = !raw_open_callback->password_requested();
@@ -942,7 +938,7 @@ namespace sunpack::sevenzip
             }
             if (defer_small_zip && selection.item_count < large_zip_directory_entries && !raw_open_callback->password_requested() &&
                 !result.missing_volume) {
-                cache.remember(archive.Interface(), open_callback.Interface(), raw_open_callback, selection, result);
+                cache.remember(archive.Interface(), raw_open_callback, selection, result);
                 *defer_small_zip = true;
                 return result;
             }
@@ -961,7 +957,7 @@ namespace sunpack::sevenzip
             // one of those complete members still belongs to this candidate.
             const bool checked_rar_member = (result.archive_type == L"rar4" || result.archive_type == L"rar5") &&
                 selection.index && looks_wrong_password(hr, last_op_res, last_encryption_evidence);
-            if (raw_open_callback->missing_volume_requested() && (hr != S_OK || last_op_res != kOpOk) && !checked_rar_member) {
+            if (result.missing_volume && (hr != S_OK || last_op_res != kOpOk) && !checked_rar_member) {
                 auto missing = needs_volume_or_tail_damaged_result("probe_volume_callback_not_found", raw_open_callback->missing_volume_name(),
                     raw_open_callback->password_requested());
                 archive->Close();
@@ -969,10 +965,10 @@ namespace sunpack::sevenzip
             }
             if (FAILED(hr) && hr != E_NOTIMPL) {
                 archive->Close();
-                input.stream.Release();
+                input.Release();
                 result.status = PasswordTestStatus::Error;
                 result.message = "password probe could not read or decode the selected member";
-                result.password_independent_failure = hr == E_ABORT || hr == E_OUTOFMEMORY;
+                result.password_independent_failure = hr == E_ABORT;
                 return result;
             }
             if (hr == E_NOTIMPL || unsupported_method(last_op_res)) {
@@ -987,7 +983,7 @@ namespace sunpack::sevenzip
             {
                 // The directory opened independently of the key. An unusable
                 // member leaves the parsed handler available to the next key.
-                cache.remember(archive.Interface(), open_callback.Interface(), raw_open_callback, initial_selection, result);
+                cache.remember(archive.Interface(), raw_open_callback, initial_selection, result);
             }
             else archive->Close();
 
@@ -1046,8 +1042,6 @@ namespace sunpack::sevenzip
         return result;
     }
 
-#endif
-
     PasswordTestResult test_password_batch(
         const std::wstring &archive_path,
         const std::vector<std::wstring> &part_paths,
@@ -1059,7 +1053,6 @@ namespace sunpack::sevenzip
         bool scan_only, bool final_read_only, const std::size_t* candidate_indices,
         const VolumeAttemptPlan* volume_plan, bool leave_last_candidate, bool password_verified, ArchiveOpenMode mode)
     {
-#ifdef _WIN32
         const auto formats = extraction_formats_for_hint(format_hint);
         const bool enc = formats.count == 1 && formats.ids[0] == kEncFormatId;
         if (enc && !final_read_only) {
@@ -1282,12 +1275,6 @@ namespace sunpack::sevenzip
         last.matched_index = -1;
         last.message = "wrong password";
         return last;
-#else
-        PasswordTestResult result;
-        result.status = PasswordTestStatus::BackendUnavailable;
-        result.message = "native password testing is only implemented on Windows";
-        return result;
-#endif
     }
 
 } // namespace sunpack::sevenzip

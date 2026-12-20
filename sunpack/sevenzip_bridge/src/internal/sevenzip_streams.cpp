@@ -3,17 +3,17 @@
 namespace sunpack::sevenzip
 {
 
-#ifdef _WIN32
-
-    OpenedArchiveStream open_archive_stream(
+    CMyComPtr<IInStream> open_archive_stream(
         const std::wstring &archive_path,
         const std::vector<std::wstring> &part_paths,
         ExtractInputTrace *trace,
         InputPrefetchConfig prefetch_config,
         const std::vector<ExtractInputRange> &input_ranges, VolumeReadUncertainty* probe_reads, ArchiveOpenMode mode)
     {
-        const auto opened_stream = [&](auto *stream) {
-            return OpenedArchiveStream{CMyComPtr<IInStream>(stream), stream->is_open()};
+        const auto opened_stream = [](auto *stream) {
+            CMyComPtr<IInStream> owner(stream);
+            if (!stream->is_open()) owner.Release();
+            return owner;
         };
         if (!input_ranges.empty())
         {
@@ -28,7 +28,5 @@ namespace sunpack::sevenzip
         const auto &single_path = part_paths.empty() ? archive_path : part_paths.front();
         return opened_stream(new FileInStream(single_path, trace, prefetch_config));
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

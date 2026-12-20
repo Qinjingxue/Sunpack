@@ -4,13 +4,11 @@ import msvcrt
 import os
 import shutil
 import subprocess
-import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 
-import psutil
 import pytest
 
 from tests.helpers.native_build import native_build_dir, selected_build
@@ -311,13 +309,9 @@ def test_concurrent_cold_start_clients_share_one_runtime(package):
     # Unlike warm concurrent requests, this starts every launcher with no state
     # file. A losing bootstrap child must not make its client fail.
     package.configure(performance={"persistent_server_idle_seconds": 60})
-    for _ in range(3):
-        assert package.run("--persistent-shutdown").returncode == 0
-        for state in package.data.glob("runtime-*.state"):
-            try:
-                psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3])).wait(timeout=10)
-            except (FileNotFoundError, psutil.NoSuchProcess):
-                pass
+    for attempt in range(3):
+        if attempt:
+            assert package.json("daemon", "stop")["summary"]["running"] is False
         gate = Barrier(8)
 
         def show_config(_):
@@ -327,17 +321,10 @@ def test_concurrent_cold_start_clients_share_one_runtime(package):
         with ThreadPoolExecutor(max_workers=8) as clients:
             reports = list(clients.map(show_config, range(8)))
         assert all(report["items"][0]["cli"]["language"] == "en" for report in reports)
-        state, = package.data.glob("runtime-*.state")
-        assert psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3])).is_running()
+        assert package.runtime_owner().is_running()
 
 
 def test_cold_start_releases_startup_ownership_before_prompt_completion(package):
-    assert package.run("--persistent-shutdown").returncode == 0
-    for state in package.data.glob("runtime-*.state"):
-        try:
-            psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3])).wait(timeout=10)
-        except (FileNotFoundError, psutil.NoSuchProcess):
-            pass
     prompt = subprocess.Popen(
         [str(package.launcher), "password", "show", "-a"],
         cwd=package.data, env=package.env, stdin=subprocess.PIPE,
@@ -372,7 +359,7 @@ def test_existing_runtime_uses_latest_archive_request_idle_setting(package, tmp_
     package.configure(performance={"persistent_server_idle_seconds": 60})
     assert package.json("scan", archive)["summary"]["archive_count"] == 1
     state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    owner = package.runtime_owner(state)
 
     package.configure(performance={"persistent_server_idle_seconds": 0})
     assert package.json("scan", archive)["summary"]["archive_count"] == 1
@@ -442,7 +429,7 @@ def test_launcher_restarts_while_previous_runtime_drains(package):
     package.configure(performance={"persistent_server_idle_seconds": 60})
     assert package.json("config", "show")["items"]
     state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    owner = package.runtime_owner(state)
     assert package.run("daemon", "stop").returncode == 0
 
     # Model the retiring runtime's ownership range after its listener closes.
@@ -513,8 +500,6 @@ def test_watch_relog_alias_rebuilds_log(package):
 
 @pytest.mark.requires_watch_broker
 def test_watch_persists_completion_across_restart(package, tmp_path):
-    if "SUNPACK_WATCH_BROKER_PIPE_NAME" not in package.env:
-        pytest.skip("The isolated Watch Broker service is required")
     watched = tmp_path / "watched"
     watched.mkdir()
     output = tmp_path / "watch-output"
@@ -528,26 +513,13 @@ def test_watch_persists_completion_across_restart(package, tmp_path):
         package.await_watch_event("done", path=source.name)
     assert next(output.rglob("received.txt")).read_bytes() == b"watch payload"
     assert source.is_file()
-    assert package.run("--persistent-shutdown").returncode == 0
     with package.watch_session():
         package.await_watch_admission()
     assert len(list(output.rglob("received.txt"))) == 1
 
 
-def _await_watch(predicate, description):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.025)
-    pytest.fail(description)
-
-
 @pytest.mark.requires_watch_broker
 def test_continuous_watch_retries_retained_nested_input_after_password_edit(package, tmp_path):
-    if "SUNPACK_WATCH_BROKER_PIPE_NAME" not in package.env:
-        pytest.skip("The isolated Watch Broker service is required")
-
     watched = tmp_path / "watched"
     watched.mkdir()
     output = tmp_path / "out"
@@ -562,11 +534,7 @@ def test_continuous_watch_retries_retained_nested_input_after_password_edit(pack
     incoming = tmp_path / "outer.dat"
     with zipfile.ZipFile(incoming, "w") as archive:
         archive.write(inner, inner.name)
-    settings_path = package.data / "sunpack_config.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["post_extract"]["archive_cleanup_mode"] = "d"
-    settings["recursive_extract"] = "*"
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    package.configure(live=False, post_extract={"archive_cleanup_mode": "d"}, recursive_extract="*")
     package.json("watch", "add", watched, "-o", output, "-d")
     started = package.json("daemon", "start", "-nt")["summary"]
     assert started["started"] and started["running"]
@@ -578,9 +546,9 @@ def test_continuous_watch_retries_retained_nested_input_after_password_edit(pack
 
     source = watched / incoming.name
     incoming.replace(source)
-    _await_watch(
+    wait_for(
         lambda: not source.exists() and any(path.is_file() for path in output.rglob(inner.name)),
-        "Watch did not retain the blocked nested input before removing its parent",
+        "retained blocked nested input after parent removal", timeout=30,
     )
     retained, = (path for path in output.rglob(inner.name) if path.is_file())
     assert not (watched / inner.name).exists()
@@ -590,9 +558,9 @@ def test_continuous_watch_retries_retained_nested_input_after_password_edit(pack
     updated = passwords.with_suffix(".tmp")
     updated.write_text(json.dumps({"passwords": [{"enabled": True, "value": "nested-key"}], "recent_success_history": []}), encoding="utf-8")
     updated.replace(passwords)
-    _await_watch(
+    wait_for(
         lambda: not retained.exists() and any(output.rglob(marker.name)),
-        "Editing the password table did not resume the retained nested archive",
+        "resumption of the nested archive after a password edit", timeout=30,
     )
     status = package.json("watch", "status")["summary"]
     assert status["running"] and status["generation"] == started["generation"]
@@ -604,10 +572,7 @@ def test_continuous_watch_retries_retained_nested_input_after_password_edit(pack
 
 @pytest.mark.requires_watch_broker
 def test_idle_watch_releases_reader_handles_after_foreground_scan(package, tmp_path):
-    settings_path = package.data / "sunpack_config.json"
-    settings = json.loads(settings_path.read_text(encoding="utf-8"))
-    settings["watch"]["runtime_cache_cleanup_idle_seconds"] = 0.25
-    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    package.configure(live=False, watch={"runtime_cache_cleanup_idle_seconds": 0.25})
     inputs = tmp_path / "inputs"
     inputs.mkdir()
     for number in range(128):
@@ -615,18 +580,14 @@ def test_idle_watch_releases_reader_handles_after_foreground_scan(package, tmp_p
             archive.writestr("payload.txt", str(number))
 
     package.json("daemon", "start", "-nt")
-    runtime = package.launcher.parent.parent / "sunpack-runtime.exe"
-    owner = next(
-        process for process in psutil.process_iter(["exe"])
-        if process.info["exe"] and Path(process.info["exe"]) == runtime
-    )
+    owner = package.runtime_owner()
     idle_handles = owner.num_handles()
     assert package.json("scan", inputs)["summary"]["archive_count"] == 128
     # Allow worker transport and its threads to remain warm. Idle Watch must
     # release the archive readers even when all archive work came from CLI.
-    _await_watch(
+    wait_for(
         lambda: owner.num_handles() <= idle_handles + 48,
-        "Watch retained reader handles after foreground archive work became idle",
+        "release of reader handles after foreground archive work became idle", timeout=30,
     )
 
 
@@ -637,11 +598,10 @@ def test_gui_password_edits_are_visible_to_running_runtime(package):
     assert Path(binary).is_file()
     path = package.data / "builtin_passwords.json"
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == []
-    result = subprocess.run(
+    subprocess.run(
         [binary, "--password-add", str(path), " GUI # 中文 "],
         capture_output=True, check=True, timeout=30,
     )
-    assert result.returncode == 0
     assert package.json("password", "show")["items"][0]["builtin_passwords"] == [" GUI # 中文 "]
 
 

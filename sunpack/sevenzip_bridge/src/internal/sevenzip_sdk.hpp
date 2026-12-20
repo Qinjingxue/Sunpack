@@ -1,15 +1,11 @@
 #pragma once
 
 
-#define SUP7Z_NOEXCEPT noexcept
-
 #define Z7_COM_USE_ATOMIC
 
 #include "archive_operations.hpp"
 
 #include "sevenzip_bridge/bridge.hpp"
-
-#ifdef _WIN32
 
 #include <objbase.h>
 
@@ -26,16 +22,12 @@
 
 #include "Common/MyCom.h"
 
-#endif
-
 #include <cstdint>
 
 #include <string>
 
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     using ::IID_IArchiveExtractCallback;
     using ::IID_IArchiveOpenCallback;
@@ -109,7 +101,5 @@ namespace sunpack::sevenzip
 
 
     HRESULT create_in_archive(const GUID &format, IInArchive **archive);
-
-#endif
 
 } // namespace sunpack::sevenzip

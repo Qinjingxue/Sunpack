@@ -33,10 +33,10 @@ fn main() -> std::process::ExitCode {
 #[path = "../tests/unit/lib/test_support.rs"]
 mod test_support;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "../../../benchmarks/native/process_memory.rs"]
 mod benchmark_process_memory;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "../../../benchmarks/native/reader/probe.rs"]
 mod benchmark_reader;

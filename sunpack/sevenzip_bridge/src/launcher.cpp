@@ -1,5 +1,3 @@
-#ifdef _WIN32
-
 #include <windows.h>
 #include <shellapi.h>
 
@@ -1000,5 +998,3 @@ int wmain(int argc, wchar_t** argv) {
     if (pause && should_pause_on_exit(request_arguments, code)) pause_on_exit(language());
     return code;
 }
-
-#endif

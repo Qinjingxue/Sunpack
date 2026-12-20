@@ -117,7 +117,6 @@ def test_plan7_watch_finishes_original_task_after_recursive_blockers(package, tm
     assert not [row for row in watch.display()["history"] if row["event"] == "done"]
     assert (watch.output / "sample" / "wrapper").is_dir()
     assert source.is_file() == (missing is not None)
-    assert package.run("--persistent-shutdown").returncode == 0
     late_volume = download(watch, missing) if missing is not None else None
     watch.start()
 

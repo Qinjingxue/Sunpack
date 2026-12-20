@@ -1,10 +1,9 @@
 use crate::protocol::{FILE_ID_BYTES, MAX_DIRECTORY_RESPONSE_BYTES};
-use crate::ChangeReasons;
+use crate::{ChangeReasons, UsnRecord};
 use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::c_void;
 use std::hash::BuildHasher;
 use std::io;
-use std::ops::ControlFlow::{self, Break, Continue};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::{
@@ -453,54 +452,6 @@ impl JournalBuffer {
     }
 }
 
-fn next_journal_record<'a>(records: &mut &'a [u8]) -> io::Result<&'a [u8]> {
-    if records.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN journal record",
-        ));
-    }
-    let length = u32::from_le_bytes(records[..4].try_into().unwrap()) as usize;
-    if length < 8 || length > records.len() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid USN journal record",
-        ));
-    }
-    let (record, remaining) = records.split_at(length);
-    *records = remaining;
-    Ok(record)
-}
-
-struct UsnRecordLayout {
-    id_width: usize,
-    usn: usize,
-    reason: usize,
-    name_length: Option<usize>,
-}
-
-fn record_layout(record: &[u8]) -> io::Result<Option<UsnRecordLayout>> {
-    if record.len() < 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN record",
-        ));
-    }
-    let major = u16::from_le_bytes(record[4..6].try_into().unwrap());
-    let (id_width, usn, reason, name_length) = match major {
-        2 => (8, 24, 40, Some(56)),
-        3 => (16, 40, 56, Some(72)),
-        4 => (16, 40, 48, None),
-        _ => return Ok(None),
-    };
-    Ok(Some(UsnRecordLayout {
-        id_width,
-        usn,
-        reason,
-        name_length,
-    }))
-}
-
 #[derive(Default)]
 struct DirectoryPageBuilder {
     payload: Vec<u8>,
@@ -584,8 +535,7 @@ fn scan_directories_page(
             ));
         }
         while !records.is_empty() {
-            let record = next_journal_record(&mut records)?;
-            let record = record_directory_changes(record, parents, cursor, end_usn, &mut name)?;
+            let record = record_directory_changes(&mut records, parents, cursor, end_usn, &mut name)?;
             if record.usn >= end_usn {
                 break 'journal;
             }
@@ -620,31 +570,13 @@ struct DirectoryRecord<'a> {
 }
 
 fn record_directory_changes<'a>(
-    record: &[u8],
+    records: &mut &[u8],
     parents: &DirectoryParents,
     start_usn: i64,
     end_usn: i64,
     name: &'a mut String,
 ) -> io::Result<DirectoryRecord<'a>> {
-    let Some(UsnRecordLayout {
-        id_width,
-        usn: usn_offset,
-        name_length,
-        ..
-    }) = record_layout(record)?
-    else {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unknown USN record; fallback scan required",
-        ));
-    };
-    if record.len() < usn_offset + 8 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN directory record",
-        ));
-    }
-    let usn = i64::from_le_bytes(record[usn_offset..usn_offset + 8].try_into().unwrap());
+    let UsnRecord { file_id, usn, bytes: record } = UsnRecord::read(records)?;
     let mut result = DirectoryRecord {
         usn,
         changes: [None; 2],
@@ -652,18 +584,13 @@ fn record_directory_changes<'a>(
     if usn < start_usn || usn >= end_usn {
         return Ok(result);
     }
-    let file = &record[8..8 + id_width];
-    let parent = &record[8 + id_width..8 + 2 * id_width];
-    if let Some(index) = parents.get(file) {
+    let usn_offset = 8 + 2 * file_id.len();
+    let parent = &record[8 + file_id.len()..usn_offset];
+    if let Some(index) = parents.get(file_id) {
         result.changes[0] = Some((u32::from(index), ""));
     }
     if let Some(index) = parents.get(parent) {
-        let Some(length_offset) = name_length else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "USN V4 record requires fallback scan",
-            ));
-        };
+        let length_offset = usn_offset + 32;
         let offset_offset = length_offset + 2;
         if record.len() < offset_offset + 2 {
             return Err(io::Error::new(
@@ -729,15 +656,22 @@ fn scan_change_reasons(
             return Err(io::Error::other("USN observation made no progress"));
         }
         while !records.is_empty() {
-            let record = next_journal_record(&mut records)?;
-            match record_change_reason(record, expected_file_id, previous_usn, current_usn)? {
-                Break(()) => break 'journal,
-                Continue(Some((usn, reason))) => {
-                    found_current |= usn == current_usn;
-                    reasons.observe(reason);
-                }
-                Continue(None) => {}
+            let record = UsnRecord::read(&mut records)?;
+            // The reason follows the USN and timestamp. An incomplete record
+            // invalidates the interval even if it belongs to another file.
+            let offset = 8 + 2 * record.file_id.len() + 16;
+            let bytes = record.bytes.get(offset..offset + 4).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "truncated USN reason")
+            })?;
+            // The kernel returns journal order. Equal USNs still belong to this query.
+            if record.usn > current_usn {
+                break 'journal;
             }
+            if record.usn <= previous_usn || file_id_value(record.file_id) != expected_file_id {
+                continue;
+            }
+            found_current |= record.usn == current_usn;
+            reasons.observe(u32::from_le_bytes(bytes.try_into().unwrap()));
         }
         next_usn = returned_next;
     }
@@ -748,39 +682,6 @@ fn scan_change_reasons(
         ));
     }
     Ok(reasons)
-}
-
-fn record_change_reason(
-    record: &[u8],
-    expected_file_id: u128,
-    previous_usn: i64,
-    current_usn: i64,
-) -> io::Result<ControlFlow<(), Option<(i64, u32)>>> {
-    let Some(UsnRecordLayout {
-        id_width,
-        usn: usn_offset,
-        reason: reason_offset,
-        ..
-    }) = record_layout(record)?
-    else {
-        return Ok(Continue(None));
-    };
-    if record.len() < reason_offset + 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "truncated USN record",
-        ));
-    }
-    let usn = i64::from_le_bytes(record[usn_offset..usn_offset + 8].try_into().unwrap());
-    // The kernel returns journal order. Equal USNs still belong to this query.
-    if usn > current_usn {
-        return Ok(Break(()));
-    }
-    if usn <= previous_usn || file_id_value(&record[8..8 + id_width]) != expected_file_id {
-        return Ok(Continue(None));
-    }
-    let reason = u32::from_le_bytes(record[reason_offset..reason_offset + 4].try_into().unwrap());
-    Ok(Continue(Some((usn, reason))))
 }
 
 fn file_id_value(bytes: &[u8]) -> u128 {

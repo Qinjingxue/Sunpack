@@ -3,8 +3,6 @@
 namespace sunpack::sevenzip
 {
 
-#ifdef _WIN32
-
     bool looks_wrong_password(HRESULT hr, Int32 op_res, bool encryption_evidence)
     {
 
@@ -78,8 +76,6 @@ namespace sunpack::sevenzip
         return "unknown";
     }
 
-#endif
-
     const char *status_name(PasswordTestStatus status)
     {
 
@@ -101,10 +97,6 @@ namespace sunpack::sevenzip
         case PasswordTestStatus::Unsupported:
 
             return "unsupported";
-
-        case PasswordTestStatus::BackendUnavailable:
-
-            return "backend_unavailable";
 
         case PasswordTestStatus::Error:
 

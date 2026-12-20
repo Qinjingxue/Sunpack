@@ -111,17 +111,13 @@ enum FileResource {
 }
 
 pub(crate) struct NativeReadScope {
-    #[cfg(windows)]
     root: Vec<u16>,
-    #[cfg(not(windows))]
-    root: PathBuf,
     guard: Arc<NativeResourceGuard>,
 }
 
 impl NativeReadScope {
     pub(crate) fn new(root: &Path) -> io::Result<Self> {
         let root = normalized_path(root.to_path_buf());
-        #[cfg(windows)]
         let scope_root = {
             use std::os::windows::ffi::OsStrExt;
             let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
@@ -130,8 +126,6 @@ impl NativeReadScope {
             }
             wide
         };
-        #[cfg(not(windows))]
-        let scope_root = root.clone();
         let guard = NativeResourceGuard::register_normalized(ResourcePaths::Single(root))?;
         Ok(Self {
             root: scope_root,
@@ -156,18 +150,15 @@ impl NativeReadScope {
     }
 }
 
-#[cfg(windows)]
 fn handle_path_is_under(file: &File, root: &[u16]) -> io::Result<bool> {
     with_handle_path(file, 0, |path| handle_path_has_root(path, root))
 }
 
-#[cfg(windows)]
 pub(crate) fn resolved_reader_path(file: &File) -> io::Result<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     with_handle_path(file, 0, |path| PathBuf::from(std::ffi::OsString::from_wide(path)))
 }
 
-#[cfg(windows)]
 pub(crate) fn with_handle_path<T>(
     file: &File,
     flags: u32,
@@ -213,7 +204,6 @@ pub(crate) fn with_handle_path<T>(
     }
 }
 
-#[cfg(windows)]
 fn handle_path_has_root(actual: &[u16], root: &[u16]) -> bool {
     // Compare only the root component prefix, directly in the OS buffer. A
     // sibling named root-extra must never inherit this root's promotion guard.
@@ -226,14 +216,6 @@ fn handle_path_has_root(actual: &[u16], root: &[u16]) -> bool {
             .all(|(&unit, &expected)| crate::path_keys::case_key_unit(unit) == expected)
 }
 
-#[cfg(not(windows))]
-fn handle_path_is_under(_file: &File, _root: &Path) -> io::Result<bool> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "scoped probes require Windows",
-    ))
-}
-
 fn open_shared_reader(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     configure_shared_reader(&mut options);
@@ -241,12 +223,8 @@ fn open_shared_reader(path: &Path) -> io::Result<File> {
 }
 
 fn configure_shared_reader(options: &mut std::fs::OpenOptions) {
-    options.read(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0x1 | 0x2 | 0x4);
-    }
+    use std::os::windows::fs::OpenOptionsExt;
+    options.read(true).share_mode(0x1 | 0x2 | 0x4);
 }
 
 impl TrackedFile {
@@ -417,14 +395,7 @@ fn resolve_path(path: PathBuf) -> PathBuf {
 }
 
 fn resource_key(resolved: &Path) -> PathBuf {
-    #[cfg(windows)]
-    {
-        PathBuf::from(crate::path_keys::path_key(&resolved.to_string_lossy()))
-    }
-    #[cfg(not(windows))]
-    {
-        resolved.to_path_buf()
-    }
+    PathBuf::from(crate::path_keys::path_key(&resolved.to_string_lossy()))
 }
 
 /// Path ordering compares components. After removing nested roots, only

@@ -33,14 +33,14 @@ impl Source {
             Path::new(self.path.as_ref()), Some(self.usn), physical_file_generation_from_metadata,
         )
             .ok().flatten().filter(|snapshot| {
-                let change_usn = snapshot.change_usn();
+                let change_usn = snapshot.observation.change_usn;
                 snapshot.captured.object_id() == self.generation.object_id()
                     && snapshot.captured.len == self.generation.len
                     && change_usn >= self.usn
-                    && (change_usn == self.usn || !watch_usn_content_changed(
+                    && !watch_usn_content_changed(
                         self.generation.modified_seconds(), self.usn, snapshot.captured.modified_seconds(),
-                        change_usn, snapshot.change_reasons,
-                    ))
+                        change_usn, snapshot.observation.change_reasons,
+                    )
             })
     }
 
@@ -51,7 +51,7 @@ impl Source {
     }
 
     fn update_snapshot(&mut self, snapshot: SourceSnapshot) {
-        self.usn = snapshot.change_usn();
+        self.usn = snapshot.observation.change_usn;
         self.generation = snapshot.captured;
     }
 }
@@ -343,9 +343,10 @@ impl Index {
         let loaded = (|| -> io::Result<()> {
             let mut reader = wal::Reader::new(File::open(&index.path)?, Kind::DedupWal)?;
             let mut begun = false;
-            while let Some(seq) = reader.next(None)? {
+            while let Some(transaction) = reader.next(None)? {
+                let seq = transaction.seq;
                 if seq != index.seq + 1 { return Err(wal::invalid("deduplication WAL gap")); }
-                let delta: Delta = wal::decode(&reader.payload)?;
+                let delta: Delta = wal::decode(transaction.payload)?;
                 match delta {
                     Delta::Begin(saved, saved_scope, views) if !begun && saved == mode_tag(mode)
                         && saved_scope == scope_tag(scope) && views == index.views => begun = true,
@@ -844,13 +845,13 @@ fn describe_with_snapshots(
                 }
                 sources.push(Source {
                     path,
-                    usn: snapshot.change_usn(),
+                    usn: snapshot.observation.change_usn,
                     generation: snapshot.captured,
                 });
                 id
             };
             let observed = &sources[source as usize];
-            let Some((volume, file)) = observed.generation.object_id() else { return Ok(None); };
+            let (volume, file) = observed.generation.object_id();
             let size = observed.generation.len;
             if view.is_some_and(|view| view.physical_size != size || !view.matches_generation(Some(&observed.generation))) {
                 return Ok(None);

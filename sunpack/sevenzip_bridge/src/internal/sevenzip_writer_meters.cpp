@@ -1,6 +1,5 @@
 #include "sevenzip_writer_meters.hpp"
-
-#ifdef _WIN32
+#include "sevenzip_space_monitor.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,7 +11,6 @@ namespace sunpack::sevenzip
     namespace
     {
 
-        constexpr std::size_t kDefaultBufferCount = 64;
         constexpr std::size_t kMaxBufferCount = 256;
 
         std::size_t configured_size(
@@ -53,7 +51,7 @@ namespace sunpack::sevenzip
     {
         AsyncWriterConfig config;
         config.buffer_count = configured_size(
-            L"SUNPACK_ASYNC_WRITER_BUFFERS", kDefaultBufferCount, 4, kMaxBufferCount);
+            L"SUNPACK_ASYNC_WRITER_BUFFERS", config.buffer_count, 4, kMaxBufferCount);
         config.write_through = configured_flag(L"SUNPACK_ASYNC_WRITER_WRITE_THROUGH");
 #ifdef SUP7Z_DEBUG
         config.buffered_output = configured_flag(L"SUNPACK_ASYNC_WRITER_BUFFERED");
@@ -63,14 +61,16 @@ namespace sunpack::sevenzip
             static_cast<std::size_t>(std::chrono::duration_cast<std::chrono::seconds>(config.idle_timeout).count()),
             0, 24 * 60 * 60);
         config.idle_timeout = std::chrono::seconds(idle_seconds);
-
-        config.space_poll_interval = std::chrono::milliseconds(configured_size(
-            L"SUNPACK_VOLUME_SPACE_POLL_MS", 1000, 50, 60000));
-        config.space_status_report_interval = std::chrono::milliseconds(configured_size(
-            L"SUNPACK_VOLUME_SPACE_STATUS_REPORT_MS", 15000, 1000, 600000));
         return config;
     }
 
+    VolumeSpaceMonitor::Options VolumeSpaceMonitor::configured_options() noexcept
+    {
+        Options options;
+        options.poll_interval = std::chrono::milliseconds(configured_size(
+            L"SUNPACK_VOLUME_SPACE_POLL_MS", static_cast<std::size_t>(options.poll_interval.count()), 50, 60000));
+        options.status_report_interval = std::chrono::milliseconds(configured_size(
+            L"SUNPACK_VOLUME_SPACE_STATUS_REPORT_MS", static_cast<std::size_t>(options.status_report_interval.count()), 1000, 600000));
+        return options;
+    }
 }
-
-#endif

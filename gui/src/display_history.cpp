@@ -213,23 +213,33 @@ const Json& task_layout(const Json& value) {
 }
 bool matches(const Json& value,const std::wstring& query,const std::string& time_query) {
     if(query.empty()) return true;
-    auto contains=[&](const Json& v) { return v.is_string() && nt_case_key(v.get_ref<const std::string&>()).find(query)!=std::wstring::npos; };
-    auto path=value.find("path");
-    if(path!=value.end() && contains(*path)) return true;
+    // Use the same path spelling as the search bits in display_store.rs.
+    // Historical names need no absolute path resolution against today's cwd.
+    auto path_text=[](const Json& record) -> std::string_view {
+        const auto path=record.find("path");
+        if(path==record.end() || !path->is_string()) return {};
+        return path->get_ref<const std::string&>();
+    };
+    auto contains=[&](std::string_view text) {
+        return !text.empty() && fold_path(wide(text)).find(query)!=std::wstring::npos;
+    };
+    const auto path=path_text(value);
+    if(contains(path)) return true;
     auto ts=value.find("ts");
     if(!time_query.empty() && ts!=value.end() && ts->is_number() && task_time(ts->get<double>()).find(time_query)!=std::string::npos) return true;
     const auto& layout=task_layout(value);
-    const auto head=layout.find("path");
-    if(&layout!=&value && head!=layout.end() && contains(*head)) return true;
+    const auto head=&layout==&value?path:path_text(layout);
+    if(head!=path && contains(head)) return true;
     const auto members=layout.find("members");
     if(members!=layout.end() && members->is_array()) for(const auto& member:*members) {
-        if(contains(member)) return true;
-        if(member.is_string() && path_key(wide(member.get_ref<const std::string&>())).find(query)!=std::wstring::npos) return true;
+        if(!member.is_string()) continue;
+        const auto& text=member.get_ref<const std::string&>();
+        if(text!=path && text!=head && contains(text)) return true;
     }
     return false;
 }
 struct TaskRow { Json value; double timestamp=0; };
-TaskRow project_task(const Json& value,const RootIndex& roots,const std::string& language,
+TaskRow project_task(const Json& value,const RootIndex& roots,std::string_view filtered_root,const std::string& language,
     std::unordered_map<std::string,std::string>& labels,std::unordered_set<std::string>& ids) {
     auto input=value.find("path"), event_name=value.find("event");
     if(input==value.end() || !input->is_string() || event_name==value.end() || !event_name->is_string()) return {};
@@ -263,6 +273,7 @@ TaskRow project_task(const Json& value,const RootIndex& roots,const std::string&
     const auto& layout=task_layout(value);
     auto display_path=layout.value("path",path);
     const fs::path source=wide(display_path);
+    const auto root=!filtered_root.empty() && display_path==path?filtered_root:indexed_root(source,roots);
     auto parts=Json::array();
     const bool require_parts=event=="suspended_missing_volume" || layout.value("multipart",false);
     const auto members=layout.find("members");
@@ -294,7 +305,7 @@ TaskRow project_task(const Json& value,const RootIndex& roots,const std::string&
     const auto ts=value.find("ts");
     const auto timestamp=ts!=value.end() && ts->is_number()?ts->get<double>():std::numeric_limits<double>::quiet_NaN();
     return {{{"id",std::move(id)},{"name",utf8(source.filename().wstring())},{"directory",utf8(source.parent_path().wstring())},
-        {"path",std::move(display_path)},{"root",indexed_root(source,roots)},
+        {"path",std::move(display_path)},{"root",root},
         {"statusText",translate(label)},{"time",task_time(timestamp)},{"statusTone",tone},{"parts",std::move(parts)},
         {"error",std::move(error)},{"errorType",std::move(error_type)},{"outputs",std::move(outputs)}},
         std::isfinite(timestamp)?timestamp:0.0};
@@ -330,7 +341,7 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         history.push_back({before?std::min(key,*before):key,&run,{}});
     }
     std::make_heap(history.begin(),history.end(),earlier);
-    auto query=nt_case_key(view.task_query); auto bits=filter(query);
+    const auto query=fold_path(wide(view.task_query)); const auto bits=filter(query);
     // UTC microseconds are already indexed, including in old stores. Check
     // local display time before rejecting the path bloom, decode candidates
     // only, and reuse formatting across records within the same second.
@@ -344,7 +355,7 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         }
         return time_match;
     };
-    auto root_text=nt_case_key(view.task_root); std::replace(root_text.begin(),root_text.end(),L'/',L'\\'); auto root_bits=filter(root_text);
+    const auto root_bits=filter(fold_path(wide(view.task_root)));
     std::vector<TaskRow> projected;
     projected.reserve(PageRows);
     std::unordered_set<std::string> ids;
@@ -447,7 +458,7 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         if(projected.size()>=PageRows || (bytes+(record.raw?record.raw:PageBytes)>PageBytes && !projected.empty())) { more=true; break; }
         // These are independent snapshots. Keep the first card for each ID.
         if(!check_value) value=selected->value(buffers);
-        auto row=project_task(value,root_index,language,labels,ids);
+        auto row=project_task(value,root_index,view.task_root,language,labels,ids);
         if(!row.value.is_null()) {
             needs_sort|=row.timestamp>previous_timestamp;
             previous_timestamp=row.timestamp;

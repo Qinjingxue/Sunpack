@@ -1,16 +1,11 @@
 use super::*;
-struct Sandbox(PathBuf);
-impl Sandbox {
-    fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("sunpack-dedup-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
-        fs::create_dir_all(&p).unwrap(); Self(p)
-    }
+use crate::test_support::Directory;
+impl Directory {
     fn file(&self, name: &str, data: &[u8]) -> ArchiveInput {
         let path = self.0.join(name); fs::write(&path, data).unwrap();
         ArchiveInput::file(path.to_string_lossy().into_owned(), "zip".into(), name.into())
     }
 }
-impl Drop for Sandbox { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); } }
 fn admit(index: &mut Index, input: &ArchiveInput, baseline: bool) -> bool {
     let Some(prepared) = index.prepare_path(&input.entry_path, "scope", &[input], baseline).unwrap() else { return false; };
     finish(index, prepared)
@@ -40,7 +35,7 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
     use std::time::Duration;
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
 
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let mut index = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
     let padding = Delta::Journals(Cow::Owned(vec![("scope".into(), "test-volume".repeat(384), 1)]));
     for _ in 0..1024 {
@@ -91,7 +86,7 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
 
 #[test]
 fn live_identity_alias_lifetime_and_mode_reset() {
-    let dir = Sandbox::new(); let first = dir.file("first.zip", b"confirmed archive bytes");
+    let dir = Directory::new("watch_dedup"); let first = dir.file("first.zip", b"confirmed archive bytes");
     let mut alias = first.clone(); alias.entry_path = dir.0.join("alias.zip").to_string_lossy().into_owned();
     fs::hard_link(&first.entry_path, &alias.entry_path).unwrap();
     let mut index = Index::open(&dir.0.join("index"), WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
@@ -115,7 +110,7 @@ fn live_identity_alias_lifetime_and_mode_reset() {
 }
 #[test]
 fn hash_size_prefilter_concurrent_admission_restart_and_torn_cache() {
-    let dir = Sandbox::new(); let first = dir.file("first.zip", b"same confirmed bytes"); let copy = dir.file("copy.zip", b"same confirmed bytes");
+    let dir = Directory::new("watch_dedup"); let first = dir.file("first.zip", b"same confirmed bytes"); let copy = dir.file("copy.zip", b"same confirmed bytes");
     let alias = dir.0.join("hardlink.zip"); fs::hard_link(&first.entry_path, &alias).unwrap();
     let folder = dir.0.join("index"); let mut index = Index::open(&folder, WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap();
     index.reconcile_journals(&[("scope".into(), "test-volume".into(), 1)]).unwrap();
@@ -155,7 +150,7 @@ fn hash_size_prefilter_concurrent_admission_restart_and_torn_cache() {
 
 #[test]
 fn hash_admission_rechecks_the_path_after_reading() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let first = dir.file("first.zip", b"identical archive bytes");
     let copy = dir.file("copy.zip", b"identical archive bytes");
     let mut index = Index::open(&dir.0.join("index"), WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap();
@@ -176,7 +171,7 @@ fn hash_admission_rechecks_the_path_after_reading() {
 
 #[test]
 fn scope_retirement_discards_an_admission_already_in_flight() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let source = dir.file("input.zip", b"confirmed archive bytes");
     let other = NativeDiscoveryScope::new(
         dir.0.join("other").to_string_lossy().into_owned(), None, vec![],
@@ -200,7 +195,7 @@ fn scope_retirement_discards_an_admission_already_in_flight() {
 
 #[test]
 fn lazy_admission_continues_when_a_hashed_representative_disappears() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let first = dir.file("first.zip", b"identical bytes");
     let second = dir.file("second.zip", b"identical bytes");
     let arrival = dir.file("arrival.zip", b"identical bytes");
@@ -220,7 +215,7 @@ fn lazy_admission_continues_when_a_hashed_representative_disappears() {
 
 #[test]
 fn stale_bucket_resumes_without_using_an_observation_from_before_unlock() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let bytes = b"duplicate bytes";
     let arrival = dir.file("arrival.zip", bytes);
     let mut index = Index::open(&dir.0.join("index"), WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap();
@@ -279,7 +274,7 @@ fn process_exit_recovers_ready_index_but_rebuilds_unpublished_baseline() {
     let test_name = format!("{}::process_exit_recovers_ready_index_but_rebuilds_unpublished_baseline",
         module_path!().split_once("::").unwrap().1);
     for phase in ["ready", "unpublished", "scope_pending"] {
-        let dir = Sandbox::new();
+        let dir = Directory::new("watch_dedup");
         dir.file("first.zip", b"confirmed archive data for process recovery");
         dir.file("copy.zip", b"confirmed archive data for process recovery");
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -308,7 +303,7 @@ fn process_exit_recovers_ready_index_but_rebuilds_unpublished_baseline() {
 
 #[test]
 fn root_and_global_domains_follow_live_scope_ownership() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let root = dir.0.join("root"); let nested = root.join("nested"); let other = dir.0.join("other");
     fs::create_dir_all(&nested).unwrap(); fs::create_dir_all(&other).unwrap();
     let first_path = root.join("first.zip"); let alias_path = nested.join("alias.zip"); let copy_path = other.join("copy.zip");
@@ -369,7 +364,7 @@ fn root_and_global_domains_follow_live_scope_ownership() {
 
 #[test]
 fn lazy_baseline_exhausts_same_size_candidates_and_hardlinks_need_no_hash() {
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let folder = dir.0.join("index");
     let mut index = Index::open(&folder, WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap();
     index.reconcile_journals(&[("scope".into(), "test-volume".into(), 1)]).unwrap();
@@ -404,7 +399,7 @@ fn lazy_baseline_exhausts_same_size_candidates_and_hardlinks_need_no_hash() {
 #[test]
 fn byte_stream_identity_ignores_carrier_and_split_boundaries_but_tracks_every_source() {
     use crate::io::archive_state::{InputExtent, InputPart};
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let mut index = Index::open(&dir.0.join("index"), WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap();
     index.reconcile_journals(&[("scope".into(), "test-volume".into(), 1)]).unwrap();
     let whole = dir.file("whole.zip", b"ABCDEF");
@@ -451,7 +446,7 @@ fn logical_archive_boundaries_and_formats_survive_dedup_replay() {
     use crate::io::archive_state::{InputExtent, InputPart};
     use crate::io::view::{ReadView, ViewMethod};
 
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let folder = dir.0.join("index");
     let open = || Index::open(&folder, WatchDeduplication::Hash, WatchDeduplicationScope::Root,
         ConfiguredViews::parse([Some("plain"), Some("apate:1")].into_iter()).unwrap()).unwrap();
@@ -538,7 +533,7 @@ fn old_watch_request_cannot_index_a_disabled_view_after_reload() {
     use crate::io::archive_state::{InputExtent, InputPart};
     use crate::io::view::{ReadView, ViewMethod};
 
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let old_views = ConfiguredViews::parse([Some("plain"), Some("apate:1")].into_iter()).unwrap();
     let mode = WatchDeduplication::FileId;
     let scope = WatchDeduplicationScope::Root;
@@ -570,7 +565,7 @@ fn old_watch_request_cannot_index_a_disabled_view_after_reload() {
 fn mapped_file_id_survives_different_reverse_run_boundaries_and_reload() {
     use crate::io::archive_state::{InputExtent, InputPart};
     use crate::io::view::{ReadView, ViewMethod};
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let folder = dir.0.join("index");
     let open = || Index::open(&folder, WatchDeduplication::FileId, WatchDeduplicationScope::Root,
         ConfiguredViews::parse([Some("apate:1")].into_iter()).unwrap()).unwrap();
@@ -605,7 +600,7 @@ fn mapped_parts_keep_exact_physical_source_paths() {
     use crate::io::archive_state::{InputExtent, InputPart};
     use crate::io::view::{ReadView, ViewMethod};
 
-    let dir = Sandbox::new();
+    let dir = Directory::new("watch_dedup");
     let first = dir.file("disk", b"ABCDEF");
     let backing = dir.file("backing", b"GHIJKL");
     let second = dir.0.join("DISK");
@@ -638,7 +633,8 @@ fn mapped_parts_keep_exact_physical_source_paths() {
         let actual = if path == second { Path::new(&backing.entry_path) } else { path };
         let snapshot = crate::filesystem::watch_ready_file_snapshot(actual, None, physical_file_generation_from_metadata)?;
         if let Some(snapshot) = &snapshot {
-            assert_eq!(snapshot.captured.modified_seconds(), crate::postprocess::mtime_seconds(&snapshot.metadata));
+            let modified = snapshot.metadata.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+            assert_eq!(snapshot.captured.modified_seconds(), modified.as_secs_f64());
         }
         Ok(snapshot)
     }).unwrap().unwrap();
@@ -653,7 +649,7 @@ fn mapped_parts_keep_exact_physical_source_paths() {
 fn recursion_scope_removes_whole_cross_level_input_and_persists_removal() {
     use crate::io::archive_state::{InputExtent, InputPart};
     for scope_mode in [WatchDeduplicationScope::Root, WatchDeduplicationScope::Global] {
-        let dir = Sandbox::new(); fs::create_dir_all(dir.0.join("child")).unwrap();
+        let dir = Directory::new("watch_dedup"); fs::create_dir_all(dir.0.join("child")).unwrap();
         let head = dir.file("head", b"ABC"); let tail = dir.file("child/tail", b"DEF");
         let mut input = head.clone(); input.mode = OpenMode::NativeVolumes;
         input.parts = [InputExtent { unconfirmed_volume: false, view: None, path: head.entry_path.clone(), start: 0, end: Some(3) },
@@ -680,7 +676,7 @@ fn recursion_scope_removes_whole_cross_level_input_and_persists_removal() {
 
 #[test]
 fn lazy_baseline_aliases_share_one_physical_hash() {
-    let dir = Sandbox::new(); let source = dir.file("source", b"AAAAAA");
+    let dir = Directory::new("watch_dedup"); let source = dir.file("source", b"AAAAAA");
     let mut aliases = Vec::new();
     for number in 0..8 {
         let path = dir.0.join(format!("alias-{number}")); fs::hard_link(&source.entry_path, &path).unwrap();

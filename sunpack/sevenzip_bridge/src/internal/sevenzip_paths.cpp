@@ -1,19 +1,13 @@
 #include "sevenzip_paths.hpp"
 
-#ifdef _WIN32
-
 #include <algorithm>
 
 #include <filesystem>
 
 extern "C" __declspec(dllimport) WCHAR NTAPI RtlDowncaseUnicodeChar(WCHAR source);
 
-#endif
-
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     bool directory_is_empty_or_missing(const std::filesystem::path &path)
     {
@@ -41,7 +35,5 @@ namespace sunpack::sevenzip
 
         return lower_text(std::filesystem::path(path).filename().wstring());
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

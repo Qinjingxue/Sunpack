@@ -305,7 +305,7 @@ impl<'a> FilterPath<'a> {
     }
     fn relative_directory(&self, is_dir: bool) -> &str {
         self.relative_directory.get_or_init(|| {
-            let relative = self.path.strip_prefix(self.root).unwrap_or(self.path);
+            let relative = crate::path_keys::relative_to(self.path, self.root).unwrap_or(self.path);
             let directory = if is_dir {
                 relative
             } else {

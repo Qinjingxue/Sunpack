@@ -1,5 +1,6 @@
 //! Actual Rust writer -> shipped C++ query boundary; no fixture decoder.
 use super::*;
+use crate::test_support::Directory;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
@@ -11,20 +12,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
-pub(crate) struct Directory(pub(crate) PathBuf);
-
-impl Directory {
-    pub(crate) fn new(test: &str) -> Self {
-        let marker = crate::test_support::temp_file(test, b"");
-        let root = Self(marker.with_extension("store"));
-        fs::remove_file(marker).unwrap();
-        fs::create_dir(&root.0).unwrap();
-        root
-    }
-}
-impl Drop for Directory {
-    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
-}
 fn query_output(binary: &Path, path: &Path, filters: [&str; 4]) -> Output {
     Command::new(binary).arg("--project").arg(path).args(filters).output().unwrap()
 }

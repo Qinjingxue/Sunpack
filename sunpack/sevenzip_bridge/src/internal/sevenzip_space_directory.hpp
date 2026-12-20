@@ -2,8 +2,6 @@
 
 #include "sevenzip_space_retry.hpp"
 
-#ifdef _WIN32
-
 #include <filesystem>
 #include <functional>
 #include <system_error>
@@ -51,17 +49,14 @@ namespace sunpack::sevenzip
     // 可暂停的目录创建，全项目唯一的目录创建入口（archive_extract.cpp 的根输出目录创建、
     // sevenzip_callbacks.hpp 的 ensure_directory 都必须调用它，不允许各自写一份重试逻辑）。
     //
-    // 内部只用 non-throwing overload create_directories(path, ec)：会抛 filesystem_error 的
-    // 重载从 noexcept helper 里穿出来等于 std::terminate()。
-    //
     // 返回 true 表示目录已可用；返回 false 时 *out_error 已填充。
     // ensure_no_reparse_ancestors() 仍会抛 filesystem_error，必须由调用方在本 helper 之外
-    // 用 try/catch 包住，不能让它穿进这里的 noexcept。
+    // 用 try/catch 包住。
     inline bool create_directories_with_space_gate(
         const std::filesystem::path &directory,
-        VolumeSpaceGate *gate,
+        VolumeSpaceGate &gate,
         const TerminalPredicate &terminal,
-        std::error_code *out_error) noexcept
+        std::error_code *out_error)
     {
         if (out_error)
         {
@@ -76,10 +71,7 @@ namespace sunpack::sevenzip
             return false;
         }
 
-        // 终态前置检查（调用方语义，不是骨架的一部分）：取消 / draining 时绝不能真的去创建
-        // 目录。只在 gate 存在时检查 —— gate == nullptr 必须保持"只尝试一次、绝不出于终态
-        // 跳过"的旧语义。
-        if (gate != nullptr && terminal && terminal())
+        if (terminal && terminal())
         {
             if (out_error)
             {
@@ -90,9 +82,9 @@ namespace sunpack::sevenzip
 
         const AttemptResult result = retry_with_space_gate(
             gate,
-            [&terminal]() -> const TerminalPredicate & { return terminal; },
+            terminal,
             directory.native(),
-            [&directory]() noexcept -> AttemptResult
+            [&directory]() -> AttemptResult
             {
                 std::error_code ec;
                 std::filesystem::create_directories(directory, ec);
@@ -126,5 +118,3 @@ namespace sunpack::sevenzip
     }
 
 }
-
-#endif

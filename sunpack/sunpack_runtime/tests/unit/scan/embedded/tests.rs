@@ -1134,7 +1134,6 @@ fn finds_signature_split_across_reused_buffer_boundary() {
     let _ = fs::remove_file(path);
 }
 
-#[cfg(windows)]
 #[test]
 fn iocp_matches_reference_scan_across_chunk_boundaries() {
     let mut data = vec![0x11; TEST_IOCP_CHUNK_SIZE * 3 + 123];

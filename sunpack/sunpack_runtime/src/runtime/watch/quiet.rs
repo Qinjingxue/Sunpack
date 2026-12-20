@@ -1,9 +1,8 @@
-use crate::postprocess::WatchCandidateRow;
+use crate::postprocess::{FileBaseline, WatchCandidateRow};
 use crate::scan::catalog::{NativeWatchObservation, QuietSummary};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
-
 
 // The observer and scheduler share one bounded tracker. Notifications may be
 // coalesced for wakeup/catalog work, never for cadence learning.
@@ -28,7 +27,7 @@ struct ActivityInner {
 #[derive(Default)]
 struct ActivityState {
     quiet: Quiet,
-    baseline: Option<(u64, f64, String, i64)>,
+    baseline: Option<FileBaseline>,
     due: Option<Instant>,
     observed: Option<Instant>,
     // A writer can reopen during discovery, before a source claim exists.
@@ -81,10 +80,9 @@ impl Activity {
     }
 
     pub(super) fn saved(value: &NativeWatchObservation) -> Self {
-        let saved = &value.baseline;
         Self::from_state(ActivityState {
             quiet: Quiet { summary: value.quiet, samples: None },
-            baseline: Some((saved.size, saved.mtime, saved.file_id(&mut [0; 32]).to_owned(), saved.change_usn)),
+            baseline: Some(value.baseline),
             ..Default::default()
         })
     }
@@ -94,7 +92,7 @@ impl Activity {
     // from replacing a newer sample collected by the scheduler.
     pub(super) fn capture(&self, path: &std::path::Path, claims: &std::sync::Mutex<super::SourceClaims>, key: &str) -> std::io::Result<Option<Observation>> {
         let mut state = self.0.state.lock().unwrap();
-        let since_usn = state.baseline.as_ref().map(|value| value.3);
+        let since_usn = state.baseline.as_ref().map(|value| value.change_usn);
         let real_probe = || -> std::io::Result<_> {
             Ok(crate::postprocess::watch_candidate_for_path(path, since_usn)?
                 .map(|candidate| (candidate, Instant::now(), super::windows::monotonic_seconds())))
@@ -142,10 +140,7 @@ impl Activity {
         busy: bool,
     ) -> (bool, Option<Instant>, Option<f64>) {
         let state = self.0.state.lock().unwrap();
-        let captured = state.baseline.as_ref().is_some_and(|(size, mtime, id, usn)| {
-            *size == candidate.size && *mtime == candidate.mtime && *id == candidate.observation.file_id
-                && *usn == candidate.observation.change_usn
-        });
+        let captured = state.baseline == Some(candidate.baseline);
         let cadence = if busy { state.retry_cadence() } else { None };
         (captured, state.due, cadence)
     }
@@ -181,7 +176,7 @@ impl Activity {
 
     #[cfg(test)]
     pub(super) fn observed_size(&self) -> Option<u64> {
-        self.0.state.lock().unwrap().baseline.as_ref().map(|baseline| baseline.0)
+        self.0.state.lock().unwrap().baseline.as_ref().map(|baseline| baseline.size)
     }
     pub(super) fn deadline(&self) -> Option<Instant> { self.0.state.lock().unwrap().due }
     pub(super) fn summary(&self) -> QuietSummary {
@@ -204,8 +199,8 @@ impl Activity {
         now: Instant, at: f64, confirmation: f64) {
         let mut state = self.0.state.lock().unwrap();
         if state.observed.is_some_and(|previous| previous > now) { return; }
-        let reset = state.baseline.as_ref().is_some_and(|(size, _, id, _)|
-            *size > candidate.size || *id != candidate.observation.file_id);
+        let reset = state.baseline.as_ref().is_some_and(|before|
+            before.replaced_or_truncated(&candidate.baseline));
         state.quiet.observe(at, is_boundary(candidate), reset, false);
         state.remember(candidate, now);
         state.due = Some(state.quiet.boundary_deadline(now, confirmation));
@@ -227,24 +222,16 @@ impl ActivityState {
 
     fn remember(&mut self, candidate: &WatchCandidateRow, now: Instant) {
         self.observed = Some(now);
-        let observation = &candidate.observation;
-        let (size, mtime, id, usn) = self.baseline.get_or_insert_with(Default::default);
-        *size = candidate.size;
-        *mtime = candidate.mtime;
-        if *id != observation.file_id {
-            id.clone_from(&observation.file_id);
-        }
-        *usn = observation.change_usn;
+        self.baseline = Some(candidate.baseline);
     }
 
     fn record(&mut self, candidate: &WatchCandidateRow, now: Instant, at: f64, reset: bool,
         forced_content_change: Option<bool>) {
         if self.observed.is_some_and(|previous| previous > now) { return; }
         let changed = forced_content_change.unwrap_or_else(||
-            self.baseline.as_ref().is_none_or(|(size, mtime, id, usn)|
-                content_changed(*size, *mtime, id, *usn, candidate)));
-        let reset = self.baseline.as_ref().map_or(reset, |(size, _, id, _)|
-            *size > candidate.size || *id != candidate.observation.file_id);
+            self.baseline.as_ref().is_none_or(|before| before.content_changed(candidate)));
+        let reset = self.baseline.as_ref().map_or(reset, |before|
+            before.replaced_or_truncated(&candidate.baseline));
         let boundary = is_boundary(candidate);
         if changed {
             self.quiet.observe(at, boundary, reset, true);
@@ -272,7 +259,7 @@ const CLOSE: u32 = 0x8000_0000;
 const CONTENT_CLOSE_QUIET_CAP_SECONDS: f64 = 1.0;
 
 pub(super) fn is_boundary(candidate: &WatchCandidateRow) -> bool {
-    candidate.observation.change_reasons.is_some_and(|reasons| reasons.all & CLOSE != 0)
+    candidate.change_reasons.is_some_and(|reasons| reasons.all & CLOSE != 0)
 }
 
 #[derive(Default)]
@@ -396,24 +383,6 @@ fn quantile(samples: &Samples, now: f64) -> f64 {
         }
     }
     weighted[samples.len - 1].0
-}
-
-pub(super) use crate::postprocess::watch_content_changed as content_changed;
-
-pub(super) fn changed(previous: &WatchCandidateRow, current: &WatchCandidateRow) -> bool {
-    content_changed(
-        previous.size,
-        previous.mtime,
-        &previous.observation.file_id,
-        previous.observation.change_usn,
-        current,
-    )
-}
-
-pub(super) fn observation_changed(previous: &WatchCandidateRow, current: &WatchCandidateRow) -> bool {
-    previous.size != current.size || previous.mtime != current.mtime
-        || previous.observation.file_id != current.observation.file_id
-        || previous.observation.change_usn != current.observation.change_usn
 }
 
 pub(super) fn duration(seconds: f64) -> std::time::Duration {

@@ -8,27 +8,20 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from tests.helpers.native_fixture import create_lz4_frames
+from tests.helpers.real_archives import zip_bytes
 from tests.real.archive_boundary import extract_report, failure_kinds
 from tests.real.enc_support import create_enc_case
-
-
-def _zip(entries):
-    stream = io.BytesIO()
-    with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, data in entries.items():
-            archive.writestr(name, data)
-    return stream.getvalue()
 
 
 def test_scan_and_extract_nested_carrier_through_launcher(package, tmp_path):
     input_dir = tmp_path / "input"
     input_dir.mkdir()
-    outer = _zip({"nested.opaque": _zip({"中文.txt": b"nested payload"})})
+    outer = zip_bytes({"nested.opaque": zip_bytes({"中文.txt": b"nested payload"})})
     prefix = b"unrelated prefix data" * 13
     carrier = input_dir / "载体.dat"
     carrier.write_bytes(prefix + outer + b"trailer" * 3)
     archive = input_dir / "plain.unrecognized"
-    archive.write_bytes(_zip({"ordinary.txt": b"ordinary payload"}))
+    archive.write_bytes(zip_bytes({"ordinary.txt": b"ordinary payload"}))
     before = {path: path.read_bytes() for path in input_dir.iterdir()}
 
     report = package.json("scan", "-d", str(input_dir))
@@ -57,7 +50,7 @@ def test_lz4_carrier_boundaries_are_discovered_in_deep_mode(package, tmp_path):
     lz4_end = carrier.stat().st_size
     gap = b"carrier gap"
     with carrier.open("ab") as stream:
-        stream.write(gap + _zip({"peer.txt": b"zip content"}))
+        stream.write(gap + zip_bytes({"peer.txt": b"zip content"}))
 
     ordinary = package.json("scan", carrier)
     assert [item["format"] for item in ordinary["items"]] == ["lz4"]
@@ -174,8 +167,8 @@ def test_mixed_archive_batch_recovers_complete_inputs_and_preserves_missing_volu
     missing[1].unlink()
     before = {path: path.read_bytes() for path in inputs.iterdir()}
     carrier = inputs / "carrier.wrapped"
-    inner = _zip({"nested.txt": b"nested carrier payload"})
-    carrier.write_bytes(b"carrier prefix\0" + _zip({"inner.opaque": inner}) + b"carrier trailer\0")
+    inner = zip_bytes({"nested.txt": b"nested carrier payload"})
+    carrier.write_bytes(b"carrier prefix\0" + zip_bytes({"inner.opaque": inner}) + b"carrier trailer\0")
 
     output = tmp_path / "output"
     report = package.json("extract", "-d", "-r", "*", "-c", "d", "-p", "split-key", "-o", output, inputs, code=1)
@@ -239,13 +232,13 @@ def test_recursive_file_target_admits_related_volumes_in_subdirectories(package,
     head, *members = sorted(inputs.glob("parts.7z.*"))
     for member in members:
         member.rename(subdir / member.name)
-    (subdir / "unselected.zip").write_bytes(_zip({"unselected.txt": b"unselected"}))
+    (subdir / "unselected.zip").write_bytes(zip_bytes({"unselected.txt": b"unselected"}))
 
     # The parent walk skips junctions. An explicit junction remains a separate
     # selected root even when its lexical path lies inside the relation scope.
     linked = tmp_path / "linked"
     linked.mkdir()
-    (linked / "separate.zip").write_bytes(_zip({"separate.txt": b"explicit junction"}))
+    (linked / "separate.zip").write_bytes(zip_bytes({"separate.txt": b"explicit junction"}))
     junction = inputs / "junction"
     subprocess.run(
         [
@@ -274,7 +267,7 @@ def test_concurrent_launcher_requests_reserve_distinct_outputs(package, tmp_path
         folder = tmp_path / name
         folder.mkdir()
         archive = folder / "same.zip"
-        archive.write_bytes(_zip({"wrapper/payload.txt": name.encode()}))
+        archive.write_bytes(zip_bytes({"wrapper/payload.txt": name.encode()}))
         paths.append(archive)
     output = tmp_path / "output"
 
@@ -292,7 +285,7 @@ def test_concurrent_launcher_requests_reserve_distinct_outputs(package, tmp_path
 
 def test_text_extract_reports_progress_and_actual_output_directory(package, tmp_path):
     source = tmp_path / "payload.zip"
-    source.write_bytes(_zip({"hello.txt": b"hello"}))
+    source.write_bytes(zip_bytes({"hello.txt": b"hello"}))
     output = tmp_path / "requested-root"
     result = package.run("extract", "-o", output, source)
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -345,7 +338,7 @@ def test_json_recursive_prompt_and_empty_output_keep_main_contract(package, tmp_
     work.mkdir()
     for answer, name in [("yes\n", "allowed"), ("no\n", "denied")]:
         source = inputs / f"{name}.zip"
-        source.write_bytes(_zip({"inner.zip": _zip({"payload.txt": b"nested"})}))
+        source.write_bytes(zip_bytes({"inner.zip": zip_bytes({"payload.txt": b"nested"})}))
         result = package.run("extract", source, "-nf", "-c", "k", "-r", "?",
                              "-o=", "-j", input=answer, cwd=work)
         assert result.returncode == 0, (result.stdout, result.stderr)

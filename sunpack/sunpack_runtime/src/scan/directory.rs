@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use super::catalog::{catalog_stem, CatalogInput, CatalogRow, FileBaseline, NativeWatchObservation, ScopeCatalog};
+use crate::postprocess::FileBaseline;
+use super::catalog::{catalog_stem, CatalogInput, CatalogRow, NativeWatchObservation, ScopeCatalog};
 use super::path_filter::{FilterPath, PathRule, PathRuleScratch};
 use super::scope::NativeDiscoveryScope;
 use crate::core::config::NumericBounds;
@@ -17,6 +18,7 @@ use crate::analysis_native::volume_anchor::{
 };
 use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
 use crate::io::resource_lifecycle::{NativeReadScope, PromotionCompletion};
+use crate::path_keys::relative_to;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DirectoryEntryRecord {
@@ -298,13 +300,13 @@ impl NativeWorkerManifest {
     pub(crate) fn partial_inventory(self, root: &str, watch: bool, collect_rows: bool) -> (Option<NativeOutputInventory>, Vec<String>) {
         let ManifestFiles::Rows(mut files) = self.files else { return (None, Vec::new()); };
         if !collect_rows && !watch { return (None, Vec::new()); }
+        let prefix = watch.then(|| lexical_normalize_path(Path::new(root)).join(""));
+        let prefix = prefix.as_deref().map(Path::to_string_lossy);
         let mut excluded = Vec::new();
         files.retain(|row| {
             if row.status == 1 { return true; }
-            if watch {
-                if let Some(path) = inventory_file_path(Path::new(root), row) {
-                    excluded.push(path_to_string(&path));
-                }
+            if let Some(path) = prefix.as_deref().and_then(|prefix| inventory_file_path(prefix, &row.path)) {
+                excluded.push(path);
             }
             false
         });
@@ -357,22 +359,26 @@ impl NativeOutputInventory {
         options: &NativeDirectoryScanOptions,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
         let root = lexical_normalize_path(Path::new(&self.root));
-        let (mut files, directory_ends, manifest_prefixes, deduplicate_paths, errors) = match self.files {
+        let (mut files, directory_ends, manifest_prefixes, lossy_paths, errors) = match self.files {
             OutputInventoryFiles::Disk(inventory) => {
                 (inventory.files, Some(inventory.directory_ends), None, inventory.lossy_paths, inventory.errors)
             }
             OutputInventoryFiles::Manifest(manifest) => {
+                let prefix = root.join("");
+                let prefix = prefix.to_string_lossy();
+                let mut lossy = false;
                 let mut records = Vec::with_capacity(manifest.len());
                 let mut prefixes = Vec::with_capacity(manifest.len());
                 for item in manifest {
-                    let Some(path) = inventory_file_path(&root, &item) else {
+                    let Some(path) = inventory_file_path(&prefix, &item.path) else {
                         continue;
                     };
-                    records.push(output_file_record(path_to_string(&path), item.size, item.mtime_ns));
+                    lossy |= item.path.contains(char::REPLACEMENT_CHARACTER);
+                    records.push(output_file_record(path, item.size, item.mtime_ns));
                     // Filtering now owns the path and metadata. Keep only the probe bytes.
                     prefixes.push(item.magic);
                 }
-                (records, None, Some(prefixes), true, DirectoryReadErrors::default())
+                (records, None, Some(prefixes), lossy, DirectoryReadErrors::default())
             }
         };
         let (directories, filtered) = build_inventory_snapshot_views(
@@ -381,7 +387,7 @@ impl NativeOutputInventory {
             directory_ends,
             manifest_prefixes,
             options,
-            deduplicate_paths,
+            lossy_paths,
         );
         if let Some(probes) = options.probes(true, None) {
             probes.populate(&mut files, &mut [], &self.root);
@@ -531,7 +537,7 @@ impl NativeDirectoryScanOptions {
                                     && !filters.parent_rejected(path, root);
                                 cells.push(CatalogProbe {
                                     key: Arc::clone(key),
-                                    id: row.observation.as_ref().and_then(|seen| seen.baseline.physical_id()),
+                                    id: row.observation.as_ref().map(|seen| seen.baseline.file_id.bytes),
                                     cell: (self.probe_plain && record.relation_member_eligible).then(|| {
                                         Arc::clone(row.cheap_anchor.get_or_insert_with(Default::default))
                                     }),
@@ -701,13 +707,13 @@ fn exclude_unready_watch_peer(record: &mut DirectoryEntryRecord, is_target: &dyn
             .iter().any(|staging| ext.eq_ignore_ascii_case(staging)));
     // A catalog scan can predate the last write. Use the existing shared
     // open to bind both the relation geometry and its lease to the same file.
-    let opened = crate::filesystem::with_readable_watch_file(&record.path, !staging, |file| {
+    let opened = crate::filesystem::with_readable_watch_file(Path::new(&record.path), !staging, |file| {
         if let Some(probe) = probe {
             let metadata = file.metadata()?;
             let generation = crate::io::reader::physical_file_generation_from_metadata(file, &metadata)?;
             let mtime = metadata_mtime_ns(&metadata);
             if record.size != Some(generation.len) || record.mtime_ns != mtime
-                || probe.id.is_some_and(|id| generation.object_id().is_some_and(|(_, current)| current != id))
+                || probe.id.is_some_and(|id| generation.object_id().1 != id)
             {
                 // Neither read nor publish tail facts in the previous version's slot.
                 probe.cell = None;
@@ -758,40 +764,39 @@ fn build_inventory_snapshot_views(
     directory_ends: Option<Vec<usize>>,
     manifest_prefixes: Option<Vec<Box<[u8]>>>,
     options: &NativeDirectoryScanOptions,
-    deduplicate_paths: bool,
+    lossy_paths: bool,
 ) -> (Vec<DirectoryEntryRecord>, Vec<usize>) {
-    let mut pre_mtime_accepted = vec![false; raw_files.len()];
-    // A repeated manifest path describes one final file. Discard stale
-    // evidence before filtering, so it cannot admit a rejected replacement.
-    if deduplicate_paths {
-        let mut seen = HashSet::with_capacity(raw_files.len());
+    // The worker numbers collisions before reporting a final relative name.
+    // Only lossy UTF-16 conversion can collapse those names or disk entries.
+    if lossy_paths {
+        let mut seen = HashSet::new();
         for record in raw_files.iter_mut().rev() {
-            if !seen.insert(record.path.as_str()) {
+            if record.path.contains(char::REPLACEMENT_CHARACTER) && !seen.insert(record.path.as_str()) {
                 record.relation_member_eligible = false;
             }
         }
     }
-    if !options.blacklist_rules.is_empty() || !options.whitelist_rules.is_empty() {
-        let mut filters = PathFilterScratch::new(options, false);
-        for record in raw_files.iter_mut().filter(|row| row.relation_member_eligible) {
-            let path = Path::new(&record.path);
-            if filters.rejects(path, root, false) || filters.parent_rejected(path, root) {
-                record.relation_member_eligible = false;
-            }
-        }
-    }
-    let accepts = options.size_filter(raw_files);
-    for (index, record) in raw_files.iter_mut().enumerate() {
-        pre_mtime_accepted[index] = record.relation_member_eligible && accepts(record);
-        if pre_mtime_accepted[index] && !options.accepts_mtime(record.mtime_ns) {
-            record.relation_member_eligible = false;
-        }
+    // As in CLI scans and Watch, mtime is a hard exclusion. A stale part
+    // must neither seed a size exception nor re-enter as a raw sibling.
+    let mut filters = PathFilterScratch::new(options, false);
+    let mut pre_mtime_accepted = Vec::with_capacity(raw_files.len());
+    for record in raw_files.iter_mut() {
+        let path = Path::new(&record.path);
+        let eligible = record.relation_member_eligible
+            && !filters.rejects(path, root, false) && !filters.parent_rejected(path, root);
+        pre_mtime_accepted.push(eligible);
+        record.relation_member_eligible = eligible && options.accepts_mtime(record.mtime_ns);
         if record.relation_member_eligible && record.size == Some(0) {
             record.relation_anchor = Some(probe_volume_anchor_from_head(&record.path, 0, &[]));
         }
     }
-
-    drop(accepts);
+    drop(filters);
+    if options.size_range.is_some() {
+        let accepts = options.size_filter(raw_files);
+        for (eligible, record) in pre_mtime_accepted.iter_mut().zip(raw_files.iter()) {
+            *eligible = *eligible && accepts(record);
+        }
+    }
     if let Some(prefixes) = manifest_prefixes {
         for (record, prefix) in raw_files.iter_mut().zip(prefixes) {
             if !record.relation_member_eligible || record.relation_anchor.is_some() { continue; }
@@ -839,14 +844,19 @@ fn output_file_record(path: String, size: u64, mtime_ns: Option<u64>) -> Directo
     }
 }
 
-fn inventory_file_path(root: &Path, item: &OutputFileRecord) -> Option<PathBuf> {
-    let path = Path::new(&item.path);
-    let normalized = if path.is_absolute() {
-        lexical_normalize_path(path)
-    } else {
-        lexical_normalize_path(&root.join(path))
-    };
-    (normalized != root && path_is_within_root(&normalized, root)).then_some(normalized)
+// Only relative, sanitized components are emitted by the worker, including
+// on replay. Reuse the normalized directory prefix for the entire manifest.
+fn inventory_file_path(prefix: &str, relative: &str) -> Option<String> {
+    let mut path = String::with_capacity(prefix.len() + relative.len());
+    path.push_str(prefix);
+    for (index, part) in relative.split(['/', '\\']).enumerate() {
+        if part.is_empty() || part.ends_with([' ', '.']) || part.contains(':') {
+            return None;
+        }
+        if index != 0 { path.push('\\'); }
+        path.push_str(part);
+    }
+    Some(path)
 }
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -865,25 +875,6 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-#[cfg(windows)]
-fn path_is_within_root(path: &Path, root: &Path) -> bool {
-    if path.starts_with(root) {
-        return true;
-    }
-    let mut path_components = path.components();
-    root.components().all(|root_component| {
-        path_components.next().is_some_and(|path_component| {
-            crate::path_keys::case_key(&path_component.as_os_str().to_string_lossy())
-                == crate::path_keys::case_key(&root_component.as_os_str().to_string_lossy())
-        })
-    })
-}
-
-#[cfg(not(windows))]
-fn path_is_within_root(path: &Path, root: &Path) -> bool {
-    path.starts_with(root)
-}
-
 fn ancestor_directory_records<'a>(
     root: &Path,
     files: impl Iterator<Item = (&'a DirectoryEntryRecord, bool)>,
@@ -896,7 +887,7 @@ fn ancestor_directory_records<'a>(
             }
             match directories.entry(directory) {
                 Entry::Vacant(entry) => {
-                    if !path_is_within_root(directory, root) {
+                    if relative_to(directory, root).is_none_or(|path| path.as_os_str().is_empty()) {
                         break;
                     }
                     entry.insert(accepted);
@@ -1007,7 +998,6 @@ fn walk_output_tree(root: &Path, stats: &mut OutputStats, mut inventory: Option<
                     continue;
                 }
             };
-            #[cfg(windows)]
             if is_reparse_point(&metadata) {
                 continue;
             }
@@ -1060,13 +1050,8 @@ pub(crate) fn walk_reachable_keys(target: &str) -> impl Iterator<Item = String> 
 }
 
 pub(crate) fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    metadata.file_type().is_symlink()
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
 type WatchTarget<'a> = &'a (dyn Fn(&str) -> bool + Sync);
@@ -1335,7 +1320,6 @@ fn scan_directory_impl(
                 continue;
             }
         };
-        #[cfg(windows)]
         if is_reparse_point(&metadata) {
             continue;
         }
@@ -1457,14 +1441,8 @@ impl<'a> PathFilterScratch<'a> {
         if let Some(rejected) = self.directories.get(directory) {
             return *rejected;
         }
-        if crate::path_keys::path_key(&directory.to_string_lossy())
-            == crate::path_keys::path_key(&root.to_string_lossy())
-        {
-            return false;
-        }
-        if !path_is_within_root(directory, root) {
-            return true;
-        }
+        let Some(relative) = relative_to(directory, root) else { return true; };
+        if relative.as_os_str().is_empty() { return false; }
         let rejected = self.parent_rejected(directory, root) || self.rejects(directory, root, true);
         self.directories.insert(directory.to_owned(), rejected);
         rejected
@@ -1472,7 +1450,7 @@ impl<'a> PathFilterScratch<'a> {
 }
 
 fn path_to_string(path: &Path) -> String {
-    path.to_string_lossy().to_string()
+    path.to_string_lossy().into_owned()
 }
 
 fn metadata_mtime_ns(metadata: &fs::Metadata) -> Option<u64> {
@@ -1549,7 +1527,7 @@ impl NativeWatchCatalog {
         &self, paths: &[String], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
         options: &NativeDirectoryScanOptions, dependency_root: Option<&str>,
     ) -> std::io::Result<Vec<(String, HashSet<Arc<str>>)>> {
-        let records = crate::watch_store::active_outputs::records(&self.outputs, paths);
+        let (records, roots) = crate::watch_store::active_outputs::records(&self.outputs, paths);
         if records.is_empty() { return Ok(Vec::new()); }
         let mut tables = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
         let catalogs = tables.edit();
@@ -1558,26 +1536,25 @@ impl NativeWatchCatalog {
             let mut covered = HashSet::new();
             let dependency = dependency_root == Some(scope.key());
             for (key, record) in &records {
-                let contained = dependency || scope.contains_key(key);
-                if !contained && !crate::watch_store::is_path_under(scope.key(), key) {
+                let target_key = match roots.target(scope, key) {
+                    Some(target) => target,
+                    None if dependency => Cow::Borrowed(key.as_ref()),
+                    None => continue,
+                };
+                if crate::path_keys::path_ancestors(&target_key).any(|parent| covered.contains(parent)) {
                     continue;
                 }
                 let path = record.path(key);
-                let (target, target_key) = if contained {
-                    (path, key.as_ref())
-                } else {
-                    (scope.root.as_str(), scope.key())
-                };
-                if crate::path_keys::path_ancestors(target_key).any(|parent| covered.contains(parent)) {
-                    continue;
-                }
+                let target = if target_key == key.as_ref() { Cow::Borrowed(path) }
+                    else { roots.target_path(scope, path, &target_key) };
+                let target = target.as_ref();
                 // Ordinary recursive enumeration never descends through an
                 // interior junction. Publish the physical alias, not both views.
                 if Path::new(target).exists() && !walk_can_reach(scope.key(), target) {
                     // Dependency files use one canonical alias even outside ordinary enumeration.
                     if !dependency || key.as_ref() != crate::path_keys::resolved_path_key(Path::new(path)) { continue; }
                 }
-                let prepared = scan_catalog(options, self, scope, target, true)?;
+                let prepared = scan_catalog(options, self, scope, target, Some(scope.output_inventory(target, dependency)))?;
                 let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
                 let target_key = target_key.trim_end_matches('\\');
@@ -1977,8 +1954,8 @@ impl NativeWatchCatalog {
                 self.extend_visible_paths(scope, true, &mut directories);
             }
         }
-        crate::filesystem::watch_directories_changes_cached_impl(
-            directories, scopes.iter().map(|scope| scope.root.as_str()), volume, journal, start_usn, end_usn, cache,
+        cache.changes(
+            directories, scopes.iter().map(|scope| scope.root.as_str()), volume, journal, start_usn, end_usn,
         )
     }
     pub(crate) fn set_cursor(
@@ -2110,7 +2087,7 @@ fn update_catalog(
     adopt_observations: bool,
 ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
     let target = changed.unwrap_or(&scope.root);
-    let scan = || scan_catalog(options, state, scope, target, false);
+    let scan = || scan_catalog(options, state, scope, target, None);
     let revision = state.catalogs.lock().unwrap_or_else(|e| e.into_inner()).revision;
     let prepared = scan();
     #[cfg(test)]
@@ -2141,11 +2118,10 @@ fn scan_catalog<'a>(
     state: &NativeWatchCatalog,
     scope: &'a NativeDiscoveryScope,
     target: &str,
-    baseline: bool,
+    inventory: Option<NativeDiscoveryScope>,
 ) -> std::io::Result<Option<CatalogScan<'a>>> {
-    let mut effective = if baseline {
-        Cow::Owned(NativeDiscoveryScope::new(target.to_owned(), None, Vec::new()))
-    } else { Cow::Borrowed(scope) };
+    let baseline = inventory.is_some();
+    let mut effective = inventory.map_or(Cow::Borrowed(scope), Cow::Owned);
     let metadata = fs::metadata(target);
     let target_owned = !baseline && state.is_owned(target);
     let target_key = crate::path_keys::path_key(target);
@@ -2257,7 +2233,7 @@ fn apply_catalog_scan(
         let observation = if (baseline || adopt_observations) && !record.is_dir && record.size.is_some_and(|size| size > 0) {
             // Enumeration already supplies size and mtime. Only read the
             // identity/USN once; do not stat every settled output again.
-            match crate::filesystem::watch_file_observation_known_kind(Path::new(&record.path), None, false) {
+            match crate::filesystem::watch_file_observation(Path::new(&record.path)) {
                 Ok(observation) => Some((record.size.unwrap(), record.mtime_ns.unwrap_or(0) as f64 / 1e9, observation)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
@@ -2286,9 +2262,9 @@ fn apply_catalog_scan(
         mutated = true;
         if baseline { catalog.admit_member(key, true, None); }
         if let Some((size, mtime, observed)) = observation {
-            let observed = FileBaseline::new(size, mtime, &observed.file_id, observed.change_usn);
+            let observed = FileBaseline { size, mtime, file_id: observed.file_id, change_usn: observed.change_usn };
             if scope.contains_key(key) {
-                if baseline { catalog.set_generated(key, observed.clone()); }
+                if baseline { catalog.set_generated(key, observed); }
                 catalog.rows.get_mut(key).unwrap().remember_observation(observed, true);
             } else if baseline {
                 catalog.set_generated(key, observed);
@@ -2301,7 +2277,8 @@ fn apply_catalog_scan(
             .filter(|(key, row)| {
                 row.persistent()
                     && row.unseen()
-                    && (baseline || !catalog.generated.contains_key(*key) || effective.contains_key(key))
+                    && (if baseline { !effective.has_exclusions() } else { !catalog.generated.contains_key(*key) }
+                        || effective.contains_key(key))
             })
             .map(|(key, _)| key.to_string())
             .collect();

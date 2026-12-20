@@ -103,7 +103,7 @@ impl PasswordContext {
 
 pub(crate) enum PreparedStatus {
     Status(&'static str, String),
-    ReadFault(ReadFault),
+    ReadFault(Arc<ReadFault>),
 }
 
 impl PreparedStatus {
@@ -128,7 +128,7 @@ impl PreparedStatus {
 
 impl From<ReadFault> for PreparedStatus {
     fn from(fault: ReadFault) -> Self {
-        Self::ReadFault(fault)
+        Self::ReadFault(Arc::new(fault))
     }
 }
 

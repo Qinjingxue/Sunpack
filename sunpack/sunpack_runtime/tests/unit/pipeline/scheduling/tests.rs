@@ -42,7 +42,7 @@ fn failed_pool_retry_keeps_parallel_stage_progress() {
     scheduler.run(1, Origin::Foreground, &cancel, |spawner| {
         let cancel = cancel.clone();
         Box::pin(async move {
-            assert!(stage("first", &cancel).await.is_err());
+            assert!(Stage::Work.enter(&cancel).await.is_err());
             {
                 let admission = state.lock().unwrap();
                 assert_eq!(admission.active, 0);
@@ -53,7 +53,7 @@ fn failed_pool_retry_keeps_parallel_stage_progress() {
                 let barrier = Arc::clone(&barrier);
                 let cancel = cancel.clone();
                 spawner.spawn(Box::pin(async move {
-                    stage("extract", &cancel).await.unwrap();
+                    Stage::Work.enter(&cancel).await.unwrap();
                     barrier.wait();
                 }))
             }).collect();
@@ -74,13 +74,13 @@ fn initialization_failure_settles_requests_and_allows_later_retry() {
     scheduler.fail_pool.store(1, Ordering::Relaxed);
     let child_cancel = cancel.clone();
     let failed = scheduler.prepare_submit().unwrap().submit(1, Origin::Watch, &cancel,
-        move |_| Box::pin(async move { stage("extract", &child_cancel).await }));
+        move |_| Box::pin(async move { Stage::Work.enter(&child_cancel).await }));
     assert!(failed.join().unwrap().is_err());
     assert!(!scheduler.pool.is_retained());
     assert_eq!(scheduler.state.lock().unwrap().active, 0);
     assert_eq!(scheduler.state.lock().unwrap().pending, 0);
     let result = scheduler.run(2, Origin::Foreground, &cancel, |_| Box::pin(async {
-        stage("extract", &cancel).await
+        Stage::Work.enter(&cancel).await
     }));
     assert!(result.is_ok());
     assert_eq!(scheduler.state.lock().unwrap().active, 0);
@@ -105,15 +105,15 @@ fn concurrent_first_stage_initializes_one_shared_pool() {
 fn lightweight_root_does_not_initialize_stage_pool() {
     let scheduler = Scheduler::new();
     assert!(!scheduler.pool.is_retained());
-    let result = scheduler.run(1, Origin::Foreground, &Cancellation::new(), |_| Box::pin(async { 42 }));
+    let result = scheduler.run(1, Origin::Foreground, &Cancellation::default(), |_| Box::pin(async { 42 }));
     assert_eq!(result, 42);
     assert!(!scheduler.pool.is_retained());
-    let error: Result<(), &str> = scheduler.run(2, Origin::Foreground, &Cancellation::new(),
+    let error: Result<(), &str> = scheduler.run(2, Origin::Foreground, &Cancellation::default(),
         |_| Box::pin(async { Err("parse failure") }));
     assert_eq!(error, Err("parse failure"));
     assert!(!scheduler.pool.is_retained());
-    let result = scheduler.run(2, Origin::Foreground, &Cancellation::new(), |_| Box::pin(async {
-        stage("test", &Cancellation::new()).await.unwrap(); 43
+    let result = scheduler.run(2, Origin::Foreground, &Cancellation::default(), |_| Box::pin(async {
+        Stage::Work.enter(&Cancellation::default()).await.unwrap(); 43
     }));
     assert_eq!(result, 43);
     assert!(scheduler.pool.is_retained());
@@ -128,7 +128,7 @@ fn owned_requests_park_without_holding_host_slots() {
     for id in 1..=64 {
         let gate = Arc::clone(&gate);
         let parked = parked.clone();
-        joins.push(scheduler.submit(id, Origin::Watch, &Cancellation::new(), |_| {
+        joins.push(scheduler.submit(id, Origin::Watch, &Cancellation::default(), |_| {
             Box::pin(async move {
                 poll_fn(|cx| {
                     let mut gate = gate.lock().unwrap();
@@ -143,7 +143,7 @@ fn owned_requests_park_without_holding_host_slots() {
         }));
     }
     for _ in 0..64 { arrivals.recv_timeout(Duration::from_secs(10)).unwrap(); }
-    let foreground = scheduler.submit(65, Origin::Foreground, &Cancellation::new(), |spawner| {
+    let foreground = scheduler.submit(65, Origin::Foreground, &Cancellation::default(), |spawner| {
         // This child is queued before the driver registers the root.
         let child = spawner.spawn(Box::pin(async { 7 }));
         Box::pin(child.wait())
@@ -169,9 +169,9 @@ fn owned_control_wake_progresses_while_only_stage_slot_is_blocked() {
     let (progress, progress_rx) = mpsc::channel();
     let gate = Arc::new(Mutex::new((false, None::<Waker>)));
     let signal = Arc::clone(&gate);
-    let join = scheduler.submit(1, Origin::Watch, &Cancellation::new(), |spawner| Box::pin(async move {
+    let join = scheduler.submit(1, Origin::Watch, &Cancellation::default(), |spawner| Box::pin(async move {
         let slow = spawner.spawn(Box::pin(async move {
-            stage("scan", &Cancellation::new()).await.unwrap();
+            Stage::Work.enter(&Cancellation::default()).await.unwrap();
             blocked.send(()).unwrap();
             release_rx.recv().unwrap();
         }));
@@ -209,8 +209,8 @@ fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
     let scheduler = single_slot();
     let (entered, entered_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
-    let active = scheduler.submit(1, Origin::Watch, &Cancellation::new(), |_| Box::pin(async move {
-        stage("scan", &Cancellation::new()).await.unwrap();
+    let active = scheduler.submit(1, Origin::Watch, &Cancellation::default(), |_| Box::pin(async move {
+        Stage::Work.enter(&Cancellation::default()).await.unwrap();
         entered.send(()).unwrap();
         release_rx.recv().unwrap();
     }));
@@ -219,12 +219,12 @@ fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
     let token = cancel.clone();
     let (settled, settled_rx) = mpsc::channel();
     let pending = scheduler.submit(2, Origin::Watch, &cancel, |_| Box::pin(async move {
-        let cancelled = stage("cleanup", &token).await.is_err();
+        let cancelled = Stage::Cleanup.enter(&token).await.is_err();
         settled.send(cancelled).unwrap();
     }));
     // The shared driver's FIFO Start handling has admitted request 2 before
     // this control-only request completes, despite the occupied worker.
-    scheduler.submit(3, Origin::Foreground, &Cancellation::new(), |_| Box::pin(async {})).blocking_wait();
+    scheduler.submit(3, Origin::Foreground, &Cancellation::default(), |_| Box::pin(async {})).blocking_wait();
     assert_eq!(scheduler.state.lock().unwrap().pending, 2);
     cancel.cancel();
     let result = settled_rx.recv_timeout(Duration::from_secs(10));
@@ -252,7 +252,7 @@ fn owned_panic_cancels_and_joins_other_request_writers() {
                 if token.cancelled() { Poll::Ready(()) } else { Poll::Pending }
             }).await;
             drop(subscription);
-            stage("cancel_cleanup", &Cancellation::new()).await.unwrap();
+            Stage::Cleanup.enter(&Cancellation::default()).await.unwrap();
             Cancellation::check_current_io().expect("cleanup must use its own uncancelled native scope");
             finished.store(true, Ordering::Release);
         }));
@@ -280,7 +280,7 @@ fn parked_watch_releases_the_only_host_slot_until_its_event_arrives() {
     let signal = Arc::clone(&event);
     let watch = Arc::clone(&scheduler);
     let watch = std::thread::spawn(move || {
-        watch.run(1, Origin::Watch, &Cancellation::new(), |spawner| {
+        watch.run(1, Origin::Watch, &Cancellation::default(), |spawner| {
             Box::pin(async move {
                 spawner
                     .spawn(Box::pin(poll_fn(move |cx| {
@@ -303,7 +303,7 @@ fn parked_watch_releases_the_only_host_slot_until_its_event_arrives() {
     parked_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let (finished, finished_rx) = mpsc::sync_channel(1);
     let foreground = std::thread::spawn(move || {
-        scheduler.run(2, Origin::Foreground, &Cancellation::new(), |_| {
+        scheduler.run(2, Origin::Foreground, &Cancellation::default(), |_| {
             Box::pin(async move {
                 finished.send(()).unwrap();
             })
@@ -325,7 +325,7 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
     // Two consumers, more items than permits: item zero cannot finish
     // until a later item runs. Nested work must not await another permit.
     let scheduler = single_slot();
-    let results = scheduler.run(1, Origin::Foreground, &Cancellation::new(), |spawner| {
+    let results = scheduler.run(1, Origin::Foreground, &Cancellation::default(), |spawner| {
         Box::pin(async move {
             spawner.consumers.store(2, Ordering::Release);
             let gate = Arc::new(Mutex::new((false, None::<Waker>)));
@@ -416,7 +416,7 @@ fn control_self_wakes_do_not_starve_new_requests() {
     let released = Arc::new(AtomicBool::new(false));
     let gate = Arc::clone(&released);
     let (started, started_rx) = mpsc::channel();
-    let busy = scheduler.submit(1, Origin::Watch, &Cancellation::new(), |_| Box::pin(async move {
+    let busy = scheduler.submit(1, Origin::Watch, &Cancellation::default(), |_| Box::pin(async move {
         let mut started = Some(started);
         poll_fn(|cx| {
             if let Some(started) = started.take() { started.send(()).unwrap(); }
@@ -426,7 +426,7 @@ fn control_self_wakes_do_not_starve_new_requests() {
     }));
     started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let (finished, finished_rx) = mpsc::channel();
-    let other = scheduler.submit(2, Origin::Foreground, &Cancellation::new(), |_| Box::pin(async move {
+    let other = scheduler.submit(2, Origin::Foreground, &Cancellation::default(), |_| Box::pin(async move {
         finished.send(()).unwrap();
     }));
     let result = finished_rx.recv_timeout(Duration::from_secs(10));
@@ -449,12 +449,12 @@ fn stage_pool_respects_available_cores_and_allows_nested_rayon_progress() {
     let (entered, entered_rx) = mpsc::channel();
     let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
     let held = Arc::clone(&gate);
-    let request = scheduler.submit(1, Origin::Watch, &Cancellation::new(), |spawner| Box::pin(async move {
+    let request = scheduler.submit(1, Origin::Watch, &Cancellation::default(), |spawner| Box::pin(async move {
         spawner.bounded_map(0..4, move |index| {
             let gate = Arc::clone(&held);
             let entered = entered.clone();
             Box::pin(async move {
-                stage("scan", &Cancellation::new()).await.unwrap();
+                Stage::Work.enter(&Cancellation::default()).await.unwrap();
                 entered.send(()).unwrap();
                 drop(gate.1.wait_while(gate.0.lock().unwrap(), |ready| !*ready).unwrap());
                 let (a, b) = rayon::join(|| index + 1, || index + 2);
@@ -475,22 +475,20 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
     let scheduler = single_slot();
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
-    let first = scheduler.acquire_or_queue(1, Origin::Watch, 0, &signals, "scan").unwrap();
+    let first = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
     for id in 1..=MAX_PENDING_JOBS {
-        assert!(scheduler.acquire_or_queue(1, Origin::Watch, id, &signals, "scan").is_none());
+        assert!(scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(id, &signals)).is_none());
     }
     {
         let state = scheduler.state.lock().unwrap();
         assert_eq!(state.pending, MAX_PENDING_JOBS);
         assert_eq!(state.waiting.len(), 1);
-        assert_eq!(state.sequence, MAX_PENDING_JOBS as u64);
     }
     assert!(scheduler.withdraw(1, Origin::Watch, 1));
     {
         let state = scheduler.state.lock().unwrap();
         assert_eq!(state.pending, MAX_PENDING_JOBS);
         assert!(state.waiting.is_empty());
-        assert_eq!(state.sequence, MAX_PENDING_JOBS as u64 + 1);
     }
     drop(first);
     for _ in 1..MAX_PENDING_JOBS {
@@ -503,17 +501,17 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
 }
 
 #[test]
-fn stage_priority_aging_and_handshake_capacity_match_main() {
+fn cleanup_precedes_background_work_after_capacity_reduction() {
     let scheduler = Scheduler::with_capacity(2);
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
     scheduler.configure_capacity(100);
     assert_eq!(scheduler.state.lock().unwrap().limit, Some(2));
-    let first = scheduler.acquire_or_queue(1, Origin::Watch, 0, &signals, "scan").unwrap();
-    let second = scheduler.acquire_or_queue(1, Origin::Watch, 1, &signals, "scan").unwrap();
+    let first = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
+    let second = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(1, &signals)).unwrap();
     scheduler.configure_capacity(1);
-    assert!(scheduler.acquire_or_queue(1, Origin::Watch, 2, &signals, "background_scan").is_none());
-    assert!(scheduler.acquire_or_queue(1, Origin::Watch, 3, &signals, "cleanup").is_none());
+    assert!(scheduler.acquire_or_queue(1, Origin::Watch, Stage::Background, &TaskWake::new(2, &signals)).is_none());
+    assert!(scheduler.acquire_or_queue(1, Origin::Watch, Stage::Cleanup, &TaskWake::new(3, &signals)).is_none());
     drop(first);
     assert!(rx.try_recv().is_err(), "lowered capacity must wait for executing work");
     drop(second);
@@ -525,13 +523,6 @@ fn stage_priority_aging_and_handshake_capacity_match_main() {
     drop(slot);
     assert_eq!(scheduler.state.lock().unwrap().pending, 0);
 
-    // main selects six FIFO bucket heads by priority + sequence_age / 32,
-    // breaking ties toward the oldest job, rather than permanently starving background work.
-    let mut queue = StageQueue::default();
-    queue.push(Grant { id: 10, tx: signals.clone(), priority: stage_priority("background"), sequence: 1 });
-    queue.push(Grant { id: 11, tx: signals, priority: stage_priority("cleanup"), sequence: 1601 });
-    assert_eq!(queue.pop(1601).id, 10);
-    assert_eq!(queue.pop(1601).id, 11);
 }
 
 #[test]
@@ -539,7 +530,7 @@ fn ready_batches_drain_in_order_after_foreground_work() {
     let scheduler = single_slot();
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
-    let first = scheduler.acquire_or_queue(0, Origin::Watch, 0, &signals, "scan").unwrap();
+    let first = scheduler.acquire_or_queue(0, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
     for (request, origin, index) in [
         (1, Origin::Watch, 1),
         (1, Origin::Watch, 2),
@@ -547,10 +538,10 @@ fn ready_batches_drain_in_order_after_foreground_work() {
         (3, Origin::Foreground, 4),
         (4, Origin::Watch, 5),
     ] {
-        assert!(scheduler.acquire_or_queue(request, origin, index, &signals, "scan").is_none());
+        assert!(scheduler.acquire_or_queue(request, origin, Stage::Work, &TaskWake::new(index, &signals)).is_none());
     }
     assert!(scheduler.withdraw(2, Origin::Watch, 3));
-    assert!(scheduler.acquire_or_queue(2, Origin::Watch, 6, &signals, "scan").is_none());
+    assert!(scheduler.acquire_or_queue(2, Origin::Watch, Stage::Work, &TaskWake::new(6, &signals)).is_none());
     drop(first);
     let mut order = Vec::new();
     while let Ok(Signal::Granted(id, slot)) = rx.try_recv() {

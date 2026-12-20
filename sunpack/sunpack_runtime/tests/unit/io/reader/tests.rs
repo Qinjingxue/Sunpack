@@ -7,28 +7,21 @@ fn input_recovery_ignores_metadata_only_changes_but_receipts_do_not() {
     let original = capture_file_generation(&path).unwrap();
     let saved = &original;
     let mut changed = original.clone();
-    changed.created = Some((false, 1, 0));
-    #[cfg(windows)]
-    { changed.windows.change_time = changed.windows.change_time.wrapping_add(1); }
+    changed.created = changed.created.wrapping_add(1);
+    changed.change_time = changed.change_time.wrapping_add(1);
     assert!(changed.matches_input(saved));
     assert_ne!(&changed, saved);
     changed.len += 1;
     assert!(!changed.matches_input(saved));
     changed = original.clone();
-    #[cfg(windows)]
-    { changed.windows.write_time = changed.windows.write_time.wrapping_add(1); }
-    #[cfg(not(windows))]
-    { changed.modified = Some((false, 1, 0)); }
+    changed.write_time = changed.write_time.wrapping_add(1);
     assert!(!changed.matches_input(saved));
-    #[cfg(windows)]
-    {
-        changed = original.clone();
-        changed.windows.file_id[0] ^= 1;
-        assert!(!changed.matches_input(saved));
-        changed = original.clone();
-        changed.windows.volume = changed.windows.volume.wrapping_add(1);
-        assert!(!changed.matches_input(saved));
-    }
+    changed = original.clone();
+    changed.file_id[0] ^= 1;
+    assert!(!changed.matches_input(saved));
+    changed = original.clone();
+    changed.volume = changed.volume.wrapping_add(1);
+    assert!(!changed.matches_input(saved));
     std::fs::remove_file(path).unwrap();
 }
 
@@ -597,7 +590,6 @@ fn failed_read_releases_claimed_block() {
     let _ = std::fs::remove_file(path);
 }
 
-#[cfg(windows)]
 fn restore_generation_test_times(file: &File, metadata: &std::fs::Metadata) {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -632,7 +624,6 @@ fn restore_generation_test_times(file: &File, metadata: &std::fs::Metadata) {
         .unwrap();
 }
 
-#[cfg(windows)]
 fn set_generation_test_change_time(file: &File, change_time: i64) {
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
@@ -672,7 +663,6 @@ fn set_generation_test_change_time(file: &File, change_time: i64) {
 }
 
 #[test]
-#[cfg(windows)]
 fn bug_regression_replacement_with_restored_timestamps_uses_new_file_id() {
     let path = temp_file("generation_replace", b"old!");
     let old_path = path.with_extension("old");
@@ -707,7 +697,6 @@ fn bug_regression_replacement_with_restored_timestamps_uses_new_file_id() {
 }
 
 #[test]
-#[cfg(windows)]
 fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     let path = temp_file("generation_overwrite", b"old!");
     let metadata = std::fs::metadata(&path).unwrap();
@@ -718,7 +707,7 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
         options.write(true);
     })
     .unwrap();
-    let initial_generation = windows_file_generation(&initial).unwrap();
+    let initial_generation = physical_file_generation(&initial).unwrap();
     set_generation_test_change_time(&initial, initial_generation.change_time - 10_000_000);
     drop(initial);
     let first = ManagedReader::open(&path).unwrap();
@@ -759,7 +748,7 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     })
     .unwrap();
     restore_generation_test_times(&writer, &metadata);
-    set_generation_test_change_time(&writer, old_source.physical.windows.change_time);
+    set_generation_test_change_time(&writer, old_source.physical.change_time);
     drop(writer);
     invalidate_reader_path(|| &path);
     let current = manager().open_file(&path).unwrap();

@@ -7,7 +7,6 @@ import os
 import random
 import shutil
 import subprocess
-import sys
 import time
 import uuid
 import zipfile
@@ -24,7 +23,7 @@ VHD_MIB = 32
 PAYLOAD_BYTES = 8 * MIB
 DEADLINE_SECONDS = 60
 pytestmark = pytest.mark.skipif(
-    sys.platform != "win32" or not ctypes.windll.shell32.IsUserAnAdmin(),
+    not ctypes.windll.shell32.IsUserAnAdmin(),
     reason="DiskPart requires an elevated Windows process",
 )
 

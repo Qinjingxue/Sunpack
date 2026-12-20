@@ -143,7 +143,7 @@ impl Reports {
                 }
             }).await;
             if !pending { return; }
-            crate::pipeline::stage("report", &crate::pipeline::Cancellation::default()).await
+            crate::pipeline::Stage::Work.enter(&crate::pipeline::Cancellation::default()).await
                 .expect("completion reporting is not cancellable");
             notify();
             if closed { return; }

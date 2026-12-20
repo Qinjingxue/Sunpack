@@ -5,40 +5,27 @@ import os
 import random
 import stat
 import subprocess
-import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
+from functools import partial
 from pathlib import Path
 
 import psutil
 import pytest
 
 from tests.helpers.marker_utils import replace_shared_file
-from tests.helpers.native_fixture import native_fixture
+from tests.helpers.package import wait_for
+from tests.helpers.real_archives import write_zip_member
 
 
 pytestmark = pytest.mark.requires_watch_broker
-
-
-def _wait_for(predicate, message):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.05)
-    pytest.fail(message)
-
-
-def _zip(path, name, payload):
-    with zipfile.ZipFile(path, "w") as archive:
-        archive.writestr(name, payload)
+_wait_for = partial(wait_for, timeout=30, interval=0.05)
 
 
 def _staged_worker(package):
     # Watch startup has already handshaken with this runtime's worker.
-    state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    owner = package.runtime_owner()
     workers = [child for child in owner.children() if child.name() == "sunpack_sevenzip_worker.exe"]
     assert len(workers) == 1, (owner, workers)
     return workers[0]
@@ -69,7 +56,7 @@ def test_watch_source_cleanup_after_metadata_change(package, tmp_path, mode):
     incoming = tmp_path / "source.zip"
     source = watched / incoming.name
     payload = b"metadata change during extraction"
-    _zip(incoming, "member.txt", payload)
+    write_zip_member(incoming, "member.txt", payload)
     original = incoming.read_bytes()
 
     package.configure(runtime={"process_mode": "high"},
@@ -81,7 +68,7 @@ def test_watch_source_cleanup_after_metadata_change(package, tmp_path, mode):
         try:
             incoming.replace(source)
             # The output directory is reserved after the source snapshot.
-            _wait_for((output / "source").is_dir, "Watch did not reserve the output")
+            _wait_for((output / "source").is_dir, "Watch output reservation")
             before = source.stat()
             set_attributes = ctypes.WinDLL("kernel32", use_last_error=True).SetFileAttributesW
             set_attributes.argtypes = (wintypes.LPCWSTR, wintypes.DWORD)
@@ -126,8 +113,8 @@ def test_live_watch_cancel_preserves_concurrent_cli_output_with_same_name(packag
     incoming = tmp_path / "staged.zip"
     source = watched / "same.zip"
     foreground = tmp_path / "same.zip"
-    _zip(incoming, "member.txt", b"cancelled Watch archive")
-    _zip(foreground, "member.txt", b"successful CLI archive")
+    write_zip_member(incoming, "member.txt", b"cancelled Watch archive")
+    write_zip_member(foreground, "member.txt", b"successful CLI archive")
     # A suspended worker cannot acknowledge the foreground CLI priority change.
     package.configure(runtime={"process_mode": "high"}, post_extract={"archive_cleanup_mode": "d"})
     package.json("watch", "add", watched, "-o", output)
@@ -138,10 +125,10 @@ def test_live_watch_cancel_preserves_concurrent_cli_output_with_same_name(packag
             incoming.replace(source)
             started = package.await_watch_event("pipeline_request_started", root=watched)
             watch_output = output / "same(1)"
-            _wait_for(watch_output.is_dir, "Watch did not reserve its collision output")
+            _wait_for(watch_output.is_dir, "Watch collision output reservation")
             cli = executor.submit(package.json, "extract", "-c", "d", "-o", output, foreground)
             cli_output = output / "same(2)"
-            _wait_for(cli_output.is_dir, "CLI did not reserve a distinct output during the Watch batch")
+            _wait_for(cli_output.is_dir, "distinct CLI output during the Watch batch")
             assert not cli.done() and not (watch_output / "member.txt").exists()
             cancelled = package.run("--cancel-watch-batch", started["owner"])
             assert cancelled.returncode == 0, (cancelled.stdout, cancelled.stderr)
@@ -166,8 +153,8 @@ def test_live_watch_cancel_replays_the_new_generation_of_the_same_file(package, 
     incoming = tmp_path / "staged.zip"
     replacement = tmp_path / "updated.zip"
     source = watched / "source.zip"
-    _zip(incoming, "member.txt", b"cancelled generation")
-    _zip(replacement, "member.txt", b"rewritten generation")
+    write_zip_member(incoming, "member.txt", b"cancelled generation")
+    write_zip_member(replacement, "member.txt", b"rewritten generation")
     updated = replacement.read_bytes()
     assert len(updated) == incoming.stat().st_size
 
@@ -178,7 +165,7 @@ def test_live_watch_cancel_replays_the_new_generation_of_the_same_file(package, 
         try:
             incoming.replace(source)
             started = package.await_watch_event("pipeline_request_started", root=watched)
-            _wait_for((output / "source").is_dir, "Watch did not admit the original generation")
+            _wait_for((output / "source").is_dir, "Watch admission of the original generation")
             # Rewrite the mapped source in place while its old request still owns the output.
             with source.open("r+b") as writer:
                 assert writer.write(updated) == len(updated)
@@ -200,12 +187,12 @@ def test_foreground_nested_output_survives_watch_pause_during_extraction(package
     watched.mkdir()
     watch_output = tmp_path / "watch-output"
     inner = tmp_path / "inner.zip"
-    _zip(inner, "generated.txt", b"keep this archive for the user")
+    write_zip_member(inner, "generated.txt", b"keep this archive for the user")
     outer = tmp_path / "outer.zip"
     inner_bytes = inner.read_bytes()
-    _zip(outer, inner.name, inner_bytes)
+    write_zip_member(outer, inner.name, inner_bytes)
     incoming = tmp_path / "live.zip"
-    _zip(incoming, "live.txt", b"independent Watch work")
+    write_zip_member(incoming, "live.txt", b"independent Watch work")
 
     # Start in the foreground CLI's mode before suspending the shared worker.
     package.configure(runtime={"process_mode": "high"})
@@ -219,7 +206,7 @@ def test_foreground_nested_output_survives_watch_pause_during_extraction(package
             worker.suspend()
             try:
                 cli = executor.submit(package.json, "extract", "-r", "1", "-nf", "-o", watched, outer)
-                _wait_for(produced.parent.is_dir, "CLI did not reserve output before the Watch resume")
+                _wait_for(produced.parent.is_dir, "CLI output reservation before Watch resumes")
                 assert package.json("watch", "disable")["summary"]["enabled"] is False
                 package.json("watch", "enable")
                 assert owner.is_running() and not cli.done() and not produced.exists()
@@ -256,8 +243,8 @@ def test_watch_catalog_loss_rebuilds_baseline_without_replaying_existing_sources
     parts[1].replace(missing)
     retained = watched / "retained.zip"
     changed = watched / "changed.zip"
-    _zip(retained, "retained.txt", b"already completed")
-    _zip(changed, "changed.txt", b"old generation")
+    write_zip_member(retained, "retained.txt", b"already completed")
+    write_zip_member(changed, "changed.txt", b"old generation")
 
     package.json("watch", "add", watched, "-o", output)
     with package.watch_session():
@@ -270,12 +257,11 @@ def test_watch_catalog_loss_rebuilds_baseline_without_replaying_existing_sources
     assert [path.read_bytes() for path in output.rglob("changed.txt")] == [b"old generation"]
     assert retained.is_file() and changed.is_file()
     state = package.data / ".sunpack_watch"
-    display = native_fixture("display_events", path=str(state / "events.json"))
+    display = package.watch_display()
     assert any(
         row["event"] == "suspended_missing_volume"
         for row in (*display["history"], *display["live"])
     )
-    assert package.run("--persistent-shutdown").returncode == 0
 
     # Without trusted history, kept sources, offline arrivals, and offline
     # edits all become the baseline. Only the explicit missing-volume blocker
@@ -287,9 +273,9 @@ def test_watch_catalog_loss_rebuilds_baseline_without_replaying_existing_sources
     for path in catalog:
         path.unlink()
     missing.replace(parts[1])
-    _zip(watched / "offline.zip", "offline.txt", b"arrived while stopped")
+    write_zip_member(watched / "offline.zip", "offline.txt", b"arrived while stopped")
     before = changed.stat()
-    _zip(changed, "changed.txt", b"new generation")
+    write_zip_member(changed, "changed.txt", b"new generation")
     os.utime(changed, ns=(before.st_atime_ns, before.st_mtime_ns))
     assert changed.stat().st_size == before.st_size
     with package.watch_session():
@@ -300,16 +286,15 @@ def test_watch_catalog_loss_rebuilds_baseline_without_replaying_existing_sources
     assert not list(output.rglob("offline.txt"))
     assert [path.read_bytes() for path in output.rglob("changed.txt")] == [b"old generation"]
     completed = sorted(path.relative_to(output) for path in output.rglob("*") if path.is_file())
-    assert package.run("--persistent-shutdown").returncode == 0
     for path in state.glob("catalog.*.bin"):
         path.unlink()
     package.json("daemon", "start", "-nt")
     # A new arrival after the baseline is established must still be processed.
     # Stage it outside the root so Watch sees the completed input move into place.
     incoming = tmp_path / "live.zip"
-    _zip(incoming, "live.txt", b"arrived while watching")
+    write_zip_member(incoming, "live.txt", b"arrived while watching")
     incoming.replace(watched / incoming.name)
-    _wait_for(lambda: bool(list(output.rglob("live.txt"))), "Watch ignored an arrival after catalog rebuild")
+    _wait_for(lambda: any(output.rglob("live.txt")), "arrival after catalog rebuild")
     assert package.json("daemon", "stop")["summary"]["running"] is False
     assert [path.read_bytes() for path in output.rglob("live.txt")] == [b"arrived while watching"]
     assert sorted(
@@ -322,10 +307,10 @@ def test_watch_replays_changed_source_without_cancelling_its_batch_siblings(pack
     watched = tmp_path / "watched"
     staging = tmp_path / "staging"
     staging.mkdir()
-    _zip(staging / "source.zip", "source.txt", b"first generation")
-    _zip(staging / "other.zip", "other.txt", b"unrelated batch member")
+    write_zip_member(staging / "source.zip", "source.txt", b"first generation")
+    write_zip_member(staging / "other.zip", "other.txt", b"unrelated batch member")
     replacement = tmp_path / "replacement.zip"
-    _zip(replacement, "source.txt", b"fresh generation")
+    write_zip_member(replacement, "source.txt", b"fresh generation")
     output = tmp_path / "out"
 
     # Start the root observer on the existing parent. Moving the prepared
@@ -333,13 +318,12 @@ def test_watch_replays_changed_source_without_cancelling_its_batch_siblings(pack
     package.json("watch", "add", watched, "-o", output)
     package.json("daemon", "start", "-nt")
     worker = _staged_worker(package)
-    owner = worker.parent()
     worker.suspend()
     try:
         staging.replace(watched)
         _wait_for(
             lambda: (output / "other").is_dir() and (output / "source").is_dir(),
-            "Watch did not admit both sources to the worker",
+            "worker admission of both sources",
         )
         # Keep the mapped file's size and identity. A downloader can overwrite
         # an open archive even when its current mapping prevents replacement.
@@ -358,15 +342,13 @@ def test_watch_replays_changed_source_without_cancelling_its_batch_siblings(pack
     # notification has not arrived yet. Keep the root absent during restart so
     # the durable deferred source can only be resumed when the root returns.
     assert package.json("daemon", "stop")["summary"]["running"] is False
-    assert package.run("--persistent-shutdown").returncode == 0
-    owner.wait(timeout=30)
     worker.wait(timeout=30)
     watched.replace(staging)
     package.json("daemon", "start", "-nt")
     staging.replace(watched)
     _wait_for(
-        lambda: b"fresh generation" in [path.read_bytes() for path in output.rglob("source.txt")],
-        "Watch did not recover the durable source when the root returned",
+        lambda: any(path.read_bytes() == b"fresh generation" for path in output.rglob("source.txt")),
+        "recovery of the durable source after root return",
     )
     assert package.json("daemon", "stop")["summary"]["running"] is False
     assert [path.read_bytes() for path in output.rglob("other.txt")] == [b"unrelated batch member"]
@@ -380,7 +362,7 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
     output = tmp_path / "out"
     incoming = tmp_path / ("incoming.zip" if cancel_before_crash else "incoming.opaque")
     source = watched / incoming.name
-    _zip(incoming, "payload.txt", b"original generation")
+    write_zip_member(incoming, "payload.txt", b"original generation")
     nested_content = random.Random(73).randbytes(4500)
     if not cancel_before_crash:
         # Main's former process-death matrix covered disguise, carriers, nested
@@ -401,7 +383,7 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
             for part in parts:
                 archive.write(part, part.name)
         sibling = fixtures / "sibling.zip"
-        _zip(sibling, "sibling.txt", b"second carrier segment")
+        write_zip_member(sibling, "sibling.txt", b"second carrier segment")
         incoming.write_bytes(
             b"carrier prefix" + incoming.read_bytes() + b"between segments" +
             sibling.read_bytes() + b"carrier suffix"
@@ -417,11 +399,8 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
     package.json("daemon", "start", "-nt")
     worker = _staged_worker(package)
     owner = worker.parent()
-    events = package.data / ".sunpack_watch" / "events.json"
-    batch = None
 
     def admitted():
-        nonlocal batch
         container = output / "incoming"
         if not container.is_dir():
             return False
@@ -429,13 +408,10 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
             # Wait for the first logical segment's output reservation, which
             # used to overwrite the carrier's durable ownership under one key.
             return False
-        try:
-            history = native_fixture("display_events", path=str(events))["history"]
-        except subprocess.CalledProcessError:
-            return False
-        batch = next((row["owner"] for row in history
-                      if row["event"] == "pipeline_request_started"), None)
-        return batch is not None
+        display = package.try_watch_display()
+        if display:
+            return next((row["owner"] for row in display["history"]
+                         if row["event"] == "pipeline_request_started"), None)
 
     # Hold the worker so hard process death (with or without prior cancellation)
     # cannot be mistaken for completed cleanup or an ordinary Watch shutdown.
@@ -443,7 +419,7 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
     owner_stopped = False
     try:
         incoming.replace(source)
-        _wait_for(admitted, "Watch did not admit the archive before cancellation")
+        batch = _wait_for(admitted, "Watch archive admission before cancellation")
         # An uncommitted output must be removed on replay, not adopted as a
         # completed extraction or left as an orphan beside the retried output.
         partial = output / "incoming" / "uncommitted.txt"
@@ -483,17 +459,16 @@ def test_watch_hard_crash_recovers_pending_work_but_preserves_cancellation(packa
         assert not list(output.rglob("nested.data.*"))
         assert not list(watched.glob("nested.data.*"))
         # A second fresh runtime must not replay the recovered generation again.
-        assert package.run("--persistent-shutdown").returncode == 0
         with package.watch_session():
             package.await_watch_admission()
         assert [path.read_bytes() for path in output.rglob("payload.txt")] == expected
         assert list(output.rglob("nested-payload.bin")) == nested_outputs
         assert nested_outputs[0].read_bytes() == nested_content
         return
-    _zip(incoming, "payload.txt", b"replacement generation")
+    write_zip_member(incoming, "payload.txt", b"replacement generation")
     incoming.replace(source)
     with package.watch_session():
-        _wait_for(lambda: any(output.rglob("payload.txt")), "Watch did not process the replacement generation")
+        _wait_for(lambda: any(output.rglob("payload.txt")), "replacement generation output")
     assert [path.read_bytes() for path in output.rglob("payload.txt")] == [b"replacement generation"]
 
 
@@ -560,25 +535,17 @@ def test_watch_configured_user_passwords_decrypt_and_retry_after_reload(package,
     package.configure(user_passwords=["configured-only", "configured-only"])
     package.json("watch", "add", watched, "-o", output)
     package.json("daemon", "start", "-nt")
-    _wait_for(lambda: any(output.rglob("first.txt")), "Configured Watch password was not used")
-    events = package.data / ".sunpack_watch" / "events.json"
-    def blocked():
-        try:
-            display = native_fixture("display_events", path=str(events))
-        except subprocess.CalledProcessError:
-            # The writer can still be publishing the display manifest after
-            # the first output appears; business completion is separate.
-            return False
-        # Password blockers remain live until the source change resolves them;
-        # completed task rows, such as first.7z, belong to history.
-        return any(
+    _wait_for(lambda: any(output.rglob("first.txt")), "extraction using the configured password")
+    package.watch_display(
+        lambda display: any(
             row.get("event") == "failed_password" and "later.7z" in str(row)
             for row in (*display["history"], *display["live"])
-        )
-    _wait_for(blocked, "Second archive did not reach its password blocker")
+        ),
+        "second archive password blocker", timeout=30, interval=0.05,
+    )
     assert not list(output.rglob("later.txt"))
     package.configure(live=True, user_passwords=["configured-only", "edited-only"])
     package.json("watch", "reload")
-    _wait_for(lambda: any(output.rglob("later.txt")), "Config-only password edit did not retry blocker")
+    _wait_for(lambda: any(output.rglob("later.txt")), "password blocker retry after a config-only edit")
     assert [path.read_text(encoding="utf-8") for path in output.rglob("first.txt")] == ["first"]
     assert [path.read_text(encoding="utf-8") for path in output.rglob("later.txt")] == ["later"]

@@ -1295,13 +1295,6 @@ constexpr Message ui_messages[] = {
         "エラーの種類：",
         "오류 유형: ",
     }},
-    {"taskError_backend_unavailable", {
-        "解压后端不可用",
-        "Extraction backend unavailable",
-        "解壓縮引擎無法使用",
-        "展開エンジンを利用できません",
-        "압축 풀기 엔진을 사용할 수 없음",
-    }},
     {"taskError_damaged", {
         "压缩数据损坏",
         "Damaged archive data",

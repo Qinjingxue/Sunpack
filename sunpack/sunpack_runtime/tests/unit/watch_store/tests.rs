@@ -1,5 +1,15 @@
 use super::*;
 
+impl EntryRecord {
+    pub(crate) fn fixture(path: impl Into<String>, status: EntryStatus, size: u64) -> Self {
+        Self {
+            path: path.into(), status, baseline: FileBaseline { size, mtime: 1.0, ..Default::default() },
+            last_error: String::new(), failure_kind: None, failure_payload: Map::new(),
+            layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
+        }
+    }
+}
+
 impl NativeWatchOperations {
     pub(crate) fn pending_fixture(
         updates: impl IntoIterator<Item = PendingUpdate>, force: bool, password_scope: &str, recovery: bool,
@@ -26,7 +36,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
 
     let state = NativeWatchState::new();
     state.apply(&crate::watch_store::NativeWatchOperations::pending_fixture(
-        [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
+        [(owner.clone(), FileBaseline::default(), String::new(), None)],
         false, "", false,
     ));
     let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
@@ -68,7 +78,7 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     let moved = base.join("relocated").to_string_lossy().into_owned();
     let state = NativeWatchState::new();
     let mut operations = crate::watch_store::NativeWatchOperations::pending_fixture(
-        [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
+        [(owner.clone(), FileBaseline::default(), String::new(), None)],
         false, "", false,
     );
     operations.0.push(Operation::Output(watch_path_key(&owner), OutputChange::Start {
@@ -92,7 +102,7 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     // worker publishes a new output. Replay must merge the observation into
     // the ownership present at its WAL position.
     let refresh = crate::watch_store::NativeWatchOperations::pending_fixture(
-        [(PendingObservation(owner.clone(), 42, 1.0, "file-id".into(), 7), String::new(), None)],
+        [(owner.clone(), FileBaseline { size: 42, mtime: 1.0, file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 }, String::new(), None)],
         false, "", false,
     );
     let mut operations = outputs(vec![
@@ -107,7 +117,7 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     let resumed = NativeWatchState::new();
     assert_eq!(resumed.load_snapshot(&snapshot).unwrap(), 2);
     assert_eq!(resumed.pending(&owner).unwrap().active_outputs.values().count(), 3);
-    assert_eq!(resumed.pending(&owner).unwrap().change_usn, 7);
+    assert_eq!(resumed.pending(&owner).unwrap().baseline.change_usn, 7);
     append(3, outputs(vec![OutputChange::Finish {
         task: task.clone(), output: first.clone(), keep: true, identity: None,
     }]));
@@ -172,12 +182,11 @@ fn recovery_publication_orders_concurrent_blocker_changes() {
     let error = format!("{}末尾诊断", "密码不在密码列表中".repeat(512));
     for delete in [true, false] {
         let state = Arc::new(NativeWatchState::new());
-        let record: EntryRecord = serde_json::from_value(serde_json::json!({
-            "path":"c:\\input\\opaque.001", "size":1, "mtime":1.0,
-            "file_id":"", "change_usn":0, "status":"failed_password",
-            "last_error":error, "failure_kind":"wrong_password", "failure_payload":{}, "last_attempt_at":1.0
-        }))
-        .unwrap();
+        let record = EntryRecord {
+            last_error: error.clone(),
+            failure_kind: Some(FailureKind::WrongPassword),
+            ..EntryRecord::fixture(r"c:\input\opaque.001", EntryStatus::FailedPassword, 1)
+        };
         let key = watch_path_key(&record.path);
         state.apply(&NativeWatchOperations(vec![Operation::PutEntry(
             key.clone(),
@@ -192,7 +201,7 @@ fn recovery_publication_orders_concurrent_blocker_changes() {
                 Operation::Delete(Collection::Entries, key)
             } else {
                 let mut record = record;
-                record.status = "suspended_missing_volume".into();
+                record.status = EntryStatus::SuspendedMissingVolume;
                 Operation::PutEntry(key, Arc::new(record))
             };
             worker_state.apply(&NativeWatchOperations(vec![operation]));
@@ -226,11 +235,7 @@ fn recovery_publication_orders_concurrent_blocker_changes() {
 fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     let state = NativeWatchState::new();
     let path = r"C:\input\archive.bin";
-    let record = |path: &str, status: &str, size| Arc::new(EntryRecord {
-        path: path.into(), status: status.into(), size, mtime: 1.0, file_id: String::new(),
-        change_usn: 0, last_error: String::new(), failure_kind: String::new(),
-        failure_payload: Map::new(), layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
-    });
+    let record = |path: &str, status, size| Arc::new(EntryRecord::fixture(path, status, size));
     let set = |path, status, size| {
         let record = record(path, status, size);
         let mut operations = NativeWatchOperations::empty();
@@ -238,18 +243,18 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
         state.apply(&operations);
         record
     };
-    set(path, "failed_password", 1);
+    set(path, EntryStatus::FailedPassword, 1);
     assert!(!state.has_volume_waiters());
-    let first = set(path, "suspended_missing_volume", 1);
+    let first = set(path, EntryStatus::SuspendedMissingVolume, 1);
     let key = watch_path_key(path);
     state.record_volume_check(key.clone(), &first, 1, None);
-    let refreshed = set(path, "suspended_missing_volume", 1);
+    let refreshed = set(path, EntryStatus::SuspendedMissingVolume, 1);
     assert!(!state.volume_check_needed(&key, &refreshed, 1, false));
     assert!(state.volume_check_needed(&key, &refreshed, 2, false));
     assert!(state.has_volume_waiters());
 
     let snapshot = crate::test_support::temp_file("missing_volume_retry_gate", b"");
-    let mut damaged = (*record(r"C:\input\multipart.bin", "failed_terminal", 3)).clone();
+    let mut damaged = (*record(r"C:\input\multipart.bin", EntryStatus::FailedTerminal, 3)).clone();
     damaged.failure_payload.insert("source_group".into(), serde_json::json!({"multipart":true}));
     damaged.layout_checked_at = 42;
     let mut operations = NativeWatchOperations::empty();
@@ -262,6 +267,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     let before = resumed.entry(path).unwrap();
     assert!(resumed.volume_check_needed(&key, &before, 1, false));
     let expected_event = entry_event(&before);
+    assert_eq!(expected_event["error_kind"], "");
     let refresh = resumed.refresh_entry_observation(&key, &before, 2.0, 37);
     let journal = snapshot.with_extension("wal");
     let mut bytes = wal::file_header(Kind::TaskWal).to_vec();
@@ -272,7 +278,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     resumed.replay_segment(&journal, 1, 2).unwrap();
     std::fs::remove_file(journal).unwrap();
     let current = resumed.entry(path).unwrap();
-    assert_eq!((current.mtime, current.change_usn), (2.0, 37));
+    assert_eq!((current.baseline.mtime, current.baseline.change_usn), (2.0, 37));
     assert_eq!(entry_event(&current), expected_event);
     assert!(resumed.refresh_entry_observation(&key, &before, 3.0, 40).is_empty());
     resumed.apply(&NativeWatchOperations::retire_entries([watch_path_key(path)]));
@@ -283,10 +289,10 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     state.apply(&NativeWatchOperations::retire_entries([watch_path_key(&restored.path)]));
     assert!(!resumed.has_volume_waiters());
 
-    let other = set(r"C:\input\other.bin", "suspended_missing_volume", 1);
+    let other = set(r"C:\input\other.bin", EntryStatus::SuspendedMissingVolume, 1);
     let other_key = watch_path_key(&other.path);
     state.record_volume_check(other_key.clone(), &other, 1, None);
-    let replaced = set(path, "suspended_missing_volume", 2);
+    let replaced = set(path, EntryStatus::SuspendedMissingVolume, 2);
     // A lookup finishing for an older entry cannot mark the replacement checked.
     state.record_volume_check(key.clone(), &refreshed, 1, None);
     assert!(state.volume_check_needed(&key, &replaced, 1, false));
@@ -294,7 +300,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     state.apply(&NativeWatchOperations::retire_entries([key.clone()]));
     assert!(!state.lock().volume_checks.contains_key(&key));
     assert!(!state.volume_check_needed(&other_key, &other, 1, false));
-    set(&other.path, "failed_password", 1);
+    set(&other.path, EntryStatus::FailedPassword, 1);
     assert!(!state.has_volume_waiters());
     assert!(state.lock().volume_checks.is_empty());
     std::fs::remove_file(snapshot).unwrap();

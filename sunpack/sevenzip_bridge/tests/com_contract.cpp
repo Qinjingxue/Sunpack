@@ -20,7 +20,6 @@
 
 using namespace sunpack::sevenzip;
 
-#ifdef SUP7Z_DEBUG
 namespace {
 thread_local std::size_t reject_allocations = 0;
 }
@@ -36,7 +35,6 @@ void* operator new(std::size_t size)
 }
 void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
-#endif
 
 namespace {
 
@@ -136,7 +134,7 @@ class EntryArchive final : public CMyUnknownImp, public IInArchive
     Z7_COM_UNKNOWN_IMP_1(IInArchive)
 public:
     EntryArchive(const wchar_t *name, bool is_dir) : name_(name), is_dir_(is_dir) {}
-    HRESULT STDMETHODCALLTYPE GetProperty(UInt32, PROPID prop, PROPVARIANT *value) SUP7Z_NOEXCEPT override
+    HRESULT STDMETHODCALLTYPE GetProperty(UInt32, PROPID prop, PROPVARIANT *value) noexcept override
     {
         PropVariantInit(value);
         if (prop == kpidPath)
@@ -152,15 +150,15 @@ public:
         }
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Open(IInStream *, const UInt64 *, IArchiveOpenCallback *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Close() SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetNumberOfItems(UInt32 *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE Extract(const UInt32 *, UInt32, Int32, IArchiveExtractCallback *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetArchiveProperty(PROPID, PROPVARIANT *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetNumberOfProperties(UInt32 *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetPropertyInfo(UInt32, BSTR *, PROPID *, VARTYPE *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetNumberOfArchiveProperties(UInt32 *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE GetArchivePropertyInfo(UInt32, BSTR *, PROPID *, VARTYPE *) SUP7Z_NOEXCEPT override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Open(IInStream *, const UInt64 *, IArchiveOpenCallback *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Close() noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetNumberOfItems(UInt32 *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE Extract(const UInt32 *, UInt32, Int32, IArchiveExtractCallback *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetArchiveProperty(PROPID, PROPVARIANT *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetNumberOfProperties(UInt32 *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetPropertyInfo(UInt32, BSTR *, PROPID *, VARTYPE *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetNumberOfArchiveProperties(UInt32 *) noexcept override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetArchivePropertyInfo(UInt32, BSTR *, PROPID *, VARTYPE *) noexcept override { return E_NOTIMPL; }
 private:
     const std::wstring name_;
     const bool is_dir_;
@@ -264,13 +262,11 @@ void check_completed_outputs_release_past_decoder_failure()
                   callback->SetOperationResult(kOpOk) == S_OK, "receipt sweep reached");
             check(raw->files_written() == 63, "settled outputs behind a failed decoder receipt are released");
         }
-#ifdef SUP7Z_DEBUG
         check(raw->directory_keys_built_for_test() == 1,
             "consecutive output files in the same directory share the directory check and key");
         // Fail the parent-path allocation during directory sync, after the
         // sweep has released 63 files. Receipt allocation can then succeed.
         reject_allocations = 1;
-#endif
         raw->finalize_output();
         check(raw->files_written() == 64 && trace.items.front().failed &&
               trace.items.front().operation_result == kOpDataError, "finalization retains the failed receipt");
@@ -408,7 +404,7 @@ void check_open_archive_stream_ownership()
     {
         auto input = open_archive_stream(head, parts, nullptr, InputPrefetchConfig{false},
                                          {}, nullptr, ArchiveOpenMode::SfxWithVolumes);
-        IUnknown *unknown = as_unknown(input.stream.Interface());
+        IUnknown *unknown = as_unknown(input.Interface());
         const ULONG after_add_ref = unknown->AddRef();
         const ULONG after_release = unknown->Release();
         check(after_add_ref == 2 && after_release == 1,
@@ -416,7 +412,7 @@ void check_open_archive_stream_ownership()
 
         char bytes[2]{};
         UInt32 read = 0;
-        check(input.opened && input.stream->Read(bytes, sizeof(bytes), &read) == S_OK && read == 1 && bytes[0] == 'a',
+        check(input && input->Read(bytes, sizeof(bytes), &read) == S_OK && read == 1 && bytes[0] == 'a',
               "SFX mode opens the head as a separate volume");
         auto view = std::make_shared<ReadView>();
         view->physical_size = 1;
@@ -429,8 +425,8 @@ void check_open_archive_stream_ownership()
             observed.observed = std::make_unique<std::atomic<bool>[]>(2);
             auto mapped = open_archive_stream(head, {}, nullptr, InputPrefetchConfig{false},
                                               ranges, &observed, mode);
-            check(mapped.opened && mapped.stream->Read(bytes, sizeof(bytes), &read) == S_OK &&
-                  read == 1 && bytes[0] == 'a' && mapped.stream->Read(bytes, sizeof(bytes), &read) == S_OK &&
+            check(mapped && mapped->Read(bytes, sizeof(bytes), &read) == S_OK &&
+                  read == 1 && bytes[0] == 'a' && mapped->Read(bytes, sizeof(bytes), &read) == S_OK &&
                   read == 0 && observed.observed[0] && !observed.observed[1],
                   "reads through the mapped first volume do not observe its named continuation");
         }
@@ -441,17 +437,34 @@ void check_open_archive_stream_ownership()
         ExtractInputTrace trace;
         auto rejected = open_archive_stream(head, {}, &trace, InputPrefetchConfig{false},
                                             ranges, nullptr, ArchiveOpenMode::SfxWithVolumes);
-        check(!rejected.opened && FAILED(static_cast<HRESULT>(trace.read_hresult)),
+        check(!rejected && FAILED(static_cast<HRESULT>(trace.read_hresult)),
               "an invalidated view records an input-open error");
+        observed_range_size_queries = 0;
+        trace = {};
+        ranges.front() = {(root / L"missing.part1").wstring()};
+        rejected = open_archive_stream(head, {}, &trace, InputPrefetchConfig{false},
+                                       ranges, nullptr, ArchiveOpenMode::NativeVolumes);
+        check(!rejected && is_missing_input_file(trace.read_hresult) &&
+              trace.last_source_path == ranges.front().path && observed_range_size_queries == 1,
+              "an unavailable required volume stops stream setup before later slots");
     }
     {
         auto input = open_archive_stream(head, parts, nullptr, InputPrefetchConfig{false},
                                          {}, nullptr, ArchiveOpenMode::NativeVolumes);
         char bytes[2]{};
         UInt32 read = 0;
-        check(input.opened && input.stream->Read(bytes, sizeof(bytes), &read) == S_OK &&
+        check(input && input->Read(bytes, sizeof(bytes), &read) == S_OK &&
               read == 2 && bytes[0] == 'a' && bytes[1] == 'b',
               "a native volume set disguised as executables still reads its full logical stream");
+        // Switching physical files goes through the noexcept Read callback.
+        // A path allocation failure must leave no stale handle on the next seek.
+        input->Seek(0, FILE_BEGIN, nullptr);
+        reject_allocations = 1;
+        const auto hr = input->Read(bytes, sizeof(bytes), &read);
+        reject_allocations = 0;
+        check(hr == E_OUTOFMEMORY && read == 0 && input->Seek(0, FILE_BEGIN, nullptr) == S_OK &&
+              input->Read(bytes, sizeof(bytes), &read) == S_OK && read == 2 && bytes[0] == 'a' && bytes[1] == 'b',
+              "allocation failure during a volume switch leaves a reusable stream");
     }
     std::filesystem::remove_all(root);
 }
@@ -536,33 +549,25 @@ void check_archive_open_start_and_carrier_fallback()
             output.write(reinterpret_cast<const char *>(rar.data()), rar.size());
             output.write(tail.data(), tail.size());
         }
-#ifdef SUP7Z_DEBUG
         observed_logical_read_bytes = 0;
-#endif
         const auto writer = std::make_shared<AsyncFileWriter>();
         const auto result = extract_archive(path.wstring(), {path.wstring()}, {}, L"rar", L"",
             (root / L"output").wstring(), L"", writer);
         check(result.status == PasswordTestStatus::Ok && result.archive_type == L"rar4",
               "RAR4 opens with a generic family hint, including carrier prefix fallback");
-#ifdef SUP7Z_DEBUG
         if (!prefix) {
             check(observed_logical_read_bytes > 0 && observed_logical_read_bytes < (512u << 10),
                   "wrong RAR handler does not consume the large carrier tail");
         }
-#endif
         if (prefix) {
             const std::vector<ExtractInputRange> ranges = {{path.wstring(), prefix, prefix + rar.size(), true}};
-#ifdef SUP7Z_DEBUG
             observed_logical_read_bytes = 0;
-#endif
             const auto carved = extract_archive(path.wstring(), {}, ranges, L"rar", L"",
                 (root / L"carved").wstring(), L"", writer);
             check(carved.status == PasswordTestStatus::Ok && carved.archive_type == L"rar4",
                   "canonical carrier range opens as RAR4");
-#ifdef SUP7Z_DEBUG
             check(observed_logical_read_bytes > 0 && observed_logical_read_bytes < (512u << 10),
                   "canonical carrier range reads stay within the bounded input");
-#endif
         }
     }
     _putenv_s("SUNPACK_SEVENZIP_PREFETCH", previous_prefetch.c_str());
@@ -619,11 +624,19 @@ void check_prefetch_lifetime_and_seek()
 
     wchar_t executable[MAX_PATH]{};
     GetModuleFileNameW(nullptr, executable, MAX_PATH);
-    auto *raw = new FileInStream(executable, nullptr, {true, 64});
+    PipelineTiming timing;
+    ExtractInputTrace trace;
+    trace.pipeline_timing = &timing;
+    auto *raw = new FileInStream(executable, &trace, {true, 64});
     CMyComPtr<IInStream> stream(raw);
     UInt32 read = 0;
     check(stream->Read(bytes, 64, &read) == S_OK && read == 64, "file stream starts with direct read");
+    check(!timing.snapshot().pipeline_wall_ns, "opening reads must not charge time before the pipeline starts");
+    timing.start_pipeline();
     check(stream->Read(bytes, 64, &read) == S_OK && read == 64, "second read establishes contiguous demand");
+    const auto sampled = timing.snapshot();
+    check(sampled.pipeline_wall_ns == sampled.idle_ns + sampled.input_active_ns,
+          "the final input transition must end both the stage and its wall clock");
     check(stream->Read(bytes, 64, &read) == S_OK && read == 64, "file stream reads the prefetched next window");
     UInt64 position = 0;
     check(stream->Seek(0, FILE_CURRENT, &position) == S_OK && position == 192,
@@ -875,9 +888,7 @@ void check_output_path_reservations()
     std::filesystem::path last;
     for (int index = 0; index < 10000; ++index) { last = many.allocate(original, true); }
     check(last == L"entry(10000).txt", "large duplicate group advances without rescanning prior reservations");
-#ifdef SUP7Z_DEBUG
     check(many.path_key_units_for_test() < 150'000, "reservations omit the shared absolute output root");
-#endif
 
     ExtractionReplay interrupted;
     interrupted.initialized = true;
@@ -907,7 +918,6 @@ void check_output_path_reservations()
     std::filesystem::remove_all(root);
 }
 
-#ifdef SUP7Z_DEBUG
 void check_output_allocation_failures()
 {
     const auto root = std::filesystem::temp_directory_path() /
@@ -979,7 +989,6 @@ void check_tentative_output_reservations()
         callback->path_buckets_for_test() >= items,
         "continuing volume did not reserve archive capacity after its successful prefix");
 }
-#endif
 
 } // namespace
 
@@ -998,10 +1007,8 @@ int main()
     check_prefetch_virtual_inputs();
     check_open_archive_stream_ownership();
     check_output_path_reservations();
-#ifdef SUP7Z_DEBUG
     check_output_allocation_failures();
     check_tentative_output_reservations();
-#endif
 
     if (g_failures != 0)
     {

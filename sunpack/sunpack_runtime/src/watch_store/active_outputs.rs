@@ -1,17 +1,80 @@
 //! Process-local output visibility. Recovery receipts live in the task journal;
 //! these reservations end when the final directory inventory is published.
 use super::{watch_path_key, NativeWatchState};
+use crate::path_keys::{path_ancestors, resolved_path_key};
+use crate::scan::scope::NativeDiscoveryScope;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 pub(crate) type ReservationMap = BTreeMap<Arc<str>, Arc<OutputReservation>>;
-pub(crate) type OutputReservations = Arc<Mutex<ReservationMap>>;
+pub(crate) type OutputReservations = Arc<Mutex<OutputIndex>>;
+
+#[derive(Debug, Default)]
+pub(crate) struct OutputIndex {
+    records: ReservationMap,
+    pub(crate) roots: Arc<OutputRoots>,
+}
+
+/// An observer reports its configured spelling, even for a junction root.
+/// Resolve only on attachment or topology changes. The same view also applies
+/// to writers that registered before Watch started or before a mount changed.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputRoots(BTreeMap<String, (String, NativeDiscoveryScope)>);
+
+impl OutputRoots {
+    pub(crate) fn update<'a>(&mut self, scopes: impl Iterator<Item = &'a NativeDiscoveryScope>) {
+        for scope in scopes {
+            let mut physical = resolved_path_key(Path::new(&scope.root));
+            physical.truncate(physical.trim_end_matches('\\').len());
+            if physical == scope.key() {
+                self.0.remove(scope.key());
+            } else {
+                self.0.insert(scope.key().to_owned(), (physical, scope.clone()));
+            }
+        }
+    }
+
+    // A remounted root can reuse a previous writer's literal spelling.
+    // Only the physical reservation belongs to this observer generation.
+    fn resolve<'a>(&self, key: &'a str) -> (Cow<'a, str>, Option<&NativeDiscoveryScope>) {
+        if !self.0.is_empty() {
+            if let Some((physical, scope)) = path_ancestors(key).find_map(|parent| self.0.get(parent)) {
+                if scope.contains_key(key) {
+                    let suffix = &key[scope.key().len()..];
+                    return (Cow::Owned(format!("{physical}{suffix}")), Some(scope));
+                }
+            }
+        }
+        (Cow::Borrowed(key), None)
+    }
+
+    pub(crate) fn target<'a>(&self, scope: &'a NativeDiscoveryScope, key: &'a str) -> Option<Cow<'a, str>> {
+        let Some((physical, _)) = self.0.get(scope.key()) else {
+            return scope.output_target(key).map(Cow::Borrowed);
+        };
+        if physical == key || super::is_path_under(physical, key) {
+            return scope.contains_key(scope.key()).then_some(Cow::Borrowed(scope.key()));
+        }
+        if !super::is_path_under(key, physical) { return None; }
+        let target = format!("{}{}", scope.key(), &key[physical.len()..]);
+        scope.contains_key(&target).then_some(Cow::Owned(target))
+    }
+
+    pub(crate) fn target_path<'a>(&self, scope: &'a NativeDiscoveryScope, path: &str, target: &'a str) -> Cow<'a, str> {
+        if target == scope.key() { return Cow::Borrowed(&scope.root); }
+        let (physical, _) = &self.0[scope.key()];
+        crate::path_keys::relative_to(Path::new(path), Path::new(physical))
+            .map(|tail| Cow::Owned(Path::new(&scope.root).join(tail).to_string_lossy().into_owned()))
+            .unwrap_or(Cow::Borrowed(target))
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct OutputReservation {
     aliases: Box<[OutputAlias]>,
-    identities: Vec<String>,
+    identities: Box<[String]>,
 }
 
 #[derive(Debug)]
@@ -33,73 +96,105 @@ pub(crate) fn covers_path(state: &OutputReservations, path: &str) -> bool {
 }
 
 pub(crate) fn covers_key(state: &OutputReservations, key: &str) -> bool {
-    let data = state.lock().unwrap_or_else(|e| e.into_inner());
-    !data.is_empty() && crate::path_keys::path_ancestors(key).any(|key| data.contains_key(key))
+    state.lock().unwrap_or_else(|e| e.into_inner()).covers(key)
 }
 
-pub(crate) fn owned_roots(state: &Mutex<ReservationMap>, under: &str) -> Vec<String> {
+impl OutputIndex {
+    fn covers(&self, key: &str) -> bool {
+        !self.records.is_empty()
+            && path_ancestors(&self.roots.resolve(key).0).any(|path| self.records.contains_key(path))
+    }
+}
+
+pub(crate) fn owned_roots(state: &OutputReservations, under: &str) -> Vec<String> {
     let key = watch_path_key(under);
     let data = state.lock().unwrap_or_else(|e| e.into_inner());
-    let mut paths: Vec<_> = crate::path_keys::path_ancestors(&key)
-        .filter(|key| data.contains_key(*key)).map(str::to_owned).collect();
+    if data.records.is_empty() { return Vec::new(); }
+    let (key, scope) = data.roots.resolve(&key);
     let prefix = format!("{}\\", key.trim_end_matches('\\'));
-    paths.extend(data.range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
-        .take_while(|(key, _)| key.starts_with(&prefix)).map(|(key, _)| key.to_string()));
-    paths
+    let children = data.records.range::<str, _>((std::ops::Bound::Included(prefix.as_str()), std::ops::Bound::Unbounded))
+        .take_while(|(path, _)| path.starts_with(&prefix)).map(|(path, _)| path.as_ref());
+    path_ancestors(&key).filter(|key| data.records.contains_key(*key)).chain(children)
+        .filter_map(|path| match scope {
+            Some(scope) => data.roots.target(scope, path).map(Cow::into_owned),
+            None => Some(path.to_owned()),
+        }).collect()
 }
 
-pub(crate) fn records(state: &Mutex<ReservationMap>, paths: &[String]) -> ReservationMap {
-    let keys: Vec<_> = paths.iter().map(|path| watch_path_key(path)).collect();
+pub(crate) fn records(state: &OutputReservations, paths: &[String]) -> (ReservationMap, Arc<OutputRoots>) {
+    // Registration stores output_path_aliases, whose keys omit the verbatim prefix.
+    let keys: Vec<_> = paths.iter().map(|path| {
+        crate::path_keys::normalize_windows_extended_prefix(watch_path_key(path))
+    }).collect();
     let data = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = ReservationMap::new();
     for key in keys {
         if records.contains_key(key.as_str()) { continue; }
-        if let Some(record) = data.get(key.as_str()) {
+        if let Some(record) = data.records.get(key.as_str()) {
             for alias in &record.aliases {
-                if data.get(&alias.key).is_some_and(|value| Arc::ptr_eq(value, record)) {
+                if data.records.get(&alias.key).is_some_and(|value| Arc::ptr_eq(value, record)) {
                     records.insert(Arc::clone(&alias.key), Arc::clone(record));
                 }
             }
         }
     }
-    records
+    (records, Arc::clone(&data.roots))
 }
 
-pub(crate) fn release(state: &Mutex<ReservationMap>, records: &ReservationMap) {
+pub(crate) fn release(state: &OutputReservations, records: &ReservationMap) {
     let mut data = state.lock().unwrap_or_else(|e| e.into_inner());
     for (key, record) in records {
-        if data.get(key).is_some_and(|value| Arc::ptr_eq(value, record)) {
-            data.remove(key);
+        if data.records.get(key).is_some_and(|value| Arc::ptr_eq(value, record)) {
+            data.records.remove(key);
         }
     }
 }
 
-pub(crate) fn register(outputs: &OutputReservations, paths: &[String], identities: &[&str]) {
-    let aliases = paths.iter().map(|path| {
+pub(crate) enum Registration {
+    Create,
+    Relocate,
+}
+
+// A nested create shares its ancestor's lifetime. A relocation replaces the
+// old reservation even if one of its aliases is already present.
+pub(crate) fn register(
+    outputs: &OutputReservations,
+    paths: &[String],
+    identities: &[&str],
+    mode: Registration,
+) -> bool {
+    let aliases: Box<[_]> = paths.iter().map(|path| {
         let key = watch_path_key(path);
         let spelling = (*path != key).then(|| Box::from(path.as_str()));
         OutputAlias { key: Arc::from(key), spelling }
     }).collect();
-    let record = Arc::new(OutputReservation { aliases,
-        identities: identities.iter().map(|value| (*value).to_owned()).collect() });
     let mut data = outputs.lock().unwrap();
-    for alias in &record.aliases { data.insert(Arc::clone(&alias.key), Arc::clone(&record)); }
+    if matches!(mode, Registration::Create) && aliases.iter().any(|alias| data.covers(&alias.key)) {
+        return false;
+    }
+    let record = Arc::new(OutputReservation {
+        aliases,
+        identities: identities.iter().map(|value| (*value).to_owned()).collect(),
+    });
+    for alias in &record.aliases { data.records.insert(Arc::clone(&alias.key), Arc::clone(&record)); }
+    true
 }
 
 impl NativeWatchState {
     #[cfg(test)]
-    pub(crate) fn active_output_keys(&self) -> Vec<String> { self.outputs.lock().unwrap().keys().map(ToString::to_string).collect() }
+    pub(crate) fn active_output_keys(&self) -> Vec<String> { self.outputs.lock().unwrap().records.keys().map(ToString::to_string).collect() }
 
+    #[cfg(test)]
     pub(crate) fn register_output_paths(&self, paths: &[String], identities: &[&str]) {
-        register(&self.outputs, paths, identities);
+        register(&self.outputs, paths, identities, Registration::Relocate);
     }
 
     pub(crate) fn remove_active_output<'a>(&self, paths: impl Iterator<Item = &'a str>, identity: &str) {
         let mut data = self.outputs.lock().unwrap();
         for path in paths {
             let key = watch_path_key(path);
-            if data.get(key.as_str()).is_some_and(|record| record.identities.iter().any(|id| id == identity)) {
-                data.remove(key.as_str());
+            if data.records.get(key.as_str()).is_some_and(|record| record.identities.iter().any(|id| id == identity)) {
+                data.records.remove(key.as_str());
             }
         }
     }
@@ -107,11 +202,11 @@ impl NativeWatchState {
     pub(crate) fn owned_event_records<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> ReservationMap {
         let data = self.outputs.lock().unwrap();
         let mut records = BTreeMap::new();
-        if data.is_empty() { return records; }
+        if data.records.is_empty() { return records; }
         for path in paths {
-            let key = watch_path_key(&path.to_string_lossy());
-            for parent in crate::path_keys::path_ancestors(&key) {
-                if let Some((key, record)) = data.get_key_value(parent) {
+            let key = watch_path_key(path);
+            for parent in path_ancestors(&data.roots.resolve(&key).0) {
+                if let Some((key, record)) = data.records.get_key_value(parent) {
                     records.entry(Arc::clone(key)).or_insert_with(|| Arc::clone(record));
                 }
             }
@@ -123,16 +218,18 @@ impl NativeWatchState {
         if records.is_empty() { return None; }
         let data = self.outputs.lock().unwrap();
         let owned: HashSet<_> = records.into_iter().filter_map(|(key, record)| {
-            data.get(&key).is_some_and(|value| Arc::ptr_eq(value, &record)).then_some(key)
+            data.records.get(&key).is_some_and(|value| Arc::ptr_eq(value, &record)).then_some(key)
         }).collect();
-        (!owned.is_empty()).then(|| OwnedEventFilter { boundary: watch_path_key(&boundary.to_string_lossy()), owned })
+        let roots = Arc::clone(&data.roots);
+        drop(data);
+        (!owned.is_empty()).then(|| OwnedEventFilter { boundary: watch_path_key(boundary), owned, roots })
     }
 }
 
-pub(crate) struct OwnedEventFilter { boundary: String, owned: HashSet<Arc<str>> }
+pub(crate) struct OwnedEventFilter { boundary: String, owned: HashSet<Arc<str>>, roots: Arc<OutputRoots> }
 impl OwnedEventFilter {
     pub(crate) fn contains(&self, path: &Path) -> bool {
-        let key = watch_path_key(&path.to_string_lossy());
-        key != self.boundary && crate::path_keys::path_ancestors(&key).any(|path| self.owned.contains(path))
+        let key = watch_path_key(path);
+        key != self.boundary && path_ancestors(&self.roots.resolve(&key).0).any(|path| self.owned.contains(path))
     }
 }

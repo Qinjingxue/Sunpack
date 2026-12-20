@@ -64,14 +64,10 @@ impl<'a> Message<'a> {
 }
 
 pub(super) fn message(failure: &Failure, language: Language) -> Cow<'_, str> {
-    message_spec(failure, language).render(language)
+    describe(failure, language, true).render(language)
 }
 
 // One key/parameter projection feeds human text and structured CLI reports.
-pub(super) fn message_spec(failure: &Failure, language: Language) -> Message<'_> {
-    describe(failure, language, true)
-}
-
 pub(super) fn original_message_spec(failure: &Failure, language: Language) -> Message<'_> {
     describe(failure, language, false)
 }
@@ -126,10 +122,8 @@ fn describe(failure: &Failure, language: Language, warning: bool) -> Message<'_>
             FailureKind::Damaged => "failure.damaged",
             FailureKind::MissingVolume => "failure.missing_volume",
             FailureKind::Unsupported => "failure.unsupported",
-            FailureKind::BackendUnavailable => "failure.backend_unavailable",
             FailureKind::ResourceUnavailable => "failure.out_of_memory",
             FailureKind::Cancelled => "failure.user_interrupted",
-            FailureKind::PasswordInconclusive => "failure.password_state_unknown",
             _ => return Message { key: "", params: MessageParams::None, raw: Some(&failure.message) },
         },
     };

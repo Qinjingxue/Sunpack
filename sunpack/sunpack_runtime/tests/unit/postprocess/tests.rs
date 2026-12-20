@@ -36,9 +36,9 @@ fn watch_observation_keeps_its_path_and_file_identity_during_rename() {
     let reused = watch_candidate_for_path(&path, None).unwrap().unwrap();
 
     assert_eq!(Path::new(&sampled.path), path);
-    assert_eq!(sampled.size, original.size);
-    assert_eq!(sampled.observation.file_id, moved.observation.file_id);
-    assert_ne!(sampled.observation.file_id, reused.observation.file_id);
+    assert_eq!(sampled.baseline.size, original.baseline.size);
+    assert_eq!(sampled.baseline.file_id, moved.baseline.file_id);
+    assert_ne!(sampled.baseline.file_id, reused.baseline.file_id);
     assert_eq!(generation, crate::io::reader::capture_file_generation(&destination).unwrap());
 }
 
@@ -101,7 +101,6 @@ fn flatten_follows_single_branch_chain_to_first_branching_level() {
         .is_file());
 }
 
-#[cfg(windows)]
 #[test]
 fn flatten_keeps_last_proven_level_when_deeper_enumeration_fails() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -125,7 +124,6 @@ fn flatten_keeps_last_proven_level_when_deeper_enumeration_fails() {
     assert_eq!(discovered, leaf);
 }
 
-#[cfg(windows)]
 #[test]
 fn flatten_moves_directories_beyond_win32_max_path() {
     let container = TestDirectory::new("long_path");

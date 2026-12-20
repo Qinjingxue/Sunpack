@@ -15,7 +15,7 @@ use crate::scan::directory::{
     NativeDirectorySnapshot, NativeOutputInventory, NativeWatchCatalog,
 };
 use crate::scan::discovery::{
-    CandidateProjection, EmbeddedAdmission, EmbeddedPageRow, EmbeddedVolumeOutcome, FileTargets, NativeCandidateTable,
+    Candidate, EmbeddedAdmission, EmbeddedPageRow, EmbeddedVolumeOutcome, FileTargets, NativeCandidateTable,
     NativeEmbeddedBatch,
 };
 use crate::scan::embedded::{NativeScanResult, RarInputResolution};
@@ -904,7 +904,7 @@ pub(super) fn retry_volume(
         return Ok(None);
     }
     for index in table.resolve(false)?.resolved_relations() {
-        let task = project_task(table.project(index)?, DiscoverySource::Relations, &verified);
+        let task = project_task(table.candidate(index)?, DiscoverySource::Relations, &verified);
         if matches(&task.inputs[0]) {
             return Ok(replacement(task));
         }
@@ -1187,7 +1187,7 @@ impl Discovered {
         let detected = routes.detected.iter().map(|&index| (index, DiscoverySource::Detection));
         let require_complete = request.config.extraction.content_requirement == ContentRequirement::Complete;
         for (index, source) in relations.chain(detected) {
-            let mut task = project_task(table.project(index)?, source, verified);
+            let mut task = project_task(table.candidate(index)?, source, verified);
             task.apply_content_requirement(require_complete);
             discovered.tasks.push(task);
         }
@@ -1221,10 +1221,11 @@ impl Discovered {
     fn project_row(table: &NativeCandidateTable, row: EmbeddedPageRow, candidates: &CandidateSet,
         verified: &VerifiedPasswords,
     ) -> io::Result<Option<ProjectedRow>> {
+        let candidate = table.candidate(row.index)?;
         let scan = match row.result {
             Ok(scan) => scan,
             Err(error) => {
-                let (path, format) = table.summary(row.index);
+                let (path, format) = candidate.summary();
                 let failure = embedded_read_failure(path, error.to_string());
                 if format.is_empty() {
                     let mut paths = HashSet::new();
@@ -1235,12 +1236,12 @@ impl Discovered {
                     };
                     return Ok(Some(ProjectedRow::Error(error, paths)));
                 }
-                let mut task = project_task(table.project(row.index)?, DiscoverySource::Embedded, verified);
+                let mut task = project_task(candidate, DiscoverySource::Embedded, verified);
                 task.inputs[0].failure = Some(failure);
                 return Ok(Some(ProjectedRow::Task(task)));
             }
         };
-        let task = project_task(table.project(row.index)?, DiscoverySource::Embedded, verified);
+        let task = project_task(candidate, DiscoverySource::Embedded, verified);
         Ok(project_segments(task, &scan, HashMap::new(), candidates, None)?.map(ProjectedRow::Task))
     }
 
@@ -1261,7 +1262,7 @@ impl Discovered {
             match row {
                 EmbeddedVolumeOutcome::Embedded { index, scan } => {
                     let task = project_task(
-                        table.project(index)?,
+                        table.candidate(index)?,
                         DiscoverySource::Embedded,
                         verified,
                     );
@@ -1273,7 +1274,7 @@ impl Discovered {
                 }
                 EmbeddedVolumeOutcome::Relation { index, password } => {
                     let mut task = project_task(
-                        table.project(index)?,
+                        table.candidate(index)?,
                         DiscoverySource::Relations,
                         verified,
                     );
@@ -1332,33 +1333,34 @@ fn project_file(
     Task::single(input, vec![path.to_owned()], source, None)
 }
 
-fn project_task(
-    projected: CandidateProjection<'_>,
+fn project_task(candidate: &Candidate, source: DiscoverySource, verified: &VerifiedPasswords) -> Task {
+    match candidate {
+        Candidate::File(table, index) => {
+            let anchor = table.relation_anchors[*index].as_ref().and_then(|a| a.anchor());
+            project_file(&table.paths[*index], anchor.map_or("", |a| a.format), None,
+                anchor.is_some_and(|a| a.standalone_truncated()), source)
+        }
+        Candidate::Relation(group) => project_relation(group.project(), source, verified),
+    }
+}
+
+fn project_relation(
+    relation: crate::relations::RelationProjection,
     source: DiscoverySource,
     verified: &VerifiedPasswords,
 ) -> Task {
-    match projected {
-        CandidateProjection::File { path, format_hint, standalone_truncated } =>
-            project_file(path, format_hint, None, standalone_truncated, source),
-        CandidateProjection::Relation {
-            relation,
-            ..
-        } => {
-            let password = (!verified.is_empty())
-                .then(|| verified.get(&input_head_key(&relation.input)).cloned())
-                .flatten();
-            let reason = relation.failure_reason;
-            let failure =
-                if relation.standalone && password.is_some() && reason == Some("needs_password") {
-                    None
-                } else {
-                    reason.and_then(|reason| discovery_failure(reason, source, &relation.input.entry_path))
-                };
-            let mut task = Task::single(relation.input, relation.owned_paths, source, failure);
-            task.inputs[0].password = password;
-            task
-        }
-    }
+    let password = (!verified.is_empty())
+        .then(|| verified.get(&input_head_key(&relation.input)).cloned())
+        .flatten();
+    let reason = relation.failure_reason;
+    let failure = if relation.standalone && password.is_some() && reason == Some("needs_password") {
+        None
+    } else {
+        reason.and_then(|reason| discovery_failure(reason, source, &relation.input.entry_path))
+    };
+    let mut task = Task::single(relation.input, relation.owned_paths, source, failure);
+    task.inputs[0].password = password;
+    task
 }
 
 fn file_segment(
@@ -1642,6 +1644,6 @@ fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String
 #[path = "../../tests/unit/pipeline/discovery/tests.rs"]
 mod tests;
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "../../../../benchmarks/native/game_tree/probe.rs"]
 mod game_tree_bench;

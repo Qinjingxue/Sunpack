@@ -656,8 +656,11 @@ pub(super) fn build_with_tails(
         let raw_upper = std::cell::OnceCell::new();
         let profile = NameProfile::new(indexes.iter().filter_map(|i| view.features.get(i)));
         let mut fixed = BTreeMap::<u32, Vec<usize>>::new();
+        let mut nonterminal = 0usize;
         for &i in indexes {
-            if let Some(n) = view.facts[&i].exact_slot {
+            let facts = &view.facts[&i];
+            nonterminal += usize::from(facts.has_next != Some(false));
+            if let Some(n) = facts.exact_slot {
                 if view.legal(i, n, None) {
                     fixed.entry(n).or_default().push(i);
                 }
@@ -676,59 +679,47 @@ pub(super) fn build_with_tails(
         };
         let local = BucketView::new(view.rows, indexes, view.facts, view.features, view.format, true);
         let (canonical, tokens) = local.channels(&structural, &profile);
-        let channels: Vec<_> = canonical.into_iter().chain(tokens).collect();
+        let upper = u32::try_from(nonterminal).ok().and_then(|n| n.checked_add(1));
         let mut layouts = Layouts::default();
         let mut domains = Domains::default();
-        for channel in channels.iter().map(Some).chain(std::iter::once(None)) {
+        let mut values = Vec::with_capacity(indexes.len());
+        let mut offsets = Vec::with_capacity(indexes.len() + 1);
+        for channel in canonical.iter().chain(&tokens).map(Some).chain(std::iter::once(None)) {
             let offset = channel.map_or(0, |c| view.channel_offset(Some(head), c, &profile));
-            // Reuse one channel projection for both terminal bounds and slot
-            // domains. The loose tier must obey the same structural end roles.
-            let numbers: HashMap<_, Vec<u32>> = indexes
-                .iter()
-                .map(|&i| {
-                    let values = if let Some(n) = view.facts[&i].exact_slot {
-                        vec![n]
-                    } else if let Some(f) = view.features.get(&i) {
-                        if let Some(channel) = channel {
-                            profile
-                                .shifted_number(channel, f, offset)
-                                .into_iter()
-                                .collect()
-                        } else {
-                            f.numbers
-                                .iter()
-                                .filter(|n| {
-                                    profile.active(n)
-                                        && n.value > 0
-                                        && n.value as usize <= indexes.len()
-                                })
-                                .map(|n| n.value)
-                                .collect()
-                        }
+            // Bounds and slot construction consume the same row order. Keep
+            // all alternatives in one buffer, including empty row ranges.
+            values.clear();
+            offsets.clear();
+            offsets.push(0);
+            let mut unnamed_tail = false;
+            let mut highest = None;
+            let mut terminals = Vec::new();
+            for i in indexes {
+                let facts = &view.facts[i];
+                let start = values.len();
+                if let Some(n) = facts.exact_slot {
+                    values.push(n);
+                } else if let Some(f) = view.features.get(i) {
+                    if let Some(channel) = channel {
+                        values.extend(profile.shifted_number(channel, f, offset));
                     } else {
-                        Vec::new()
-                    };
-                    (i, values)
-                })
-                .collect();
-            let unnamed_tail = indexes
-                .iter()
-                .any(|i| view.facts[i].has_next == Some(false) && numbers[i].is_empty());
-            let lower = indexes
-                .iter()
-                .filter(|i| view.facts[i].has_next != Some(false))
-                .flat_map(|i| numbers[i].iter().copied())
-                .max()
-                .unwrap_or(1)
-                .checked_add(1);
-            let upper = u32::try_from(
-                indexes
-                    .iter()
-                    .filter(|i| view.facts[i].has_next != Some(false))
-                    .count(),
-            )
-            .ok()
-            .and_then(|n| n.checked_add(1));
+                        values.extend(f.numbers.iter()
+                            .filter(|n| n.value > 0 && n.value as usize <= indexes.len() && profile.active(n))
+                            .map(|n| n.value));
+                    }
+                }
+                offsets.push(values.len());
+                let row = &values[start..];
+                if facts.has_next == Some(false) {
+                    unnamed_tail |= row.is_empty();
+                    terminals.extend(row.iter().copied().filter(|n| *n > 1).map(Some));
+                } else {
+                    highest = highest.max(row.iter().copied().max());
+                }
+            }
+            let numbers = || indexes.iter().zip(offsets.windows(2))
+                .map(|(&i, range)| (i, &values[range[0]..range[1]]));
+            let lower = highest.unwrap_or(1).checked_add(1);
             let upper = if unnamed_tail && raw_zip_minimum.is_some() {
                 let bound = raw_upper.get_or_init(|| raw_zip_disk_bound(view, indexes,
                     std::iter::once(&head).chain(aliases.get(&head).into_iter().flatten())));
@@ -747,14 +738,15 @@ pub(super) fn build_with_tails(
                     lower.map(|lo| if lo == 2 { upper.unwrap_or(lo) } else { lo })
                 })
                 .flatten();
-            let mut terminals: Vec<_> = indexes
-                .iter()
-                .filter(|i| view.facts[i].has_next == Some(false))
-                .flat_map(|i| numbers[i].iter().copied())
-                .chain(inferred_end)
-                .filter(|n| *n > 1)
-                .map(Some)
-                .collect();
+            // Only variable-length layouts need random lookup by source.
+            let unnamed: HashSet<_> = if variable {
+                numbers().filter_map(|(i, row)| row.is_empty().then_some(i)).collect()
+            } else {
+                HashSet::new()
+            };
+            if inferred_end.is_some_and(|end| end > 1) {
+                terminals.push(inferred_end);
+            }
             terminals.sort_unstable();
             terminals.dedup();
             if terminals.is_empty() {
@@ -795,17 +787,19 @@ pub(super) fn build_with_tails(
                             })
                     });
                 if !spanned_name_hints {
-                    for &i in indexes {
+                    for (i, row) in numbers() {
                         if view.facts[&i].exact_slot.is_some() {
                             continue;
                         }
                         let unnamed_terminal = (view.facts[&i].has_next == Some(false)
-                            && numbers[&i].is_empty())
+                            && row.is_empty())
                         .then_some(candidate_terminal)
                         .flatten();
-                        for n in numbers[&i].iter().copied().chain(unnamed_terminal) {
+                        for n in row.iter().copied().chain(unnamed_terminal) {
                             if view.legal(i, n, candidate_terminal) && !fixed_numbers.contains(&n) {
-                                Arc::make_mut(slots.entry(n).or_default()).push(i);
+                                slots.entry(n)
+                                    .and_modify(|choices| Arc::make_mut(choices).push(i))
+                                    .or_insert_with(|| Arc::new(vec![i]));
                             }
                         }
                     }
@@ -854,20 +848,18 @@ pub(super) fn build_with_tails(
                     let first = number == 1;
                     let terminal = candidate_terminal == Some(number);
                     let width_number = width_numbers.contains(&number).then_some(number);
-                    let key = (
-                        Arc::as_ptr(choices),
-                        first,
-                        terminal,
-                        fixed,
-                        width_number,
-                    );
-                    if let Some((_, ordered)) = ordered_domains.get(&key) {
-                        *choices = Arc::clone(ordered);
-                        continue;
-                    }
-                    // Consume one domain at a time: never retain G copies of
-                    // U gap members while sorting/interning.
-                    let mut ordered = (**choices).clone();
+                    // Move unique lists straight into the interner. Only
+                    // shared gap members need a reusable ordered projection.
+                    let (mut ordered, cache_key) = if let Some(list) = Arc::get_mut(choices) {
+                        (std::mem::take(list), None)
+                    } else {
+                        let key = (Arc::as_ptr(choices), first, terminal, fixed, width_number);
+                        if let Some((_, ordered)) = ordered_domains.get(&key) {
+                            *choices = Arc::clone(ordered);
+                            continue;
+                        }
+                        ((**choices).clone(), Some(key))
+                    };
                     if channel.is_none() && !spanned_name_hints && !fixed {
                         // Structurally owned unnamed members remain candidates.
                         let unnamed = || indexes.iter().copied().filter(|i| {
@@ -899,7 +891,9 @@ pub(super) fn build_with_tails(
                     });
                     ordered.dedup();
                     let ordered = domains.intern(ordered);
-                    ordered_domains.insert(key, (Arc::clone(choices), Arc::clone(&ordered)));
+                    if let Some(key) = cache_key {
+                        ordered_domains.insert(key, (Arc::clone(choices), Arc::clone(&ordered)));
+                    }
                     *choices = ordered;
                 }
                 let contiguous = slots.keys().copied().zip(1u32..).all(|(n, rank)| n == rank);
@@ -1013,9 +1007,9 @@ pub(super) fn build_with_tails(
                     // keep its ordinary layout ahead of any shorter layouts.
                     let tails = &layout.last().unwrap().1;
                     let mut rest = tails.iter();
-                    if let Some(numbered) = rest.position(|i| !numbers[i].is_empty()) {
+                    if let Some(numbered) = rest.position(|i| !unnamed.contains(i)) {
                         let movable: Vec<_> = tails[..numbered].iter()
-                            .chain(rest.filter(|i| numbers[i].is_empty())).copied().collect();
+                            .chain(rest.filter(|i| unnamed.contains(i))).copied().collect();
                         let family = (!movable.is_empty()).then(|| {
                             let mut family = layout.clone();
                             family.last_mut().unwrap().1 = domains.intern(movable);
@@ -1032,7 +1026,9 @@ pub(super) fn build_with_tails(
             }
         }
         let Layouts { rows: mut layouts, by_hash } = layouts;
-        drop(by_hash);
+        // Drop rejected domains and the interner's references before
+        // remapping surviving source indices in place.
+        drop((by_hash, domains, values, offsets, fixed, structural, profile));
         if layouts.is_empty() {
             continue;
         }
@@ -1051,11 +1047,13 @@ pub(super) fn build_with_tails(
         // filtering. Publish only sources reachable from a surviving slot.
         let mut live_domains = HashSet::new();
         let mut sources: Vec<usize> = layouts.iter().flat_map(|layout| &layout.slots)
-            .filter_map(|(_, domain)| live_domains.insert(Arc::as_ptr(domain)).then_some(domain))
+            .filter_map(|(_, domain)| (Arc::strong_count(domain) == 1
+                || live_domains.insert(Arc::as_ptr(domain))).then_some(domain))
             .flat_map(|c| c.iter().copied())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
+        drop(live_domains);
         sources.sort_unstable_by_key(|i| (*i != head, *i));
         let mut physical = HashSet::new();
         let mut variants = Vec::new();
@@ -1065,7 +1063,24 @@ pub(super) fn build_with_tails(
         });
         let base_source_count = sources.len();
         sources.extend(variants);
+        drop(physical);
         let positions: HashMap<_, _> = sources.iter().enumerate().map(|(n, i)| (*i, n)).collect();
+        let mut remapped = HashMap::new();
+        for (_, choices) in layouts.iter_mut().flat_map(|layout| &mut layout.slots) {
+            let original = Arc::as_ptr(choices);
+            if let Some(mapped) = remapped.get(&original) {
+                *choices = Arc::clone(mapped);
+                continue;
+            }
+            let shared = Arc::strong_count(choices) > 1;
+            for index in Arc::make_mut(choices) {
+                *index = positions[index];
+            }
+            if shared {
+                remapped.insert(original, Arc::clone(choices));
+            }
+        }
+        drop((remapped, positions));
         let assignment = VolumeAssignment {
             slots: BTreeMap::from([(1, head)]),
             ..Default::default()
@@ -1095,7 +1110,6 @@ pub(super) fn build_with_tails(
         } else {
             Vec::new()
         };
-        let mut remapped = HashMap::new();
         proposal.attempts = Some(VolumeAttempts {
             directory_id: None,
             head_size_from_total,
@@ -1126,21 +1140,7 @@ pub(super) fn build_with_tails(
                     source
                 })
                 .collect(),
-            layouts: layouts
-                .into_iter()
-                .map(|AttemptLayout { slots: layout, minimum_slots }| AttemptLayout {
-                    minimum_slots,
-                    slots: layout
-                        .into_iter()
-                        .map(|(number, choices)| {
-                            let mapped = remapped.entry(Arc::as_ptr(&choices)).or_insert_with(|| {
-                                Arc::new(choices.iter().map(|i| positions[i]).collect::<Vec<_>>())
-                            });
-                            (number, Arc::clone(mapped))
-                        })
-                        .collect(),
-                })
-                .collect(),
+            layouts,
         });
         output.push(proposal);
     }

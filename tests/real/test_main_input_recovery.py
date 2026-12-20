@@ -59,7 +59,6 @@ def test_replaced_carrier_with_same_length_and_mtime_gets_rediscovered(package, 
         report = extract_report(package, source, output, passwords=[secret], cleanup="d")
         assert report["summary"]["success_count"] == 1, report
     else:
-        assert package.run("--persistent-shutdown").returncode == 0
         watch.passwords([secret])
         watch.start()
         watch.await_archive(locked)

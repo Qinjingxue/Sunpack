@@ -1,4 +1,3 @@
-#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 #[cfg(not(panic = "unwind"))]

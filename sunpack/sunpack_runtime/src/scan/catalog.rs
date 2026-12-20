@@ -1,5 +1,6 @@
 //! Compact resident rows. Accepted file baselines are durable; scan anchors are disposable.
 use super::directory::DirectoryEntryRecord;
+use crate::postprocess::FileBaseline;
 use crate::analysis_native::volume_anchor::CheapAnchorCell;
 use serde::ser::SerializeMap;
 use serde::Serialize;
@@ -14,76 +15,6 @@ const TRANSIENT: u8 = 8;
 const READY_MEMBER: u8 = 16;
 // Scratch bit under the catalog lock. Never serialized or used outside reconciliation.
 const UNSEEN: u8 = 32;
-
-#[derive(Clone, Eq, PartialEq)]
-enum FileId {
-    Usn { bytes: [u8; 16], len: u8 },
-    Other(Box<str>),
-}
-
-impl Serialize for FileId {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.text(&mut [0; 32]))
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for FileId {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl serde::de::Visitor<'_> for Visitor {
-            type Value = FileId;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("file identifier")
-            }
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<FileId, E> {
-                Ok(FileId::new(value))
-            }
-        }
-        deserializer.deserialize_str(Visitor)
-    }
-}
-
-impl FileId {
-    fn new(value: &str) -> Self {
-        if matches!(value.len(), 16 | 32)
-            && value
-                .bytes()
-                .all(|ch| ch.is_ascii_digit() || (b'a'..=b'f').contains(&ch))
-        {
-            let mut bytes = [0; 16];
-            for (index, pair) in value.as_bytes().chunks_exact(2).enumerate() {
-                let digit = |ch: u8| {
-                    if ch <= b'9' {
-                        ch - b'0'
-                    } else {
-                        ch - b'a' + 10
-                    }
-                };
-                bytes[index] = digit(pair[0]) * 16 + digit(pair[1]);
-            }
-            Self::Usn {
-                bytes,
-                len: (value.len() / 2) as u8,
-            }
-        } else {
-            Self::Other(value.into())
-        }
-    }
-    fn text<'a>(&'a self, buffer: &'a mut [u8; 32]) -> &'a str {
-        match self {
-            Self::Other(value) => value,
-            Self::Usn { bytes, len } => {
-                const HEX: &[u8] = b"0123456789abcdef";
-                let text = &mut buffer[..usize::from(*len) * 2];
-                for (pair, byte) in text.chunks_exact_mut(2).zip(bytes) {
-                    pair[0] = HEX[(byte >> 4) as usize];
-                    pair[1] = HEX[(byte & 15) as usize];
-                }
-                std::str::from_utf8(text).unwrap()
-            }
-        }
-    }
-}
 
 // Only the learned state survives admission. The sample window stays with
 // the active writer and is released when the activity ends.
@@ -109,50 +40,6 @@ pub(crate) struct NativeWatchObservation {
     pub baseline: FileBaseline,
     #[serde(skip)]
     pub quiet: QuietSummary,
-}
-
-// Generated outputs keep the original baseline even as Watch admits newer observations.
-#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
-pub(crate) struct FileBaseline {
-    pub size: u64,
-    pub mtime: f64,
-    file_id: FileId,
-    pub change_usn: i64,
-}
-
-impl From<&crate::postprocess::WatchCandidateRow> for FileBaseline {
-    fn from(row: &crate::postprocess::WatchCandidateRow) -> Self {
-        Self::new(row.size, row.mtime, &row.observation.file_id, row.observation.change_usn)
-    }
-}
-
-impl FileBaseline {
-    pub(crate) fn new(size: u64, mtime: f64, id: &str, change_usn: i64) -> Self {
-        Self { size, mtime, file_id: FileId::new(id), change_usn }
-    }
-
-    pub(crate) fn file_id<'a>(&'a self, buffer: &'a mut [u8; 32]) -> &'a str {
-        self.file_id.text(buffer)
-    }
-
-    pub(super) fn physical_id(&self) -> Option<[u8; 16]> {
-        let FileId::Usn { mut bytes, len } = self.file_id else { return None; };
-        // USN text prints the little-endian identifier most significant byte first.
-        bytes[..usize::from(len)].reverse();
-        Some(bytes)
-    }
-
-    pub(crate) fn content_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
-        crate::postprocess::watch_content_changed(
-            self.size, self.mtime, self.file_id(&mut [0; 32]), self.change_usn, current,
-        )
-    }
-
-    pub(crate) fn source_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
-        crate::postprocess::watch_source_changed(
-            self.size, self.mtime, self.file_id(&mut [0; 32]), self.change_usn, current,
-        )
-    }
 }
 
 pub(super) struct CatalogRow {

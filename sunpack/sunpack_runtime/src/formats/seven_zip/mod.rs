@@ -9,6 +9,7 @@ use lzma_rust2::{
     Lzma2Reader, LzmaReader,
 };
 use sevenz_rust2::{EncoderMethod, Password};
+use std::borrow::Cow;
 use std::io::{Cursor, Read, Seek};
 
 type Aes256CbcDec = cbc::Decryptor<Aes256>;

@@ -6,12 +6,10 @@ from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 
-import psutil
 import pytest
 
 from tests.helpers.marker_utils import open_shared_file, replace_shared_file
-from tests.helpers.native_fixture import native_fixture
-from tests.helpers.package import wait_for
+from tests.helpers.package import wait_for_output
 
 pytestmark = pytest.mark.requires_watch_broker
 
@@ -29,19 +27,8 @@ def _status(package, enabled):
     return status
 
 
-def _owner(package):
-    state = next(package.data.glob("runtime-*.state"))
-    return psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
-
-
 def _output(output, name):
-    def ready():
-        paths = list(output.rglob(f"{name}.txt"))
-        try:
-            return len(paths) == 1 and paths[0].read_bytes() == name.encode()
-        except OSError:
-            return False
-    wait_for(ready, f"Watch extraction of {name}")
+    wait_for_output(output, f"{name}.txt", name.encode(), timeout=60, interval=0.025)
 
 
 def _start(package, root, output):
@@ -61,7 +48,7 @@ def _shutdown(package, mode):
         _drain(package)
     else:
         # Only the PID published by this isolated fixture's runtime endpoint.
-        owner = _owner(package)
+        owner = package.runtime_owner()
         assert owner.exe().lower() == str(package.launcher.parent.parent / "sunpack-runtime.exe").lower()
         owner.kill()
         owner.wait(timeout=30)
@@ -74,17 +61,17 @@ def test_disable_keeps_daemon_and_enable_skips_only_paused_arrivals(package, tmp
         _archive(root, name)
         _output(output, name)
         package.await_watch_event("done", path=f"{name}.zip")
-    owner = _owner(package)
+    owner = package.runtime_owner()
     package.json("watch", "disable")
     _status(package, False)
-    assert owner.is_running() and _owner(package) == owner
+    assert owner.is_running() and package.runtime_owner() == owner
     _archive(root, "paused")
     _archive(root, "original_modify", "paused_modified")
     (root / "original_rename.zip").rename(root / "renamed_while_paused.zip")
     (root / "original_delete.zip").unlink()
     package.json("watch", "enable")
     _status(package, True)
-    assert _owner(package) == owner
+    assert package.runtime_owner() == owner
     _archive(root, "active")
     _output(output, "active")
     # An ignored paused arrival is a baseline, not a permanent suppression.
@@ -144,7 +131,7 @@ def test_directory_resume_skips_paused_files_and_parent_respects_disabled_scope(
     assert sorted(path.name for path in child_out.rglob("*.txt")) == [
         "after_restart.txt", "edited_after_resume.txt", "live.txt", "original.txt",
     ]
-    display = native_fixture("display_events", path=str(package.data / ".sunpack_watch" / "events.json"))
+    display = package.watch_display()
     assert sum(row["event"] == "done" and Path(row.get("path", "")).name == "original.zip"
                for row in display["history"]) == 1
 

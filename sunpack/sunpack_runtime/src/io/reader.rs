@@ -11,7 +11,6 @@ use std::ops::Deref;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
-use std::time::SystemTime;
 
 #[cfg(test)]
 thread_local! {
@@ -137,7 +136,6 @@ pub(crate) trait ByteSource: Send + Sync {
         Ok(data.len())
     }
 
-    #[cfg(windows)]
     fn iocp_path(&self) -> Option<&Path> {
         None
     }
@@ -194,7 +192,6 @@ impl ByteSource for ProbeSource {
             window.previous_hit = Some(offset);
         }
     }
-    #[cfg(windows)]
     fn iocp_path(&self) -> Option<&Path> {
         self.reader.iocp_path()
     }
@@ -362,7 +359,6 @@ impl ManagedReader {
         self.source.physical_generation()
     }
 
-    #[cfg(windows)]
     pub(crate) fn iocp_path(&self) -> Option<&Path> {
         self.source.iocp_path()
     }
@@ -628,117 +624,43 @@ pub(crate) struct FileIdentity {
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PhysicalFileGeneration {
     pub(crate) len: u64,
-    #[cfg(not(windows))]
-    modified: Option<(bool, u64, u32)>,
-    created: Option<(bool, u64, u32)>,
-    #[cfg(windows)]
-    windows: WindowsFileGeneration,
+    volume: u64,
+    file_id: [u8; 16],
+    created: i64,
+    pub(crate) change_time: i64,
+    write_time: i64,
+}
+
+pub(crate) fn filetime_seconds(filetime: u64) -> f64 {
+    const UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    const TICKS_PER_SECOND: u64 = 10_000_000;
+    let ticks = filetime.saturating_sub(UNIX_EPOCH_TICKS);
+    std::time::Duration::new(ticks / TICKS_PER_SECOND, ((ticks % TICKS_PER_SECOND) * 100) as u32)
+        .as_secs_f64()
 }
 
 impl PhysicalFileGeneration {
-    #[cfg(windows)]
     pub(crate) fn modified_seconds(&self) -> f64 {
-        const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
-        const TICKS_PER_SECOND: u64 = 10_000_000;
-        let ticks = self.windows.write_time.saturating_sub(UNIX_EPOCH_TICKS).max(0) as u64;
-        std::time::Duration::new(ticks / TICKS_PER_SECOND, ((ticks % TICKS_PER_SECOND) * 100) as u32)
-            .as_secs_f64()
+        filetime_seconds(self.write_time.max(0) as u64)
     }
 
-    #[cfg(windows)]
-    pub(crate) fn change_time(&self) -> i64 { self.windows.change_time }
-
-    #[cfg(windows)]
     pub(crate) fn worker_stamp(&self) -> [u64; 4] {
-        let id = self.windows.file_id;
-        [self.windows.volume, u64::from_le_bytes(id[..8].try_into().unwrap()),
-            u64::from_le_bytes(id[8..].try_into().unwrap()), self.windows.write_time as u64]
+        let id = self.file_id;
+        [self.volume, u64::from_le_bytes(id[..8].try_into().unwrap()),
+            u64::from_le_bytes(id[8..].try_into().unwrap()), self.write_time as u64]
     }
 
-    pub(crate) fn object_id(&self) -> Option<(u64, [u8; 16])> {
-        #[cfg(windows)]
-        {
-            Some((self.windows.volume, self.windows.file_id))
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
+    pub(crate) fn object_id(&self) -> (u64, [u8; 16]) {
+        (self.volume, self.file_id)
     }
+
     /// Input recovery and source cleanup compare identity, size and last-write time.
     /// Cache validation uses full-generation equality.
     pub(crate) fn matches_input(&self, saved: &Self) -> bool {
         self.len == saved.len
-            && {
-                #[cfg(windows)]
-                { self.windows.volume == saved.windows.volume
-                    && self.windows.file_id == saved.windows.file_id
-                    && self.windows.write_time == saved.windows.write_time }
-                #[cfg(not(windows))]
-                { self.modified == saved.modified }
-            }
+            && self.object_id() == saved.object_id()
+            && self.write_time == saved.write_time
     }
-}
-
-fn persisted_file_time(time: SystemTime) -> (bool, u64, u32) {
-    match time.duration_since(std::time::UNIX_EPOCH) {
-        Ok(duration) => (false, duration.as_secs(), duration.subsec_nanos()),
-        Err(error) => (
-            true,
-            error.duration().as_secs(),
-            error.duration().subsec_nanos(),
-        ),
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct DirectoryIdentity {
-    volume: u64,
-    file_id: [u8; 16],
-    created: Option<(bool, u64, u32)>,
-}
-
-impl DirectoryIdentity {
-    pub(crate) fn object_id(&self) -> (u64, [u8; 16]) {
-        (self.volume, self.file_id)
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn capture_directory_identity(path: &Path, follow_reparse: bool) -> io::Result<DirectoryIdentity> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let file = std::fs::OpenOptions::new()
-        .access_mode(0x0080) // FILE_READ_ATTRIBUTES
-        .share_mode(0x0007) // read, write, delete
-        .custom_flags(0x02000000 | if follow_reparse { 0 } else { 0x00200000 })
-        .open(path)?;
-    capture_directory_identity_from(&file, follow_reparse)
-}
-
-#[cfg(windows)]
-pub(crate) fn capture_directory_identity_from(file: &File, follow_reparse: bool) -> io::Result<DirectoryIdentity> {
-    use std::os::windows::fs::MetadataExt;
-    let metadata = file.metadata()?;
-    if !metadata.is_dir() || (!follow_reparse && metadata.file_attributes() & 0x0400 != 0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "checkpoint output is not a regular directory",
-        ));
-    }
-    let generation = windows_file_generation(file)?;
-    Ok(DirectoryIdentity {
-        volume: generation.volume,
-        file_id: generation.file_id,
-        created: metadata.created().ok().map(persisted_file_time),
-    })
-}
-
-#[cfg(not(windows))]
-pub(crate) fn capture_directory_identity(_path: &Path, _follow_reparse: bool) -> io::Result<DirectoryIdentity> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "directory identity requires Windows",
-    ))
 }
 
 struct FileSource {
@@ -913,7 +835,6 @@ impl ByteSource for FileSource {
         self.physical.len
     }
 
-    #[cfg(windows)]
     fn iocp_path(&self) -> Option<&Path> {
         Some(&self.identity.path)
     }
@@ -1263,11 +1184,8 @@ impl ReaderManager {
     }
 
     fn adopt_file(&self, path: &Path, file: TrackedFile) -> io::Result<Arc<FileSource>> {
-        #[cfg(windows)]
         let canonical = super::resource_lifecycle::resolved_reader_path(&file)
             .unwrap_or_else(|_| path.to_path_buf());
-        #[cfg(not(windows))]
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let physical = physical_file_generation(&file)?;
         let mut handles = self
             .handles
@@ -1476,26 +1394,32 @@ pub(crate) fn physical_file_generation_from_metadata(
     file: &File,
     metadata: &std::fs::Metadata,
 ) -> io::Result<PhysicalFileGeneration> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+    };
+    let (volume, file_id) = windows_file_id(file)?;
+    let mut basic = FILE_BASIC_INFO::default();
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            std::mem::size_of_val(&basic) as u32,
+        )
+    } == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(PhysicalFileGeneration {
         len: metadata.len(),
-        #[cfg(not(windows))]
-        modified: metadata.modified().ok().map(persisted_file_time),
-        created: metadata.created().ok().map(persisted_file_time),
-        #[cfg(windows)]
-        windows: windows_file_generation(file)?,
+        created: basic.CreationTime,
+        volume,
+        file_id,
+        change_time: basic.ChangeTime,
+        write_time: basic.LastWriteTime,
     })
 }
 
-#[cfg(windows)]
-#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-struct WindowsFileGeneration {
-    volume: u64,
-    file_id: [u8; 16],
-    change_time: i64,
-    write_time: i64,
-}
-
-#[cfg(windows)]
 pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FileIdInfo, FILE_ID_INFO};
@@ -1505,60 +1429,6 @@ pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
         return Err(io::Error::last_os_error());
     }
     Ok((id.VolumeSerialNumber, id.FileId.Identifier))
-}
-
-#[cfg(windows)]
-fn windows_file_generation(file: &File) -> io::Result<WindowsFileGeneration> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO};
-    let handle = file.as_raw_handle();
-    let mut basic = FILE_BASIC_INFO::default();
-    // Query identity and generation on the same open file. Failure must not
-    // silently fall back to a timestamp-only cache key.  FAT/exFAT, SMB and
-    // user-mode file systems may reject the Ex information classes; the
-    // classic by-handle query still carries a real volume serial and file
-    // index for those, so it is an identity-preserving fallback.
-    let id = windows_file_id(file).ok();
-    let basic_ok = unsafe {
-        GetFileInformationByHandleEx(
-            handle,
-            FileBasicInfo,
-            (&raw mut basic).cast(),
-            std::mem::size_of_val(&basic) as u32,
-        )
-    } != 0;
-    if let (Some((volume, file_id)), true) = (id, basic_ok) {
-        return Ok(WindowsFileGeneration {
-            volume,
-            file_id,
-            change_time: basic.ChangeTime,
-            write_time: basic.LastWriteTime,
-        });
-    }
-    let mut legacy = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(handle, &mut legacy) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (volume, file_id) = id.unwrap_or_else(|| {
-        let index = (u64::from(legacy.nFileIndexHigh) << 32) | u64::from(legacy.nFileIndexLow);
-        let mut file_id = [0u8; 16];
-        file_id[..8].copy_from_slice(&index.to_le_bytes());
-        (u64::from(legacy.dwVolumeSerialNumber), file_id)
-    });
-    let legacy_write_time =
-        ((u64::from(legacy.ftLastWriteTime.dwHighDateTime) << 32) | u64::from(legacy.ftLastWriteTime.dwLowDateTime)) as i64;
-    let (change_time, write_time) = if basic_ok {
-        (basic.ChangeTime, basic.LastWriteTime)
-    } else {
-        (legacy_write_time, legacy_write_time)
-    };
-    Ok(WindowsFileGeneration {
-        volume,
-        file_id,
-        change_time,
-        write_time,
-    })
 }
 
 pub(crate) fn read_file_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -1581,13 +1451,6 @@ pub(crate) fn read_file_at(file: &File, offset: u64, len: usize) -> io::Result<V
     Ok(data)
 }
 
-#[cfg(unix)]
-pub(crate) fn positional_read(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.read_at(buffer, offset)
-}
-
-#[cfg(windows)]
 pub(crate) fn positional_read(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     use std::os::windows::fs::FileExt;
     file.seek_read(buffer, offset)

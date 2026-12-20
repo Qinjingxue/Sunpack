@@ -24,6 +24,8 @@ fn checkpoint_reopens_the_live_catalog_but_leaves_the_closed_catalog_recoverable
 
 #[test]
 fn replay_replaces_observations_and_generated_baselines_in_full() {
+    use crate::filesystem::FileId;
+
     #[derive(Serialize)]
     struct SavedRow {
         path: &'static str,
@@ -31,9 +33,9 @@ fn replay_replaces_observations_and_generated_baselines_in_full() {
         size: Option<u64>,
         mtime_ns: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        observed: Option<(u64, f64, String, i64)>,
+        observed: Option<(u64, f64, FileId, i64)>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        generated: Option<(u64, f64, String, i64)>,
+        generated: Option<(u64, f64, FileId, i64)>,
     }
 
     let rows = [
@@ -50,8 +52,8 @@ fn replay_replaces_observations_and_generated_baselines_in_full() {
             is_dir: false,
             size: Some(42),
             mtime_ns: Some(10_000_000_000),
-            observed: Some((42, 10.0, "0123456789abcdef".into(), 7)),
-            generated: Some((42, 10.0, "file-id".into(), 6)),
+            observed: Some((42, 10.0, FileId::from_bytes(&1u64.to_le_bytes()), 7)),
+            generated: Some((42, 10.0, FileId::from_bytes(&((7u128 << 64) | 1).to_le_bytes()), 6)),
         },
         SavedRow {
             path: r"C:\Catalog\Output\Archive.Bin",

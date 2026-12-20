@@ -12,7 +12,6 @@
 #include "sevenzip_status.hpp"
 #include <exception>
 
-#ifdef _WIN32
 #include "password_proof_property.hpp"
 #include "Windows/PropVariant.h"
 
@@ -42,12 +41,8 @@
 
 #include <vector>
 
-#endif
-
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     class OpenCallback final : public CMyUnknownImp, public IArchiveOpenCallback, public IArchiveOpenVolumeCallback, public ICryptoGetTextPassword
     {
@@ -82,11 +77,11 @@ namespace sunpack::sevenzip
         }
 
 
-        HRESULT STDMETHODCALLTYPE SetTotal(const UInt64 *, const UInt64 *) SUP7Z_NOEXCEPT override { return cancelled() ? E_ABORT : S_OK; }
+        HRESULT STDMETHODCALLTYPE SetTotal(const UInt64 *, const UInt64 *) noexcept override { return cancelled() ? E_ABORT : S_OK; }
 
-        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *, const UInt64 *) SUP7Z_NOEXCEPT override { return cancelled() ? E_ABORT : S_OK; }
+        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *, const UInt64 *) noexcept override { return cancelled() ? E_ABORT : S_OK; }
 
-        HRESULT STDMETHODCALLTYPE GetProperty(PROPID propID, PROPVARIANT *value) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE GetProperty(PROPID propID, PROPVARIANT *value) noexcept override
         {
             if (cancelled()) return E_ABORT;
 
@@ -115,7 +110,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE GetStream(const wchar_t *name, IInStream **inStream) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE GetStream(const wchar_t *name, IInStream **inStream) noexcept override
         {
             if (!inStream)
             {
@@ -191,7 +186,7 @@ namespace sunpack::sevenzip
         const std::wstring &failed_volume_name() const { return failed_volume_name_; }
         void retire_volume_lookup() noexcept { volume_paths_.reset(); }
 
-        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
 
             if (!password)
@@ -272,7 +267,7 @@ namespace sunpack::sevenzip
     public:
         UInt32 covered() const { return covered_; }
 
-        HRESULT STDMETHODCALLTYPE Write(const void*, UInt32 size, UInt32* processed) SUP7Z_NOEXCEPT override {
+        HRESULT STDMETHODCALLTYPE Write(const void*, UInt32 size, UInt32* processed) noexcept override {
             if (covered_ < sizeof(UInt32))
                 covered_ += (std::min)(size, static_cast<UInt32>(sizeof(UInt32)) - covered_);
             if (processed) *processed = size;
@@ -299,11 +294,11 @@ namespace sunpack::sevenzip
         }
 
 
-        HRESULT STDMETHODCALLTYPE SetTotal(UInt64) SUP7Z_NOEXCEPT override { return cancelled() ? E_ABORT : S_OK; }
+        HRESULT STDMETHODCALLTYPE SetTotal(UInt64) noexcept override { return cancelled() ? E_ABORT : S_OK; }
 
-        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *) SUP7Z_NOEXCEPT override { return cancelled() ? E_ABORT : S_OK; }
+        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *) noexcept override { return cancelled() ? E_ABORT : S_OK; }
 
-        HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 mode) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 mode) noexcept override
         {
 
             if (!outStream)
@@ -326,9 +321,9 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) SUP7Z_NOEXCEPT override { return cancelled() ? E_ABORT : S_OK; }
+        HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) noexcept override { return cancelled() ? E_ABORT : S_OK; }
 
-        HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) noexcept override
         {
 
             // Multi-item password probes must not let a later success erase
@@ -337,7 +332,7 @@ namespace sunpack::sevenzip
             return cancelled() ? E_ABORT : S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
 
             if (!password)
@@ -387,7 +382,7 @@ namespace sunpack::sevenzip
         }
 
 
-        HRESULT STDMETHODCALLTYPE Write(const void *data, UInt32 size, UInt32 *processedSize) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE Write(const void *data, UInt32 size, UInt32 *processedSize) noexcept override
         {
             if (processedSize) *processedSize = 0;
             if (!writer_ || !file_) return E_FAIL;
@@ -868,7 +863,7 @@ namespace sunpack::sevenzip
         }
 
 
-        HRESULT STDMETHODCALLTYPE SetTotal(UInt64 total) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE SetTotal(UInt64 total) noexcept override
         {
             if (!progress_) return async_job_->cancelled() ? E_ABORT : S_OK;
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
@@ -883,7 +878,7 @@ namespace sunpack::sevenzip
             return emit("total");
         }
 
-        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *completeValue) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *completeValue) noexcept override
         {
             if (!progress_ || !completeValue) return async_job_->cancelled() ? E_ABORT : S_OK;
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
@@ -897,7 +892,7 @@ namespace sunpack::sevenzip
             return emit("progress");
         }
 
-        HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 askExtractMode) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 askExtractMode) noexcept override
         {
 
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
@@ -1175,9 +1170,9 @@ namespace sunpack::sevenzip
         }
 
     public:
-        HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) SUP7Z_NOEXCEPT override { return S_OK; }
+        HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) noexcept override { return S_OK; }
 
-        HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) noexcept override
         {
 
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
@@ -1236,7 +1231,7 @@ namespace sunpack::sevenzip
             return progress_result;
         }
 
-        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
 
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
@@ -1417,7 +1412,7 @@ namespace sunpack::sevenzip
                                 const auto saved = replay_ ? replay_->files.find(item.index) : std::map<std::uint32_t, ReplayFile>::iterator{};
                                 const bool already_created = replay_ && saved != replay_->files.end() && saved->second.complete;
                                 const auto result = already_created ? AttemptResult{} : retry_with_space_gate(
-                                    volume_space_gate(), [&] { return space_terminal_predicate(); }, path.native(),
+                                    *async_writer_->space_gate(), space_terminal_predicate(), path.native(),
                                     [&]() noexcept -> AttemptResult
                                     {
                                         if (async_job_->cancelled()) return {AttemptResult::Kind::Terminal, 0};
@@ -1587,12 +1582,6 @@ namespace sunpack::sevenzip
             return index == 0 ? leaf : leaf + L"_" + std::to_wstring(index);
         }
 
-        // 本 callback 所属卷的空间 gate，可能为 nullptr（功能关闭 / 无卷身份）。
-        VolumeSpaceGate *volume_space_gate() const noexcept
-        {
-            return async_writer_->volume_state()->space_gate.get();
-        }
-
         // gate 的终态谓词：显式取消或 writer 整体停止，只读 atomic。
         TerminalPredicate space_terminal_predicate() const
         {
@@ -1604,7 +1593,6 @@ namespace sunpack::sevenzip
 
         // 可暂停的目录创建，与根输出目录创建共用同一个原语。
         // Cache only successful directory creation.
-        // ensure_no_reparse_ancestors() 会抛 filesystem_error，必须在 noexcept 的 helper 之外 catch。
         const std::wstring *ensure_directory(const std::filesystem::path &directory, std::error_code *out_error)
         {
             if (out_error)
@@ -1655,7 +1643,7 @@ namespace sunpack::sevenzip
 
             std::error_code create_error;
             if (!create_directories_with_space_gate(
-                    directory, volume_space_gate(), space_terminal_predicate(), &create_error))
+                    directory, *async_writer_->space_gate(), space_terminal_predicate(), &create_error))
             {
                 if (out_error)
                 {
@@ -1797,7 +1785,5 @@ namespace sunpack::sevenzip
 
         bool encrypted_ = false;
     };
-
-#endif
 
 } // namespace sunpack::sevenzip

@@ -291,7 +291,7 @@ struct SevenZipPayloadEvidence {
 
 enum SevenZipPayloadVerifier {
     Header,
-    Compressed { method: Vec<u8>, unpack_size: u64 },
+    Compressed { method: SevenZipMethod, unpack_size: u64 },
     Bcj2Range,
 }
 
@@ -299,13 +299,13 @@ impl SevenZipPayloadEvidence {
     fn from_stream(folder: &SevenZipFolderAst, stream: &SevenZipAesStream, header: bool) -> Option<Self> {
         let verifier = match stream.consumer {
             Some(SevenZipAesConsumer::Compressed(index, unpack_size)) => {
-                let method = &folder.coders[index].method_id;
+                let method = folder.coders[index].method_id;
                 // A truncated identity span needs at least a complete frame
                 // magic before an LZ4/Zstd probe can reject any bytes.
                 if stream.unchanged_prefix < 4 && matches!(method.as_slice(), [0x04, 0xf7, 0x11, 0x01 | 0x04]) {
                     return None;
                 }
-                SevenZipPayloadVerifier::Compressed { method: method.clone(), unpack_size }
+                SevenZipPayloadVerifier::Compressed { method, unpack_size }
             }
             Some(SevenZipAesConsumer::Bcj2Range) => SevenZipPayloadVerifier::Bcj2Range,
             None if header => SevenZipPayloadVerifier::Header,
@@ -391,7 +391,7 @@ impl SevenZipPayloadEvidence {
             SevenZipPayloadVerifier::Header => seven_zip_plain_header_prefix(plaintext, self.packed_size),
             SevenZipPayloadVerifier::Bcj2Range => seven_zip_bcj2_range_prefix(plaintext, self.packed_size),
             SevenZipPayloadVerifier::Compressed { method, unpack_size } => {
-                seven_zip_prefix_check(method, plaintext, self.packed_size, *unpack_size)
+                seven_zip_prefix_check(method.as_slice(), plaintext, self.packed_size, *unpack_size)
             }
         }
     }
@@ -475,13 +475,13 @@ impl SevenZipPayloadEvidence {
             let window = (next & !15u64).saturating_sub(16 * (1 + inner.len()) as u64);
             range_is_ambiguous(offset + window, ciphertext_span - window)
         };
-        if seven_zip_is_deflate(method) {
+        if seven_zip_is_deflate(method.as_slice()) {
             let check = deflate_prefix::check_successors(
-                plaintext, (packed_size, *unpack_size), readable, method[2] == 9, read_plain, ambiguous,
+                plaintext, (packed_size, *unpack_size), readable, method.as_slice()[2] == 9, read_plain, ambiguous,
             )?;
             return Ok(if check == Some(false) { SevenZipPrefixCheck::Reject } else { SevenZipPrefixCheck::Weak });
         }
-        seven_zip_successor_prefix(method, plaintext, packed_size, *unpack_size, readable, read_plain, ambiguous)
+        seven_zip_successor_prefix(method.as_slice(), plaintext, packed_size, *unpack_size, readable, read_plain, ambiguous)
     }
 }
 
@@ -632,7 +632,7 @@ impl SevenZipPasswordContext {
             if folder
                 .coders
                 .iter()
-                .any(|coder| coder.method_id == EncoderMethod::ID_AES256_SHA256)
+                .any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
             {
                 if !enabled {
                     check_public_packs(reader, next.offset, [&pack], evidence)?;
@@ -685,7 +685,7 @@ impl SevenZipPasswordContext {
             let folder = streams.folders.get(index).ok_or("7z external folder stream index is invalid")?;
             let pack = streams.pack.as_ref().ok_or("7z external folder PackInfo is missing")?;
             let first: usize = streams.folders[..index].iter().map(|folder| folder.packed_streams.len()).sum();
-            let encrypted = folder.coders.iter().any(|coder| coder.method_id == EncoderMethod::ID_AES256_SHA256);
+            let encrypted = folder.coders.iter().any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256);
             if encrypted && !enabled {
                 return Err("7z password probe is disabled".into());
             }
@@ -783,7 +783,7 @@ impl SevenZipPasswordContext {
             };
             if let Some(metadata) = metadata.filter(|_| seven_zip_probe_folder_supported(folder)) {
                 let (cycles, _, _) = folder.coders.iter()
-                    .find(|coder| coder.method_id == EncoderMethod::ID_AES256_SHA256)
+                    .find(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
                     .and_then(|coder| seven_zip_aes_properties(&coder.properties))
                     .expect("supported encrypted folder");
                 let size = sizes.iter().copied().fold(0u64, u64::saturating_add);
@@ -832,7 +832,7 @@ impl SevenZipPasswordContext {
             .ok_or("7z payload pack offset overflow")?;
         let mut plans = Vec::new();
         for folder in &streams.folders {
-            for &input in &folder.packed_streams {
+            for &input in folder.packed_streams.iter() {
                 let size = *pack
                     .sizes
                     .get(pack_index)
@@ -891,7 +891,7 @@ impl SevenZipPasswordContext {
 
 fn seven_zip_streams_encrypted(streams: &SevenZipStreams) -> bool {
     streams.folders.iter().any(|folder| {
-        folder.coders.iter().any(|coder| coder.method_id == EncoderMethod::ID_AES256_SHA256)
+        folder.coders.iter().any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
     })
 }
 
@@ -968,7 +968,7 @@ fn seven_zip_aes_stream(
                     found
                 })?;
         if coder.num_in_streams != 1 {
-            if coder.method_id != EncoderMethod::ID_BCJ2 || !coder.properties.is_empty() ||
+            if coder.method_id.as_slice() != EncoderMethod::ID_BCJ2 || !coder.properties.is_empty() ||
                 coder.num_in_streams != 4 || port != 3 {
                 return None;
             }
@@ -980,7 +980,7 @@ fn seven_zip_aes_stream(
                 consumer: Some(SevenZipAesConsumer::Bcj2Range),
             });
         }
-        if coder.method_id == EncoderMethod::ID_AES256_SHA256 {
+        if coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256 {
             if aes_index.is_some() {
                 inner_aes.push(index);
             } else {
@@ -998,14 +998,14 @@ fn seven_zip_aes_stream(
                     return None;
                 }
             }
-        } else if coder.method_id == EncoderMethod::ID_COPY && coder.properties.is_empty() {
+        } else if coder.method_id.as_slice() == EncoderMethod::ID_COPY && coder.properties.is_empty() {
             if aes_index.is_some() {
                 plaintext_size = plaintext_size.min(folder.unpack_size(output));
                 if plaintext_size == 0 {
                     return None;
                 }
             }
-        } else if coder.method_id == EncoderMethod::ID_DELTA {
+        } else if coder.method_id.as_slice() == EncoderMethod::ID_DELTA {
             let [distance] = coder.properties.as_slice() else { return None; };
             if folder.unpack_size(output) != input_size {
                 return None;
@@ -1015,7 +1015,7 @@ fn seven_zip_aes_stream(
             unchanged_prefix = unchanged_prefix.min(u64::from(*distance) + 1);
         } else {
             let aes_index = aes_index?;
-            if !seven_zip_prefix_is_supported(&coder.method_id) {
+            if !seven_zip_prefix_is_supported(coder.method_id.as_slice()) {
                 return None;
             }
             return Some(SevenZipAesStream {
@@ -1036,11 +1036,7 @@ fn seven_zip_aes_stream(
             });
         }
         input_size = folder.unpack_size(output).min(input_size);
-        input = folder
-            .bind_pairs
-            .iter()
-            .find(|(_, upstream)| *upstream == output)?
-            .0;
+        input = folder.upstream.iter().position(|&source| source == Some(output as u8))? as u64;
     }
     None
 }
@@ -1057,7 +1053,7 @@ fn seven_zip_payload_plan(
     let kind = SevenZipPayloadEvidence::from_stream(folder, &stream, header)?;
     let size = kind.plaintext_prefix_size().div_ceil(16) as u64 * 16;
     let strong = matches!(&kind.verifier, SevenZipPayloadVerifier::Compressed { method, .. }
-        if seven_zip_prefix_is_strong(method));
+        if seven_zip_prefix_is_strong(method.as_slice()));
     let cycles = seven_zip_aes_properties(&aes.properties)?.0;
     let mut cost = seven_zip_payload_cost(cycles, size, strong);
     let inner_aes = stream.inner_aes.iter().map(|&index| {

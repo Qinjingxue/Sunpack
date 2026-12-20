@@ -1,14 +1,12 @@
 //! Windows filesystem case mapping: one UTF-16 unit stays one unit. Unicode
 //! text lowercasing can merge distinct names (for example İ and i + U+0307).
 
-#[cfg(windows)]
 #[link(name = "ntdll")]
 extern "system" {
     fn RtlDowncaseUnicodeChar(source: u16) -> u16;
 }
 
 /// Use the same non-expanding filesystem map for strings and handle buffers.
-#[cfg(windows)]
 pub(crate) fn case_key_unit(unit: u16) -> u16 {
     if unit <= 0x7f {
         (unit as u8).to_ascii_lowercase() as u16
@@ -32,13 +30,12 @@ pub(crate) fn case_key_into(value: &str, key: &mut String) {
     }
     key.reserve(value.len());
     key.extend(value.chars().map(|ch| {
-        #[cfg(windows)]
         if ch as u32 <= u16::MAX as u32 {
             // NT's filesystem mapping is independent of the process locale
             // and does not expand characters or fold surrogate pairs.
             return char::from_u32(case_key_unit(ch as u16) as u32).unwrap_or(ch);
         }
-        ch.to_ascii_lowercase()
+        ch
     }));
 }
 
@@ -58,6 +55,33 @@ pub(crate) fn path_key_into(value: &str, key: &mut String) {
             }
         }
     }
+}
+
+/// Borrow the suffix in its original spelling. Component boundaries keep
+/// sibling prefixes distinct, including UNC shares and verbatim paths.
+pub(crate) fn relative_to<'a>(path: &'a std::path::Path, root: &std::path::Path) -> Option<&'a std::path::Path> {
+    use std::os::windows::ffi::OsStrExt;
+    let relative = if let Ok(relative) = path.strip_prefix(root) {
+        relative
+    } else {
+        let fold = |unit| if unit == b'/' as u16 { b'\\' as u16 } else { case_key_unit(unit) };
+        let mut components = path.components();
+        for expected in root.components() {
+            let actual = components.next()?;
+            if actual != expected && !actual.as_os_str().encode_wide().map(fold)
+                .eq(expected.as_os_str().encode_wide().map(fold))
+            {
+                return None;
+            }
+        }
+        components.as_path()
+    };
+    // A bare verbatim UNC share has an implicit root but no RootDir
+    // component. Strip the child's separator before joining to a new root.
+    if matches!(relative.as_os_str().as_encoded_bytes().first(), Some(b'\\' | b'/')) {
+        return if root.has_root() { relative.strip_prefix(r"\").ok() } else { None };
+    }
+    Some(relative)
 }
 
 /// Join groups that refer to the same physical path, including transitive overlaps.
@@ -99,7 +123,7 @@ pub(crate) fn descendant_key_range(key: &str) -> std::ops::Range<String> {
 }
 
 pub(crate) fn normalize_windows_extended_prefix(mut path: String) -> String {
-    if path.starts_with(r"\\?\UNC\") {
+    if path.as_bytes().get(..8).is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\")) {
         path.replace_range(..8, r"\\");
     } else if path.starts_with(r"\\?\") {
         path.replace_range(..4, "");

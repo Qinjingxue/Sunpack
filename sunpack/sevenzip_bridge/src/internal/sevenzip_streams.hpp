@@ -10,8 +10,6 @@
 
 #include "sevenzip_sdk.hpp"
 
-#ifdef _WIN32
-
 #include <algorithm>
 
 #include <array>
@@ -38,12 +36,8 @@
 
 #include <vector>
 
-#endif
-
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
 #ifdef SUP7Z_DEBUG
     inline thread_local UInt64 observed_logical_read_bytes = 0;
@@ -107,6 +101,22 @@ namespace sunpack::sevenzip
         return std::filesystem::file_size(win32_extended_path(path), error);
     }
 
+    // A range can switch files inside a noexcept decoder callback. Retire
+    // the old handle before building the new path, even if allocation fails.
+    inline HRESULT open_input_file(HANDLE &handle, const std::wstring &path, DWORD flags = 0) noexcept
+    {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
+        try
+        {
+            const auto native = win32_extended_path(path);
+            handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | flags, nullptr);
+            return handle == INVALID_HANDLE_VALUE ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
+        }
+        catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+    }
+
     // Named streams share the first I/O error with their open callback.
     using NamedVolumeError = std::shared_ptr<std::atomic<HRESULT>>;
 
@@ -149,25 +159,14 @@ namespace sunpack::sevenzip
 
         FILE_ID_INFO id{};
         FILE_BASIC_INFO basic{};
-        const bool have_id = GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) != FALSE;
-        const bool have_basic = GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != FALSE;
+        // Rust only issues a generation after both extended queries succeed.
+        if (!GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
+            !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)))
+            return HRESULT_FROM_WIN32(GetLastError());
         std::array<std::uint64_t, 4> current{};
-        if (have_id) {
-            current[0] = id.VolumeSerialNumber;
-            std::memcpy(current.data() + 1, id.FileId.Identifier, sizeof(id.FileId.Identifier));
-        }
-        if (have_basic) current[3] = static_cast<UInt64>(basic.LastWriteTime.QuadPart);
-        if (!have_id || !have_basic) {
-            // Match Rust's fallback for filesystems without the extended classes.
-            BY_HANDLE_FILE_INFORMATION legacy{};
-            if (!GetFileInformationByHandle(file, &legacy)) return HRESULT_FROM_WIN32(GetLastError());
-            if (!have_id) {
-                current[0] = legacy.dwVolumeSerialNumber;
-                current[1] = (UInt64{legacy.nFileIndexHigh} << 32) | legacy.nFileIndexLow;
-            }
-            if (!have_basic)
-                current[3] = (UInt64{legacy.ftLastWriteTime.dwHighDateTime} << 32) | legacy.ftLastWriteTime.dwLowDateTime;
-        }
+        current[0] = id.VolumeSerialNumber;
+        std::memcpy(current.data() + 1, id.FileId.Identifier, sizeof(id.FileId.Identifier));
+        current[3] = static_cast<UInt64>(basic.LastWriteTime.QuadPart);
         return current == *view->file_generation ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
     }
 
@@ -382,15 +381,13 @@ namespace sunpack::sevenzip
                 }
                 if (slot.handle == INVALID_HANDLE_VALUE || slot.path != source.path || slot.view != source.view)
                 {
-                    if (slot.handle != INVALID_HANDLE_VALUE) CloseHandle(slot.handle);
-                    slot.handle = CreateFileW(win32_extended_path(*source.path).c_str(), GENERIC_READ,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-                    slot.path = source.path;
-                    slot.view = source.view;
+                    const auto hr = open_input_file(slot.handle, *source.path, FILE_FLAG_OVERLAPPED);
+                    if (hr == E_OUTOFMEMORY) { close(); return; }
                     // Failed speculative opens remain recoverable: the direct
                     // path reports the error, and a later read can try again.
-                    if (slot.handle == INVALID_HANDLE_VALUE) break;
+                    if (FAILED(hr)) break;
+                    slot.path = source.path;
+                    slot.view = source.view;
                     if (FAILED(validate_file_generation(slot.handle, source.view))) {
                         CloseHandle(slot.handle);
                         slot.handle = INVALID_HANDLE_VALUE;
@@ -450,26 +447,25 @@ namespace sunpack::sevenzip
             InputPrefetchConfig prefetch_config = input_prefetch_config(),
             NamedVolumeError volume_error = {})
 
-            : path_(path),
-
-              trace_(trace), volume_error_(std::move(volume_error)),
-
-              handle_(CreateFileW(win32_extended_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+            : trace_(trace), volume_error_(std::move(volume_error))
         {
-            const DWORD open_error = handle_ == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
-            open_hresult_ = HRESULT_FROM_WIN32(open_error);
+            open_hresult_ = open_input_file(handle_, path);
+            if (FAILED(open_hresult_))
+            {
+                record_input_error(trace_, path, open_hresult_);
+                return;
+            }
             // A failed constructor does not run ~FileInStream. Keep the input
             // handle owned while prefetch setup can still allocate.
-            std::unique_ptr<void, decltype(&CloseHandle)> handle_owner(
-                handle_ == INVALID_HANDLE_VALUE ? nullptr : handle_, &CloseHandle);
-            if (handle_ == INVALID_HANDLE_VALUE)
-                record_input_error(trace_, path_, open_hresult_);
+            std::unique_ptr<void, decltype(&CloseHandle)> handle_owner(handle_, &CloseHandle);
 
             LARGE_INTEGER size{};
-            if (prefetch_config.enabled && prefetch_config.window_bytes && handle_ != INVALID_HANDLE_VALUE &&
-                GetFileSizeEx(handle_, &size) && size.QuadPart > 0)
+            const bool prefetch = prefetch_config.enabled && prefetch_config.window_bytes &&
+                GetFileSizeEx(handle_, &size) && size.QuadPart > 0;
+            // Named volumes without prefetch report errors through their
+            // shared HRESULT and need no private copy of the physical path.
+            if (trace_ || prefetch) path_ = path;
+            if (prefetch)
             {
                 const auto bytes = static_cast<UInt64>(size.QuadPart);
                 prefetch_ = std::make_unique<OverlappedPrefetcher>(prefetch_config, bytes,
@@ -495,7 +491,7 @@ namespace sunpack::sevenzip
         bool is_open() const { return handle_ != INVALID_HANDLE_VALUE; }
         HRESULT open_hresult() const { return open_hresult_; }
 
-        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) noexcept override
         {
             if (processedSize)
             {
@@ -579,7 +575,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) noexcept override
         {
             if (seekOrigin == FILE_CURRENT && handle_ != INVALID_HANDLE_VALUE)
             {
@@ -701,13 +697,13 @@ namespace sunpack::sevenzip
                 {
                     open_hresult_ = HRESULT_FROM_WIN32(error.value());
                     record_input_error(trace_, path, open_hresult_);
-                    continue;
+                    return;
                 }
                 if (!append_range(paths_.size(), 0, length))
                 {
                     open_hresult_ = E_INVALIDARG;
                     record_input_error(trace_, path, open_hresult_);
-                    break;
+                    return;
                 }
                 paths_.push_back(path);
             }
@@ -753,8 +749,9 @@ namespace sunpack::sevenzip
 
                 if (input.path.empty())
                 {
-                    if (open_hresult_ == S_OK) open_hresult_ = E_FAIL;
-                    continue;
+                    open_hresult_ = E_INVALIDARG;
+                    record_input_error(trace_, input.path, open_hresult_);
+                    return;
                 }
 
                 const auto available = [&](const PhysicalInput &source)
@@ -774,7 +771,7 @@ namespace sunpack::sevenzip
                     {
                         open_hresult_ = HRESULT_FROM_WIN32(error.value());
                         record_input_error(trace_, input.path, open_hresult_);
-                        continue;
+                        return;
                     }
                     current = {paths_.size(), size};
                     paths_.push_back(input.path);
@@ -790,7 +787,7 @@ namespace sunpack::sevenzip
                     if (FAILED(hr)) {
                         open_hresult_ = hr;
                         record_input_error(trace_, input.path, hr);
-                        break;
+                        return;
                     }
                     continue;
                 }
@@ -800,8 +797,9 @@ namespace sunpack::sevenzip
 
                 if (end < start)
                 {
-                    if (open_hresult_ == S_OK) open_hresult_ = E_FAIL;
-                    continue;
+                    open_hresult_ = E_INVALIDARG;
+                    record_input_error(trace_, input.path, open_hresult_);
+                    return;
                 }
 
                 const UInt64 length = end - start;
@@ -816,7 +814,7 @@ namespace sunpack::sevenzip
                 {
                     open_hresult_ = E_INVALIDARG;
                     record_input_error(trace_, input.path, open_hresult_);
-                    break;
+                    return;
                 }
             }
 
@@ -834,7 +832,7 @@ namespace sunpack::sevenzip
         HRESULT open_hresult() const { return open_hresult_; }
 
 
-        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) noexcept override
         {
             if (processedSize)
             {
@@ -980,7 +978,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) SUP7Z_NOEXCEPT override
+        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) noexcept override
         {
 
             Int64 base = 0;
@@ -1048,7 +1046,7 @@ namespace sunpack::sevenzip
 
         void initialize(InputPrefetchConfig prefetch_config)
         {
-            if (ranges_.empty() && open_hresult_ == S_OK) open_hresult_ = E_FAIL;
+            if (ranges_.empty()) open_hresult_ = E_FAIL;
 
             if (is_open() && total_size_ && prefetch_config.enabled &&
                 std::any_of(ranges_.begin(), ranges_.end(), [](const auto& range) { return !range.reversed; }))
@@ -1104,7 +1102,7 @@ namespace sunpack::sevenzip
             return position - range.virtual_offset < range.length ? index : ranges_.size();
         }
 
-        HRESULT ensure_cached_handle(std::size_t index)
+        HRESULT ensure_cached_handle(std::size_t index) noexcept
         {
             const auto path_index = ranges_[index].path_index;
             const auto &path = paths_[path_index];
@@ -1117,20 +1115,11 @@ namespace sunpack::sevenzip
                 return S_OK;
             }
 
-            close_cached_handle();
-
 #ifdef SUP7Z_DEBUG
             ++observed_range_handle_opens;
 #endif
-            cached_handle_ = CreateFileW(win32_extended_path(path).c_str(), GENERIC_READ,
-                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-
-            if (cached_handle_ == INVALID_HANDLE_VALUE)
-            {
-
-                return HRESULT_FROM_WIN32(GetLastError());
-            }
+            const auto hr = open_input_file(cached_handle_, path);
+            if (FAILED(hr)) return hr;
             const HRESULT generation = validate_file_generation(cached_handle_, ranges_[index].view);
             if (FAILED(generation)) {
                 close_cached_handle();
@@ -1187,12 +1176,6 @@ namespace sunpack::sevenzip
 
     };
 
-    struct OpenedArchiveStream
-    {
-        CMyComPtr<IInStream> stream;
-        bool opened;
-    };
-
     // These names belong to the input descriptor, not to a particular stream
     // or handler attempt. Every fallback can borrow the same name.
     inline const std::wstring *handler_callback_path(
@@ -1205,7 +1188,7 @@ namespace sunpack::sevenzip
         return canonical_names.empty() ? &archive_path : &canonical_names.front();
     }
 
-    OpenedArchiveStream open_archive_stream(
+    CMyComPtr<IInStream> open_archive_stream(
 
         const std::wstring &archive_path,
 
@@ -1216,7 +1199,5 @@ namespace sunpack::sevenzip
         InputPrefetchConfig prefetch_config = input_prefetch_config(),
         const std::vector<ExtractInputRange> &input_ranges = {}, VolumeReadUncertainty* probe_reads = nullptr,
         ArchiveOpenMode mode = ArchiveOpenMode::File);
-
-#endif
 
 } // namespace sunpack::sevenzip

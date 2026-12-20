@@ -60,6 +60,22 @@ pub(crate) fn temp_file(name: &str, contents: &[u8]) -> PathBuf {
     ))
 }
 
+pub(crate) struct Directory(pub(crate) PathBuf);
+
+impl Directory {
+    pub(crate) fn new(test: &str) -> Self {
+        let marker = temp_file(test, b"");
+        let root = marker.with_extension("store");
+        fs::remove_file(marker).unwrap();
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
 pub(crate) fn built_worker() -> std::io::Result<PathBuf> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let profile = std::env::var("SUNPACK_TEST_BUILD_PROFILE").unwrap_or_else(|_| "ci".into());

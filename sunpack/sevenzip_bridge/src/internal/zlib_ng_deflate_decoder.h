@@ -1,6 +1,5 @@
 #pragma once
 
-#ifdef _WIN32
 // The SunPack bridge targets intentionally use WIN32_LEAN_AND_MEAN, while
 // upstream 7-Zip's COM interface headers normally get these declarations
 // transitively from the full Windows.h include set. Pull in the required COM,
@@ -9,7 +8,6 @@
 #include <wtypes.h>
 #include <objidl.h>
 #include <OleAuto.h>
-#endif
 
 #include "7zip/ICoder.h"
 

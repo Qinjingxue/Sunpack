@@ -1126,7 +1126,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         source: DiscoverySource::Relations, context: None,
     };
     let (generations, missing, _) = run.capture_generations(&task, true);
-    observer.layout.set(completed_source_layout(&task, |key| generations.get(key).and_then(PhysicalFileGeneration::object_id))).unwrap();
+    observer.layout.set(completed_source_layout(&task, |key| generations.get(key).map(PhysicalFileGeneration::object_id))).unwrap();
     assert_eq!(generations.len(), 3, "launcher remains owned for cleanup");
     assert_eq!(run.requested_generation(&task, true).unwrap().len(), 2);
     // Foreground/nested tasks and incomplete observations do not consume
@@ -1209,7 +1209,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         spans: vec![crate::io::view::Span { start: 0, end: 4, reverse: true }],
     };
     task.inputs[0].input.parts[1].extent.view = Some(Arc::new(view.clone()));
-    let layout = completed_source_layout(&task, |key| generations.get(key).and_then(PhysicalFileGeneration::object_id));
+    let layout = completed_source_layout(&task, |key| generations.get(key).map(PhysicalFileGeneration::object_id));
     drop(run);
     Arc::make_mut(&mut request.config).filesystem.read_views =
         crate::io::view::ConfiguredViews::parse([Some("apate:1")].into_iter()).unwrap();
@@ -1514,7 +1514,6 @@ fn output_manifest(files: &[(&str, &[u8])]) -> crate::scan::directory::NativeWor
 }
 
 #[test]
-#[cfg(windows)]
 fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
     struct RetainedObserver {
         started: Mutex<Vec<TaskId>>,
@@ -1608,7 +1607,6 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
 }
 
 #[test]
-#[cfg(windows)]
 fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
     use std::os::windows::fs::OpenOptionsExt;
     // Exercise selection, ownership and both physical cleanup outcomes.
@@ -1687,7 +1685,6 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
 }
 
 #[test]
-#[cfg(windows)]
 fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     use std::os::windows::fs::OpenOptionsExt;
     for locked in [false, true] {
@@ -1788,7 +1785,7 @@ fn owned_request_reports_executor_startup_failure_once_and_retries() {
     assert_eq!(scheduler.fail_pool.load(Ordering::Relaxed), 0);
     // A service call after the fault must use the newly available executor.
     scheduler.fail_pool.store(0, Ordering::Relaxed);
-    assert_eq!(engine.run_stage("report", Origin::Foreground, || 42).unwrap(), 42);
+    assert_eq!(engine.run_watch_stage("report", || 42).unwrap(), 42);
 }
 
 #[test]
@@ -1796,9 +1793,9 @@ fn synchronous_service_work_reuses_shared_stage_and_nested_admission() {
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let scheduler = engine.scheduler.get_or_init(Scheduler::new);
     scheduler.configure_capacity(1);
-    let value = engine.run_stage("watch_admission", Origin::Watch, || {
+    let value = engine.run_watch_stage("watch_admission", || {
         assert!(crate::pipeline::scheduling::in_stage());
-        engine.run_stage("watch_usn_checkpoint", Origin::Watch, || {
+        engine.run_watch_stage("watch_usn_checkpoint", || {
             assert!(crate::pipeline::scheduling::in_stage());
             42
         })
@@ -2228,7 +2225,6 @@ fn cancelled_batch_does_not_swallow_unrelated_journal_io_errors() {
 }
 
 #[test]
-#[cfg(windows)]
 fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     use std::io::Write;
     let next_header = [1, 0, 0];
@@ -2309,13 +2305,13 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let plan = engine.find_watch_volume(&lookup, &options, false).unwrap().unwrap();
     let weak = Arc::downgrade(&plan);
     let path = first.to_string_lossy();
-    let id = crate::watch_store::watch_path_key(&path);
+    let id = crate::watch_store::watch_path_key(&first);
     let state = crate::watch_store::NativeWatchState::new();
-    let entry = Arc::new(serde_json::from_value(serde_json::json!({
-        "path":path, "size":72, "mtime":0.0, "file_id":"", "change_usn":0,
-        "status":"suspended_missing_volume", "last_error":"", "failure_kind":"missing_volume",
-        "failure_payload":{}, "last_attempt_at":0.0,
-    })).unwrap());
+    use crate::watch_store::{EntryRecord, EntryStatus};
+    let entry = Arc::new(EntryRecord {
+        failure_kind: Some(FailureKind::MissingVolume),
+        ..EntryRecord::fixture(path.as_ref(), EntryStatus::SuspendedMissingVolume, 72)
+    });
     let mut operations = crate::watch_store::NativeWatchOperations::empty();
     operations.put_entry(Arc::clone(&entry));
     state.apply(&operations);
@@ -2415,7 +2411,6 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
 }
 
 #[test]
-#[cfg(windows)]
 fn mirrored_output_names_keep_the_drive_or_share() {
     assert_eq!(
         mirrored_parent_component(Path::new(r"D:\Data\file set")),
@@ -2861,7 +2856,6 @@ fn completed_failures_are_carried_until_their_dependencies_change() {
 }
 
 #[test]
-#[cfg(windows)]
 fn complete_carrier_discards_only_failed_segments() {
     for (complete_sibling, damaged) in [(false, true), (true, true), (true, false)] {
         let source = crate::test_support::temp_file("carrier_salvage", &[0; 16]);
@@ -3451,7 +3445,6 @@ fn cancellation_joins_nested_writer_then_rolls_back_only_uncommitted_trees() {
     fs::remove_file(source).unwrap();
 }
 
-#[cfg(windows)]
 fn stored_zip(files: &[(&[u8], &[u8])], bad_crc: Option<usize>) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut directory = Vec::new();
@@ -3478,7 +3471,6 @@ fn stored_zip(files: &[(&[u8], &[u8])], bad_crc: Option<usize>) -> Vec<u8> {
 }
 
 #[test]
-#[cfg(windows)]
 fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling() {
     // Hold the first segment before its output reservation exists. CLI must
     // deliver the second segment's recursive child in this window. Watch may
@@ -3582,7 +3574,6 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
 }
 
 #[test]
-#[cfg(windows)]
 fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs() {
     // Actual worker receipts, task commit, observer boundary and request
     // rollback. Cancel after the task finishes but before the request does;
@@ -3893,7 +3884,6 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
 }
 
 #[test]
-#[cfg(windows)]
 fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     use std::os::windows::fs::OpenOptionsExt;
     let source = crate::test_support::temp_file("flatten_warning", b"input");
@@ -4156,7 +4146,7 @@ fn streaming_discovery_reenters_stage_after_cold_start_before_planning() {
     let run = test_run(&engine, &request, &observer);
     let process = Process::with_test_input(Vec::new());
     Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| Box::pin(async {
-        stage("discovery", &request.cancel).await?;
+        Stage::Work.enter(&request.cancel).await?;
         let mut root = Box::pin(run.execute_request(spawner));
         let mut cold = Some(process);
         poll_fn(|cx| {

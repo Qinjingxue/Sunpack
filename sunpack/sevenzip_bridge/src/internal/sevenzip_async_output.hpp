@@ -2,7 +2,6 @@
 
 #include "sevenzip_paths.hpp"
 #include "sevenzip_space_retry.hpp"
-#include "sevenzip_volume_state.hpp"
 #include "sevenzip_writer_meters.hpp"
 #include "extraction_replay.hpp"
 #include "native_memory.hpp"
@@ -10,8 +9,6 @@
 #ifdef SUP7Z_DEBUG
 #include "worker_pipeline_timing.hpp"
 #endif
-
-#ifdef _WIN32
 
 #include <algorithm>
 #include <atomic>
@@ -210,7 +207,7 @@ namespace sunpack::sevenzip
 
 #endif
 
-        const VolumeStatePtr &volume_state() const noexcept { return state_; }
+        const VolumeSpaceGatePtr &space_gate() const noexcept { return gate_; }
 
         // writer 是否已停止接收/推进工作，供 gate 的 terminal predicate 在非 atomic 上下文使用。
         bool stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
@@ -326,7 +323,6 @@ namespace sunpack::sevenzip
             bool direct_output = false;
             // Logical EOF of a tail that may have reached disk with padding.
             UInt64 padded_eof = 0;
-            bool open_attempted = false;
             bool new_writes = false;
             bool output_created = false;
             ReplayFile *replay = nullptr;
@@ -393,15 +389,15 @@ namespace sunpack::sevenzip
         static constexpr std::size_t kStreamBufferSize = kDefaultFileInFlightBytes / 2;
 
         AsyncFileWriter(
-            VolumeStatePtr state,
+            VolumeSpaceGatePtr gate,
             AsyncWriterConfig config = {})
-            : state_(std::move(state)),
+            : gate_(std::move(gate)),
+#ifdef SUP7Z_DEBUG
               writer_count_((std::max)(std::size_t{1}, config.threads_per_volume)),
               queue_limit_((std::max)(std::size_t{1}, config.queue_limit)),
-              write_through_(config.write_through)
-#ifdef SUP7Z_DEBUG
-              , buffered_output_(config.buffered_output)
+              buffered_output_(config.buffered_output),
 #endif
+              write_through_(config.write_through)
         {
             initialize((std::max)(std::size_t{4}, config.buffer_count));
         }
@@ -409,7 +405,7 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
         explicit AsyncFileWriter(AsyncWriterConfig config = configured_async_writer_config())
             : AsyncFileWriter(
-                  std::make_shared<VolumeState>(std::string{}, false),
+                  std::make_shared<VolumeSpaceGate>(std::string{}, nullptr),
                   config) {}
 #endif
 
@@ -760,10 +756,10 @@ namespace sunpack::sevenzip
                     seal_job_files(job);
                     lock.lock();
                 }
-                if (job->first_error.load(std::memory_order_acquire) != S_OK && state_->space_gate)
+                if (job->first_error.load(std::memory_order_acquire) != S_OK)
                 {
                     lock.unlock();
-                    state_->space_gate->wake_waiters();
+                    gate_->wake_waiters();
                     lock.lock();
                 }
                 const auto drained = [&job] { return job->pending_files == 0; };
@@ -810,7 +806,7 @@ namespace sunpack::sevenzip
             // Release a producer's capacity wait before acquiring its file
             // mutex to seal it; the producer holds that mutex during Write().
             producer_cv_.notify_all();
-            if (state_->space_gate) state_->space_gate->wake_waiters();
+            gate_->wake_waiters();
             seal_job_files(job);
         }
 #endif
@@ -833,10 +829,7 @@ namespace sunpack::sevenzip
                 }
             }
             // 取消必须能穿透"因满盘而暂停"：卷 gate 的等待者也要被唤醒。
-            if (state_->space_gate)
-            {
-                state_->space_gate->wake_waiters();
-            }
+            gate_->wake_waiters();
             producer_cv_.notify_all();
         }
 
@@ -923,7 +916,7 @@ namespace sunpack::sevenzip
                     if (auto job = weak.lock()) set_job_error_locked(job, E_ABORT);
             }
             producer_cv_.notify_all();
-            if (state_->space_gate) state_->space_gate->wake_waiters();
+            gate_->wake_waiters();
             seal_job_files(nullptr);
             {
                 std::unique_lock<std::mutex> lock(mutex_);
@@ -997,11 +990,8 @@ namespace sunpack::sevenzip
             if (!completion_port_) throw std::bad_alloc();
             try
             {
-                if (state_->space_gate)
-                {
-                    space_wake_ = std::make_shared<CompletionWake>(completion_port_);
-                    state_->space_gate->subscribe(space_wake_);
-                }
+                space_wake_ = std::make_shared<CompletionWake>(completion_port_);
+                gate_->subscribe(space_wake_);
                 workers_.reserve(io_thread_count());
                 for (std::size_t index = 0; index < io_thread_count(); ++index)
                 {
@@ -1035,7 +1025,7 @@ namespace sunpack::sevenzip
         {
             if (!space_wake_) return;
             space_wake_->disable();
-            state_->space_gate->unsubscribe(space_wake_);
+            gate_->unsubscribe(space_wake_);
         }
 
 #ifdef SUP7Z_DEBUG
@@ -1344,11 +1334,13 @@ namespace sunpack::sevenzip
 
         void dispatch_close(FileStatePtr file, ProbeLease lease = {}) noexcept
         {
+#ifdef SUP7Z_DEBUG
             if (writer_count_ == 1)
             {
                 process_close(file, std::move(lease));
                 return;
             }
+#endif
             bool owns_slot = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -1411,7 +1403,7 @@ namespace sunpack::sevenzip
             const auto file = buffer->file;
             const bool held_probe = buffer->probe_lease.valid();
             settle_space_attempt(buffer->probe_lease, result, file->path.native());
-            if (result.kind == AttemptResult::Kind::SpaceFailure && state_->space_gate)
+            if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
                 defer_space_work(WorkItem::data(buffer), held_probe ? 0 : result.win32_error);
                 return;
@@ -1467,7 +1459,7 @@ namespace sunpack::sevenzip
         {
             const auto file = item.kind == WorkItem::Kind::Data ? item.buffer->file : item.file;
             if (retry_error)
-                report_retry_space_failure(state_->space_gate.get(), retry_error, file->path.native());
+                gate_->report_space_failure(retry_error, file->path.native());
             bool wake = false;
             try
             {
@@ -1489,7 +1481,7 @@ namespace sunpack::sevenzip
             }
             // Later items need no extra packet while admission is pending.
             // Every transition that grants admission also wakes the writer.
-            if (wake || state_->space_gate->can_admit_retry()) space_wake_->wake();
+            if (wake || gate_->can_admit_retry()) space_wake_->wake();
         }
 
         void dispatch_space_retries() noexcept
@@ -1513,7 +1505,7 @@ namespace sunpack::sevenzip
                     auto &front = retry_queue_.front();
                     const auto &file = front.kind == WorkItem::Kind::Data ? front.buffer->file : front.file;
                     synchronize_cancellation_locked(file->job);
-                    auto decision = state_->space_gate->try_wait(writer_terminal_predicate(file->job));
+                    auto decision = gate_->try_wait(writer_terminal_predicate(file->job));
                     if (decision.kind != VolumeSpaceGate::WaitResult::Kind::Pending)
                     {
                         lease = std::move(decision.lease);
@@ -1560,34 +1552,26 @@ namespace sunpack::sevenzip
             if (buffered_output_) return false;
 #endif
             std::call_once(direct_output_checked_, [this, path] {
-                try
-                {
-                    // The registry already resolves the actual output volume.
-                    // A standalone writer without a GUID resolves its first output.
-                    const auto root = space_query_path(std::wstring(state_->key.begin(), state_->key.end()));
-                    wchar_t resolved[MAX_PATH]{};
-                    if (root.empty() && !GetVolumePathNameW(path, resolved, MAX_PATH)) return;
-                    const wchar_t *volume = root.empty() ? resolved : root.c_str();
-                    const auto drive = GetDriveTypeW(volume);
-                    if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK) return;
-                    const HANDLE handle = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                        nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                    if (handle == INVALID_HANDLE_VALUE) return;
-                    FILE_STORAGE_INFO storage{};
-                    FILE_ALIGNMENT_INFO alignment{};
-                    wchar_t filesystem[16]{};
-                    const auto fits = [](DWORD bytes) { return bytes && kDirectAlignment % bytes == 0; };
-                    direct_output_supported_ = GetVolumeInformationByHandleW(handle,
-                        nullptr, 0, nullptr, nullptr, nullptr, filesystem, static_cast<DWORD>(std::size(filesystem))) &&
-                        (std::wcscmp(filesystem, L"NTFS") == 0 || std::wcscmp(filesystem, L"ReFS") == 0) &&
-                        GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage)) &&
-                        fits(storage.LogicalBytesPerSector) && fits(storage.PhysicalBytesPerSectorForAtomicity) &&
-                        fits(storage.PhysicalBytesPerSectorForPerformance) &&
-                        GetFileInformationByHandleEx(handle, FileAlignmentInfo, &alignment, sizeof(alignment)) &&
-                        alignment.AlignmentRequirement < kDirectAlignment;
-                    CloseHandle(handle);
-                }
-                catch (const std::bad_alloc &) { /* Buffered output is always available. */ }
+                const auto *volume = gate_->resolve_query_root(path);
+                if (!volume) return;
+                const auto drive = GetDriveTypeW(volume);
+                if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE && drive != DRIVE_RAMDISK) return;
+                const HANDLE handle = CreateFileW(volume, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                if (handle == INVALID_HANDLE_VALUE) return;
+                FILE_STORAGE_INFO storage{};
+                FILE_ALIGNMENT_INFO alignment{};
+                wchar_t filesystem[16]{};
+                const auto fits = [](DWORD bytes) { return bytes && kDirectAlignment % bytes == 0; };
+                direct_output_supported_ = GetVolumeInformationByHandleW(handle,
+                    nullptr, 0, nullptr, nullptr, nullptr, filesystem, static_cast<DWORD>(std::size(filesystem))) &&
+                    (std::wcscmp(filesystem, L"NTFS") == 0 || std::wcscmp(filesystem, L"ReFS") == 0) &&
+                    GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage)) &&
+                    fits(storage.LogicalBytesPerSector) && fits(storage.PhysicalBytesPerSectorForAtomicity) &&
+                    fits(storage.PhysicalBytesPerSectorForPerformance) &&
+                    GetFileInformationByHandleEx(handle, FileAlignmentInfo, &alignment, sizeof(alignment)) &&
+                    alignment.AlignmentRequirement < kDirectAlignment;
+                CloseHandle(handle);
             });
             return direct_output_supported_;
         }
@@ -1609,8 +1593,6 @@ namespace sunpack::sevenzip
                     return {AttemptResult::Kind::PermanentFailure, ERROR_INVALID_STATE};
                 if (file->handle != INVALID_HANDLE_VALUE)
                     return {AttemptResult::Kind::Succeeded, 0};
-                if (file->open_attempted)
-                    return {AttemptResult::Kind::PermanentFailure, ERROR_OPEN_FAILED};
                 // Avoid padding and trimming short outputs. Replayed files
                 // can also have unaligned holes between confirmed ranges.
                 direct = has_data && !file->prefer_buffered && !(file->replay && file->replay->created) &&
@@ -1657,20 +1639,10 @@ namespace sunpack::sevenzip
             }
             if (handle == INVALID_HANDLE_VALUE)
             {
-                std::lock_guard<std::mutex> lock(mutex_);
                 const DWORD error = open_error;
                 if (is_output_space_failure(error))
-                {
-                    if (!state_->space_gate)
-                    {
-                        // gate 关闭时任何错误都置 open_attempted = true，即不再尝试。
-                        file->open_attempted = true;
-                    }
-                    // 不置 open_attempted 与 file/job 失败，重试可达且 job 不终局。
-                    return {AttemptResult::Kind::SpaceFailure,
-                            static_cast<unsigned long>(error)};
-                }
-                file->open_attempted = true;
+                    return {AttemptResult::Kind::SpaceFailure, error};
+                std::lock_guard<std::mutex> lock(mutex_);
                 fail_file_locked(file, HRESULT_FROM_WIN32(error));
                 return {AttemptResult::Kind::PermanentFailure,
                         static_cast<unsigned long>(error)};
@@ -1684,7 +1656,6 @@ namespace sunpack::sevenzip
             std::lock_guard<std::mutex> lock(mutex_);
             file->output_created = true;
             if (file->replay) file->replay->created = true;
-            file->open_attempted = true;
             if (registration_error)
             {
                 fail_file_locked(file, HRESULT_FROM_WIN32(registration_error));
@@ -1923,7 +1894,7 @@ namespace sunpack::sevenzip
                 handle = file->handle;
                 ready_to_flush = global_error == S_OK && file->hresult == S_OK;
                 should_open = ready_to_flush && handle == INVALID_HANDLE_VALUE &&
-                    !file->open_attempted && (file->padded_eof ||
+                    (file->padded_eof ||
                         !(file->replay && file->replay->complete && !file->new_writes));
                 if (global_error != S_OK) fail_file_locked(file, global_error);
             }
@@ -1975,7 +1946,7 @@ namespace sunpack::sevenzip
             // A terminal job cannot prove recovery even if its cleanup flush succeeds.
             if (current_error(job) != S_OK) result = {AttemptResult::Kind::Terminal, 0};
             settle_space_attempt(lease, result, file->path.native());
-            if (result.kind == AttemptResult::Kind::SpaceFailure && state_->space_gate)
+            if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
                 defer_space_work(WorkItem::close(file), held_probe ? 0 : result.win32_error);
                 return;
@@ -2072,7 +2043,7 @@ namespace sunpack::sevenzip
                 std::lock_guard<std::mutex> lock(mutex_);
                 fail_file_locked(file, hr);
             }
-            if (file && state_->space_gate) state_->space_gate->wake_waiters();
+            if (file) gate_->wake_waiters();
             producer_cv_.notify_all();
         }
 
@@ -2106,9 +2077,15 @@ namespace sunpack::sevenzip
         std::forward_list<WorkItem> retry_queue_;
         decltype(retry_queue_)::iterator retry_tail_ = retry_queue_.before_begin();
         std::shared_ptr<CompletionWake> space_wake_;
-        const VolumeStatePtr state_;
+        const VolumeSpaceGatePtr gate_;
+#ifdef SUP7Z_DEBUG
         const std::size_t writer_count_;
         const std::size_t queue_limit_;
+        const bool buffered_output_;
+#else
+        static constexpr std::size_t writer_count_ = AsyncWriterConfig::kThreadsPerVolume;
+        static constexpr std::size_t queue_limit_ = AsyncWriterConfig::kQueueLimit;
+#endif
         const bool write_through_;
         std::once_flag direct_output_checked_;
         bool direct_output_supported_ = false;
@@ -2116,7 +2093,6 @@ namespace sunpack::sevenzip
         std::atomic<bool> stopping_{false};
 
 #ifdef SUP7Z_DEBUG
-        const bool buffered_output_;
         WriterMeterSnapshot test_meters_{};
 
     public:
@@ -2202,5 +2178,3 @@ namespace sunpack::sevenzip
     };
 
 }
-
-#endif

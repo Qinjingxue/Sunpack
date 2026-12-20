@@ -10,9 +10,7 @@
 #include <cstdlib>
 #include <mutex>
 
-#ifdef _WIN32
 #include <windows.h>
-#endif
 
 namespace sunpack::sevenzip
 {
@@ -45,10 +43,6 @@ class PipelineTiming final
 public:
     using Clock = std::chrono::steady_clock;
 
-    explicit PipelineTiming(bool enabled) noexcept : enabled_(enabled) {}
-
-    bool enabled() const noexcept { return enabled_; }
-
     void start_pipeline() noexcept;
     void begin(PipelineStage stage) noexcept;
     void end(PipelineStage stage) noexcept;
@@ -62,15 +56,11 @@ private:
         return static_cast<std::size_t>(stage);
     }
 
-    void advance_locked(Clock::time_point now) noexcept;
+    void advance_locked() noexcept;
 
-    bool enabled_ = false;
     mutable std::mutex mutex_;
     bool started_ = false;
-    bool ended_ = false;
-    Clock::time_point started_at_{};
     Clock::time_point last_update_{};
-    Clock::time_point ended_at_{};
     std::array<unsigned int, 3> active_counts_{};
     std::array<unsigned long long, 8> mask_ns_{};
     std::array<unsigned long long, 9> prepare_ns_{};
@@ -83,10 +73,9 @@ public:
     PipelineStageScope(PipelineTiming *timing, PipelineStage stage) noexcept
         : timing_(timing), stage_(stage)
     {
-        if (timing_ && timing_->enabled())
+        if (timing_)
         {
             timing_->begin(stage_);
-            active_ = true;
         }
     }
 
@@ -100,17 +89,16 @@ public:
 
     void finish() noexcept
     {
-        if (active_)
+        if (timing_)
         {
             timing_->end(stage_);
-            active_ = false;
+            timing_ = nullptr;
         }
     }
 
 private:
     PipelineTiming *timing_ = nullptr;
     PipelineStage stage_ = PipelineStage::Input;
-    bool active_ = false;
 };
 
 class PipelineThreadCpuScope final
@@ -124,9 +112,7 @@ public:
 
 private:
     PipelineTiming *timing_ = nullptr;
-#ifdef _WIN32
     unsigned long long started_100ns_ = 0;
-#endif
 };
 
 class PipelinePrepareScope final
@@ -135,16 +121,15 @@ public:
     PipelinePrepareScope(PipelineTiming *timing, PipelinePreparePhase phase) noexcept
         : timing_(timing), phase_(phase)
     {
-        if (timing_ && timing_->enabled())
+        if (timing_)
         {
             started_at_ = PipelineTiming::Clock::now();
-            active_ = true;
         }
     }
 
     ~PipelinePrepareScope() noexcept
     {
-        if (active_)
+        if (timing_)
         {
             const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 PipelineTiming::Clock::now() - started_at_).count();
@@ -160,7 +145,6 @@ private:
     PipelineTiming *timing_ = nullptr;
     PipelinePreparePhase phase_ = PipelinePreparePhase::OutputDirectory;
     PipelineTiming::Clock::time_point started_at_{};
-    bool active_ = false;
 };
 
 } // namespace sunpack::sevenzip

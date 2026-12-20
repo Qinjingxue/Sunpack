@@ -4,8 +4,10 @@
 //! share one durable representation with the Watch scheduler.
 
 use crate::collections::trim_map;
+use crate::postprocess::FileBaseline;
 use crate::io::resource_lifecycle::TrackedFile;
 use crate::path_keys::descendant_key_range;
+use crate::pipeline::FailureKind;
 use crate::wal::{self, Kind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -37,10 +39,17 @@ impl Serialize for PathSet {
 }
 impl<'de> Deserialize<'de> for PathSet {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let paths = Vec::<String>::deserialize(deserializer)?;
-        let mut set = Self::default();
-        for path in paths { set.insert(path); }
-        Ok(set)
+        deserializer.deserialize_seq(Self::default())
+    }
+}
+impl<'de> serde::de::Visitor<'de> for PathSet {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("watch paths")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut paths: A) -> Result<Self, A::Error> {
+        while let Some(path) = paths.next_element()? { self.insert(path); }
+        Ok(self)
     }
 }
 impl PathSet {
@@ -195,8 +204,8 @@ impl PendingRecord {
                 let output_key = watch_path_key(output);
                 let removed = if *keep {
                     let remaining = self.active_outputs.0.get(task);
-                    if watch_path_key(task) != watch_path_key(&self.path)
-                        && remaining.is_none()
+                    if remaining.is_none() && task != &self.path
+                        && watch_path_key(task) != watch_path_key(&self.path)
                     {
                         self.completed_sources.insert(task.clone());
                     }
@@ -306,10 +315,7 @@ impl PendingRecord {
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
     pub(crate) path: String,
-    pub(crate) size: i64,
-    pub(crate) mtime: f64,
-    pub(crate) file_id: String,
-    pub(crate) change_usn: i64,
+    pub(crate) baseline: FileBaseline,
     pub(crate) force: bool,
     pub(crate) password_scope_dir: String,
     pub(crate) source_input_root: String,
@@ -323,30 +329,28 @@ pub(crate) struct PendingRecord {
 }
 
 impl PendingRecord {
-    pub(crate) fn matches_observation(&self, candidate: &crate::postprocess::WatchCandidateRow) -> bool {
-        self.size == candidate.size.min(i64::MAX as u64) as i64
-            && self.mtime == candidate.mtime
-            && self.file_id == candidate.observation.file_id
-            && self.change_usn == candidate.observation.change_usn
-    }
-
     pub(crate) fn has_output_work(&self) -> bool {
-        !self.active_outputs.is_empty()
-            || self.committed_roots.iter().next().is_some()
+        !self.active_outputs.is_empty() || !self.committed_roots.0.is_empty()
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EntryStatus {
+    FailedPassword,
+    SuspendedMissingVolume,
+    FailedTerminal,
+    Interrupted,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EntryRecord {
     pub(crate) path: String,
-    pub(crate) size: i64,
-    pub(crate) mtime: f64,
-    pub(crate) file_id: String,
-    pub(crate) change_usn: i64,
-    pub(crate) status: String,
+    pub(crate) baseline: FileBaseline,
+    pub(crate) status: EntryStatus,
     pub(crate) last_error: String,
-    pub(crate) failure_kind: String,
+    pub(crate) failure_kind: Option<FailureKind>,
     pub(crate) failure_payload: Map<String, Value>,
     pub(crate) last_attempt_at: f64,
     // Catalog revisions belong to the running process. Reconcile restored entries against the new catalog.
@@ -417,11 +421,15 @@ impl EntryRecord {
     }
 
     pub(crate) fn displays_blocker(&self) -> bool {
-        matches!(self.status.as_str(), "failed_password" | "suspended_missing_volume")
+        matches!(self.status, EntryStatus::FailedPassword | EntryStatus::SuspendedMissingVolume)
+    }
+
+    pub(crate) fn waits_for_retry(&self) -> bool {
+        self.displays_blocker() || self.waits_for_layout()
     }
 
     pub(crate) fn is_missing_volume(&self) -> bool {
-        self.status == "suspended_missing_volume"
+        self.status == EntryStatus::SuspendedMissingVolume
     }
 
     pub(crate) fn waits_for_volume(&self) -> bool {
@@ -435,7 +443,7 @@ impl EntryRecord {
     }
 
     pub(crate) fn waits_for_layout(&self) -> bool {
-        matches!(self.status.as_str(), "failed_password" | "failed_terminal")
+        matches!(self.status, EntryStatus::FailedPassword | EntryStatus::FailedTerminal)
             && self.failure_payload.get("source_group").is_some_and(|group| group["multipart"] == true)
     }
 
@@ -443,11 +451,9 @@ impl EntryRecord {
         self.failure_payload.get("discovery_scope")?["parent"]["id"].as_str()
     }
 
-    fn blocks(&self, blocker: &str) -> bool {
-        self.failure_payload
-            .get("blockers")
-            .and_then(Value::as_array)
-            .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(blocker)))
+    pub(crate) fn password_signature(&self) -> Option<&str> {
+        // A carrier can wait for a password and a missing volume at once.
+        self.failure_payload.get("password_signature")?.as_str()
     }
 }
 
@@ -458,10 +464,7 @@ pub(crate) struct Cursor {
     pub(crate) next_usn: i128,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct PendingObservation(pub String, pub i64, pub f64, pub String, pub i64);
-
-pub(crate) type PendingUpdate = (PendingObservation, String, Option<Arc<Map<String, Value>>>);
+pub(crate) type PendingUpdate = (String, FileBaseline, String, Option<Arc<Map<String, Value>>>);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -474,7 +477,7 @@ struct PendingRefresh {
 
 impl PendingRefresh {
     fn apply(&self, record: &mut PendingRecord) {
-        let (PendingObservation(path, size, mtime, file_id, change_usn), root, scope) = &self.update;
+        let (path, baseline, root, scope) = &self.update;
         if !self.password_scope_dir.is_empty() {
             record.password_scope_dir.clone_from(&self.password_scope_dir);
         } else if record.password_scope_dir.is_empty() {
@@ -491,10 +494,7 @@ impl PendingRefresh {
             record.discovery_scope = Arc::clone(scope);
         }
         record.path.clone_from(path);
-        record.size = *size;
-        record.mtime = *mtime;
-        record.file_id.clone_from(file_id);
-        record.change_usn = *change_usn;
+        record.baseline = *baseline;
         record.force = self.force;
         record.internal_recovery |= self.internal_recovery;
         record.durable_owner = true;
@@ -603,7 +603,7 @@ impl<'de> Deserialize<'de> for Operation {
                     7 => Operation::Output(field(&mut seq)?, field(&mut seq)?),
                     9 => {
                         let refresh: Box<PendingRefresh> = field(&mut seq)?;
-                        let (PendingObservation(path, ..), _, _) = &refresh.update;
+                        let (path, ..) = &refresh.update;
                         Operation::ObservePending(crate::path_keys::path_key(path), refresh)
                     }
                     10 => {
@@ -782,7 +782,7 @@ impl StateData {
                 if let Some(before) = previous.filter(|entry| entry.waits_for_volume()) {
                     self.missing_volume_count -= usize::from(before.is_missing_volume());
                     // Metadata refreshes can replace the Arc without changing the input.
-                    if !waiting || before.is_missing_volume() != record.is_missing_volume() || before.file_id != record.file_id || before.size != record.size {
+                    if !waiting || before.is_missing_volume() != record.is_missing_volume() || before.baseline.file_id != record.baseline.file_id || before.baseline.size != record.baseline.size {
                         return self.volume_checks.remove(key).and_then(|check| check.prepared);
                     }
                 }
@@ -790,8 +790,8 @@ impl StateData {
             Operation::RefreshEntry(key, mtime, usn) => {
                 if let Some(record) = self.entries.get_mut(key) {
                     let record = Arc::make_mut(record);
-                    record.mtime = *mtime;
-                    record.change_usn = *usn;
+                    record.baseline.mtime = *mtime;
+                    record.baseline.change_usn = *usn;
                 }
             }
             Operation::Delete(Collection::Pending, key) => {
@@ -848,7 +848,7 @@ impl NativeWatchOperations {
     pub(crate) fn observe_pending(
         &mut self, update: PendingUpdate, force: bool, password_scope_dir: String, internal_recovery: bool,
     ) {
-        let (PendingObservation(path, ..), ..) = &update;
+        let (path, ..) = &update;
         self.0.push(Operation::ObservePending(crate::path_keys::path_key(path), Box::new(PendingRefresh {
             update, password_scope_dir, force, internal_recovery,
         })));
@@ -1039,13 +1039,9 @@ impl NativeWatchSnapshot {
     /// Encode, write and fsync the snapshot to a temporary file.
     pub(crate) fn write(&self, path: &Path) -> std::io::Result<u64> {
         let mut file = TrackedFile::open_with(path, |options| {
-            options.write(true).create(true).truncate(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-                options.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
-            }
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+            options.write(true).create(true).truncate(true).custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
         })?;
         let bytes = wal::write_snapshot(
             &mut file,
@@ -1068,7 +1064,7 @@ pub(crate) struct NativeWatchReplay {
 
 fn entry_event(record: &EntryRecord) -> Value {
     let mut event = serde_json::json!({"event":record.status,"path":record.path,"ts":record.last_attempt_at,
-        "error":record.last_error,"error_kind":record.failure_kind});
+        "error":record.last_error,"error_kind":record.failure_kind.map_or("", FailureKind::as_str)});
     if let Some(group) = record.failure_payload.get("source_group") {
         event["group"] = group.clone();
     }
@@ -1199,6 +1195,7 @@ impl NativeWatchState {
                         .filter_map(Value::as_str)
                         .chain(std::iter::once(record.path.as_str()))
                         .filter_map(|member| data.entries.get(&watch_path_key(member)))
+                        .filter(|entry| entry.displays_blocker())
                         .max_by(|a, b| a.last_attempt_at.total_cmp(&b.last_attempt_at));
                     if let Some(record) = remaining {
                         notifications.push(Notification::Blocked(Arc::clone(record)));
@@ -1335,15 +1332,13 @@ impl NativeWatchState {
                     }
                 })?;
                 *unpublished = created;
-                if paths.iter().any(|path| self.owns_path(path)) {
-                    if self.lock().pending.get(&key).is_some_and(|record| {
+                if !active_outputs::register(&self.outputs, &paths, &[&identity], active_outputs::Registration::Create)
+                    && self.lock().pending.get(&key).is_some_and(|record| {
                         record.active_outputs.contains(&task, &output)
                             && record.output_identities.get(&output) == Some(&identity)
-                    }) {
-                        return Ok(Some(NativeWatchOperations::empty()));
-                    }
-                } else {
-                    self.register_output_paths(&paths, &[&identity]);
+                    })
+                {
+                    return Ok(Some(NativeWatchOperations::empty()));
                 }
                 OutputChange::Start { task, output, identity }
             }
@@ -1372,6 +1367,7 @@ impl NativeWatchState {
         self.lock().runtime_prefix(prefix).filter_map(|(key, value)| project(key, value)).collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn owns_path(&self, path: &str) -> bool {
         active_outputs::covers_path(&self.outputs, path)
     }
@@ -1505,11 +1501,11 @@ impl NativeWatchState {
         self.lock().pending.values().cloned().collect()
     }
 
-    pub(crate) fn entry_items(&self, blocker: &str) -> Vec<Arc<EntryRecord>> {
+    pub(crate) fn entry_items(&self, include: impl Fn(&EntryRecord) -> bool) -> Vec<Arc<EntryRecord>> {
         self.lock()
             .entries
             .values()
-            .filter(|value| value.blocks(blocker))
+            .filter(|entry| include(entry))
             .cloned()
             .collect()
     }
@@ -1691,11 +1687,12 @@ impl NativeWatchState {
 }
 
 /// Absolute Windows filesystem key shared with discovery.
-pub(crate) fn watch_path_key(path: &str) -> String {
-    let absolute = if path.is_empty() {
+pub(crate) fn watch_path_key<P: AsRef<Path> + ?Sized>(path: &P) -> String {
+    let path = path.as_ref();
+    let absolute = if path.as_os_str().is_empty() {
         std::env::current_dir().unwrap_or_default()
     } else {
-        std::path::absolute(path).unwrap_or_else(|_| Path::new(path).to_path_buf())
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
     };
     crate::path_keys::path_key(&absolute.to_string_lossy())
 }
@@ -1755,8 +1752,9 @@ fn replay_segment_file(
         bytes: 0,
         truncate_to: None,
     };
-    while let Some(seq) = reader.next(Some(checkpoint_seq)).map_err(diagnose)? {
-        let decoded: Vec<Operation> = wal::decode(&reader.payload).map_err(|error| {
+    while let Some(transaction) = reader.next(Some(checkpoint_seq)).map_err(diagnose)? {
+        let seq = transaction.seq;
+        let decoded: Vec<Operation> = wal::decode(transaction.payload).map_err(|error| {
             invalid(format!("invalid watch state operation at {}: {error}", path.display()))
         })?;
         if decoded.is_empty() {
@@ -1775,7 +1773,7 @@ fn replay_segment_file(
             .checked_add(1)
             .ok_or_else(|| invalid("watch state sequence overflow"))?;
         replay.records += 1;
-        replay.bytes += (wal::FRAME_HEADER_BYTES + reader.payload.len()) as u64;
+        replay.bytes += transaction.bytes;
     }
     replay.truncate_to = reader.torn.then_some(reader.valid_end);
     Ok(replay)

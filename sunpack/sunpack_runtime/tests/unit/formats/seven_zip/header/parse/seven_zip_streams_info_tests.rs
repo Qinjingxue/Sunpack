@@ -82,6 +82,29 @@ fn archive_counts_follow_header_bytes_while_folder_graphs_stay_bounded() {
 }
 
 #[test]
+fn folder_graph_tracks_reversed_streams_and_rejects_invalid_connections() {
+    // The declared order is opposite to decode order. Bit 63 is bound on
+    // the output side and is the sole unbound bit on the input side.
+    let mut chain = vec![64, 15];
+    chain.extend(0..15);
+    chain.extend([1, 0].repeat(63));
+    for i in 0..63 { chain.extend([i, i + 1]); }
+    let folder = parse_seven_zip_folder(&chain, &mut 0, true).unwrap();
+    assert_eq!(folder.coders[0].method_id.as_slice(), &chain[2..17]);
+    assert_eq!(folder.main_output_stream, 0);
+    assert_eq!(&*folder.packed_streams, &[63]);
+    assert_eq!(folder.upstream[62], Some(63));
+    *chain.last_mut().unwrap() = 1;
+    for retain in [false, true] {
+        let reason = |bytes: &[u8]| parse_seven_zip_folder(bytes, &mut 0, retain).err().unwrap();
+        assert_eq!(reason(&chain), "folder_bind_pair_invalid");
+        assert_eq!(reason(&[1, 0x11, 0, 2, 2, 0, 1]), "folder_bind_pair_cycle");
+        assert_eq!(reason(&[2, 1, 0, 1, 0, 1, 1]), "folder_graph_disconnected");
+        assert_eq!(reason(&[1, 0x11, 0, 3, 1, 2, 0, 2]), "folder_packed_stream_index_invalid");
+    }
+}
+
+#[test]
 fn parses_folder_graph_and_inherited_single_substream_crc() {
     let expected_crc = 0x4433_2211;
     let mut raw = vec![
@@ -97,7 +120,7 @@ fn parses_folder_graph_and_inherited_single_substream_crc() {
     parse_seven_zip_header_with_data(&raw, &mut streams, &mut SevenZipStreams::default(), true, None).unwrap();
     assert_eq!(streams.folders.len(), 1);
     assert_eq!(streams.folders[0].unpack_size(0), 20);
-    assert_eq!(streams.folders[0].coders[0].method_id, [0]);
+    assert_eq!(streams.folders[0].coders[0].method_id.as_slice(), [0]);
     assert_eq!(streams.folders[0].expected_crc.unwrap(), expected_crc);
     assert_eq!(streams.pack.unwrap().sizes, [10]);
 }

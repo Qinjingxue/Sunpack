@@ -1,11 +1,9 @@
 #include "sevenzip_bridge/bridge.hpp"
 
-#ifdef _WIN32
 #include <windows.h>
 
 // Exported by OleAut32 but omitted from current Windows SDK headers.
 extern "C" __declspec(dllimport) void __cdecl SetOaNoCache();
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -53,19 +51,17 @@ extern "C" __declspec(dllimport) void __cdecl SetOaNoCache();
 #ifdef SUP7Z_DEBUG
 #include "internal/worker_pipeline_timing.hpp"
 #endif
-#ifdef _WIN32
 #include "internal/sevenzip_async_output.hpp"
 #include "internal/sevenzip_space_monitor.hpp"
 #include "internal/sevenzip_volume_registry.hpp"
-#endif
 
 namespace {
 
 std::wstring utf8_to_wide(std::string_view value) {
-#ifdef _WIN32
     if (value.empty()) {
         return L"";
     }
+    if (value.size() > INT_MAX) throw std::length_error("UTF-8 string exceeds Windows conversion length");
     const int chars = MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), nullptr, 0);
     if (chars <= 0) {
         return std::wstring(value.begin(), value.end());
@@ -73,15 +69,11 @@ std::wstring utf8_to_wide(std::string_view value) {
     std::wstring wide(static_cast<std::size_t>(chars), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), wide.data(), chars);
     return wide;
-#else
-    return std::wstring(value.begin(), value.end());
-#endif
 }
 
 std::size_t append_utf8(std::string& out, std::wstring_view value) {
     if (value.empty()) return 0;
     const auto offset = out.size();
-#ifdef _WIN32
     if (value.size() > INT_MAX) throw std::length_error("UTF-16 string exceeds Windows conversion length");
     const int chars = static_cast<int>(value.size());
     // Each UTF-16 code unit needs at most three UTF-8 bytes, including lone
@@ -92,9 +84,6 @@ std::size_t append_utf8(std::string& out, std::wstring_view value) {
     const int bytes = WideCharToMultiByte(CP_UTF8, 0, value.data(), chars,
         out.data() + offset, capacity, nullptr, nullptr);
     out.resize(offset + bytes);
-#else
-    out.append(value.begin(), value.end());
-#endif
     return out.size() - offset;
 }
 
@@ -155,9 +144,6 @@ sunpack::sevenzip::ExtractArchiveResult password_candidate_failure(
             result.operation_result = probe.operation_result;
             result.encrypted = true;
         }
-        break;
-    case PasswordTestStatus::BackendUnavailable:
-        result.failure_kind = "backend_unavailable";
         break;
     default:
         result.failure_kind = "password_probe";
@@ -1436,8 +1422,7 @@ bool volume_composition_failure(const sunpack::sevenzip::ExtractArchiveResult& r
                                 bool password_verified, bool membership_failure) {
     using namespace sunpack::sevenzip;
     if (result.status == PasswordTestStatus::Ok ||
-        result.unsupported_method || result.status == PasswordTestStatus::BackendUnavailable ||
-        result.status == PasswordTestStatus::Error ||
+        result.unsupported_method || result.status == PasswordTestStatus::Error ||
         (FAILED(result.input_trace.read_hresult) && result.missing_volume_evidence != "open_volume_file_missing")) return false;
     const bool can_attribute_to_volume = membership_failure || password_verified || result.password_crc_proven_items != 0 ||
         uncertain_volume_password(result, replay);
@@ -1959,7 +1944,6 @@ RequestExecution execute_request(
             !result.wrong_password &&
             !result.password_rejected &&
             !result.unsupported_method &&
-            result.status != PasswordTestStatus::BackendUnavailable &&
             result.status != PasswordTestStatus::Error &&
             result.status != PasswordTestStatus::Ok;
         if (execution_input_failure) {
@@ -2068,12 +2052,10 @@ RequestOutcome run_request(
 }
 
 std::size_t native_logical_processor_count() noexcept {
-#ifdef _WIN32
     const DWORD active_processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (active_processors != 0) {
         return static_cast<std::size_t>(active_processors);
     }
-#endif
     const unsigned hardware = std::thread::hardware_concurrency();
     return hardware == 0 ? std::size_t{2} : hardware;
 }
@@ -2093,7 +2075,6 @@ std::size_t native_worker_capacity() {
     if (const auto n = capacity("SUNPACK_TEST_WORKER_CAPACITY")) return n;
 #endif
     if (const auto n = capacity("SUNPACK_NATIVE_CPU_CAPACITY")) return n;
-#ifdef _WIN32
     DWORD bytes = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
     if (bytes != 0) {
@@ -2114,12 +2095,10 @@ std::size_t native_worker_capacity() {
             if (cores != 0) return cores;
         }
     }
-#endif
     return native_logical_processor_count();
 }
 
 bool apply_native_process_mode(std::string_view mode) noexcept {
-#ifdef _WIN32
     HANDLE process = GetCurrentProcess();
     if (mode == "background") {
         SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
@@ -2133,9 +2112,6 @@ bool apply_native_process_mode(std::string_view mode) noexcept {
         ? HIGH_PRIORITY_CLASS
         : NORMAL_PRIORITY_CLASS;
     return SetPriorityClass(process, requested) != 0;
-#else
-    return mode != "background";
-#endif
 }
 
 class NativeJobExecutor final {
@@ -2144,24 +2120,20 @@ public:
         std::size_t worker_count,
         std::uint64_t memory_reserve_bytes
     )
-        : writer_config_(sunpack::sevenzip::configured_async_writer_config()),
-          writer_registry_(
-              writer_config_,
+        : writer_registry_(
+              sunpack::sevenzip::configured_async_writer_config(),
               [this](const sunpack::sevenzip::VolumeSpaceTransition &transition) {
                   on_space_event(transition);
               },
               [this] { space_monitor_.wake(); }),
           memory_(memory_reserve_bytes, [this] { writer_registry_.reclaim_idle_memory(); }),
           space_monitor_(
-              sunpack::sevenzip::VolumeSpaceMonitor::Options{
-                  writer_config_.space_poll_interval,
-                  writer_config_.space_status_report_interval},
+              sunpack::sevenzip::VolumeSpaceMonitor::configured_options(),
               [this] { return writer_registry_.blocked_volumes(); },
               [this](const sunpack::sevenzip::VolumeSpaceTransition &transition) {
                   on_space_event(transition);
               }),
           worker_count_(worker_count),
-          queue_capacity_(4096),
           cpu_budget_(
               worker_count_,
               &NativeJobExecutor::on_cpu_capacity_available,
@@ -2193,7 +2165,7 @@ public:
             if (stopping_) {
                 return;
             }
-            if (queued_job_count_locked() >= queue_capacity_) {
+            if (queued_job_count_locked() >= kQueueCapacity) {
                 any_job_failed_ = true;
                 rejected_for_capacity = true;
             } else {
@@ -2265,12 +2237,10 @@ public:
             return;
         }
         memory_.changed();
-#ifdef _WIN32
         // Wake only the facility this job writes to, whose producer may be parked in that backpressure wait; a reclaimed facility leaves an expired weak_ptr.
         if (writer_to_wake) {
             writer_to_wake->wake_waiters();
         }
-#endif
     }
 
     bool had_job_failure() const noexcept { return any_job_failed_; }
@@ -2299,24 +2269,18 @@ public:
             stopping_ = true;
         }
         if (cancel_pending_jobs) {
-            std::vector<std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>> writers;
             {
                 std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
-                for (auto& entry : cancel_tokens_) {
-                    entry.second->request_cancel();
-                    if (auto writer = entry.second->writer.lock()) writers.push_back(std::move(writer));
-                }
+                for (auto& entry : cancel_tokens_) entry.second->request_cancel();
             }
-            for (const auto &writer : writers) writer->wake_waiters();
+            // Publish every token first, then scan each volume's jobs once.
+            // The writer also signals its directory and IOCP space waiters.
+            writer_registry_.wake_all_writers();
         }
         space_monitor_.stop();
         condition_.notify_all();
         spare_condition_.notify_all();
         memory_.stop();
-#ifdef _WIN32
-        // Must run before join(): gate waiters would otherwise never see the terminal conditions set above. It only broadcasts and changes no gate state.
-        writer_registry_.abort_all_space_gates();
-#endif
         if (monitor_thread_.joinable()) {
             monitor_thread_.join();
         }
@@ -2329,10 +2293,8 @@ public:
         for (auto &worker : spare_workers_) if (worker.joinable()) worker.join();
         spare_workers_.clear();
         g_output.finish();
-#ifdef _WIN32
         // All leases are released by now (worker threads joined, a lease never outlives its job); the registry mutex is not held here.
         writer_registry_.shutdown();
-#endif
     }
 
 private:
@@ -2487,7 +2449,7 @@ private:
         }
     }
 
-    bool begin_output_drain_wait(const sunpack::sevenzip::VolumeStatePtr& volume) noexcept {
+    bool begin_output_drain_wait(const sunpack::sevenzip::VolumeSpaceGatePtr& volume) noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (stopping_ || !output_drain_backlog_.load(std::memory_order_relaxed) ||
@@ -2637,7 +2599,7 @@ private:
         const bool idle_spares = !spare_workers_.empty() && spare_waiters_ == spare_workers_.size();
         if (!idle_spares && !NCrypto::N7z::HasGlobalKeyCache() && !NCrypto::NRar5::HasGlobalKeyCache())
             return false;
-        idle_cleanup_deadline_ = std::chrono::steady_clock::now() + writer_config_.idle_timeout;
+        idle_cleanup_deadline_ = std::chrono::steady_clock::now() + writer_registry_.config.idle_timeout;
         return true;
     }
 
@@ -2778,7 +2740,7 @@ private:
                         &output_drain,
                         [](void* context) noexcept {
                             const auto& drain = *static_cast<const OutputDrain*>(context);
-                            return drain.writer && drain.executor.begin_output_drain_wait(drain.writer->volume_state());
+                            return drain.writer && drain.executor.begin_output_drain_wait(drain.writer->space_gate());
                         },
                         [](void* context) noexcept {
                             static_cast<const OutputDrain*>(context)->executor.end_output_drain_wait();
@@ -2922,7 +2884,6 @@ private:
     std::vector<std::thread> workers_;
     std::vector<std::thread> spare_workers_;
     std::thread monitor_thread_;
-    sunpack::sevenzip::AsyncWriterConfig writer_config_;
     sunpack::sevenzip::VolumeWriterRegistry writer_registry_;
     // The memory manager can reclaim idle writer buffers from the registry.
     sunpack::sevenzip::NativeMemoryManager memory_;
@@ -2939,7 +2900,7 @@ private:
     std::condition_variable resume_condition_;
     // All simultaneous lenders share the writer registry's existing volume.
     // The last returning loan releases this reference.
-    sunpack::sevenzip::VolumeStatePtr draining_volume_;
+    sunpack::sevenzip::VolumeSpaceGatePtr draining_volume_;
     std::atomic<bool> output_drain_backlog_{false}; // Hint; rechecked under mutex_ before lending.
     std::size_t drain_loans_ = 0;
     std::size_t drain_resumers_ = 0;
@@ -2951,11 +2912,8 @@ private:
     std::unordered_map<std::string, std::shared_ptr<JobControl>> cancel_tokens_;
     std::mutex cancel_mutex_;
 
-    // The controller has its own wait domain. Worker admission never takes
-    // this mutex except on the 0->1 / 1->0 activity edges.
-
     const std::size_t worker_count_;
-    const std::size_t queue_capacity_;
+    static constexpr std::size_t kQueueCapacity = 4096;
     sunpack::sevenzip::NativeCpuBudget cpu_budget_;
     std::size_t active_jobs_ = 0;
     // Shared idle deadline for decoder caches and borrowed execution threads.

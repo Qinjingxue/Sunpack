@@ -262,6 +262,10 @@ void projection(Fixture& f) {
     assert(rows.at(1)["root"]==utf8(sibling.wstring()));
     assert(rows.at(2)["root"]==utf8(f.dir.wstring()));
     assert(rows.at(3)["root"]=="@other");
+    View scoped;
+    scoped.task_root=utf8(sibling.wstring());
+    scoped.task_query="DATA2/PART.zip";
+    assert(log.query(roots,scoped).at("rows")==Json::array({rows.at(1)}));
     assert(row["directory"]==utf8(nested.wstring()) && row["parts"].empty());
     assert(task_directory(row)==output);
     fs::remove(output);

@@ -2,30 +2,12 @@
 import io
 import random
 import subprocess
-import time
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from tests.helpers.native_fixture import native_fixture
-
 pytestmark = pytest.mark.requires_watch_broker
-
-
-def _wait_display(events, predicate):
-    deadline = time.monotonic() + 30
-    while time.monotonic() < deadline:
-        try:
-            display = native_fixture("display_events", path=str(events))
-        except subprocess.CalledProcessError:
-            pass
-        else:
-            result = predicate(display)
-            if result:
-                return result
-        time.sleep(0.05)
-    pytest.fail("Retained missing-volume policy transition did not settle")
 
 
 def _retained_carrier(package, tmp_path):
@@ -95,12 +77,18 @@ def test_watch_retries_only_discarded_segment_after_volume_change(package, tmp_p
                       post_extract={"archive_cleanup_mode": "k", "flatten_single_directory": False})
     package.json("watch", "add", watched, "-d", "-o", output)
     package.json("daemon", "start", "-nt")
-    events = package.data / ".sunpack_watch" / "events.json"
 
-    owner = _wait_display(events, lambda display: _retained_blocker(display, head))
-    display = native_fixture("display_events", path=str(events))
-    segments = {row["event"]: row for row in display["live"]
-                if "members" in row and Path(row["path"]) == head}
+    def blocked(display):
+        owner = _retained_blocker(display, head)
+        if owner:
+            segments = {row["event"]: row for row in display["live"]
+                        if "members" in row and Path(row["path"]) == head}
+            if "done" in segments:
+                return owner, segments
+
+    owner, segments = package.watch_display(
+        blocked, "retained missing-volume blocker and completed sibling", timeout=30, interval=0.05,
+    )
     assert set(segments) == {"done", "suspended_missing_volume"}
     assert segments["done"]["members"] == [str(head)]
     assert set(map(Path, segments["suspended_missing_volume"]["members"])) >= {head, parts[-1]}
@@ -125,7 +113,6 @@ def test_watch_retries_only_discarded_segment_after_volume_change(package, tmp_p
             package.await_watch_event("candidate_busy", path=parts[1].name)
             assert _retained_blocker(package.watch_display(), head) == owner
             assert package.json("daemon", "stop")["summary"]["running"] is False
-            assert package.run("--persistent-shutdown").returncode == 0
             package.json("daemon", "start", "-nt")
             # Restored live cards receive a fresh task ID on cold start.
             assert _retained_blocker(package.watch_display(), head) is not None
@@ -134,7 +121,10 @@ def test_watch_retries_only_discarded_segment_after_volume_change(package, tmp_p
     else:
         parts[1].write_bytes(correct_middle)
 
-    _wait_display(events, lambda display: _accepted(display, head, owner))
+    package.watch_display(
+        lambda display: _accepted(display, head, owner), "recovery of the discarded segment",
+        timeout=30, interval=0.05,
+    )
     assert package.json("daemon", "stop")["summary"]["running"] is False
     retained, = output.rglob("a.zip")
     assert retained.read_bytes() == first

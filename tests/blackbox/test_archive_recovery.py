@@ -2,20 +2,12 @@ import json
 import os
 import subprocess
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 
-import psutil
 import pytest
 
-
-def _zip_bytes(entries):
-    buffer = BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, content in entries.items():
-            archive.writestr(name, content)
-    return buffer.getvalue()
+from tests.helpers.real_archives import zip_bytes
 
 
 def _two_payload_carrier(package, workspace, carrier):
@@ -51,8 +43,8 @@ def test_carrier_keeps_each_segments_directory_tree(package, tmp_path):
     package.configure(post_extract={"flatten_single_directory": True})
     carrier = tmp_path / "carrier.bin"
     carrier.write_bytes(
-        b"prefix" + _zip_bytes({"wrapper/one.txt": b"first"})
-        + b"between" + _zip_bytes({"wrapper/two.txt": b"second"}) + b"suffix"
+        b"prefix" + zip_bytes({"wrapper/one.txt": b"first"})
+        + b"between" + zip_bytes({"wrapper/two.txt": b"second"}) + b"suffix"
     )
     output = tmp_path / "out"
 
@@ -74,7 +66,7 @@ def test_extract_password_retry_resumes_one_logical_input_in_a_carrier(package, 
     source = carrier
     if nested:
         source = tmp_path / "outer.zip"
-        source.write_bytes(_zip_bytes({carrier.name: fixture.read_bytes(), "note.txt": b"outer"}))
+        source.write_bytes(zip_bytes({carrier.name: fixture.read_bytes(), "note.txt": b"outer"}))
         package.configure(recursive_authorization={"enabled": False})
 
     # Both archive identities have the same physical path and format.
@@ -90,8 +82,7 @@ def test_extract_password_retry_resumes_one_logical_input_in_a_carrier(package, 
 
 
 def _kill_watch(package):
-    state, = package.data.glob("runtime-*.state")
-    owner = psutil.Process(int(state.read_text(encoding="utf-8").splitlines()[3]))
+    owner = package.runtime_owner()
     workers = owner.children(recursive=True)
     owner.kill()
     owner.wait(timeout=30)
@@ -106,10 +97,10 @@ def test_watch_appended_carrier_reuses_only_unchanged_segments_across_crash(pack
     output = tmp_path / "out"
     package.configure(extraction={"content_requirement": "complete"},
                       post_extract={"archive_cleanup_mode": "d"})
-    first = _zip_bytes({"first.txt": b"before"})
-    changed = _zip_bytes({"first.txt": b"after!"})
+    first = zip_bytes({"first.txt": b"before"})
+    changed = zip_bytes({"first.txt": b"after!"})
     assert len(first) == len(changed)
-    tail = _zip_bytes({"second.txt": b"second"})
+    tail = zip_bytes({"second.txt": b"second"})
     prefix = b"prefix"
     paths = [watched / f"{name}.wrapped" for name in ("append", "rewrite", "removed")]
     for path in paths:
@@ -152,8 +143,6 @@ def test_watch_appended_carrier_reuses_only_unchanged_segments_across_crash(pack
 @pytest.mark.requires_watch_broker
 @pytest.mark.parametrize("nested", [False, True], ids=["root-carrier", "retained-carrier"])
 def test_watch_password_retry_recovers_the_failed_sibling_after_hard_crash(package, tmp_path, nested):
-    if "SUNPACK_WATCH_BROKER_PIPE_NAME" not in package.env:
-        pytest.skip("The isolated Watch Broker service is required")
     watched = tmp_path / "watched"
     watched.mkdir()
     carrier = watched / "wrapped.jpg"
@@ -163,7 +152,7 @@ def test_watch_password_retry_recovers_the_failed_sibling_after_hard_crash(packa
     if nested:
         # Both logical inputs retain their original physical carrier and
         # committed outputs while the failed sibling awaits its password.
-        (watched / "outer.zip").write_bytes(_zip_bytes({
+        (watched / "outer.zip").write_bytes(zip_bytes({
             carrier.name: fixture.read_bytes(),
             "note.txt": b"outer archive",
         }))
@@ -218,15 +207,15 @@ def test_deep_discovery_restores_nested_filters_and_consumes_only_generated_arch
     }
     settings.write_text(json.dumps(config), encoding="utf-8")
 
-    apk = _zip_bytes({"resource.txt": b"APK payload"})
-    inner = _zip_bytes({"payload.txt": b"nested payload"})
+    apk = zip_bytes({"resource.txt": b"APK payload"})
+    inner = zip_bytes({"payload.txt": b"nested payload"})
     carrier = tmp_path / "carrier.bin"
-    carrier.write_bytes(b"carrier prefix" * 20 + _zip_bytes({
+    carrier.write_bytes(b"carrier prefix" * 20 + zip_bytes({
         "client.apk": apk,
         "wrapper/inner.zip": inner,
     }) + b"carrier suffix")
     empty = tmp_path / "empty(1).zip"
-    empty.write_bytes(_zip_bytes({}))
+    empty.write_bytes(zip_bytes({}))
     output = tmp_path / "out"
     (output / "empty(1)").mkdir(parents=True)
 
@@ -256,36 +245,17 @@ def test_password_retry_deletes_retained_nested_archive_under_keep_mode(package,
     nested_dir = tmp_path / "nested"
     nested_dir.mkdir()
     outer = nested_dir / "outer.zip"
-    outer.write_bytes(_zip_bytes({"wrapper/locked.7z": inner.read_bytes()}))
+    outer.write_bytes(zip_bytes({"wrapper/locked.7z": inner.read_bytes()}))
     sibling = tmp_path / "plain.zip"
-    sibling.write_bytes(_zip_bytes({"plain.txt": b"plain payload"}))
+    sibling.write_bytes(zip_bytes({"plain.txt": b"plain payload"}))
     output = tmp_path / "out"
 
-    def wait_for_retry_prompt(stream):
-        marker = "Enter new passwords and retry extraction?"
-        tail = ""
-        while character := stream.read(1):
-            tail = (tail + character)[-len(marker):]
-            if tail == marker:
-                return True
-        return False
-
-    command = [str(package.launcher), "extract", "-r", "*", "-c", "k", "-o", str(output),
-               "-npa", "-p", "wrong", str(outer), str(sibling)]
-    with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
-        command, cwd=package.data, env=package.env, encoding="utf-8",
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            prompt = executor.submit(wait_for_retry_prompt, process.stdout)
-            assert prompt.result(timeout=60)
-            busy = package.json("scan", outer, code=1)
-            assert busy["summary"]["status"] == "busy"
-            stdout, stderr = process.communicate("y\nstill-wrong\n\ny\nfixture-key\n\n", timeout=60)
-            assert process.returncode == 0, (stdout, stderr)
-        finally:
-            if process.poll() is None:
-                process.kill()
+    with package.extract_at_password_prompt(
+        "-r", "*", "-c", "k", "-o", output, "-npa", "-p", "wrong", outer, sibling,
+        reply="y\nstill-wrong\n\ny\nfixture-key\n\n",
+    ):
+        busy = package.json("scan", outer, code=1)
+        assert busy["summary"]["status"] == "busy"
 
     _only_output(output, "secret.txt", b"nested secret")
     assert not list(output.rglob(inner.name))
@@ -306,10 +276,10 @@ def test_partial_recovery_recurses_into_the_verified_nested_archive(package, tmp
     carrier = tmp_path / "damaged.zip"
     intact_files = 55
     with zipfile.ZipFile(carrier, "w", compression=zipfile.ZIP_STORED) as archive:
-        invalid = _zip_bytes({"must-not-extract.txt": b"failed parent CRC"})
+        invalid = zip_bytes({"must-not-extract.txt": b"failed parent CRC"})
         archive.writestr("damaged.zip", invalid)
         bad = archive.getinfo("damaged.zip")
-        archive.writestr("nested.zip", _zip_bytes({"recovered.txt": b"verified payload"}))
+        archive.writestr("nested.zip", zip_bytes({"recovered.txt": b"verified payload"}))
         for index in range(intact_files - 1):
             archive.writestr(f"verified-{index}.txt", b"verified payload")
     content = bytearray(carrier.read_bytes())
@@ -335,7 +305,7 @@ def test_failed_nonempty_output_is_retained_without_partial_success(package, tmp
     # Unlike verified-member recovery, a lone CRC-failed member must remain a
     # failure. Its damaged bytes are still useful; retaining them must neither
     # recurse into their ZIP contents nor delete the failed archive source.
-    payload = _zip_bytes({"must-not-extract.txt": b"damaged member is not verified"})
+    payload = zip_bytes({"must-not-extract.txt": b"damaged member is not verified"})
     data = BytesIO()
     with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_STORED) as archive:
         archive.writestr("damaged.zip", payload)
@@ -346,7 +316,7 @@ def test_failed_nonempty_output_is_retained_without_partial_success(package, tmp
     central = damaged.index(b"PK\x01\x02", member.header_offset + 30 + len(member.filename) + len(payload))
     damaged[central + 16] ^= 1
     source = tmp_path / "source.zip"
-    source.write_bytes(_zip_bytes({"inner.zip": damaged}) if nested else damaged)
+    source.write_bytes(zip_bytes({"inner.zip": damaged}) if nested else damaged)
     package.configure(
         extraction={"content_requirement": requirement},
         recursive_authorization={"enabled": False},
@@ -380,7 +350,7 @@ def test_nested_failure_does_not_revoke_outer_source_cleanup(package, tmp_path, 
     damaged = bytearray(inner.getvalue())
     damaged[bad.header_offset + 30 + len(bad.filename)] ^= 1
     source = tmp_path / "outer.zip"
-    source.write_bytes(_zip_bytes({"inner.zip": damaged, "outer.txt": b"outer success"}))
+    source.write_bytes(zip_bytes({"inner.zip": damaged, "outer.txt": b"outer success"}))
     package.configure(
         extraction={"content_requirement": requirement},
         recursive_authorization={"enabled": False},
@@ -404,7 +374,7 @@ def test_nested_failure_does_not_revoke_outer_source_cleanup(package, tmp_path, 
 
 def test_scan_preserves_filesystem_diagnostics_across_targets_and_subtrees(package, tmp_path):
     archive = tmp_path / "good.wrapped"
-    archive.write_bytes(_zip_bytes({"payload.txt": b"valid archive"}))
+    archive.write_bytes(zip_bytes({"payload.txt": b"valid archive"}))
     plain = tmp_path / "plain.txt"
     plain.write_bytes(b"ordinary text")
     missing = [tmp_path / f"missing-{index:02d}.zip" for index in range(96)]
@@ -420,9 +390,9 @@ def test_scan_preserves_filesystem_diagnostics_across_targets_and_subtrees(packa
                                check=True, capture_output=True)
                 denied.append(blocked)
         inside = roots[0] / "selected.zip"
-        inside.write_bytes(_zip_bytes({"inside.txt": b"selected directory"}))
+        inside.write_bytes(zip_bytes({"inside.txt": b"selected directory"}))
         unselected = tmp_path / "unselected.zip"
-        unselected.write_bytes(_zip_bytes({"unselected.txt": b"relation context only"}))
+        unselected.write_bytes(zip_bytes({"unselected.txt": b"relation context only"}))
         report = package.json("scan", "-R", archive, plain, *missing, *roots, code=1)
     finally:
         for blocked in denied:
@@ -460,33 +430,14 @@ def test_distinct_volume_requests_do_not_expand_original_busy_claim(package, tmp
     first_output = tmp_path / "first-output"
     second_output = tmp_path / "second-output"
 
-    def wait_for_prompt(stream):
-        marker = "Enter new passwords and retry extraction?"
-        tail = ""
-        while character := stream.read(1):
-            tail = (tail + character)[-len(marker):]
-            if tail == marker:
-                return True
-        return False
-
-    command = [str(package.launcher), "extract", "-c", "k", "-o", str(first_output),
-               "-npa", "-p", "wrong", str(parts[0])]
-    with ThreadPoolExecutor(max_workers=1) as executor, subprocess.Popen(
-        command, cwd=package.data, env=package.env, encoding="utf-8",
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-    ) as process:
-        try:
-            assert executor.submit(wait_for_prompt, process.stdout).result(timeout=60)
-            duplicate = package.json("scan", parts[0], code=1)
-            assert duplicate["summary"]["status"] == "busy"
-            second = package.json("extract", "-c", "k", "-o", second_output,
-                                  "-p", "fixture-key", parts[1])
-            assert second["summary"]["success_count"] == 1
-            stdout, stderr = process.communicate("y\nfixture-key\n\n", timeout=60)
-            assert process.returncode == 0, (stdout, stderr)
-        finally:
-            if process.poll() is None:
-                process.kill()
+    with package.extract_at_password_prompt(
+        "-c", "k", "-o", first_output, "-npa", "-p", "wrong", parts[0], reply="y\nfixture-key\n\n",
+    ):
+        duplicate = package.json("scan", parts[0], code=1)
+        assert duplicate["summary"]["status"] == "busy"
+        second = package.json("extract", "-c", "k", "-o", second_output,
+                              "-p", "fixture-key", parts[1])
+        assert second["summary"]["success_count"] == 1
     _only_output(first_output, payload.name, content)
     _only_output(second_output, payload.name, content)
     assert all(part.is_file() for part in parts)

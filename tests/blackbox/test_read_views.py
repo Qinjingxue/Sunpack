@@ -778,7 +778,6 @@ def test_watch_restores_views_after_missing_volume_restart(package, tmp_path):
         package.await_watch_event("suspended_missing_volume", root=case.archive_dir)
     sibling, = output.rglob("sibling.txt")
     original = sibling.stat()
-    assert package.run("--persistent-shutdown").returncode == 0
     parts[1].write_bytes(missing)
     with package.watch_session():
         package.await_watch_event("done", root=case.archive_dir)

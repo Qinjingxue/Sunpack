@@ -86,7 +86,7 @@ fn reentrant_output_waits_for_its_own_wal_and_restores_completion() {
         submit(1, true).unwrap();
         submit(2, false).unwrap();
         // Reproduce the interleaving directly, without relying on Rayon stealing work.
-        crate::pipeline::block_on(journal.publish_output("output_state", || submit(3, true))).unwrap();
+        crate::pipeline::block_on(journal.publish_output(crate::pipeline::Stage::Work, || submit(3, true))).unwrap();
         assert!(journal.frontier.lock().unwrap().bytes > 0);
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             journal.prepare_waits(|| panic!("interrupted inner task"));
@@ -108,7 +108,6 @@ fn reentrant_output_waits_for_its_own_wal_and_restores_completion() {
 
 #[test]
 fn rootless_shell_releases_receipts_and_replays_snapshot_and_wal() {
-    use crate::watch_store::PendingObservation;
     let marker = crate::test_support::temp_file("rootless_journal", b"");
     let dir = marker.with_extension("state");
     let journal = Journal::open(&dir, 7).unwrap();
@@ -118,7 +117,7 @@ fn rootless_shell_releases_receipts_and_replays_snapshot_and_wal() {
     assert!(dir.join("state.snapshot").exists());
     let paths: Vec<_> = (0..256).map(|index| dir.join(format!("{index}.zip")).to_string_lossy().into_owned()).collect();
     journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(paths.iter().map(|path|
-        (PendingObservation(path.clone(), 1, 1.0, "id".into(), 1), "root".into(), None)),
+        (path.clone(), crate::postprocess::FileBaseline { size: 1, mtime: 1.0, file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 1 }, "root".into(), None)),
         false, "root", true))).unwrap();
     let receipt = Arc::downgrade(&journal.state().pending(&paths[0]).unwrap());
     journal.frontier.lock().unwrap().fault = Some("unavailable WAL".into());
@@ -242,8 +241,9 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
 #[test]
 #[ignore = "requires the real sunpack_gui_tests.exe; run by GUI/runtime CI"]
 fn cpp_query_recovers_durable_blocker_after_writer_death() {
-    use crate::event_log::gui_contract::{gui_binary, project, Directory};
-    use crate::watch_store::EntryRecord;
+    use crate::event_log::gui_contract::{gui_binary, project};
+    use crate::test_support::Directory;
+    use crate::watch_store::{EntryRecord, EntryStatus};
     use serde_json::json;
     use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -272,17 +272,8 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
         journal.commit(true, |_| {
             let mut operations = NativeWatchOperations::empty();
             operations.put_entry(Arc::new(EntryRecord {
-                path: source.to_string_lossy().into_owned(),
-                size: 1,
-                mtime: 1.0,
-                file_id: String::new(),
-                change_usn: 0,
-                status: "suspended_missing_volume".into(),
-                last_error: String::new(),
-                failure_kind: String::new(),
-                failure_payload: Default::default(),
-                layout_checked_at: 0, selections: Box::default(),
                 last_attempt_at: crate::io::display_store::utc_us() as f64 / 1_000_000.0,
+                ..EntryRecord::fixture(source.to_string_lossy(), EntryStatus::SuspendedMissingVolume, 1)
             }));
             Ok(operations)
         }).unwrap();
@@ -296,6 +287,9 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
     let journal = Journal::open(&dir.0, 7).unwrap();
     journal.log(json!({"event":"pipeline_sources_claimed","owner":"completed",
         "group":{"path":source,"name":"retained.rar","members":[source,member]}}));
+    // A live rebuild must preserve the in-flight claim until completion
+    // supplies the history row with both physical members.
+    assert!(journal.rebuild_log().unwrap());
     journal.log(json!({"event":"done","owner":"completed","path":source,"output_dirs":["previous-output"]}));
     journal.log(json!({"event":"failed_terminal","owner":"failed","path":dir.0.join("failed.zip")}));
     journal.event_log().flush().unwrap();
@@ -343,6 +337,17 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
     drop(journal);
     assert!(!dir.0.join("events.json.tmp").exists());
     assert_eq!(project(&binary, &path, "", "", "", ""), restored);
+
+    let journal = Journal::open(&dir.0, 7).unwrap();
+    let running = dir.0.join("running.zip");
+    journal.log(json!({"event":"pipeline_sources_claimed","owner":"running",
+        "group":{"path":running,"members":[running]}}));
+    assert!(journal.rebuild_log().unwrap());
+    let rebuilt = project(&binary, &path, "", "", "", "");
+    let rows = rebuilt["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["statusText"] == "处理中"));
+    assert!(rows.iter().any(|row| row["statusText"] == "等待分卷"));
 }
 
 // Exercises the durable writer and replay, not just error classification:

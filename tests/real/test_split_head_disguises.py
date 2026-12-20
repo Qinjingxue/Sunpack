@@ -3,7 +3,6 @@
 import json
 from pathlib import Path
 from shutil import copyfile
-from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 

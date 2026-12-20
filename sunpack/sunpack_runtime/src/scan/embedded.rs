@@ -7,7 +7,6 @@ use crate::analysis_native::volume_anchor::{
     ZIP_TAIL_CHECKED,
 };
 use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, CD_SIG};
-#[cfg(windows)]
 use crate::io::iocp;
 use crate::io::reader::{
     capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
@@ -469,9 +468,9 @@ fn scan_embedded_chunks(
     let view = reader.read_view();
     let generation = generation.or_else(|| view.and(reader.physical_generation()));
     debug_assert!((64 * 1024..=(HIT_OFFSET_MASK - HIT_LOOKBEHIND) as usize - embedded_overlap()).contains(&chunk_bytes));
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     let capture = benchmark_capture::Capture::open(file_size, chunk_bytes)?;
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     let mut matching_window = 1;
     let mut builder = HitBuilder::new(file_size, chunk_bytes)?;
     #[cfg(test)]
@@ -494,7 +493,8 @@ fn scan_embedded_chunks(
     let clean_start = AtomicU64::new(0);
     let clean_end = AtomicU64::new(file_size);
     let leading_legacy_tar = AtomicBool::new(false);
-    let physical_evidence = generation.is_some() && view.is_none() && reader.iocp_path().is_some();
+    let path = reader.iocp_path();
+    let physical_evidence = generation.is_some() && view.is_none() && path.is_some();
     let share = shared_empty.is_some() && view.is_some();
     let previous = shared_empty.as_deref().cloned().unwrap_or(0..0);
     let overlap = embedded_overlap();
@@ -512,7 +512,7 @@ fn scan_embedded_chunks(
             leading_legacy_tar.store(true, Ordering::Relaxed);
         }
         let batch = scan_sample_batch(sample, carry, base);
-        #[cfg(all(test, windows))]
+        #[cfg(test)]
         if let Some(capture) = &capture {
             capture.record(&batch.results, base + carry as u64);
         }
@@ -547,105 +547,88 @@ fn scan_embedded_chunks(
             discarded_results: batch.discarded_results,
         }
     };
-    let (_output, full_buffer) = {
-        #[cfg(windows)]
-        {
-            let path = reader.iocp_path();
-            // A single read cannot overlap other reads. Use the open reader
-            // and skip the second file handle, completion port and job queue.
-            if file_size <= chunk_bytes as u64 {
-                let data = reader.read_direct_at(0, file_size as usize)?;
-                let complete = data.len() as u64 == file_size;
-                if generation.is_some() && !complete {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short embedded scan read"));
-                }
-                let hits = scan(&data, 0, 0);
-                if !complete {
-                    physical_zip_eocd.store(u64::MAX, Ordering::Relaxed);
-                }
-                let reuse = complete
-                    && (generation.is_some()
-                        || (hits.results.is_none() && !leading_legacy_tar.load(Ordering::Relaxed))
-                        || reader.physical_generation().is_some_and(|expected| {
-                            path.is_some_and(|path| capture_file_generation(path).is_ok_and(|current| &current == expected)) || reader.read_view().is_some()
-                        }));
-                collect(hits.results, 1)?;
-                (iocp::IocpScanOutput {
+    #[cfg(test)]
+    let mut discarded_results = 0;
+    // A single read cannot overlap other reads. Use the open reader
+    // and skip the second file handle, completion port and job queue.
+    let full_buffer = if file_size <= chunk_bytes as u64 {
+        let data = reader.read_direct_at(0, file_size as usize)?;
+        let complete = data.len() as u64 == file_size;
+        if generation.is_some() && !complete {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "short embedded scan read"));
+        }
+        let hits = scan(&data, 0, 0);
+        if !complete {
+            physical_zip_eocd.store(u64::MAX, Ordering::Relaxed);
+        }
+        let reuse = complete
+            && (generation.is_some()
+                || (hits.results.is_none() && !leading_legacy_tar.load(Ordering::Relaxed))
+                || path.zip(reader.physical_generation()).is_some_and(|(path, expected)| {
+                    capture_file_generation(path).is_ok_and(|current| &current == expected)
+                }));
+        collect(hits.results, 1)?;
+        #[cfg(test)]
+        { discarded_results = hits.discarded_results; }
+        reuse.then_some(data)
+    } else {
+        let _producer = super::dispatch::Producer::caller();
+        let mut buffer = crate::io::resource_error::zeroed_bytes(chunk_bytes + overlap)?;
+        let mut offset = 0;
+        let mut reload_carry = false;
+        while offset < file_size {
+            cancellation.check_io()?;
+            if file_size - offset >= PARALLEL_REMAINING && offset % BORROW_INTERVAL == 0 && path.is_some() {
+                if let Some(lease) = super::dispatch::Lease::for_chunks() {
+                    // The original reader and the overlapped handle must
+                    // describe the same source. Keep the prefix's hit index.
                     #[cfg(test)]
-                    discarded_results: hits.discarded_results,
-                    #[cfg(test)]
-                    read_operations: u64::from(file_size != 0),
-                }, reuse.then_some(data))
-            } else {
-                let _producer = super::dispatch::Producer::caller();
-                let mut buffer = crate::io::resource_error::zeroed_bytes(chunk_bytes + overlap)?;
-                let mut offset = 0;
-                let mut reload_carry = false;
-                #[allow(unused_mut)]
-                let mut output = iocp::IocpScanOutput {
-                    #[cfg(test)] discarded_results: 0,
-                    #[cfg(test)] read_operations: 0,
-                };
-                while offset < file_size {
-                    cancellation.check_io()?;
-                    if file_size - offset >= PARALLEL_REMAINING && offset % BORROW_INTERVAL == 0 && path.is_some() {
-                        if let Some(lease) = super::dispatch::Lease::for_chunks() {
-                            // The original reader and the overlapped handle must
-                            // describe the same source. Keep the prefix's hit index.
-                            #[cfg(test)]
-                            { matching_window = lease.window(); }
-                            let _suffix = iocp::scan_file(
-                                reader, offset..file_size, buffer, lease.window(), overlap, skip,
-                                |sample, carry, base| {
-                                    let batch = scan(sample, carry, base);
-                                    ScanBatch {
-                                        results: batch.results.map(Box::new),
-                                        #[cfg(test)] discarded_results: batch.discarded_results,
-                                    }
-                                },
-                                |batch, resident| collect(batch.map(|batch| *batch), resident),
-                            )?;
-                            #[cfg(test)]
-                            {
-                                output.discarded_results += _suffix.discarded_results;
-                                output.read_operations += _suffix.read_operations;
+                    { matching_window = lease.window(); }
+                    let _suffix = iocp::scan_file(
+                        reader, offset..file_size, buffer, lease.window(), overlap, skip,
+                        |sample, carry, base| {
+                            let batch = scan(sample, carry, base);
+                            ScanBatch {
+                                results: batch.results.map(Box::new),
+                                #[cfg(test)] discarded_results: batch.discarded_results,
                             }
-                            break;
-                        }
-                    }
-                    let len = (file_size - offset).min(chunk_bytes as u64) as usize;
-                    let stop = offset + len as u64;
-                    if skip(offset, stop) {
-                        reload_carry = true;
-                    } else {
-                        let carry = if offset == 0 { 0 } else { overlap };
-                        let base = offset - carry as u64;
-                        let end = carry + len;
-                        let (at, from) = if reload_carry { (base, 0) } else { (offset, carry) };
-                        if reader.read_direct_into_at(at, &mut buffer[from..end])? != end - from {
-                            return Err(io::ErrorKind::UnexpectedEof.into());
-                        }
-                        let batch = scan(&buffer[..end], carry, base);
-                        #[cfg(test)]
-                        { output.discarded_results += batch.discarded_results; output.read_operations += 1; }
-                        collect(batch.results, 1)?;
-                        buffer.copy_within(end - overlap..end, 0);
-                        reload_carry = false;
-                    }
-                    offset = stop;
+                        },
+                        |batch, resident| collect(batch.map(|batch| *batch), resident),
+                    )?;
+                    #[cfg(test)]
+                    { discarded_results += _suffix.discarded_results; }
+                    break;
                 }
-                if let Some((path, expected)) = path.zip(generation).filter(|_| view.is_none()) {
-                    if capture_file_generation(path)? != *expected {
-                        return Err(io::Error::other("file changed during embedded scan"));
-                    }
+            }
+            let len = (file_size - offset).min(chunk_bytes as u64) as usize;
+            let stop = offset + len as u64;
+            if skip(offset, stop) {
+                reload_carry = true;
+            } else {
+                let carry = if offset == 0 { 0 } else { overlap };
+                let base = offset - carry as u64;
+                let end = carry + len;
+                let (at, from) = if reload_carry { (base, 0) } else { (offset, carry) };
+                if reader.read_direct_into_at(at, &mut buffer[from..end])? != end - from {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                (output, None)
+                let batch = scan(&buffer[..end], carry, base);
+                #[cfg(test)]
+                { discarded_results += batch.discarded_results; }
+                collect(batch.results, 1)?;
+                buffer.copy_within(end - overlap..end, 0);
+                reload_carry = false;
+            }
+            offset = stop;
+        }
+        if let Some((path, expected)) = path.zip(generation).filter(|_| view.is_none()) {
+            if capture_file_generation(path)? != *expected {
+                return Err(io::Error::other("file changed during embedded scan"));
             }
         }
-        #[cfg(not(windows))]
-        return Err(io::Error::new(io::ErrorKind::Unsupported, "IOCP embedded scanning requires Windows"));
+        None
     };
-    #[cfg(all(test, windows))]
+    #[cfg(test)]
     if let Some(capture) = capture {
         capture.finish(matching_window)?;
     }
@@ -661,7 +644,7 @@ fn scan_embedded_chunks(
     let xz_footer_hits = storage.view(1);
     #[cfg(test)]
     {
-        raw_hit_count += _output.discarded_results;
+        raw_hit_count += discarded_results;
     }
 
     // Validate against bytes from the same complete read when available.
@@ -740,7 +723,7 @@ fn scan_embedded_chunks(
     })
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "../../../../benchmarks/native/hit_index/capture.rs"]
 mod benchmark_capture;
 

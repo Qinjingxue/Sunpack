@@ -19,7 +19,7 @@ fn scan() -> Result<(), Box<dyn std::error::Error>> {
     if !policy.enabled {
         return Err("recursive authorization must be enabled for this benchmark".into());
     }
-    let mut request = Request::with_config(roots, Mode::Extract, Arc::new(config));
+    let mut request = Request::with_config(roots, Mode::Extract, Arc::new(config), Arc::default(), Default::default());
     request.recursive = true;
     request.max_depth = 2;
 

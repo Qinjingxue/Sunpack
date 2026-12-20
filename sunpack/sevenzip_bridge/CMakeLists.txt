@@ -2,6 +2,10 @@ cmake_minimum_required(VERSION 3.20)
 
 project(sunpack_sevenzip LANGUAGES C CXX)
 
+if(NOT WIN32)
+    message(FATAL_ERROR "sunpack_sevenzip requires Windows")
+endif()
+
 # Standalone processes must run on clean Windows installations. Apply /MT to
 # every target, including bundled 7-Zip and zlib-ng, to keep linked objects on
 # the same CRT and avoid requiring a machine-wide VC++ redistributable.
@@ -199,10 +203,8 @@ target_link_libraries(sunpack_7zip_objects PRIVATE zlib-ng::zlibstatic)
 apply_release_optimizations(sunpack_7zip_objects)
 apply_source_charset(sunpack_7zip_objects)
 
-if(WIN32)
-    target_compile_definitions(sunpack_7zip_objects PRIVATE UNICODE _UNICODE)
-    target_link_libraries(sunpack_7zip_objects PUBLIC OleAut32 User32 AdvApi32)
-endif()
+target_compile_definitions(sunpack_7zip_objects PRIVATE UNICODE _UNICODE)
+target_link_libraries(sunpack_7zip_objects PUBLIC OleAut32 User32 AdvApi32)
 
 
 if(SUP7Z_X64_ASM_ENABLED)
@@ -292,66 +294,58 @@ add_library(sunpack_lz4 STATIC
 target_include_directories(sunpack_lz4 PUBLIC ${SUP_LZ4_ROOT} ../lz4_stream)
 target_compile_definitions(sunpack_lz4 PRIVATE XXH_NAMESPACE=SUNPACK_LZ4_)
 apply_release_optimizations(sunpack_lz4)
-if(WIN32)
-    add_library(sunpack_lz4_handler OBJECT src/internal/lz4_handler.cpp src/internal/lz4_codec.cpp)
-    target_include_directories(sunpack_lz4_handler PRIVATE ${SUP7Z_7Z_ROOT}/CPP include ${SUP_LZ4_ROOT} ../lz4_stream)
-    target_compile_definitions(sunpack_lz4_handler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    apply_release_optimizations(sunpack_lz4_handler)
-    apply_source_charset(sunpack_lz4_handler)
+add_library(sunpack_lz4_handler OBJECT src/internal/lz4_handler.cpp src/internal/lz4_codec.cpp)
+target_include_directories(sunpack_lz4_handler PRIVATE ${SUP7Z_7Z_ROOT}/CPP include ${SUP_LZ4_ROOT} ../lz4_stream)
+target_compile_definitions(sunpack_lz4_handler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+apply_release_optimizations(sunpack_lz4_handler)
+apply_source_charset(sunpack_lz4_handler)
 
-    # Share the Rust container implementation with discovery. Keep CRT static,
-    # like every other standalone worker object, on both supported architectures.
-    find_program(SUP_ENC_CARGO cargo REQUIRED)
-    if(SUP7Z_TARGET_UARCH STREQUAL "ARM64" OR SUP7Z_TARGET_UARCH STREQUAL "arm64")
-        set(SUP_ENC_RUST_TARGET aarch64-pc-windows-msvc)
-    else()
-        set(SUP_ENC_RUST_TARGET x86_64-pc-windows-msvc)
-    endif()
-    set(SUP_ENC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../sunpack_enc")
-    get_filename_component(SUP_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-    # Keep the worker's Cargo build independent of the runtime's target lock.
-    set(SUP_ENC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
-    set(SUP_ENC_LIBRARY "${SUP_ENC_TARGET_DIR}/${SUP_ENC_RUST_TARGET}/${SUP_ENC_PROFILE}/sunpack_enc.lib")
-    file(GLOB SUP_ENC_SOURCES CONFIGURE_DEPENDS "${SUP_ENC_ROOT}/src/*.rs")
-    add_custom_command(OUTPUT "${SUP_ENC_LIBRARY}"
-        COMMAND "${SUP_ENC_CARGO}" build --profile "${SUP_ENC_PROFILE}" --locked --package sunpack-enc
-            --manifest-path "${SUP_ENC_ROOT}/Cargo.toml"
-            --target "${SUP_ENC_RUST_TARGET}" --target-dir "${SUP_ENC_TARGET_DIR}"
-            --jobs "${SUNPACK_BUILD_JOBS}"
-        WORKING_DIRECTORY "${SUP_REPO_ROOT}"
-        DEPENDS ${SUP_ENC_SOURCES} "${SUP_ENC_ROOT}/Cargo.toml"
-            "${SUP_REPO_ROOT}/.cargo/config.toml"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml" "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.lock"
-        VERBATIM)
-    add_custom_target(sunpack_enc_rust DEPENDS "${SUP_ENC_LIBRARY}")
-    add_library(sunpack_enc STATIC IMPORTED GLOBAL)
-    set_target_properties(sunpack_enc PROPERTIES IMPORTED_LOCATION "${SUP_ENC_LIBRARY}")
-    target_link_libraries(sunpack_enc INTERFACE Synchronization)
-    add_dependencies(sunpack_enc sunpack_enc_rust)
-    add_library(sunpack_enc_handler OBJECT src/internal/enc_handler.cpp)
-    target_include_directories(sunpack_enc_handler PRIVATE ${SUP7Z_7Z_ROOT}/CPP include)
-    target_compile_definitions(sunpack_enc_handler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    apply_release_optimizations(sunpack_enc_handler)
-    apply_source_charset(sunpack_enc_handler)
+# Share the Rust container implementation with discovery. Keep CRT static,
+# like every other standalone worker object, on both supported architectures.
+find_program(SUP_ENC_CARGO cargo REQUIRED)
+if(SUP7Z_TARGET_UARCH STREQUAL "ARM64" OR SUP7Z_TARGET_UARCH STREQUAL "arm64")
+    set(SUP_ENC_RUST_TARGET aarch64-pc-windows-msvc)
+else()
+    set(SUP_ENC_RUST_TARGET x86_64-pc-windows-msvc)
 endif()
+set(SUP_ENC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../sunpack_enc")
+get_filename_component(SUP_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
+# Keep the worker's Cargo build independent of the runtime's target lock.
+set(SUP_ENC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust-target")
+set(SUP_ENC_LIBRARY "${SUP_ENC_TARGET_DIR}/${SUP_ENC_RUST_TARGET}/${SUP_ENC_PROFILE}/sunpack_enc.lib")
+file(GLOB SUP_ENC_SOURCES CONFIGURE_DEPENDS "${SUP_ENC_ROOT}/src/*.rs")
+add_custom_command(OUTPUT "${SUP_ENC_LIBRARY}"
+    COMMAND "${SUP_ENC_CARGO}" build --profile "${SUP_ENC_PROFILE}" --locked --package sunpack-enc
+        --manifest-path "${SUP_ENC_ROOT}/Cargo.toml"
+        --target "${SUP_ENC_RUST_TARGET}" --target-dir "${SUP_ENC_TARGET_DIR}"
+        --jobs "${SUNPACK_BUILD_JOBS}"
+    WORKING_DIRECTORY "${SUP_REPO_ROOT}"
+    DEPENDS ${SUP_ENC_SOURCES} "${SUP_ENC_ROOT}/Cargo.toml"
+        "${SUP_REPO_ROOT}/.cargo/config.toml"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.toml" "${CMAKE_CURRENT_SOURCE_DIR}/../Cargo.lock"
+    VERBATIM)
+add_custom_target(sunpack_enc_rust DEPENDS "${SUP_ENC_LIBRARY}")
+add_library(sunpack_enc STATIC IMPORTED GLOBAL)
+set_target_properties(sunpack_enc PROPERTIES IMPORTED_LOCATION "${SUP_ENC_LIBRARY}")
+target_link_libraries(sunpack_enc INTERFACE Synchronization)
+add_dependencies(sunpack_enc sunpack_enc_rust)
+add_library(sunpack_enc_handler OBJECT src/internal/enc_handler.cpp)
+target_include_directories(sunpack_enc_handler PRIVATE ${SUP7Z_7Z_ROOT}/CPP include)
+target_compile_definitions(sunpack_enc_handler PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+apply_release_optimizations(sunpack_enc_handler)
+apply_source_charset(sunpack_enc_handler)
 
 function(sup7z_attach_bundled_7z target_name)
-    if(TARGET sunpack_enc_handler)
-        target_sources(${target_name} PRIVATE $<TARGET_OBJECTS:sunpack_enc_handler>)
-    endif()
-    if(TARGET sunpack_lz4_handler)
-        target_sources(${target_name} PRIVATE $<TARGET_OBJECTS:sunpack_lz4_handler>)
-    endif()
-    if(WIN32 AND TARGET sunpack_7zip_objects)
-        target_sources(${target_name} PRIVATE
-            $<TARGET_OBJECTS:sunpack_7zip_objects>)
-        target_include_directories(${target_name} PRIVATE ${SUP7Z_7Z_ROOT}/CPP)
-    endif()
-    if(WIN32 AND TARGET sunpack_7zip_asm_objects)
+    target_sources(${target_name} PRIVATE
+        $<TARGET_OBJECTS:sunpack_enc_handler>
+        $<TARGET_OBJECTS:sunpack_lz4_handler>
+        $<TARGET_OBJECTS:sunpack_7zip_objects>)
+    target_include_directories(${target_name} PRIVATE ${SUP7Z_7Z_ROOT}/CPP)
+    if(TARGET sunpack_7zip_asm_objects)
         target_sources(${target_name} PRIVATE
             $<TARGET_OBJECTS:sunpack_7zip_asm_objects>)
     endif()
-    if(WIN32 AND SUP7Z_ARM64_ASM_ENABLED)
+    if(SUP7Z_ARM64_ASM_ENABLED)
         target_sources(${target_name} PRIVATE "${SUP7Z_ARM64_LZMA_OBJECT}")
         add_dependencies(${target_name} sunpack_7zip_arm64_asm_objects)
     endif()
@@ -378,13 +372,11 @@ add_library(sunpack_sevenzip_core STATIC
 apply_release_optimizations(sunpack_sevenzip_core)
 apply_source_charset(sunpack_sevenzip_core)
 target_include_directories(sunpack_sevenzip_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-if(WIN32)
-    # Attach bundled 7-Zip objects at the executable link to retain format registration.
-    target_include_directories(sunpack_sevenzip_core PRIVATE ${SUP7Z_7Z_ROOT}/CPP)
-    target_compile_definitions(sunpack_sevenzip_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-    target_link_libraries(sunpack_sevenzip_core PUBLIC
-        OleAut32 Psapi sunpack_enc Userenv Ws2_32 Bcrypt Ntdll AdvApi32)
-endif()
+# Attach bundled 7-Zip objects at the executable link to retain format registration.
+target_include_directories(sunpack_sevenzip_core PRIVATE ${SUP7Z_7Z_ROOT}/CPP)
+target_compile_definitions(sunpack_sevenzip_core PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(sunpack_sevenzip_core PUBLIC
+    OleAut32 Psapi sunpack_enc Userenv Ws2_32 Bcrypt Ntdll AdvApi32)
 target_link_libraries(sunpack_sevenzip_core PUBLIC sunpack_lz4 PRIVATE zlib-ng::zlibstatic)
 if(SUP7Z_DEBUG)
     target_sources(sunpack_sevenzip_core PRIVATE src/worker_pipeline_timing.cpp)
@@ -409,25 +401,23 @@ target_link_libraries(sunpack_sevenzip_worker
 
 sup7z_attach_bundled_7z(sunpack_sevenzip_worker)
 
-if(WIN32)
-    target_compile_definitions(sunpack_sevenzip_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_compile_definitions(sunpack_sevenzip_worker PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
-    add_executable(sunpack_launcher src/launcher.cpp)
-    apply_release_optimizations(sunpack_launcher)
-    apply_source_charset(sunpack_launcher)
-    target_compile_definitions(sunpack_launcher PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-    target_link_libraries(sunpack_launcher PRIVATE Shell32)
+add_executable(sunpack_launcher src/launcher.cpp)
+apply_release_optimizations(sunpack_launcher)
+apply_source_charset(sunpack_launcher)
+target_compile_definitions(sunpack_launcher PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_link_libraries(sunpack_launcher PRIVATE Shell32)
 
-    if(MSVC)
-        foreach(target_name IN ITEMS sunpack_launcher sunpack_sevenzip_worker)
-            add_custom_command(TARGET ${target_name} POST_BUILD
-                COMMAND ${CMAKE_COMMAND}
-                    "-DLINKER=${CMAKE_LINKER}"
-                    "-DBINARY=$<TARGET_FILE:${target_name}>"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/static_runtime.cmake"
-                VERBATIM)
-        endforeach()
-    endif()
+if(MSVC)
+    foreach(target_name IN ITEMS sunpack_launcher sunpack_sevenzip_worker)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                "-DLINKER=${CMAKE_LINKER}"
+                "-DBINARY=$<TARGET_FILE:${target_name}>"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/static_runtime.cmake"
+            VERBATIM)
+    endforeach()
 endif()
 
 if(SUP7Z_DEBUG)
@@ -465,23 +455,21 @@ if(SUP7Z_DEBUG)
         ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME sunpack_sevenzip_volume_attempts COMMAND sunpack_sevenzip_volume_attempts)
 
-    if(WIN32)
-        add_executable(sunpack_launcher_console tests/launcher_console.cpp)
-        apply_release_optimizations(sunpack_launcher_console)
-        apply_source_charset(sunpack_launcher_console)
-        target_compile_definitions(sunpack_launcher_console PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-        target_link_libraries(sunpack_launcher_console PRIVATE Shell32 User32)
-        add_test(NAME sunpack_launcher_console COMMAND sunpack_launcher_console)
-        set_tests_properties(sunpack_launcher_console PROPERTIES TIMEOUT 15)
+    add_executable(sunpack_launcher_console tests/launcher_console.cpp)
+    apply_release_optimizations(sunpack_launcher_console)
+    apply_source_charset(sunpack_launcher_console)
+    target_compile_definitions(sunpack_launcher_console PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(sunpack_launcher_console PRIVATE Shell32 User32)
+    add_test(NAME sunpack_launcher_console COMMAND sunpack_launcher_console)
+    set_tests_properties(sunpack_launcher_console PROPERTIES TIMEOUT 15)
 
-        add_executable(sunpack_toast_activation_runtime tests/toast_activation_runtime.cpp)
-        apply_release_optimizations(sunpack_toast_activation_runtime)
-        apply_source_charset(sunpack_toast_activation_runtime)
-        add_test(NAME sunpack_launcher_toast_activation COMMAND ${CMAKE_COMMAND}
-            "-DLAUNCHER=$<TARGET_FILE:sunpack_launcher>"
-            "-DRUNTIME=$<TARGET_FILE:sunpack_toast_activation_runtime>"
-            "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}"
-            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/toast_activation.cmake")
-        set_tests_properties(sunpack_launcher_toast_activation PROPERTIES TIMEOUT 15)
-    endif()
+    add_executable(sunpack_toast_activation_runtime tests/toast_activation_runtime.cpp)
+    apply_release_optimizations(sunpack_toast_activation_runtime)
+    apply_source_charset(sunpack_toast_activation_runtime)
+    add_test(NAME sunpack_launcher_toast_activation COMMAND ${CMAKE_COMMAND}
+        "-DLAUNCHER=$<TARGET_FILE:sunpack_launcher>"
+        "-DRUNTIME=$<TARGET_FILE:sunpack_toast_activation_runtime>"
+        "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/toast_activation.cmake")
+    set_tests_properties(sunpack_launcher_toast_activation PROPERTIES TIMEOUT 15)
 endif()

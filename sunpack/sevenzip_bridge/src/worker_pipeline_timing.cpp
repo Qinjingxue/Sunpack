@@ -2,15 +2,13 @@
 
 #ifdef SUP7Z_DEBUG
 
-#include <algorithm>
-#include <limits>
+#include <numeric>
 
 namespace sunpack::sevenzip
 {
 
 namespace
 {
-
 
 unsigned long long elapsed_ns(PipelineTiming::Clock::time_point start,
                               PipelineTiming::Clock::time_point end) noexcept
@@ -19,7 +17,6 @@ unsigned long long elapsed_ns(PipelineTiming::Clock::time_point start,
     return elapsed > 0 ? static_cast<unsigned long long>(elapsed) : 0ULL;
 }
 
-#ifdef _WIN32
 unsigned long long filetime_100ns(const FILETIME &value) noexcept
 {
     ULARGE_INTEGER ticks{};
@@ -27,7 +24,6 @@ unsigned long long filetime_100ns(const FILETIME &value) noexcept
     ticks.HighPart = value.dwHighDateTime;
     return ticks.QuadPart;
 }
-#endif
 
 } // namespace
 
@@ -43,35 +39,28 @@ bool pipeline_timing_enabled() noexcept
 
 unsigned long long resolution_qpc() noexcept
 {
-#ifdef _WIN32
     LARGE_INTEGER counter{};
     if (QueryPerformanceCounter(&counter)) return static_cast<unsigned long long>(counter.QuadPart);
-#endif
     return 0;
 }
 
 void PipelineTiming::start_pipeline() noexcept
 {
-    if (!enabled_)
-    {
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     if (!started_)
     {
         started_ = true;
-        ended_ = false;
-        started_at_ = Clock::now();
-        last_update_ = started_at_;
+        last_update_ = Clock::now();
     }
 }
 
-void PipelineTiming::advance_locked(Clock::time_point now) noexcept
+void PipelineTiming::advance_locked() noexcept
 {
     if (!started_)
     {
         return;
     }
+    const auto now = Clock::now();
     const unsigned long long elapsed = elapsed_ns(last_update_, now);
     unsigned int mask = 0;
     for (std::size_t index = 0; index < active_counts_.size(); ++index)
@@ -87,61 +76,31 @@ void PipelineTiming::advance_locked(Clock::time_point now) noexcept
 
 void PipelineTiming::begin(PipelineStage stage) noexcept
 {
-    if (!enabled_)
-    {
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!started_)
-    {
-        ++active_counts_[stage_index(stage)];
-        return;
-    }
-    const auto now = Clock::now();
-    advance_locked(now);
+    advance_locked();
     ++active_counts_[stage_index(stage)];
 }
 
 void PipelineTiming::end(PipelineStage stage) noexcept
 {
-    if (!enabled_)
-    {
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::size_t index = stage_index(stage);
     if (active_counts_[index] == 0)
     {
         return;
     }
-    if (!started_)
-    {
-        --active_counts_[index];
-        return;
-    }
-    const auto now = Clock::now();
-    advance_locked(now);
+    advance_locked();
     --active_counts_[index];
-    ended_ = true;
-    ended_at_ = now;
 }
 
 void PipelineTiming::add_compute_cpu_ns(unsigned long long elapsed) noexcept
 {
-    if (!enabled_)
-    {
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     compute_cpu_ns_ += elapsed;
 }
 
 void PipelineTiming::add_prepare_ns(PipelinePreparePhase phase, unsigned long long elapsed) noexcept
 {
-    if (!enabled_)
-    {
-        return;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
     prepare_ns_[static_cast<std::size_t>(phase)] += elapsed;
 }
@@ -149,28 +108,11 @@ void PipelineTiming::add_prepare_ns(PipelinePreparePhase phase, unsigned long lo
 ExtractPipelineTiming PipelineTiming::snapshot() const noexcept
 {
     ExtractPipelineTiming result;
-    if (!enabled_)
-    {
-        return result;
-    }
     std::lock_guard<std::mutex> lock(mutex_);
-    auto masks = mask_ns_;
-    if (started_)
-    {
-        const auto now = Clock::now();
-        const unsigned long long elapsed = elapsed_ns(last_update_, now);
-        unsigned int mask = 0;
-        for (std::size_t index = 0; index < active_counts_.size(); ++index)
-        {
-            if (active_counts_[index] != 0)
-            {
-                mask |= 1U << static_cast<unsigned int>(index);
-            }
-        }
-        masks[mask] += elapsed;
-    }
-
-    result.pipeline_wall_ns = elapsed_ns(started_at_, ended_ ? ended_at_ : Clock::now());
+    // A snapshot is taken after the last stage has drained. Stop at that
+    // transition; archive cleanup is already accounted for by prepare_ns_.
+    const auto &masks = mask_ns_;
+    result.pipeline_wall_ns = std::accumulate(masks.begin(), masks.end(), 0ULL);
     result.input_active_ns = masks[1] + masks[3] + masks[5] + masks[7];
     result.compute_active_ns = masks[2] + masks[3] + masks[6] + masks[7];
     result.output_active_ns = masks[4] + masks[5] + masks[6] + masks[7];
@@ -194,9 +136,8 @@ ExtractPipelineTiming PipelineTiming::snapshot() const noexcept
 }
 
 PipelineThreadCpuScope::PipelineThreadCpuScope(PipelineTiming *timing) noexcept
-    : timing_(timing && timing->enabled() ? timing : nullptr)
+    : timing_(timing)
 {
-#ifdef _WIN32
     if (timing_)
     {
         FILETIME creation{}, exit{}, kernel{}, user{};
@@ -209,14 +150,10 @@ PipelineThreadCpuScope::PipelineThreadCpuScope(PipelineTiming *timing) noexcept
             timing_ = nullptr;
         }
     }
-#else
-    timing_ = nullptr;
-#endif
 }
 
 PipelineThreadCpuScope::~PipelineThreadCpuScope() noexcept
 {
-#ifdef _WIN32
     if (!timing_)
     {
         return;
@@ -231,7 +168,6 @@ PipelineThreadCpuScope::~PipelineThreadCpuScope() noexcept
     {
         timing_->add_compute_cpu_ns((finished - started_100ns_) * 100ULL);
     }
-#endif
 }
 
 } // namespace sunpack::sevenzip

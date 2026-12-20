@@ -1,36 +1,22 @@
 //! Windows runtime shared by the launcher, Watch, and the command line.
 
-#[cfg(windows)]
 mod cli;
-#[cfg(windows)]
 mod doctor;
-#[cfg(windows)]
 mod diagnostics;
-#[cfg(windows)]
 mod failure;
-#[cfg(windows)]
 mod pipe;
-#[cfg(windows)]
 mod toast;
-#[cfg(windows)]
 mod tray;
-#[cfg(windows)]
 mod watch;
-#[cfg(windows)]
 pub(crate) use watch::CompletedFamily;
-#[cfg(windows)]
 mod windows;
-#[cfg(windows)]
 pub(crate) use windows::current_user_sid;
-#[cfg(all(windows, debug_assertions))]
+#[cfg(debug_assertions)]
 pub(crate) use windows::monotonic_seconds;
 
-#[cfg(windows)]
 use std::io::{self, BufRead, IsTerminal, Write};
-#[cfg(windows)]
 static RUNTIME_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-#[cfg(windows)]
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
@@ -41,7 +27,6 @@ fn hex(bytes: &[u8]) -> String {
     output
 }
 
-#[cfg(windows)]
 pub fn main() -> i32 {
     let cwd = match std::env::current_dir() {
         Ok(path) => path,
@@ -96,13 +81,6 @@ pub fn main() -> i32 {
     })
 }
 
-#[cfg(not(windows))]
-pub fn main() -> i32 {
-    eprintln!("SunPack requires Windows");
-    3
-}
-
-#[cfg(windows)]
 fn valid_identity(id: &str) -> bool {
     id.strip_prefix("v2-").is_some_and(|hash| {
         hash.len() == 16
@@ -112,7 +90,6 @@ fn valid_identity(id: &str) -> bool {
     })
 }
 
-#[cfg(windows)]
 trait Session: Send + Sync {
     fn set_language(&self, _language: crate::core::i18n::Language) {}
     fn write(&self, stream: Stream, data: &[u8]) -> io::Result<()>;
@@ -136,19 +113,16 @@ trait Session: Send + Sync {
     fn terminal_size(&self) -> (usize, usize);
 }
 
-#[cfg(windows)]
 #[derive(Clone, Copy)]
 enum Stream {
     Out = 1,
     Err = 2,
 }
 
-#[cfg(windows)]
 struct Console {
     interactive: bool,
 }
 
-#[cfg(windows)]
 impl Session for Console {
     fn write(&self, stream: Stream, data: &[u8]) -> io::Result<()> {
         match stream {

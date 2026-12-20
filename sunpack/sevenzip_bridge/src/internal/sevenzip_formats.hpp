@@ -2,16 +2,10 @@
 
 #include "sevenzip_sdk.hpp"
 
-#ifdef _WIN32
-
 #include <string_view>
-
-#endif
 
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     struct ExtractionFormats
     {
@@ -28,7 +22,5 @@ namespace sunpack::sevenzip
     // Return the canonical archive type represented by a successfully opened
     // handler GUID, or an empty string when the GUID is not recognized.
     std::wstring canonical_archive_type_for_guid(const GUID &format);
-
-#endif
 
 }

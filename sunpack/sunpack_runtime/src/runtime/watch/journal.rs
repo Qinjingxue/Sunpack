@@ -280,8 +280,7 @@ impl Journal {
     }
 
     pub(super) fn rebuild_log(&self) -> io::Result<bool> {
-        self.log.rebuild();
-        self.log.recover(&self.state);
+        self.log.rebuild((!self.suspended()).then_some(&self.state));
         self.log.flush()?;
         Ok(self.log.error().is_none())
     }
@@ -368,14 +367,14 @@ impl Journal {
     // Prepare and apply a publication under the caller's gate. Only its WAL
     // acknowledgement crosses the async boundary. All appends in this scope
     // request durability, so the last sequence covers the whole publication.
-    pub(super) fn publish_output(&self, continuation: &'static str, prepare: impl FnOnce() -> io::Result<()>)
+    pub(super) fn publish_output(&self, continuation: crate::pipeline::Stage, prepare: impl FnOnce() -> io::Result<()>)
         -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
         let (prepared, tickets) = self.prepare_waits(prepare);
         async move {
             let Some(mut last) = tickets.last else { return prepared; };
             debug_assert!(tickets.durable.is_none() && last.requires_durability());
             let written = last.wait_durable_append().await;
-            crate::pipeline::resume_stage(continuation, &crate::pipeline::Cancellation::default()).await?;
+            continuation.resume(&crate::pipeline::Cancellation::default()).await?;
             let durable = self.account_commit(&last, written);
             prepared.and(durable)
         }

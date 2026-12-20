@@ -802,7 +802,7 @@ impl Server {
             let code = match cli::run(&self.host, &header.cwd, header.argv, session, cancel).await {
                 Ok(code) => code,
                 Err(error) => {
-                    crate::pipeline::stage("cli", &Cancellation::new()).await?;
+                    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
                     let message = config::load_language(&header.cwd)
                         .translate("cli.persistent_request_failed", &[("error", &error.to_string())]);
                     connection.awrite(Stream::Err, format!("{message}\n").as_bytes()).await?;

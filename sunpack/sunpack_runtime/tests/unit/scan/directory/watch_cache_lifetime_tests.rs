@@ -286,16 +286,45 @@ fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() 
 }
 
 #[test]
-fn recursive_manifest_filters_only_the_final_version_of_each_path() {
+fn recursive_manifest_projects_relative_files_and_filters_lossy_collisions() {
     use super::*;
-    let files = [("old", 10), ("kept", 10), ("old", 1), ("kept", 10)]
-        .map(|(name, size)| OutputFileRecord {
-            path: name.into(), size, status: 1, mtime_ns: None, magic: Box::default(),
+    let files = [
+        ("old�", 10, 1), ("dir/kept�", 10, 1), ("old�", 1, 1), (r"dir\kept�", 10, 1),
+        ("dir/kept(1).bin", 10, 1), ("dir/failed", 10, 2), ("", 10, 2),
+        ("../outside", 10, 1), (r"c:\outside", 10, 1), (r"\outside", 10, 2),
+    ]
+        .map(|(name, size, status)| OutputFileRecord {
+            path: name.into(), size, status, mtime_ns: None, magic: Box::default(),
         });
-    let inventory = NativeWorkerManifest::from_parts(files.into(), true, 31)
-        .into_output_stats(r"C:\output", true).unwrap().inventory.unwrap();
-    let (filtered, _) = inventory.build_directory_snapshots(&NativeDirectoryScanOptions {
+    let (inventory, excluded) = NativeWorkerManifest::from_parts(files.into(), false, 91)
+        .partial_inventory(r"\\?\C:\output\", true, true);
+    assert_eq!(excluded, [r"\\?\C:\output\dir\failed"]);
+    let (filtered, raw) = inventory.unwrap().build_directory_snapshots(&NativeDirectoryScanOptions {
         probe_plain: false, size_range: Some(NumericBounds { min: 10, max: 10 }), ..Default::default()
     }).unwrap();
-    assert_eq!(filtered.rows().collect::<Vec<_>>(), [3]);
+    assert_eq!(raw.rows().len(), 6);
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5]);
+    assert_eq!(filtered.table.paths[4], r"\\?\C:\output\dir\kept�");
+    assert_eq!(filtered.table.paths[5], r"\\?\C:\output\dir\kept(1).bin");
+}
+
+#[test]
+fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
+    use super::*;
+    let files = [
+        ("sub/same.7z.001", 100, 1), ("sub/same.7z.002", 1, 2), ("sub/old", 1, 1),
+    ].map(|(name, size, time)| OutputFileRecord {
+        path: name.into(), size, status: 1, mtime_ns: Some(time), magic: Box::default(),
+    });
+    let inventory = NativeWorkerManifest::from_parts(files.into(), true, 102)
+        .into_output_stats(r"C:\out", true).unwrap().inventory.unwrap();
+    let (filtered, raw) = inventory.build_directory_snapshots(&NativeDirectoryScanOptions {
+        probe_plain: false,
+        size_range: Some(NumericBounds { min: 100, max: 100 }),
+        mtime_range: Some(NumericBounds { min: 2, max: 2 }),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0]); // retain the directory
+    assert!(raw.table.is_dir(0));
+    assert_eq!(raw.rows().filter(|&i| raw.table.relation_member_eligible(i)).collect::<Vec<_>>(), [2]);
 }

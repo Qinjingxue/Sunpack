@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -37,7 +38,7 @@ pub(crate) struct ReadFault {
     pub(crate) missing_volume_hint: bool,
     pub(crate) io_kind: io::ErrorKind,
     pub(crate) os_error: Option<i32>,
-    pub(crate) detail: String,
+    pub(crate) detail: Cow<'static, str>,
 }
 
 impl ReadFault {
@@ -55,18 +56,10 @@ impl ReadFault {
             } else {
                 "io_error"
             },
-            operation,
-            field: "",
-            location: FieldLocation::Body,
-            offset,
-            requested,
-            actual,
-            source_len,
-            volume_number: None,
-            missing_volume_hint: false,
             io_kind: error.kind(),
             os_error: error.raw_os_error(),
-            detail: error.to_string(),
+            detail: error.to_string().into(),
+            ..Self::short_read(operation, offset, requested, actual, source_len)
         }
     }
 
@@ -90,7 +83,7 @@ impl ReadFault {
             missing_volume_hint: false,
             io_kind: io::ErrorKind::UnexpectedEof,
             os_error: None,
-            detail: "requested bytes extend beyond available input".to_string(),
+            detail: "requested bytes extend beyond available input".into(),
         }
     }
 
@@ -99,22 +92,13 @@ impl ReadFault {
         offset: u64,
         field_size: usize,
         source_len: u64,
-        detail: impl Into<String>,
+        detail: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
             code: "invalid_field",
-            operation,
-            field: "",
-            location: FieldLocation::Body,
-            offset,
-            requested: field_size,
-            actual: field_size,
-            source_len,
-            volume_number: None,
-            missing_volume_hint: false,
             io_kind: io::ErrorKind::InvalidData,
-            os_error: None,
             detail: detail.into(),
+            ..Self::short_read(operation, offset, field_size, field_size, source_len)
         }
     }
 
@@ -146,20 +130,15 @@ impl ReadFault {
         actual: usize,
         source_len: u64,
     ) -> Self {
-        if let Some(existing) = error
-            .get_ref()
-            .and_then(|inner| inner.downcast_ref::<ReadFault>())
-        {
-            return existing.clone();
+        match error.downcast::<Self>() {
+            Ok(existing) => existing,
+            Err(error) => Self::physical(operation, offset, requested, actual, source_len, &error),
         }
-        Self::physical(operation, offset, requested, actual, source_len, &error)
     }
 
     pub(crate) fn into_io_error(self) -> io::Error {
         io::Error::new(self.io_kind, self)
     }
-
-
 }
 
 impl fmt::Display for ReadFault {

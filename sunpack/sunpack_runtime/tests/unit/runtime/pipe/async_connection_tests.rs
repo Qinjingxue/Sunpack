@@ -253,7 +253,7 @@ fn cancel_and_shared_driver_progress_while_request_configuration_is_blocked() {
                 let _ = reader.read_control(PipeReader::default()).await;
             }));
             connection.finish_request(async move {
-                crate::pipeline::stage("cli", &Cancellation::new()).await?;
+                crate::pipeline::Stage::Work.enter(&Cancellation::new()).await?;
                 // Same blocking stage as request configuration loading. No
                 // language has been published yet; CANCEL must use fallback.
                 entered.send(()).unwrap();

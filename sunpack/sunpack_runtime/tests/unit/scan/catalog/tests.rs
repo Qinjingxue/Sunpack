@@ -1,3 +1,4 @@
+use crate::filesystem::FileId;
 use super::*;
 
 #[test]
@@ -31,8 +32,8 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     let updated = table.buckets["beta"].ready_revision;
     assert!(updated > ready);
     assert!(!table.admit_member(middle, true, None));
-    let baseline = FileBaseline::new(42, 10.0, "file", 7);
-    table.set_generated(middle, baseline.clone());
+    let baseline = FileBaseline { size: 42, mtime: 10.0, file_id: FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 };
+    table.set_generated(middle, baseline);
     table.rows.get_mut(middle).unwrap().remember_observation(baseline, true);
     table.insert_row(middle.into(), DirectoryEntryRecord { is_dir: true, ..file(middle) }, CatalogInput::Scan);
     assert!(table.buckets["beta"].ready_revision > updated);
@@ -44,8 +45,8 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
 
 #[test]
 fn unchanged_close_still_ends_saved_phase_without_relearning_cadence() {
-    let baseline = FileBaseline::new(42, 10.0, "file", 7);
-    let mut observation = NativeWatchObservation { baseline: baseline.clone(), quiet: QuietSummary::default() };
+    let baseline = FileBaseline { size: 42, mtime: 10.0, file_id: FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 };
+    let mut observation = NativeWatchObservation { baseline, quiet: QuietSummary::default() };
     observation.quiet.seconds = 2.0;
     observation.quiet.cadence = 1.0;
     observation.quiet.tentative = 4.0;

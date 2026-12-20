@@ -1,7 +1,5 @@
 #include "sevenzip_sdk.hpp"
 
-#ifdef _WIN32
-
 // Upstream's archive factory, provided by the bundled sources
 // (CPP/7zip/Archive/ArchiveExports.cpp) linked into the same image.
 //
@@ -11,12 +9,8 @@
 // that were never made here. GUID ownership moved to sevenzip_guid_defs.cpp.
 STDAPI CreateArchiver(const GUID *clsid, const GUID *iid, void **outObject);
 
-#endif
-
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     // The IID definitions that used to live here — a hand-copied mirror of
     // 7-Zip's interface identities — are gone. They now come from upstream
@@ -69,7 +63,5 @@ namespace sunpack::sevenzip
 
         return path;
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

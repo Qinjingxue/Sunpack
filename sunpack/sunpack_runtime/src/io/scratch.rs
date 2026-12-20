@@ -32,125 +32,147 @@ impl From<Vec<u8>> for Blob {
     }
 }
 
-pub(crate) struct Spool {
-    memory: Cursor<Vec<u8>>,
-    file: Option<BufWriter<TrackedFile>>,
-    position: u64,
-    length: u64,
+pub(crate) enum Spool {
+    Memory(Cursor<Vec<u8>>),
+    Disk {
+        file: BufWriter<TrackedFile>,
+        position: u64,
+        length: u64,
+    },
 }
 impl Default for Spool {
     fn default() -> Self {
-        Self {
-            memory: Cursor::new(Vec::new()),
-            file: None,
-            position: 0,
-            length: 0,
-        }
+        Self::Memory(Cursor::default())
     }
 }
 impl Spool {
     pub(crate) fn is_spilled(&self) -> bool {
-        self.file.is_some()
+        matches!(self, Self::Disk { .. })
     }
 
     /// Resident allocation, including capacity retained after previous writes.
     pub(crate) fn memory_bytes(&self) -> usize {
-        self.file
-            .as_ref()
-            .map_or_else(|| self.memory.get_ref().capacity(), |file| file.capacity())
+        match self {
+            Self::Memory(memory) => memory.get_ref().capacity(),
+            Self::Disk { file, .. } => file.capacity(),
+        }
     }
 
     pub(crate) fn spill(&mut self) -> io::Result<()> {
-        if self.file.is_none() {
+        if let Self::Memory(memory) = self {
+            let position = memory.position();
+            let length = memory.get_ref().len() as u64;
             let mut file = scratch_file()?;
-            file.write_all(self.memory.get_ref())?;
-            file.seek(SeekFrom::Start(self.memory.position()))?;
-            self.memory = Cursor::new(Vec::new());
-            self.file = Some(BufWriter::with_capacity(64 * 1024, file));
+            file.write_all(memory.get_ref())?;
+            if position != length {
+                file.seek(SeekFrom::Start(position))?;
+            }
+            *self = Self::Disk {
+                file: BufWriter::with_capacity(64 * 1024, file),
+                position,
+                length,
+            };
         }
         Ok(())
     }
 
-    pub fn len(&self) -> io::Result<u64> {
-        Ok(self.length)
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Memory(memory) => memory.get_ref().len() as u64,
+            Self::Disk { length, .. } => *length,
+        }
     }
     pub fn truncate(&mut self, len: u64) -> io::Result<()> {
-        if let Some(file) = self.file.as_mut() {
-            file.flush()?;
-            file.get_ref().set_len(len)?;
-        } else {
-            self.memory.get_mut().truncate(len as usize);
+        match self {
+            Self::Memory(memory) => {
+                memory.get_mut().truncate(len as usize);
+                memory.set_position(memory.get_ref().len() as u64);
+            }
+            Self::Disk { file, position, length } => {
+                file.flush()?;
+                file.get_ref().set_len(len)?;
+                *length = len;
+                *position = file.seek(SeekFrom::Start(len))?;
+            }
         }
-        self.length = len;
-        self.seek(SeekFrom::End(0))?;
         Ok(())
     }
-    pub fn finish(mut self) -> io::Result<Blob> {
-        if let Some(file) = self.file.as_mut() {
-            file.flush()?;
-            // The file is private and immutable from this point. The mapping
-            // owns the backing object until drop, including on Windows.
-            Ok(Blob::Mapped(Mapping::new(file.get_ref(), false)?))
-        } else {
-            Ok(Blob::Memory(self.memory.into_inner()))
+    pub fn finish(self) -> io::Result<Blob> {
+        match self {
+            Self::Memory(memory) => Ok(Blob::Memory(memory.into_inner())),
+            // Windows cannot create a mapping for an empty file after rollback.
+            Self::Disk { length: 0, .. } => Ok(Blob::Memory(Vec::new())),
+            Self::Disk { mut file, .. } => {
+                file.flush()?;
+                Ok(Blob::Mapped(Mapping::new(file.get_ref(), false)?))
+            }
         }
     }
 }
 impl Write for Spool {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.file.is_none()
-            && self.memory.position().saturating_add(bytes.len() as u64) > MEMORY_BYTES as u64
+        if matches!(self, Self::Memory(memory)
+            if memory.position().saturating_add(bytes.len() as u64) > MEMORY_BYTES as u64)
         {
             self.spill()?;
         }
-        let written = match self.file.as_mut() {
-            Some(file) => file.write(bytes),
-            None => {
-                let end = self.memory.position() as usize + bytes.len();
-                let additional = end.saturating_sub(self.memory.get_ref().len());
-                self.memory.get_mut().try_reserve(additional).map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "scratch buffer allocation failed",
-                    )
-                })?;
-                self.memory.write(bytes)
+        match self {
+            Self::Memory(memory) => {
+                let end = memory.position() as usize + bytes.len();
+                let buffer = memory.get_mut();
+                if end > buffer.capacity() {
+                    // Doubling a non-power-of-two allocation can overshoot the spill threshold.
+                    let reserve = if buffer.capacity() > MEMORY_BYTES / 2 {
+                        buffer.try_reserve_exact(MEMORY_BYTES - buffer.len())
+                    } else {
+                        buffer.try_reserve(end - buffer.len())
+                    };
+                    reserve.map_err(|_| io::Error::new(io::ErrorKind::OutOfMemory, "scratch buffer allocation failed"))?;
+                }
+                memory.write(bytes)
             }
-        }?;
-        self.position += written as u64;
-        self.length = self.length.max(self.position);
-        Ok(written)
+            Self::Disk { file, position, length } => {
+                let written = file.write(bytes)?;
+                *position += written as u64;
+                *length = (*length).max(*position);
+                Ok(written)
+            }
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        match self.file.as_mut() {
-            Some(file) => file.flush(),
-            None => Ok(()),
+        match self {
+            Self::Memory(_) => Ok(()),
+            Self::Disk { file, .. } => file.flush(),
         }
     }
 }
 impl Read for Spool {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let read = match self.file.as_mut() {
-            Some(file) => {
+        match self {
+            Self::Memory(memory) => memory.read(bytes),
+            Self::Disk { file, position, .. } => {
                 file.flush()?;
-                file.get_mut().read(bytes)
+                let read = file.get_mut().read(bytes)?;
+                *position += read as u64;
+                Ok(read)
             }
-            None => self.memory.read(bytes),
-        }?;
-        self.position += read as u64;
-        Ok(read)
+        }
     }
 }
 impl Seek for Spool {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if matches!(pos, SeekFrom::End(0)) && self.position == self.length {
-            return Ok(self.position);
+        match self {
+            Self::Memory(memory) => memory.seek(pos),
+            Self::Disk { file, position, length } => {
+                match pos {
+                    SeekFrom::Current(0) => {}
+                    SeekFrom::Start(offset) if offset == *position => {}
+                    SeekFrom::End(0) if position == length => {}
+                    _ => *position = file.seek(pos)?,
+                }
+                Ok(*position)
+            }
         }
-        self.position = match self.file.as_mut() {
-            Some(file) => file.seek(pos),
-            None => self.memory.seek(pos),
-        }?;
-        Ok(self.position)
     }
 }
 

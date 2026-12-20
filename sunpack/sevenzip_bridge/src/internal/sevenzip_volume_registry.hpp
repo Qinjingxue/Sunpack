@@ -1,10 +1,7 @@
 #pragma once
 
 #include "sevenzip_async_output.hpp"
-#include "sevenzip_volume_state.hpp"
 #include "sevenzip_writer_meters.hpp"
-
-#ifdef _WIN32
 
 #include <chrono>
 #include <condition_variable>
@@ -65,10 +62,11 @@ namespace sunpack::sevenzip
             std::shared_ptr<AsyncFileWriter> writer_;
         };
 
-        explicit VolumeWriterRegistry(AsyncWriterConfig config,
+        const AsyncWriterConfig config;
+
+        explicit VolumeWriterRegistry(AsyncWriterConfig writer_config,
                                       VolumeSpaceChangeSink sink = {},
                                       std::function<void()> on_reap_change = {});
-        ~VolumeWriterRegistry();
 
         VolumeWriterRegistry(const VolumeWriterRegistry &) = delete;
         VolumeWriterRegistry &operator=(const VolumeWriterRegistry &) = delete;
@@ -84,22 +82,19 @@ namespace sunpack::sevenzip
         std::optional<std::chrono::steady_clock::time_point> reap_idle(
             std::chrono::steady_clock::time_point now, bool *reclaimed = nullptr);
 
-        // 默认只返回仍有 affected job 的 Blocked / Probing 卷，供空间监控采样。
-        // 关停路径可传 false，以便唤醒没有 job id 的 gate waiter。
-        std::vector<VolumeStatePtr> blocked_volumes(bool require_affected_jobs = true) const;
-
-        // 关停用：唤醒所有等待者，不改变任何 gate 状态。
-        void abort_all_space_gates() noexcept;
+        std::vector<VolumeSpaceGatePtr> blocked_volumes() const;
+        void wake_all_writers() noexcept;
         void reclaim_idle_memory();
 
-        void shutdown() noexcept;
+        // Called after all workers, maintenance, and leases have finished.
+        void shutdown() noexcept { entries_.clear(); }
 
     private:
         static constexpr std::size_t kMaxRetainedVolumeStates = 64;
 
         struct Entry
         {
-            VolumeStatePtr state;
+            VolumeSpaceGatePtr gate;
             std::shared_ptr<AsyncFileWriter> writer;
             // A lease without a writer belongs to the thread initializing it.
             std::size_t leases = 0;
@@ -109,13 +104,12 @@ namespace sunpack::sevenzip
         void release(const std::string &key) noexcept;
         bool index_needs_compaction_locked() const noexcept;
 
-        const AsyncWriterConfig config_;
         // gate 只在新建 entry 时创建并注入 sink；已有 entry 的 gate 不得重设。
         const VolumeSpaceChangeSink sink_;
         const std::function<void()> on_reap_change_;
         mutable std::mutex mutex_;
         std::condition_variable writer_ready_;
-        // Each key views the immutable string owned by its Entry's VolumeState.
+        // Each key views the immutable string owned by its Entry's VolumeSpaceGate.
         std::unordered_map<std::string_view, Entry> entries_;
     };
 
@@ -124,19 +118,11 @@ namespace sunpack::sevenzip
     {
     public:
         SpaceJobRegistration(const VolumeWriterRegistry::Lease &lease,
-                             std::string_view job_id) noexcept
+                             std::string_view job_id)
+            : job_id_(job_id)
         {
-            const auto &writer = lease.writer_pointer();
-            if (job_id.empty() || !writer)
-            {
-                return;
-            }
-            const auto &gate = writer->volume_state()->space_gate;
-            if (gate && gate->register_job(job_id))
-            {
-                gate_ = gate.get();
-                job_id_ = job_id;
-            }
+            const auto &gate = lease.writer_pointer()->space_gate();
+            if (gate->register_job(job_id)) gate_ = gate.get();
         }
 
         ~SpaceJobRegistration()
@@ -156,5 +142,3 @@ namespace sunpack::sevenzip
     };
 
 }
-
-#endif

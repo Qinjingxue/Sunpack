@@ -2,8 +2,6 @@
 
 #include "sevenzip_sdk.hpp"
 
-#ifdef _WIN32
-
 #include <system_error>
 
 namespace sunpack::sevenzip
@@ -43,5 +41,3 @@ namespace sunpack::sevenzip
     }
 
 }
-
-#endif

@@ -369,13 +369,10 @@ impl Process {
                 interval.to_string(),
             );
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // All three streams are pipes. Avoid starting a hidden console host
-            // on the worker handshake path. Job ownership is unchanged.
-            command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
-        }
+        use std::os::windows::process::CommandExt;
+        // All three streams are pipes. Avoid starting a hidden console host
+        // on the worker handshake path. Job ownership is unchanged.
+        command.creation_flags(windows_sys::Win32::System::Threading::DETACHED_PROCESS);
         if let Some(directory) = path.parent().filter(|path| path.is_absolute()) {
             command.current_dir(directory);
         }
@@ -739,7 +736,6 @@ fn run_process(
         }
     };
     shared.state.lock().unwrap().pid = spawned.id();
-    #[cfg(windows)]
     let _job = crate::core::process::KillOnCloseJob::attach(&spawned).ok();
     let input = spawned.stdin.take().expect("worker stdin is piped");
     let output = spawned.stdout.take().expect("worker stdout is piped");

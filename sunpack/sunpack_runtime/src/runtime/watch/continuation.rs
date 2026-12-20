@@ -76,7 +76,7 @@ impl Continuation {
             if journal.state().runtime_record(&key).is_some() {
                 continue;
             }
-            if let Ok(identity) = output_identity(&path.to_string_lossy()) {
+            if let Ok(identity) = output_identity(&path) {
                 operations.set_runtime(
                     key,
                     Some(json!(Directory {
@@ -98,10 +98,10 @@ impl Continuation {
             if let (Some(path), Some(segments)) =
                 (event["path"].as_str(), self.event.get_mut("segments").and_then(Value::as_array_mut))
             {
-                let path = watch_path_key(path);
+                let path = key(path);
                 for segment in segments.iter_mut().filter(|segment| segment["event"] == "done") {
                     let inside = segment["output_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                        .any(|output| crate::watch_store::is_path_under(&path, &watch_path_key(output)));
+                        .any(|output| crate::watch_store::is_path_under(&path, &key(output)));
                     if inside {
                         segment["event"] = json!("failed_terminal");
                         segment["error"] = event["error"].clone();
@@ -260,16 +260,8 @@ impl Observer for FlattenPublication<'_> {
         destination: &Path,
         _: Option<CleanupReceipt<'_>>,
     ) -> io::Result<()> {
-        prepare_flatten(
-            self.journal,
-            "",
-            root,
-            work,
-            leaf,
-            destination,
-            Some(self.continuation),
-            None,
-        )
+        FlattenPlan::new(root, work, leaf, destination)?
+            .prepare(self.journal, "", Some(self.continuation), None)
     }
 
     async fn after_flatten(
@@ -277,10 +269,10 @@ impl Observer for FlattenPublication<'_> {
         _: crate::pipeline::TaskId,
         root: &Path,
         old: &Path,
-        output: &Path,
+        _: &Path,
     ) -> io::Result<()> {
         if root != old {
-            finish_flatten(self.journal, &root.to_string_lossy(), Some(output))?;
+            finish_flatten(self.journal, &root.to_string_lossy())?;
         }
         Ok(())
     }

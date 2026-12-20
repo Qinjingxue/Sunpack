@@ -2197,7 +2197,7 @@ impl Builder {
             if directory_bytes + slot_bytes + self.arena.memory_bytes() > MEMORY_BYTES {
                 for dir in &mut dirs {
                     // A never-used stream stays empty and has no mapping.
-                    if dir.len()? != 0 {
+                    if dir.len() != 0 {
                         dir.spill()?;
                     }
                 }

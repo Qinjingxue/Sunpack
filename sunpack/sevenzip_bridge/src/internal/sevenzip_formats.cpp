@@ -6,7 +6,6 @@
 #include <iterator>
 #include <utility>
 
-#ifdef _WIN32
 #include "7zip/Common/RegisterCodec.h"
 #include "7zip/Compress/ZstdDecoder.h"
 
@@ -16,12 +15,9 @@ namespace {
     REGISTER_CODEC_CREATE(CreateSevenZipZstdDecoder, NCompress::NZstd::CDecoder)
     REGISTER_CODEC_2(SunpackSevenZipZstd, CreateSevenZipZstdDecoder, nullptr, 0x04F71101, "ZSTD")
 }
-#endif
 
 namespace sunpack::sevenzip
 {
-
-#ifdef _WIN32
 
     namespace
     {
@@ -87,7 +83,5 @@ namespace sunpack::sevenzip
             if (handler.ids[0] == id) return std::wstring(handler.name);
         return {};
     }
-
-#endif
 
 } // namespace sunpack::sevenzip

@@ -4,13 +4,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import uuid
-
-import pytest
-
-
-pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="PowerShell cleanup boundary")
 
 
 def test_vhd_cleanup_recovers_current_and_legacy_names_only(tmp_path, repo_root):

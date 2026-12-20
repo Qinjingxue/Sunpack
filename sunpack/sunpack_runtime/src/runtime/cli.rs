@@ -5,6 +5,7 @@ use crate::core::i18n::Language;
 use crate::core::passwords::PasswordList;
 use crate::core::{passwords, resources};
 use crate::io::cancellation::is_cancellation;
+use crate::watch_store::watch_path_key as path_key;
 use crate::pipeline::{
     ArchiveResult, Cancellation, Engine, Event, FailureKind, InputError,
     InputErrorKind, Mode, Observer, Outcome, Request, TaskId, TaskStatus,
@@ -843,7 +844,7 @@ pub(super) async fn run(
             return Ok(2);
         }
     };
-    crate::pipeline::stage("cli", &Cancellation::new()).await?;
+    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     if options.help {
         let language = config::load_language(cwd);
         session.set_language(language);
@@ -896,7 +897,7 @@ pub(super) async fn run(
         "daemon" => daemon_command(host, cwd, &options, session, language).await,
         _ => unreachable!(),
     };
-    crate::pipeline::stage("cli_output", &Cancellation::new()).await?;
+    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     let (code, result) = match execution {
         Ok(value) => value,
         Err(error) if is_cancellation(&error) => {
@@ -1027,7 +1028,7 @@ async fn cli_passwords(
     session: &dyn Session,
     language: Language,
 ) -> io::Result<Vec<Arc<str>>> {
-    crate::pipeline::stage("password_file", &Cancellation::new()).await?;
+    crate::pipeline::Stage::Work.resume(&Cancellation::default()).await?;
     let mut result = options.passwords.clone();
     if let Some(file) = &options.password_file {
         result = crate::password::lists::read_password_file(resolve(cwd, file)?, result)?;
@@ -1113,7 +1114,7 @@ fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResul
     let mut retry = ReceiptOrder::new();
     for archive in current {
         let Some(failure) = archive.failure.as_ref() else { continue; };
-        let blocked = failures::recovery(failure).map_or_else(
+        let blocked = failure.recovery.as_deref().map_or_else(
             || failure.is_password_retry() && failure.kind != FailureKind::MissingVolume,
             crate::pipeline::InputRecovery::has_password_blocker,
         );
@@ -1124,10 +1125,6 @@ fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResul
     }
     crate::collections::trim_set(failed);
     retry.values.into_iter().filter(|path| path.exists()).cloned().collect()
-}
-
-fn path_key(path: &Path) -> String {
-    crate::watch_store::watch_path_key(&path.to_string_lossy())
 }
 
 fn password_failure(archive: &ArchiveResult) -> bool {
@@ -1213,7 +1210,7 @@ impl<'a> ArchiveSummary<'a> {
             totals.input_error_count += 1;
             summary.errors.push(input_error_message(error, language, json));
         }
-        let groups = crate::pipeline::group_archives(archives, crate::watch_store::watch_path_key);
+        let groups = crate::pipeline::group_archives(archives, path_key);
         totals.processed_count = groups.len();
         for group in &groups {
             let entries = group.as_slice();
@@ -1479,7 +1476,7 @@ impl Observer for Progress {
         archives: impl Iterator<Item = &'a ArchiveResult> + Send,
     ) -> io::Result<()> {
         if self.visible {
-            crate::pipeline::stage("report", &Cancellation::default()).await?;
+            crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
             self.finish_scope(id, archives)?;
         }
         Ok(())
@@ -1496,7 +1493,7 @@ impl Observer for Progress {
                 ("round", &depth.saturating_sub(1).to_string()),
             ],
         );
-        if crate::pipeline::stage("report", &self.cancel).await.is_err() { return false; }
+        if crate::pipeline::Stage::Work.enter(&self.cancel).await.is_err() { return false; }
         {
             let mut display = self.display.lock().unwrap();
             if let Some(panel) = &mut display.panel {
@@ -1506,7 +1503,7 @@ impl Observer for Progress {
         }
         let confirmed = confirm_on(self.session.as_ref(), self.language, &prompt,
             if self.visible { Stream::Out } else { Stream::Err }).await.unwrap_or(false);
-        let _ = crate::pipeline::stage("report", &Cancellation::new()).await;
+        let _ = crate::pipeline::Stage::Work.enter(&Cancellation::default()).await;
         self.resume_panel(&mut self.display.lock().unwrap());
         confirmed
     }
@@ -1521,7 +1518,7 @@ impl Observer for Progress {
     }
 
     async fn after_flatten(&self, id: TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
-        if old != root { self.watch.finish_external_flatten(root, Some(output)).await?; }
+        if old != root { self.watch.finish_external_flatten(root).await?; }
         if self.visible {
             // Keep relocation in the same ordered stream as registration and
             // Finished, so buffered results cannot restore stale output paths.
@@ -1534,13 +1531,6 @@ impl Observer for Progress {
 
     fn outputs_finished(&self, paths: impl FnOnce() -> Vec<String>) -> io::Result<()> {
         self.watch.finish_external_outputs(&paths())
-    }
-
-    async fn after_outputs<'a>(&self, archives: impl Iterator<Item = &'a ArchiveResult> + Send, _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        for output in archives.filter_map(|archive| archive.output.as_deref()) {
-            self.watch.finish_external_flatten(output, None).await?;
-        }
-        Ok(())
     }
 }
 
@@ -1672,7 +1662,7 @@ async fn archives(
             return Ok((code, result));
         }
     };
-    crate::pipeline::stage("password_reload", cancel).await?;
+    crate::pipeline::Stage::Work.enter(cancel).await?;
     let (store, mut builtin) = host.password_source(cwd)?;
     let clipboard = cli_clipboard(&settings);
     if cancel.cancelled() {
@@ -1738,18 +1728,18 @@ async fn archives(
             std::mem::take(&mut candidate_paths),
             if scan { Mode::Scan } else { Mode::Extract },
             Arc::clone(&settings),
+            user.iter().chain(&clipboard).cloned().collect(),
+            cancel.clone(),
         );
         request.output_root = output.clone();
         request.output_base = common_root.clone();
         request.max_depth = max_depth;
         request.recursive = options.recursive;
         request.deep = options.deep;
-        request.passwords = user.iter().chain(&clipboard).cloned().collect();
         request.password_snapshot = Some(Arc::clone(&builtin));
         if !scan {
             request.password_store = Some(Arc::clone(&store));
         }
-        request.cancel = cancel.clone();
         request.checkpoints = std::mem::take(&mut checkpoints);
         request.generated_sources = std::mem::take(&mut generated_sources);
         let report_close = progress.visible.then(|| reporting::CloseOnDrop(&progress.reporting));
@@ -1766,7 +1756,7 @@ async fn archives(
             Ok(current) => current,
             Err(panic) => std::panic::resume_unwind(panic),
         };
-        crate::pipeline::stage("cli_output", &Cancellation::new()).await?;
+        crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
         let cleared = progress.clear_panel();
         let current = match current {
             Ok(outcome) => outcome,
@@ -2437,7 +2427,7 @@ async fn show_passwords(
     settings: Config,
 ) -> io::Result<(i32, CommandResult)> {
     let user = cli_passwords(cwd, options, session, language).await?;
-    crate::pipeline::stage("password_reload", &Cancellation::new()).await?;
+    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     let clipboard = cli_clipboard(&settings);
     let (_, snapshot) = host.password_source(cwd)?;
     let sources = PasswordSources::new(user, clipboard, snapshot);
@@ -2475,7 +2465,7 @@ async fn validate_scan_rule(session: &dyn Session) -> io::Result<(i32, CommandRe
         input.push_str(&line);
         if session.input_is_terminal() { break; }
     }
-    crate::pipeline::stage("cli", &Cancellation::new()).await?;
+    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     let mut rule: Value = serde_json::from_str(&input)?;
     if let Some(object) = rule.as_object_mut() {
         object.insert("name".into(), json!("blacklist"));

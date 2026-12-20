@@ -464,7 +464,7 @@ pub(crate) struct RelationProjection {
     pub failure_reason: Option<&'static str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct ParsedVolume {
     prefix: String,
     number: u32,
@@ -1453,14 +1453,6 @@ fn may_have_size_deferred_split_identity(name: &str) -> bool {
 fn split_size_family_key(scheme: &str, prefix: &str) -> String {
     // Both standard heads and numbered prefixes come from a basename.
     format!("{}\u{001f}{}", scheme, case_key(prefix))
-}
-
-#[cfg(test)]
-fn parse_numbered_volume_name(filename: &str) -> Option<ParsedVolume> {
-    filename::NameFeatures::parse(filename)
-        .canonical
-        .into_iter()
-        .next()
 }
 
 fn has_numbered_suffix(filename: &str) -> bool {

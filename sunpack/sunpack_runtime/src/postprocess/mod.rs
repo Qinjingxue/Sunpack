@@ -1,17 +1,57 @@
 use crate::io::atomic_file::rename_no_replace;
 use std::fs;
+use std::os::windows::fs::MetadataExt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
-use crate::filesystem::{watch_observed_file_snapshot, WatchFileObservation};
+use crate::filesystem::{watch_observed_file_snapshot, FileId, WatchFileSnapshot};
+
+// A durable observation excludes change reasons, which describe only the latest interval.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct FileBaseline {
+    pub(crate) size: u64,
+    pub(crate) mtime: f64,
+    pub(crate) file_id: FileId,
+    pub(crate) change_usn: i64,
+}
+
+impl FileBaseline {
+    pub(crate) fn replaced_or_truncated(&self, current: &Self) -> bool {
+        self.file_id != current.file_id || self.size > current.size
+    }
+
+    pub(crate) fn content_changed(&self, current: &WatchCandidateRow) -> bool {
+        let next = &current.baseline;
+        self.file_id != next.file_id || self.size != next.size || watch_usn_content_changed(
+            self.mtime, self.change_usn, next.mtime, next.change_usn, current.change_reasons,
+        )
+    }
+
+    /// Recovery permissions belong to the original location as well as its bytes.
+    pub(crate) fn source_changed(&self, current: &WatchCandidateRow) -> bool {
+        self.content_changed(current)
+            || (self.change_usn != current.baseline.change_usn && current.change_reasons
+                .is_some_and(|reasons| reasons.without_close & 0x3000 != 0))
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct WatchCandidateRow {
     pub(crate) path: String,
-    pub(crate) size: u64,
-    pub(crate) mtime: f64,
-    pub(crate) observation: WatchFileObservation,
+    pub(crate) baseline: FileBaseline,
+    pub(crate) change_reasons: Option<sunpack_usn_core::ChangeReasons>,
+}
+
+impl WatchCandidateRow {
+    pub(crate) fn from_snapshot<T>(path: String, snapshot: &WatchFileSnapshot<T>) -> Self {
+        let baseline = FileBaseline {
+            size: snapshot.metadata.len(),
+            mtime: crate::io::reader::filetime_seconds(snapshot.metadata.last_write_time()),
+            file_id: snapshot.observation.file_id,
+            change_usn: snapshot.observation.change_usn,
+        };
+        Self { path, baseline, change_reasons: snapshot.observation.change_reasons }
+    }
 }
 
 pub(crate) fn remove_owned_file(path: &Path) -> io::Result<()> {
@@ -20,9 +60,7 @@ pub(crate) fn remove_owned_file(path: &Path) -> io::Result<()> {
 
 fn remove_with_readonly(path: &Path, remove: impl Fn(&Path) -> io::Result<()>) -> io::Result<()> {
     match remove(path) {
-        #[cfg(windows)]
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-            use std::os::windows::fs::MetadataExt;
             let metadata = fs::symlink_metadata(path)?;
             let permissions = metadata.permissions();
             // Never change a reparse target's attributes. Only deletion-owned
@@ -48,14 +86,7 @@ pub(crate) fn remove_owned_tree(path: &Path) -> io::Result<()> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             let metadata = fs::symlink_metadata(path)?;
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & 0x400 != 0 {
-                    return Err(error);
-                }
-            }
-            if !metadata.is_dir() {
+            if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
                 return Err(error);
             }
             // The normal path uses std's native tree removal. Walk only the
@@ -130,12 +161,7 @@ fn watch_candidate<T>(
     } else {
         std::path::absolute(path)?.to_string_lossy().into_owned()
     };
-    let candidate = WatchCandidateRow {
-        path: event_path,
-        size: snapshot.metadata.len(),
-        mtime: mtime_seconds(&snapshot.metadata),
-        observation: snapshot.observation(),
-    };
+    let candidate = WatchCandidateRow::from_snapshot(event_path, &snapshot);
     Ok(Some((candidate, snapshot.captured)))
 }
 
@@ -240,30 +266,9 @@ fn normalize_path(path: &Path) -> String {
     crate::path_keys::normalize_windows_extended_prefix(text)
 }
 
-pub(crate) fn mtime_seconds(metadata: &fs::Metadata) -> f64 {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
 #[cfg(test)]
 #[path = "../../tests/unit/postprocess/tests.rs"]
 mod tests;
-
-pub(crate) fn watch_content_changed(
-    size: u64,
-    mtime: f64,
-    id: &str,
-    usn: i64,
-    current: &WatchCandidateRow,
-) -> bool {
-    id != current.observation.file_id || size != current.size || watch_usn_content_changed(
-        mtime, usn, current.mtime, current.observation.change_usn, current.observation.change_reasons,
-    )
-}
 
 pub(crate) fn watch_usn_content_changed(
     mtime: f64,
@@ -279,11 +284,4 @@ pub(crate) fn watch_usn_content_changed(
         return reasons.without_close & 7 != 0;
     }
     current_mtime >= mtime - 2.0
-}
-
-/// Recovery permissions belong to the original location as well as its bytes.
-pub(crate) fn watch_source_changed(size: u64, mtime: f64, id: &str, usn: i64, current: &WatchCandidateRow) -> bool {
-    watch_content_changed(size, mtime, id, usn, current)
-        || (usn != current.observation.change_usn && current.observation.change_reasons
-            .is_some_and(|reasons| reasons.without_close & 0x3000 != 0))
 }

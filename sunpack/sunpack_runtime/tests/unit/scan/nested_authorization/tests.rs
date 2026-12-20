@@ -22,8 +22,8 @@ fn nested_authorization_requires_both_root_and_local_scope() {
     let (_, snapshot) = NativeDirectorySnapshot::from_views(
         Vec::new(), records, Default::default(), Vec::new(),
     );
-    let candidates = [allowed, denied, direct, sibling, r"C:\other\outside.rar"];
-    let scope = Path::new(r"C:\out");
+    let candidates = [allowed, denied, direct, sibling, r"C:\outlier\outside.rar"];
+    let scope = Path::new(r"c:\OUT\");
     let decisions = |minimum_authorization_score| authorize_nested_candidates(
         &snapshot,
         scope,

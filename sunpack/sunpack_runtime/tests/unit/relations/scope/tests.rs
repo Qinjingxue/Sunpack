@@ -75,5 +75,5 @@ fn borrowed_keys_follow_windows_case_equality_across_hash_blocks() {
     let unicode_lower = format!("{}ä", "a".repeat(130));
     let keys = HashSet::from([CaseKey::new(&upper)]);
     assert!(keys.contains(&CaseKey::new(&lower)));
-    assert_eq!(keys.contains(&CaseKey::new(&unicode_lower)), cfg!(windows));
+    assert!(keys.contains(&CaseKey::new(&unicode_lower)));
 }

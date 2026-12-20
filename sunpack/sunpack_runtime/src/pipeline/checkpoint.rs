@@ -403,7 +403,7 @@ impl InputCheckpoint {
             found = true;
         }
         if found {
-            self.output_id = crate::filesystem::directory_identity(&self.output.to_string_lossy()).ok().map(Into::into);
+            self.output_id = crate::filesystem::directory_identity(&self.output).ok().map(Into::into);
         }
     }
 
@@ -415,7 +415,7 @@ impl InputCheckpoint {
         let Some(id) = self.output_id.as_deref().filter(|_| self.carrier == carrier) else { return false; };
         let Some(source) = Arc::make_mut(&mut self.sources).iter_mut().find(|s| s.path == carrier) else { return false; };
         if source.generation.len != size || current.len <= size || source.generation.object_id() != current.object_id()
-            || !crate::filesystem::directory_identity(&self.output.to_string_lossy()).is_ok_and(|now| now == id)
+            || !crate::filesystem::directory_identity(&self.output).is_ok_and(|now| now == id)
         { return false; }
         // Other volumes, current layout and destination still pass valid_for
         // and checkpoint_for. Never relax the source cleanup generation check.
@@ -612,6 +612,6 @@ where F: Fn(&'a Failure) -> T, T: Serialize {
         map.end()
     }
 }
-#[cfg(all(test, windows))]
+#[cfg(test)]
 #[path = "../../tests/unit/pipeline/checkpoint/tests.rs"]
 mod tests;
