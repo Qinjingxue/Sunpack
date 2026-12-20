@@ -12,6 +12,8 @@ const HAS_SIZE: u8 = 2;
 const HAS_MTIME: u8 = 4;
 const TRANSIENT: u8 = 8;
 const READY_MEMBER: u8 = 16;
+// Scratch bit under the catalog lock. Never serialized or used outside reconciliation.
+const UNSEEN: u8 = 32;
 
 #[derive(Clone, Eq, PartialEq)]
 enum FileId {
@@ -233,12 +235,31 @@ impl CatalogRow {
     pub fn mtime_ns(&self) -> Option<u64> {
         (self.flags & HAS_MTIME != 0).then_some(self.mtime_ns)
     }
-    pub fn matches(&self, record: &DirectoryEntryRecord) -> bool {
-        self.persistent()
-            && self.is_dir() == record.is_dir
-            && self.size() == record.size
-            && self.mtime_ns() == record.mtime_ns
-            && self.matches_path(&record.path)
+    pub fn unseen(&self) -> bool {
+        self.flags & UNSEEN != 0
+    }
+    pub fn same_entry(&self, record: &DirectoryEntryRecord) -> bool {
+        self.persistent() && self.is_dir() == record.is_dir && self.matches_path(&record.path)
+    }
+    fn metadata_flags(record: &DirectoryEntryRecord) -> u8 {
+        (u8::from(record.is_dir) * DIRECTORY)
+            | (u8::from(record.size.is_some()) * HAS_SIZE)
+            | (u8::from(record.mtime_ns.is_some()) * HAS_MTIME)
+    }
+    // Called only for the same persistent name and type. Refreshing the
+    // metadata also clears the scan mark without touching the ready revision.
+    pub fn refresh(&mut self, record: &DirectoryEntryRecord, input: CatalogInput) -> bool {
+        let changed = self.size() != record.size || self.mtime_ns() != record.mtime_ns;
+        if let CatalogInput::Replay(saved) = input {
+            self.observation = saved;
+        } else if changed {
+            self.cheap_anchor = None;
+            crate::io::reader::invalidate_reader_path(|| &record.path);
+        }
+        self.size = record.size.unwrap_or(0);
+        self.mtime_ns = record.mtime_ns.unwrap_or(0);
+        self.flags = (self.flags & READY_MEMBER) | Self::metadata_flags(record);
+        changed
     }
     pub fn record(&self) -> DirectoryEntryRecord {
         DirectoryEntryRecord {
@@ -370,6 +391,26 @@ impl ScopeCatalog {
             .chain(self.rows.range::<str, _>((first, Excluded(descendants.end.as_str()))))
     }
 
+    // The caller trims the trailing separator, so the exact key and its
+    // descendants are disjoint. Re-mark the entire range even after an
+    // interrupted scan. A failed enumeration never sweeps its range.
+    pub fn begin_reconciliation(&mut self, key: &str) -> bool {
+        use std::ops::Bound::{Excluded, Included};
+        if self.rows.is_empty() { return false; }
+        debug_assert!(!key.ends_with('\\'));
+        let mut any = false;
+        if let Some(row) = self.rows.get_mut(key) {
+            row.flags |= UNSEEN;
+            any = true;
+        }
+        let range = crate::path_keys::descendant_key_range(key);
+        for (_, row) in self.rows.range_mut::<str, _>((Included(range.start.as_str()), Excluded(range.end.as_str()))) {
+            row.flags |= UNSEEN;
+            any = true;
+        }
+        any
+    }
+
     pub fn set_generated(&mut self, key: &str, baseline: GeneratedBaseline) {
         let (stored_key, _) = self.rows.get_key_value(key).expect("generated catalog row");
         self.generated.insert(Arc::clone(stored_key), baseline);
@@ -431,10 +472,7 @@ impl ScopeCatalog {
     pub fn insert_row(&mut self, key: Arc<str>, record: DirectoryEntryRecord, input: CatalogInput) {
         use std::collections::btree_map::Entry as RowEntry;
         let transient = matches!(input, CatalogInput::Transient);
-        let flags = u8::from(record.is_dir) * DIRECTORY
-            | u8::from(record.size.is_some()) * HAS_SIZE
-            | u8::from(record.mtime_ns.is_some()) * HAS_MTIME
-            | u8::from(transient) * TRANSIENT;
+        let flags = CatalogRow::metadata_flags(&record) | (u8::from(transient) * TRANSIENT);
         let mut reuse_indexes = false;
         let mut ready = 0;
         let mut observation = None;
@@ -444,15 +482,7 @@ impl ScopeCatalog {
                 let old = slot.get_mut();
                 reuse_indexes = !transient && old.persistent() && old.is_dir() == record.is_dir;
                 if reuse_indexes && old.matches_path(&record.path) {
-                    if let CatalogInput::Replay(saved) = input {
-                        old.observation = saved;
-                    } else if old.size() != record.size || old.mtime_ns() != record.mtime_ns {
-                        old.cheap_anchor = None;
-                        crate::io::reader::invalidate_reader_path(|| &record.path);
-                    }
-                    old.size = record.size.unwrap_or(0);
-                    old.mtime_ns = record.mtime_ns.unwrap_or(0);
-                    old.flags = (old.flags & READY_MEMBER) | flags;
+                    old.refresh(&record, input);
                     return;
                 }
                 let (key, mut old) = slot.remove_entry();

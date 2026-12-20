@@ -89,8 +89,8 @@ fn rust_writer_cpp_query_publication_conflict() {
     let path = root.0.join("events.json");
     let source = root.0.join("carrier.001");
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"test","processing":true,
-        "groups":[{"path":source,"members":[source]}]})).unwrap();
+    log.write(json!({"event":"pipeline_sources_claimed","owner":"test",
+        "group":{"path":source,"members":[source]}})).unwrap();
     log.flush().unwrap();
 
     // A live GUI reader shares DELETE. Replacement must let its old handle
@@ -161,7 +161,7 @@ fn rust_writer_cpp_query_lifecycle() {
         let member = root.0.join(format!("密钥_{index}%.002"));
         let ts = base + f64::from(index / 100) * 86400.0 + f64::from(index) / 1000.0;
         log.write(json!({"event":"pipeline_sources_claimed", "owner":index.to_string(),
-            "processing":true,"ts":ts,"groups":[{"path":source,"members":[source,member]}]})).unwrap();
+            "ts":ts,"group":{"path":source,"members":[source,member]}})).unwrap();
         log.write(json!({"event":"done","owner":index.to_string(),"path":member,"ts":ts})).unwrap();
     }
     log.flush().unwrap();
@@ -185,8 +185,8 @@ fn rust_writer_cpp_query_lifecycle() {
     let a = root.0.join("carrier.001");
     let b = root.0.join("other.bin");
     let c = root.0.join("retired.part");
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"active","processing":true,
-        "groups":[{"path":a,"members":[a,b,c]}]})).unwrap();
+    log.write(json!({"event":"pipeline_sources_claimed","owner":"active",
+        "group":{"path":a,"members":[a,b,c]}})).unwrap();
     log.write(json!({"event":"failed_password","owner":"active","path":a})).unwrap();
     log.flush().unwrap();
     assert_eq!(rows(&binary, &path, "retired.part", "", "taskWaiting").len(), 1);
@@ -196,7 +196,7 @@ fn rust_writer_cpp_query_lifecycle() {
     for index in 0..260 {
         let source = root.0.join(format!("transient-{index}.zip"));
         log.write(json!({"event":"pipeline_sources_claimed","owner":format!("transient-{index}"),
-            "processing":true,"groups":[{"path":source,"members":[source]}]})).unwrap();
+            "group":{"path":source,"members":[source]}})).unwrap();
     }
     log.flush().unwrap();
     let before = manifest(&path)["live"]["name"].clone();
@@ -214,8 +214,8 @@ fn rust_writer_cpp_query_lifecycle() {
     assert!(rows(&binary, &path, "retired.part", "", "").is_empty());
     assert_eq!(rows(&binary, &path, "", "", "taskSucceeded"), history);
 
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"active","processing":true,
-        "groups":[{"path":a,"members":[a,b]}]})).unwrap();
+    log.write(json!({"event":"pipeline_sources_claimed","owner":"active",
+        "group":{"path":a,"members":[a,b]}})).unwrap();
     log.write(json!({"event":"done","owner":"active","path":b,"output_dirs":["new-output"]})).unwrap();
     log.flush().unwrap();
     let completed = rows(&binary, &path, "", "", "");
@@ -247,11 +247,11 @@ fn rust_writer_cpp_query_deduplicated_is_green_named_success_without_outputs() {
     let source = root.0.join("copy.zip");
     let member = root.0.join("extra.002");
     let ts = utc_us() as f64 / 1_000_000.0;
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"dedup-run","processing":true,
-        "groups":[{"path":source,"members":[source,member],"segments":[
+    log.write(json!({"event":"pipeline_sources_claimed","owner":"dedup-run",
+        "group":{"path":source,"members":[source,member],"segments":[
             {"path":source,"members":[source]},
             {"path":source,"members":[source,member],"multipart":true}
-        ]}],"ts":ts})).unwrap();
+        ]},"ts":ts})).unwrap();
     log.write(json!({"event":"watch_deduplicated","owner":"dedup-run","path":source,
         "output_dirs":[],"retire_group":true,"ts":ts})).unwrap();
     log.write(json!({"event":"pipeline_sources_released","owner":"dedup-run","ts":ts})).unwrap();

@@ -232,7 +232,7 @@ fn failed_request_drains_and_joins_queued_progress_before_unwinding() {
     output.join().unwrap();
     assert!(matches!(received.try_recv().unwrap(), Event::Working { id: 7 }));
     assert!(received.try_recv().is_err());
-    assert!(reports.take_events().is_empty());
+    assert_eq!(reports.take_events().len(), 0);
 }
 
 #[test]

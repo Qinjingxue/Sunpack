@@ -164,7 +164,7 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     let segments = |outcome: &Outcome| {
         let failures = outcome.input_failures();
         let (projected, _) = completion_archives(outcome, &BTreeMap::new(), &groups, &failures);
-        let (rows, blockers) = completion_segments(&projected[&key(&primary)], 1, &failures,
+        let (rows, blockers) = completion_segments(projected[&key(&primary)].as_slice(), 1, &failures,
             crate::core::i18n::Language::Zh).unwrap();
         (rows, blockers.retryable())
     };
@@ -175,7 +175,7 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
     let mut claim = json!(group.record());
     claim["segments"] = json!(layouts);
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"batch","processing":true,"groups":[claim]})).unwrap();
+    log.write(json!({"event":"pipeline_sources_claimed","owner":"batch","group":claim})).unwrap();
     log.flush().unwrap();
     let query = |name, status| project(&binary, &path, name, "", "", status)["rows"].as_array().unwrap().clone();
     let processing = query("", "taskProcessing");

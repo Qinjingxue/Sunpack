@@ -161,9 +161,9 @@ pub(crate) struct DirectoryRecoveryCache {
     pub(crate) roots: std::collections::HashMap<String, [u8; 16]>,
 }
 
-pub(crate) fn watch_directories_changes_cached_impl(
-    directories: Vec<String>,
-    roots: &[String],
+pub(crate) fn watch_directories_changes_cached_impl<'a>(
+    directories: std::collections::HashSet<String>,
+    roots: impl Iterator<Item = &'a str>,
     volume: &str,
     journal: u64,
     start_usn: i64,
@@ -172,9 +172,6 @@ pub(crate) fn watch_directories_changes_cached_impl(
 ) -> std::io::Result<Vec<(String, String)>> {
     #[cfg(windows)]
     {
-        if start_usn == end_usn {
-            return Ok(Vec::new());
-        }
         let mut previous = std::mem::take(&mut cache.ids);
         let previous_roots = std::mem::take(&mut cache.roots);
         if cache.journal != journal || cache.next_usn != start_usn {
@@ -253,13 +250,7 @@ pub(crate) fn watch_directories_changes_cached_impl(
         let changes = paths.into_iter().map(|path| {
             let key = crate::path_keys::path_key(&path);
             retained.remove(&key);
-            let removed: Vec<_> = retained
-                .range(crate::path_keys::descendant_key_range(&key))
-                .map(|(key, _)| key.clone())
-                .collect();
-            for key in removed {
-                retained.remove(&key);
-            }
+            retained.extract_if(crate::path_keys::descendant_key_range(&key), |_, _| true).for_each(drop);
             (path, key)
         }).collect();
         cache.ids = retained;

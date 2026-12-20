@@ -143,7 +143,11 @@ fn owned_requests_park_without_holding_host_slots() {
         }));
     }
     for _ in 0..64 { arrivals.recv_timeout(Duration::from_secs(10)).unwrap(); }
-    let foreground = scheduler.submit(65, Origin::Foreground, &Cancellation::new(), |_| Box::pin(async { 7 }));
+    let foreground = scheduler.submit(65, Origin::Foreground, &Cancellation::new(), |spawner| {
+        // This child is queued before the driver registers the root.
+        let child = spawner.spawn(Box::pin(async { 7 }));
+        Box::pin(child.wait())
+    });
     assert_eq!(foreground.blocking_wait(), 7);
     let wakes = {
         let mut gate = gate.lock().unwrap();
@@ -461,7 +465,7 @@ fn stage_pool_respects_available_cores_and_allows_nested_rayon_progress() {
 fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
     let scheduler = single_slot();
     let (tx, rx) = mpsc::channel();
-    let signals = Signals { tx, driver: None };
+    let signals = Signals::Scoped(tx);
     let first = scheduler.acquire_or_queue(1, Origin::Watch, 0, &signals, "scan").unwrap();
     for id in 1..=MAX_PENDING_JOBS {
         assert!(scheduler.acquire_or_queue(1, Origin::Watch, id, &signals, "scan").is_none());
@@ -493,7 +497,7 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
 fn stage_priority_aging_and_handshake_capacity_match_main() {
     let scheduler = Scheduler::with_capacity(2);
     let (tx, rx) = mpsc::channel();
-    let signals = Signals { tx, driver: None };
+    let signals = Signals::Scoped(tx);
     scheduler.configure_capacity(100);
     assert_eq!(scheduler.state.lock().unwrap().limit, Some(2));
     let first = scheduler.acquire_or_queue(1, Origin::Watch, 0, &signals, "scan").unwrap();
@@ -525,7 +529,7 @@ fn stage_priority_aging_and_handshake_capacity_match_main() {
 fn ready_batches_drain_in_order_after_foreground_work() {
     let scheduler = single_slot();
     let (tx, rx) = mpsc::channel();
-    let signals = Signals { tx, driver: None };
+    let signals = Signals::Scoped(tx);
     let first = scheduler.acquire_or_queue(0, Origin::Watch, 0, &signals, "scan").unwrap();
     for (request, origin, index) in [
         (1, Origin::Watch, 1),

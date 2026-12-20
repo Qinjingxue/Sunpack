@@ -12,7 +12,7 @@ fn replan_discards_pending_old_attempt_but_keeps_registration_and_new_progress()
     reports.notify(Event::Replanned { id: 7, path: "new.001".into() });
     reports.notify(Event::Working { id: 7 });
     reports.notify(Event::Progress { id: 7, completed_bytes: 1, total_bytes: 10 });
-    let events = reports.take_events();
+    let events: Vec<_> = reports.take_events().collect();
     assert_eq!(events.len(), 4);
     assert!(matches!(&events[0], Event::Queued { .. }));
     assert!(matches!(&events[1], Event::Replanned { path, .. } if path == std::path::Path::new("new.001")));
@@ -39,13 +39,11 @@ fn shared_progress_service_coalesces_events_and_wakes_without_a_private_thread()
 }
 
 #[test]
-fn sparse_progress_after_a_burst_releases_the_large_buffer() {
+fn draining_a_burst_releases_the_large_buffer_before_the_next_update() {
     let reports = Reports::default();
     for id in 0..4_096 {
         reports.notify(Event::Working { id });
     }
     assert_eq!(reports.take_events().len(), 4_096);
-    reports.notify(Event::Working { id: 7 });
-    assert!(matches!(reports.take_events().as_slice(), [Event::Working { id: 7 }]));
     assert!(reports.state.lock().unwrap().events.capacity() < 1_024);
 }

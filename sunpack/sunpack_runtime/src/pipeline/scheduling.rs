@@ -417,11 +417,12 @@ impl Scheduler {
         cancel: &Cancellation,
         run: impl FnOnce(Spawner<'a>) -> Task<'a, T>,
     ) -> T {
-        let (spawner, mut state) = RequestState::new(self, request, origin, cancel.clone(), None);
+        let (tx, ready) = mpsc::channel();
+        let (spawner, mut state) = RequestState::new(self, request, origin, cancel.clone(), Signals::Scoped(tx));
         let mut result = spawner.spawn(run(spawner.clone()));
         // Poll lightweight roots on the caller until real stage work is admitted.
         let first = loop {
-            let Ok(signal) = state.ready.recv() else { break None; };
+            let Ok(signal) = ready.recv() else { break None; };
             if let Some(job) = state.handle(signal) {
                 if job.slot.is_some() {
                     match self.pool() {
@@ -434,7 +435,7 @@ impl Scheduler {
         };
         if let Some((first, pool)) = first { pool.in_place_scope(|scope| {
             scope.spawn(move |_| first.poll());
-            while let Ok(signal) = state.ready.recv() {
+            while let Ok(signal) = ready.recv() {
                 if let Some(job) = state.handle(signal) {
                     if job.slot.is_some() { scope.spawn(move |_| job.poll()); }
                     else { job.poll(); }
@@ -456,87 +457,88 @@ impl Scheduler {
         run: impl FnOnce(Spawner<'static>) -> Task<'static, T>,
     ) -> Join<T> {
         let driver = self.driver.get().expect("prepared driver").clone();
-        let (spawner, state) = RequestState::new(self, request, origin, cancel.clone(), Some(driver.clone()));
-        let result = spawner.spawn(run(spawner.clone()));
+        let (spawner, state) = RequestState::new(self, request, origin, cancel.clone(), Signals::Owned(request, driver.clone()));
+        let result = spawner.enqueue(run(spawner.clone()));
         let completed = Arc::new(Completion::default());
         let reply = Arc::clone(&completed);
         let finish = Box::new(move || {
             let value = result.0.state.lock().unwrap().0.take().expect("root poll produced a result");
             reply.complete(value);
         });
-        // Construction may already enqueue Spawned messages. Start drains them
-        // even if their notifications arrived before the request was inserted.
-        assert!(driver.send(DriverEvent::Start(request, state, finish)).is_ok());
+        assert!(driver.send(DriverEvent::Start(Box::new((state, finish)))).is_ok());
         Join(completed)
     }
 }
 
 #[derive(Clone)]
-struct Signals {
-    tx: mpsc::Sender<Signal>,
-    driver: Option<(u64, mpsc::Sender<DriverEvent>)>,
+enum Signals {
+    Scoped(mpsc::Sender<Signal>),
+    Owned(u64, mpsc::Sender<DriverEvent>),
 }
 
 impl Signals {
     fn send(&self, signal: Signal) -> Result<(), mpsc::SendError<Signal>> {
-        self.tx.send(signal)?;
-        if let Some((request, driver)) = &self.driver {
-            let _ = driver.send(DriverEvent::Wake(*request));
+        match self {
+            Self::Scoped(tx) => tx.send(signal),
+            Self::Owned(request, driver) => driver.send(DriverEvent::Signal(*request, signal)).map_err(|error| {
+                let DriverEvent::Signal(_, signal) = error.0 else { unreachable!() };
+                mpsc::SendError(signal)
+            }),
         }
-        Ok(())
     }
 }
 
 type Finish = Box<dyn FnOnce() + Send>;
 enum DriverEvent {
-    Start(u64, RequestState<'static>, Finish),
-    Wake(u64),
+    Start(Box<(RequestState<'static>, Finish)>),
+    Signal(u64, Signal),
 }
 
 fn drive_owned(rx: mpsc::Receiver<DriverEvent>) {
-    let mut requests = HashMap::<u64, (RequestState<'static>, Finish)>::new();
+    let mut requests = HashMap::new();
     while let Ok(event) = rx.recv() {
-        let (request, starting) = match event {
-            DriverEvent::Start(id, state, finish) => {
-                assert!(requests.insert(id, (state, finish)).is_none());
-                (id, true)
+        let (request, signal) = match event {
+            DriverEvent::Start(start) => {
+                let id = start.0.request;
+                assert!(requests.insert(id, start).is_none());
+                (id, None)
             }
-            DriverEvent::Wake(id) => (id, false),
+            DriverEvent::Signal(id, signal) => (id, Some(signal)),
         };
-        let Some((state, _)) = requests.get_mut(&request) else { continue };
-        // Like an event-loop ready snapshot, a control task's self-wake must
-        // not consume the driver indefinitely before another request's Start.
-        // Start also drains the finite signals constructed before registration,
-        // whose Wake notifications may already have arrived and been ignored.
-        if starting {
-            let signals: Vec<_> = state.ready.try_iter().collect();
-            for signal in signals { dispatch_owned(state, signal); }
-        } else if let Ok(signal) = state.ready.try_recv() {
-            dispatch_owned(state, signal);
+        let Some(entry) = requests.get_mut(&request) else { continue };
+        let state = &mut entry.0;
+        if let Some(signal) = signal {
+            if let Some(job) = state.handle(signal) { dispatch_owned(state, job); }
+        } else {
+            // Register the root and any children spawned during construction
+            // before polling. Their Spawned signals may have preceded Start.
+            while let Ok(future) = state.rx.try_recv() { state.register(future); }
+            for id in 0..state.next_id {
+                let job = state.job(id, None);
+                dispatch_owned(state, job);
+            }
         }
         if state.finished() {
-            let (_, finish) = requests.remove(&request).unwrap();
+            let (_, finish) = *requests.remove(&request).unwrap();
             crate::collections::trim_map(&mut requests);
             finish();
         }
     }
 }
 
-fn dispatch_owned(state: &mut RequestState<'static>, signal: Signal) {
-    if let Some(job) = state.handle(signal) {
-        if job.slot.is_some() {
-            match state.scheduler.pool() {
-                Ok(pool) => {
-                    let active = Arc::clone(&pool);
-                    pool.spawn(move || {
-                        let _pool = active;
-                        job.poll();
-                    });
-                }
-                Err(error) => job.fail_stage(error),
+fn dispatch_owned(state: &RequestState<'static>, job: PollJob<'static>) {
+    if job.slot.is_some() {
+        match state.scheduler.pool() {
+            Ok(pool) => {
+                let active = Arc::clone(&pool);
+                pool.spawn(move || {
+                    let _pool = active;
+                    job.poll();
+                });
             }
-        } else { job.poll(); }
-    }
+            Err(error) => job.fail_stage(error),
+        }
+    } else { job.poll(); }
 }
 
 pub(crate) struct PreparedSubmit<'a>(&'a Arc<Scheduler>);
@@ -560,7 +562,6 @@ struct RequestState<'a> {
     origin: Origin,
     cancel: Cancellation,
     rx: mpsc::Receiver<Task<'a, ()>>,
-    ready: mpsc::Receiver<Signal>,
     signals: Signals,
     tasks: HashMap<usize, TaskState<'a>>,
     next_id: usize,
@@ -568,20 +569,27 @@ struct RequestState<'a> {
 
 impl<'a> RequestState<'a> {
     fn new(scheduler: &Arc<Scheduler>, request: u64, origin: Origin,
-        cancel: Cancellation, driver: Option<mpsc::Sender<DriverEvent>>,
+        cancel: Cancellation, signals: Signals,
     ) -> (Spawner<'a>, Self) {
         let (tx, rx) = mpsc::channel();
-        let (signals, ready) = mpsc::channel();
-        let signals = Signals { tx: signals, driver: driver.map(|tx| (request, tx)) };
         let spawner = Spawner {
             tx, signals: signals.clone(), cancel: cancel.clone(),
             consumers: Arc::new(AtomicUsize::new(MAX_PENDING_JOBS.max(scheduler.capacity))),
         };
         (spawner, Self { scheduler: Arc::clone(scheduler), request, origin, cancel,
-            rx, ready, signals, tasks: HashMap::new(), next_id: 0 })
+            rx, signals, tasks: HashMap::new(), next_id: 0 })
     }
 
     fn finished(&self) -> bool { self.next_id != 0 && self.tasks.is_empty() }
+
+    fn register(&mut self, future: Task<'a, ()>) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        let wake = Arc::new(TaskWake { id, pending: AtomicBool::new(false), tx: self.signals.clone() });
+        self.tasks.insert(id, TaskState { wake,
+            future: Arc::new(Mutex::new(Some(future))), status: Status::Parked });
+        id
+    }
 
     fn job(&mut self, id: usize, slot: Option<Slot>) -> PollJob<'a> {
         let task = self.tasks.get_mut(&id).unwrap();
@@ -596,13 +604,9 @@ impl<'a> RequestState<'a> {
     fn handle(&mut self, signal: Signal) -> Option<PollJob<'a>> {
         match signal {
             Signal::Spawned => {
-                let future = self.rx.try_recv().expect("spawn precedes its signal");
-                let id = self.next_id;
-                self.next_id += 1;
-                let wake = Arc::new(TaskWake { id, pending: AtomicBool::new(false),
-                    tx: self.signals.clone() });
-                self.tasks.insert(id, TaskState { wake,
-                    future: Arc::new(Mutex::new(Some(future))), status: Status::Parked });
+                // A spawn racing Start may already have been registered.
+                let future = self.rx.try_recv().ok()?;
+                let id = self.register(future);
                 return Some(self.job(id, None));
             }
             Signal::Wake(id) => {
@@ -970,6 +974,12 @@ impl<'a> Spawner<'a> {
     }
 
     pub(crate) fn spawn<T: Send + 'a>(&self, future: Task<'a, T>) -> Join<T> {
+        let result = self.enqueue(future);
+        assert!(self.signals.send(Signal::Spawned).is_ok());
+        result
+    }
+
+    fn enqueue<T: Send + 'a>(&self, future: Task<'a, T>) -> Join<T> {
         let cell = Arc::new(Completion::default());
         let receiver = Arc::clone(&cell);
         let cancel = self.cancel.clone();
@@ -985,7 +995,6 @@ impl<'a> Spawner<'a> {
             cell.complete(value);
         });
         assert!(self.tx.send(future).is_ok());
-        assert!(self.signals.send(Signal::Spawned).is_ok());
         Join(receiver)
     }
 }

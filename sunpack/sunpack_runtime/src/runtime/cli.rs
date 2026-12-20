@@ -1328,35 +1328,29 @@ impl Progress {
 
     fn apply_events(&self, display: &mut Display, render: bool) {
         let events = self.reporting.take_events();
-        if events.is_empty() { return; }
-        display.panel.get_or_insert_with(|| live::Panel::new(self.verbose)).begin_batch();
-        for event in events { self.display_event(event, display); }
-        if let Some(panel) = &mut display.panel {
-            panel.end_batch(self.session.as_ref(), self.language, render && !display.prompting);
-        }
-    }
-
-    fn display_event(&self, event: Event, display: &mut Display) {
-        if self.cancel.cancelled() {
-            return;
-        }
+        if events.len() == 0 { return; }
         // Keep one task-tree model for both final reports and live rendering.
         // Noninteractive sessions only update the model; no terminal frame is made.
+        let panel = display.panel.get_or_insert_with(|| live::Panel::new(self.verbose));
         let interactive = self.session.interactive();
-        if !interactive {
-            if let Event::ResourceWait { id, path, state } = &event {
-                if state.disk && !display.panel.as_ref().is_some_and(|panel| panel.disk_waiting(*id, state.disk_episode)) {
-                    let (_, hint) = live::wait_status(
-                        crate::pipeline::ResourceWait { memory: false, ..*state }, self.language,
-                    );
-                    let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                    let _ = line(self.session.as_ref(), Stream::Err, &format!("{filename}: {hint}"));
+        let prompting = display.prompting || !interactive;
+        panel.begin_batch();
+        for event in events {
+            if self.cancel.cancelled() { break; }
+            if !interactive {
+                if let Event::ResourceWait { id, path, state } = &event {
+                    if state.disk && !panel.disk_waiting(*id, state.disk_episode) {
+                        let (_, hint) = live::wait_status(
+                            crate::pipeline::ResourceWait { memory: false, ..*state }, self.language,
+                        );
+                        let filename = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                        let _ = line(self.session.as_ref(), Stream::Err, &format!("{filename}: {hint}"));
+                    }
                 }
             }
+            panel.update(self.session.as_ref(), self.language, event, prompting);
         }
-        let prompting = display.prompting || !interactive;
-        display.panel.get_or_insert_with(|| live::Panel::new(self.verbose))
-            .update(self.session.as_ref(), self.language, event, prompting);
+        panel.end_batch(self.session.as_ref(), self.language, render && !prompting && !self.cancel.cancelled());
     }
 
     fn finish_scope<'a>(&self, id: TaskId, archives: impl IntoIterator<Item = &'a ArchiveResult>) -> io::Result<()> {

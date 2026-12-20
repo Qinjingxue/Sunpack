@@ -256,7 +256,7 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
         let source = dir.join("disguised.bin");
         let interrupted = dir.join("interrupted.zip");
         journal.log(json!({"event":"pipeline_sources_claimed","owner":"interrupted",
-            "processing":true,"groups":[{"path":interrupted,"members":[interrupted]}]}));
+            "group":{"path":interrupted,"members":[interrupted]}}));
         journal.event_log().flush().unwrap();
         let live = project(&binary, &path, "", "", "", "");
         let rows = live["rows"].as_array().unwrap();
@@ -294,8 +294,8 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
     let source = dir.0.join("disguised.bin");
     let member = dir.0.join("disguised.002");
     let journal = Journal::open(&dir.0, 7).unwrap();
-    journal.log(json!({"event":"pipeline_sources_claimed","owner":"completed","processing":true,
-        "groups":[{"path":source,"name":"retained.rar","members":[source,member]}]}));
+    journal.log(json!({"event":"pipeline_sources_claimed","owner":"completed",
+        "group":{"path":source,"name":"retained.rar","members":[source,member]}}));
     journal.log(json!({"event":"done","owner":"completed","path":source,"output_dirs":["previous-output"]}));
     journal.log(json!({"event":"failed_terminal","owner":"failed","path":dir.0.join("failed.zip")}));
     journal.event_log().flush().unwrap();

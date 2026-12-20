@@ -13,7 +13,7 @@ use crate::io::config_changes::{DirectoryChange, NativeConfigChanges};
 use crate::io::reader::PhysicalFileGeneration;
 use crate::pipeline::cleanup::{CleanupReceipt, CleanupSource};
 use crate::pipeline::{
-    ArchiveResult, Cancellation, Engine, Event, Failure, FailureKind, Mode, Observer, Origin, Outcome,
+    ArchiveGroup, ArchiveResult, Cancellation, Engine, Event, Failure, FailureKind, Mode, Observer, Origin, Outcome,
     GeneratedSource, Request, InputFailure,
 };
 use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
@@ -6853,7 +6853,7 @@ impl Scheduler {
             if self.active_paths.contains_key(&id) {
                 continue;
             }
-            if is_only_blocked_layout(archive, by_path.get(&id).map_or(&[], Vec::as_slice))
+            if is_only_blocked_layout(archive, by_path.get(&id).map_or(&[], ArchiveGroup::as_slice))
                 && self.hub.completed_families.covers(&archive.path, active.deep, Some(archive)) {
                 operations.finish_pending(&candidate.path, None);
                 continue;
@@ -6969,7 +6969,8 @@ impl Scheduler {
             let canonical_key = (canonical.as_ref() != candidate.path).then(|| watch_path_key(&canonical));
             let canonical_id = canonical_key.as_deref().unwrap_or(id);
             let alias = (canonical_id != id).then_some(id.as_str());
-            let archives = by_path.get(canonical_id).or_else(|| alias.and_then(|id| by_path.get(id)));
+            let archives = by_path.get(canonical_id).or_else(|| alias.and_then(|id| by_path.get(id)))
+                .map(ArchiveGroup::as_slice);
             let input_error = error_paths.get(canonical_id).or_else(|| alias.and_then(|id| error_paths.get(id)));
             if let Some(error) = input_error {
                 if !completed.cancelled && matches!(error.kind, crate::pipeline::InputErrorKind::WatchInputChanged(_)) {
@@ -7106,7 +7107,7 @@ impl Scheduler {
             }
             if (retryable || discovery_failure.is_some_and(|failure| failure.kind == FailureKind::MissingVolume || failure.is_password_retry()))
                 && (failed_archive.is_some() || !self.settings.filesystem.read_views.has_mapped_views())
-                && failed_archive.is_none_or(|archive| is_only_blocked_layout(archive, archives.map_or(&[], Vec::as_slice)))
+                && failed_archive.is_none_or(|archive| is_only_blocked_layout(archive, archives.unwrap_or_default()))
                 && self.hub.completed_families.covers(Path::new(canonical.as_ref()), active.deep, failed_archive) {
                 finish(&mut operations, None, false);
                 continue;
@@ -7651,9 +7652,8 @@ fn completion_archives<'a>(
     outputs: &BTreeMap<String, String>,
     groups: &HashMap<String, Arc<SourceGroup>>,
     failures: &HashMap<String, InputFailure<'_>>,
-) -> (HashMap<String, Vec<&'a ArchiveResult>>, HashMap<String, CompletionSuccessCounts>) {
-    let mut by_path: HashMap<String, Vec<&ArchiveResult>> = HashMap::new();
-    let mut counts: HashMap<String, CompletionSuccessCounts> = HashMap::new();
+) -> (HashMap<String, ArchiveGroup<&'a ArchiveResult>>, HashMap<String, CompletionSuccessCounts>) {
+    let mut by_path = HashMap::<String, ArchiveGroup<&ArchiveResult>>::new();
     let mut counted: HashMap<(String, usize), (String, bool)> = HashMap::new();
     for archive in &outcome.archives {
         // Main summarizes physical tasks, not carrier segments. Reuse the
@@ -7663,35 +7663,31 @@ fn completion_archives<'a>(
             .is_some_and(|failure| failure.failed)
         {
             let partial = crate::pipeline::TaskStatus::of(archive) == crate::pipeline::TaskStatus::Partial;
-            match counted.entry((path.clone(), archive.depth)) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    // Flattening can move the output beyond the original source path.
-                    let owner = completion_owner_key(&path, outputs, groups)
-                        .or_else(|| archive.output.as_deref().and_then(|output| completion_owner(output, outputs, groups)))
-                        .unwrap_or_else(|| path.clone());
-                    let count = counts.entry(owner.clone()).or_default();
-                    count.success_count += 1;
-                    count.partial_success_count += usize::from(partial);
-                    entry.insert((owner, partial));
-                }
-                std::collections::hash_map::Entry::Occupied(mut entry) if partial && !entry.get().1 => {
-                    counts.get_mut(&entry.get().0).unwrap().partial_success_count += 1;
-                    entry.get_mut().1 = true;
-                }
-                _ => {}
-            }
+            counted.entry((path.clone(), archive.depth)).or_insert_with(|| {
+                // Flattening can move the output beyond the original source path.
+                let owner = completion_owner_key(&path, outputs, groups)
+                    .or_else(|| archive.output.as_deref().and_then(|output| completion_owner(output, outputs, groups)))
+                    .unwrap_or_else(|| path.clone());
+                (owner, false)
+            }).1 |= partial;
         }
+        // A volume can appear as a source, a claim alias and an output owner.
+        // Store a single reference inline until another logical result arrives.
+        let mut project = |id| {
+            by_path.entry(id).and_modify(|related| {
+                if related.as_slice().last().is_none_or(|last| !std::ptr::eq(*last, archive)) {
+                    related.push(archive);
+                }
+            }).or_insert(ArchiveGroup::One(archive));
+        };
         for source in archive.source_paths.iter().filter(|source| *source != &archive.path) {
             let source = key(source);
-            if source != path { by_path.entry(source).or_default().push(archive); }
+            if source != path { project(source); }
         }
         if let Some(owner) = groups.get(&path).filter(|group| group.path != archive.path)
             .map(|group| key(&group.path)).filter(|owner| *owner != path)
         {
-            let related = by_path.entry(owner).or_default();
-            if related.last().is_none_or(|last| !std::ptr::eq(*last, archive)) {
-                related.push(archive);
-            }
+            project(owner);
         }
         if archive.depth > 1 && !archive.partial && archive.failure.is_some() && !nested_retry(archive, failures)
         {
@@ -7700,15 +7696,16 @@ fn completion_archives<'a>(
             if let Some(owner) = output_owner(outputs, &path) {
                 let owner = watch_path_key(owner);
                 let owner = groups.get(&owner).map(|group| key(&group.path)).unwrap_or(owner);
-                if owner != path {
-                    let related = by_path.entry(owner).or_default();
-                    if related.last().is_none_or(|last| !std::ptr::eq(*last, archive)) {
-                        related.push(archive);
-                    }
-                }
+                if owner != path { project(owner); }
             }
         }
-        by_path.entry(path).or_default().push(archive);
+        project(path);
+    }
+    let mut counts = HashMap::<String, CompletionSuccessCounts>::new();
+    for (owner, partial) in counted.into_values() {
+        let count = counts.entry(owner).or_default();
+        count.success_count += 1;
+        count.partial_success_count += usize::from(partial);
     }
     (by_path, counts)
 }
@@ -7892,20 +7889,28 @@ fn entry_changed(entry: &crate::watch_store::EntryRecord, candidate: &WatchCandi
 #[derive(Default)]
 struct ObservedOutputs {
     paths: BTreeMap<String, String>,
-    owners: HashMap<String, HashSet<String>>,
+    owners: HashMap<String, SmallOrderedSet<String>>,
 }
 
 impl From<BTreeMap<String, String>> for ObservedOutputs {
     fn from(paths: BTreeMap<String, String>) -> Self {
-        let mut owners = HashMap::<_, HashSet<_>>::new();
+        let mut owners = HashMap::new();
         for (path, owner) in &paths {
-            owners.entry(watch_path_key(owner)).or_default().insert(path.clone());
+            Self::add_owner_path(&mut owners, watch_path_key(owner), path.clone());
         }
         Self { paths, owners }
     }
 }
 
 impl ObservedOutputs {
+    fn add_owner_path(owners: &mut HashMap<String, SmallOrderedSet<String>>, owner: String, path: String) {
+        use std::collections::hash_map::Entry;
+        match owners.entry(owner) {
+            Entry::Vacant(entry) => { entry.insert(SmallOrderedSet::One(path)); }
+            Entry::Occupied(mut entry) => entry.get_mut().insert(path),
+        }
+    }
+
     fn insert(&mut self, path: String, owner: String) {
         let owner_key = watch_path_key(&owner);
         if let Some(previous) = self.paths.insert(path.clone(), owner) {
@@ -7913,13 +7918,12 @@ impl ObservedOutputs {
             if previous_key == owner_key { return; }
             Self::remove_owner_path(&mut self.owners, &path, &previous_key);
         }
-        self.owners.entry(owner_key).or_default().insert(path);
+        Self::add_owner_path(&mut self.owners, owner_key, path);
     }
 
-    fn remove_owner_path(owners: &mut HashMap<String, HashSet<String>>, path: &str, owner: &str) {
-        if let Some(paths) = owners.get_mut(owner) {
-            paths.remove(path);
-            if paths.is_empty() { owners.remove(owner); }
+    fn remove_owner_path(owners: &mut HashMap<String, SmallOrderedSet<String>>, path: &str, owner: &str) {
+        if owners.get_mut(owner).is_some_and(|paths| paths.remove(path)) {
+            owners.remove(owner);
         }
     }
 
@@ -7935,8 +7939,9 @@ impl ObservedOutputs {
     fn take_owners<'a>(&mut self, owners: impl Iterator<Item = &'a str>) -> BTreeMap<String, String> {
         let mut outputs = BTreeMap::new();
         for owner in owners {
-            for path in self.owners.remove(owner).into_iter().flatten() {
-                if let Some(owner) = self.paths.remove(&path) { outputs.insert(path, owner); }
+            let Some(paths) = self.owners.remove(owner) else { continue; };
+            for path in paths.iter() {
+                if let Some((path, owner)) = self.paths.remove_entry(path) { outputs.insert(path, owner); }
             }
         }
         if self.owners.capacity() > 256 { crate::collections::trim_map(&mut self.owners); }
@@ -8204,8 +8209,9 @@ impl Observer for WatchObserver {
                 layout
             }).collect());
         }
-        self.journal.log(json!({"event":"pipeline_sources_claimed","path":path,"owner":self.batch,
-            "processing":true,"groups":[record]}));
+        let mut claim = json!({"event":"pipeline_sources_claimed","owner":self.batch});
+        claim["group"] = record;
+        self.journal.log(claim);
         Ok(())
     }
 
@@ -8246,11 +8252,13 @@ impl Observer for WatchObserver {
     async fn after_flatten(&self, _id: crate::pipeline::TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
         if old != root {
             self.journal.publish_output("output_state", || finish_flatten(&self.journal, &root.to_string_lossy(), Some(output))).await?;
-            if root != output && key(root) != key(output) {
+            if root != output {
                 let root_key = key(root);
+                let output_key = key(output);
+                if root_key == output_key { return Ok(()); }
                 let mut outputs = self.outputs.lock().unwrap();
                 if let Some(owner) = output_owner(&outputs.paths, &root_key).map(str::to_owned) {
-                    outputs.replace_tree(&root_key, key(output), owner);
+                    outputs.replace_tree(&root_key, output_key, owner);
                 }
             }
         }

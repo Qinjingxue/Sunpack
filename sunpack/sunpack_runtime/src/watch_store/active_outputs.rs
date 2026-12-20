@@ -34,7 +34,7 @@ pub(crate) fn covers_path(state: &OutputReservations, path: &str) -> bool {
 
 pub(crate) fn covers_key(state: &OutputReservations, key: &str) -> bool {
     let data = state.lock().unwrap_or_else(|e| e.into_inner());
-    crate::path_keys::path_ancestors(key).any(|key| data.contains_key(key))
+    !data.is_empty() && crate::path_keys::path_ancestors(key).any(|key| data.contains_key(key))
 }
 
 pub(crate) fn owned_roots(state: &Mutex<ReservationMap>, under: &str) -> Vec<String> {

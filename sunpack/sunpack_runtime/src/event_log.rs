@@ -95,9 +95,8 @@ fn state_event(event: &str) -> bool {
 
 #[derive(Default)]
 enum TaskStatus {
-    #[default]
-    Unpublished,
     Published { record: Record, segmented: bool },
+    #[default]
     Expired,
 }
 impl TaskStatus {
@@ -115,7 +114,6 @@ struct Task {
     blocked: bool,
     owner: Option<Arc<str>>,
     owners: HashSet<Arc<str>>,
-    order: u64,
 }
 fn group_members(group: &Value) -> HashSet<Arc<str>> {
     group["members"].as_array().into_iter().flatten().filter_map(Value::as_str)
@@ -129,10 +127,6 @@ impl Task {
 
     fn owner_name(&self) -> &str {
         self.owner.as_deref().unwrap_or_default()
-    }
-
-    fn processing(&self) -> bool {
-        !matches!(self.status, TaskStatus::Unpublished) && !self.blocked
     }
 
     fn additional_group_path(&self) -> Option<String> {
@@ -229,7 +223,7 @@ impl Projection {
             {
                 let retiring = self.retiring.remove(id).unwrap();
                 for member in retiring.members.iter() {
-                    self.unbind_alias(member, id, true);
+                    Self::unbind_alias(&mut self.aliases, member, id, true);
                 }
             }
         }
@@ -240,18 +234,64 @@ impl Projection {
     fn alias_id(&self, path: &str) -> Option<&Arc<str>> {
         self.aliases.get(path)?.current.as_ref()
     }
-    fn unbind_alias(&mut self, path: &str, id: &Arc<str>, retiring: bool) {
-        if let Some(alias) = self.aliases.get_mut(path) {
-            if alias.current.as_ref() == Some(id) {
+    fn unbind_alias(aliases: &mut HashMap<Arc<str>, Alias>, path: &str, id: &Arc<str>, retiring: bool) {
+        if let Some(alias) = aliases.get_mut(path) {
+            if retiring {
+                if alias.retiring.as_mut().is_some_and(|ids| ids.remove(id)) {
+                    alias.retiring = None;
+                }
+            } else if alias.current.as_ref() == Some(id) {
                 alias.current = None;
             }
-            if retiring && alias.retiring.as_mut().is_some_and(|ids| ids.remove(id)) {
-                alias.retiring = None;
-            }
             if alias.current.is_none() && alias.retiring.is_none() {
-                self.aliases.remove(path);
+                aliases.remove(path);
             }
         }
+    }
+    fn depart(&mut self, id: Arc<str>, path: &str, recursive: bool) {
+        let task = self.tasks.get_mut(&id).unwrap();
+        let present = |member: &str| member != path && !(recursive && crate::watch_store::is_path_under(member, path));
+        // A different head may now own any surviving alias. Only unlink
+        // departing members, keeping the canonical route until the last one.
+        let primary = task.group.as_ref().map(|group| key(field(group, "path")));
+        let mut unlink = |member: &str| {
+            if primary.as_deref() != Some(member) {
+                Self::unbind_alias(&mut self.aliases, member, &id, false);
+            }
+        };
+        if recursive {
+            task.members.retain(|member| {
+                if present(member) { return true; }
+                unlink(member);
+                false
+            });
+        } else if task.members.remove(path) {
+            unlink(path);
+        } else if !task.members.is_empty() {
+            return;
+        }
+        if task.members.is_empty() {
+            self.remove(&id);
+            return;
+        }
+        crate::collections::trim_set(&mut task.members);
+        let mut normalized = String::new();
+        let mut keep = |member: &str| {
+            crate::path_keys::path_key_into(member, &mut normalized);
+            present(&normalized)
+        };
+        if let TaskStatus::Published { record, segmented: true } = &task.status {
+            let mut status: Value = serde_json::from_slice(record).expect("encoded status");
+            retain_waiting_members(&mut status, &mut keep);
+            task.status = TaskStatus::publish(&status);
+        }
+        if let Some(group) = task.group.as_mut() {
+            // A queued publication may still own the previous group.
+            if let Some(members) = Arc::make_mut(group)["members"].as_array_mut() {
+                members.retain(|m| m.as_str().is_some_and(&mut keep));
+            }
+        }
+        self.mark(&id);
     }
     fn drop_expired(&mut self, id: &str) {
         self.remove(id);
@@ -280,10 +320,10 @@ impl Projection {
         }
         self.unbind(id, &task.owners);
         for member in &task.members {
-            self.unbind_alias(member, &owned_id, false);
+            Self::unbind_alias(&mut self.aliases, member, &owned_id, false);
         }
         if let Some(primary) = task.additional_group_path() {
-            self.unbind_alias(&primary, &owned_id, false);
+            Self::unbind_alias(&mut self.aliases, &primary, &owned_id, false);
         }
         Some(task)
     }
@@ -335,83 +375,44 @@ impl Projection {
         self.order += 1;
         let event = field(value, "event");
         if event == "pipeline_sources_claimed" {
+            let Some(mut group) = value.as_object_mut().and_then(|fields| fields.remove("group")) else {
+                return false;
+            };
+            let path = field(&group, "path");
+            let members = group_members(&group);
+            if path.is_empty() || members.is_empty() { return false; }
             let owner = self.owner_key(field(value, "owner"));
-            let processing = value["processing"].as_bool().unwrap_or(false);
-            let ts = value["ts"].clone();
-            if let Some(groups) = value["groups"].as_array_mut() {
-                for group in groups {
-                    let path = field(group, "path");
-                    if path.is_empty() {
-                        continue;
-                    }
-                    let members = group_members(group);
-                    if members.is_empty() {
-                        continue;
-                    }
-                    // A common candidate is not a transfer between two heads.
-                    // Provisional member cards can still join their real head.
-                    let previous: HashSet<_> = members
-                        .iter()
-                        .filter_map(|member| self.alias_id(member).filter(|id|
-                            self.tasks.get(*id).is_some_and(|task| task.addresses(member))))
-                        .cloned()
-                        .collect();
-                    // Keep an established group's ID across first-volume
-                    // arrival; a provisional request card can be absorbed.
-                    let id = previous
-                        .iter()
-                        .filter(|id| self.tasks[*id].group.is_some())
-                        .min()
-                        .or_else(|| previous.iter().min())
-                        .cloned()
-                        .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(path)));
-                    let mut task = Task::default();
-                    let mut owners = HashSet::new();
-                    for old in previous {
-                        if let Some(mut candidate) = self.remove(&old) {
-                            owners.extend(candidate.owners.drain());
-                            if candidate.order > task.order {
-                                task = candidate;
-                            }
-                        }
-                    }
-                    task.owners = owners;
-                    if !processing && task
-                        .group
-                        .as_ref()
-                        .is_none_or(|old| old["path"] != group["path"])
-                    {
-                        // The first group can absorb a provisional member card.
-                        // Its status must address the canonical path before that
-                        // member retires, otherwise a snapshot resurrects it.
-                        if let TaskStatus::Published { record, .. } = &task.status {
-                            let mut value: Value =
-                                serde_json::from_slice(record).expect("encoded status");
-                            value["path"] = group["path"].clone();
-                            value["task_id"] = json!(id);
-                            task.status = TaskStatus::publish(&value);
-                        }
-                    }
-                    if let Some(owner) = &owner {
-                        task.owners.insert(Arc::clone(owner));
-                        task.owner = Some(Arc::clone(owner));
-                    }
-                    task.members = members;
-                    if processing {
-                        task.stamp = (ts.as_f64().unwrap_or(0.0) * 1_000_000.0) as i64;
-                        let mut status = json!({"event":"processing_started","path":group["path"],
-                            "ts":ts,"owner":task.owner_name(),"task_id":id});
-                        if let Some(segments) = take_segments(group) {
-                            status["segments"] = Value::Array(segments);
-                        }
-                        task.status = TaskStatus::publish(&status);
-                        task.order = self.order;
-                        task.blocked = false;
-                    }
-                    task.group = Some(Arc::new(std::mem::take(group)));
-                    self.insert(id, task);
-                }
+            let mut owners = HashSet::new();
+            let mut previous = None;
+            // Only a head or provisional card can transfer. A shared middle
+            // volume does not transfer ownership between two heads.
+            for member in &members {
+                let Some(id) = self.alias_id(member)
+                    .filter(|id| self.tasks.get(*id).is_some_and(|task| task.addresses(member)))
+                    .cloned() else { continue; };
+                let task = self.remove(&id).unwrap();
+                owners.extend(task.owners);
+                // Prefer an established group over a provisional member, then
+                // use the lowest ID independently of member iteration order.
+                let candidate = (task.group.is_none(), id);
+                previous = Some(match previous {
+                    Some(old) => std::cmp::min(old, candidate),
+                    None => candidate,
+                });
             }
+            let id = previous.map(|(_, id)| id)
+                .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(path)));
+            owners.extend(owner.iter().cloned());
+            value["event"] = json!("processing_started");
+            value["path"] = group["path"].clone();
+            value["task_id"] = json!(id);
+            if let Some(segments) = take_segments(&mut group) {
+                value["segments"] = Value::Array(segments);
+            }
+            self.insert(id, Task {
+                group: Some(Arc::new(group)), members, owner, owners, blocked: false,
+                stamp: timestamp(value), status: TaskStatus::publish(value),
+            });
             return false;
         }
         let path = field(value, "path");
@@ -453,48 +454,17 @@ impl Projection {
             // Source cleanup does not end an in-flight execution. Its original
             // members still route completion until the request releases them.
             let recursive = value["recursive"].as_bool().unwrap_or(false);
-            let affected: Vec<_> = if recursive {
-                self.tasks
-                    .iter()
-                    .filter(|(_, t)| {
-                        !t.processing()
-                            && t.members.iter().any(|m| {
-                                m.as_ref() == physical || crate::watch_store::is_path_under(m, &physical)
-                            })
-                    })
+            if recursive {
+                let affected: Vec<_> = self.tasks.iter()
+                    .filter(|(_, t)| t.blocked && t.members.iter().any(|m|
+                        m.as_ref() == physical || crate::watch_store::is_path_under(m, &physical)))
                     .map(|(id, _)| id.clone())
-                    .collect()
-            } else {
-                self.alias_id(&physical)
-                    .filter(|id| self.tasks.get(*id).is_some_and(|task| !task.processing()))
-                    .cloned()
-                    .into_iter()
-                    .collect()
-            };
-            for id in affected {
-                let mut task = self.remove(&id).unwrap();
-                let present = |m: &str| {
-                    m != physical
-                        && !(recursive && crate::watch_store::is_path_under(m, &physical))
-                };
-                task.members.retain(|member| present(member));
-                if task.members.is_empty() {
-                    continue;
+                    .collect();
+                for id in affected {
+                    self.depart(id, &physical, true);
                 }
-                if let TaskStatus::Published { record, segmented: true } = &task.status {
-                    let mut status: Value = serde_json::from_slice(record).expect("encoded status");
-                    retain_waiting_members(&mut status, |member| present(&key(member)));
-                    task.status = TaskStatus::publish(&status);
-                }
-                if let Some(g) = task.group.as_mut() {
-                    // A queued publication may still own the previous group.
-                    let g = Arc::make_mut(g);
-                    if let Some(members) = g["members"].as_array_mut() {
-                        members
-                            .retain(|m| m.as_str().is_some_and(|m| task.members.contains(key(m).as_str())));
-                    }
-                }
-                self.insert(id, task);
+            } else if let Some(id) = self.alias_id(&physical).filter(|id| self.tasks.get(*id).is_some_and(|t| t.blocked)) {
+                self.depart(id.clone(), &physical, false);
             }
             return false;
         }
@@ -588,7 +558,7 @@ impl Projection {
                     if let Some(previous) = self.retiring.remove(&id) {
                         self.unbind(&id, &previous.owners);
                         for path in previous.members.iter() {
-                            self.unbind_alias(path, &id, true);
+                            Self::unbind_alias(&mut self.aliases, path, &id, true);
                         }
                     }
                     let primary = key(field(value, "path"));
@@ -598,7 +568,6 @@ impl Projection {
                         .collect();
                     for member in members.iter() {
                         let alias = self.aliases.entry(member.clone()).or_default();
-                        alias.current = Some(id.clone());
                         match &mut alias.retiring {
                             Some(ids) => ids.insert(id.clone()),
                             None => alias.retiring = Some(SmallOrderedSet::One(id.clone())),
@@ -623,7 +592,6 @@ impl Projection {
             if !field(value, "owner").is_empty() {
                 task.owner = self.owner_key(field(value, "owner"));
             }
-            task.order = self.order;
             task.status = TaskStatus::publish(value);
             self.insert(id, task);
             return false;
@@ -636,7 +604,7 @@ impl Projection {
         let dirty = std::mem::take(&mut self.dirty);
         let project_status = |task: &Task| match &task.status {
             TaskStatus::Published { record, .. } => Some((Arc::clone(record), task.group.clone())),
-            TaskStatus::Unpublished | TaskStatus::Expired => None,
+            TaskStatus::Expired => None,
         };
         let rows = if reset {
             drop(dirty);

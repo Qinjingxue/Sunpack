@@ -638,6 +638,7 @@ void check_prefetch_virtual_inputs()
     std::filesystem::create_directories(root);
     const auto first = root / L"disguised-a.bin";
     const auto second = root / L"disguised-b.bin";
+    const auto empty = root / L"empty.bin";
     unsigned char payload[513];
     for (unsigned i = 0; i < sizeof(payload); ++i) payload[i] = static_cast<unsigned char>(i % 251);
     {
@@ -692,7 +693,6 @@ void check_prefetch_virtual_inputs()
               "short OVERLAPPED completion falls back without publishing a partial window");
     }
     {
-        const auto empty = root / L"empty.bin";
         std::ofstream(empty, std::ios::binary).close();
         auto *raw = new MultiRangeInStream(std::vector<std::wstring>{first.wstring(), empty.wstring(), second.wstring()}, nullptr, {true, 64});
         CMyComPtr<IInStream> stream(raw);
@@ -743,7 +743,17 @@ void check_prefetch_virtual_inputs()
         view->spans = {{215, 257, true}, {182, 215, true},
                        {107, 148, false}, {148, 182, false}, {0, 107, false}};
         a.view = view;
-        CMyComPtr<IInStream> mapped(new MultiRangeInStream({a, b, c}, nullptr, {true, 64}));
+        // A third carrier recurs after both other files. Empty ranges must
+        // not disturb the mapped bytes or cause a second size query.
+        const ExtractInputRange gap{empty.wstring()};
+        auto split = b;
+        split.end = b.start = 128;
+        auto boundary = c;
+        boundary.end = boundary.start;
+        observed_range_size_queries = 0;
+        CMyComPtr<IInStream> mapped(new MultiRangeInStream(
+            {a, gap, split, boundary, gap, b, c}, nullptr, {true, 64}));
+        check(observed_range_size_queries == 3, "interleaved three-carrier view reuses physical sizes");
         for (unsigned offset = 0; offset < sizeof(bytes); offset += 17) {
             const UInt32 size = (std::min)(17u, static_cast<unsigned>(sizeof(bytes) - offset));
             correct &= mapped->Read(bytes + offset, size, &read) == S_OK && read == size;

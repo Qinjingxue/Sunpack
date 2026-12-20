@@ -25,12 +25,19 @@ fn dedup_baseline_cutover_excludes_a_late_hard_link() {
     let existing = crate::path_keys::path_key(original.to_str().unwrap());
     let refreshed = catalog.dedup_baseline_paths(std::iter::once(&scope));
     assert!(frozen.contains(existing.as_str()));
+    assert!(refreshed.contains(existing.as_str()));
     for path in [arrival, fresh, fresh_alias] {
         let late = crate::path_keys::path_key(path.to_str().unwrap());
         assert!(refreshed.contains(late.as_str()));
         assert!(!frozen.contains(late.as_str()));
         fs::remove_file(path).unwrap();
     }
+    // Reconcile the removals without sweeping the unchanged sibling or
+    // confusing the newly removed hard link with its original.
+    let (errors, arrivals, removed) = options.catalog_refresh(&catalog, &scope, None).unwrap();
+    assert!(errors.is_empty() && arrivals.is_empty());
+    assert_eq!(removed.len(), 3);
+    assert_eq!(catalog.candidate_paths(&scope), [original.to_str().unwrap()]);
     fs::remove_file(original).unwrap();
     fs::remove_dir(root).unwrap();
 }

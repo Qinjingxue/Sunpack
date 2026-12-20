@@ -14,6 +14,15 @@ pub(crate) enum ArchiveGroup<T> {
 }
 
 impl<T> ArchiveGroup<T> {
+    pub(crate) fn push(&mut self, archive: T) {
+        if let Self::Segments(entries) = self {
+            entries.push(archive);
+        } else {
+            let Self::One(first) = std::mem::replace(self, Self::Segments(Vec::new())) else { unreachable!() };
+            *self = Self::Segments(vec![first, archive]);
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[T] {
         match self {
             Self::One(entry) => std::slice::from_ref(entry),
@@ -36,15 +45,7 @@ pub(crate) fn group_archives<T: Borrow<ArchiveResult>>(
                 position.insert(groups.len());
                 groups.push(ArchiveGroup::One(archive));
             }
-            Entry::Occupied(position) => {
-                let group = &mut groups[*position.get()];
-                if let ArchiveGroup::Segments(entries) = group {
-                    entries.push(archive);
-                } else {
-                    let ArchiveGroup::One(first) = std::mem::replace(group, ArchiveGroup::Segments(Vec::new())) else { unreachable!() };
-                    *group = ArchiveGroup::Segments(vec![first, archive]);
-                }
-            }
+            Entry::Occupied(position) => groups[*position.get()].push(archive),
         }
     }
     groups

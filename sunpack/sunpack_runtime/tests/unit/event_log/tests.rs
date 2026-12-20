@@ -135,9 +135,10 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
     let mut projection = Projection::default();
     let path = "C:/nested.fake";
     let member = "C:/opaque.002";
+    let missing = "C:/gone/opaque.003";
     projection.apply(
         &mut json!({"event":"pipeline_sources_claimed","owner":"run",
-        "groups":[{"path":path,"members":[path,member]}]}),
+        "group":{"path":path,"members":[path,member,missing]}}),
     );
     projection.apply(&mut json!({"event":"suspended_missing_volume",
         "path":path,"owner":"run","ts":1}));
@@ -156,9 +157,15 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
     // cannot consume the first head's blocker, even on late alias retirement.
     let peer = "C:/peer.fake";
     projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"run",
-        "processing":true,"groups":[{"path":peer,"members":[peer,member]}]}));
+        "group":{"path":peer,"members":[peer,member]}}));
     assert_eq!(projection.tasks.len(), 2);
-    assert!(projection.apply(&mut json!({"event":"done","owner":"run","path":peer})));
+    // Removing a different volume from the waiting group must not reclaim
+    // the shared alias from the processing group.
+    projection.apply(&mut json!({"event":"candidate_departed","path":"C:/gone","recursive":true}));
+    assert!(projection.alias_id(&key(missing)).is_none());
+    let mut done = json!({"event":"done","owner":"run","path":member});
+    assert!(projection.apply(&mut done));
+    assert_eq!(done["path"], peer);
     projection.apply(&mut json!({"event":"pipeline_sources_released","owner":"run","path":peer}));
     projection.apply(&mut json!({"event":"suspended_missing_volume","path":path,
         "group":{"path":path,"members":[path,member]},"ts":1}));
@@ -176,7 +183,7 @@ fn queued_groups_survive_live_mutation_and_release_after_completion() {
         .1
         .unwrap();
     let current_lifetime = Arc::downgrade(&current);
-    assert_eq!(old["members"], json!([path, member]));
+    assert_eq!(old["members"], json!([path, member, missing]));
     assert_eq!(current["members"], json!([path]));
 
     // The live card lost a peer, but the worker consumed the complete group.
@@ -201,7 +208,7 @@ fn transferred_delivery_survives_a_new_claim_without_retiring_it() {
     let group = json!({"path":head,"members":[head,tail]});
     for (owner, layout) in [("writer",group.clone()), ("peer",json!({"path":head,"members":[head]}))] {
         projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":owner,
-            "processing":true,"groups":[layout]}));
+            "group":layout}));
     }
     let live = projection.alias_id(&key(head)).unwrap().clone();
     let mut delivery = json!({"event":"done","path":head,"owner":"writer",
@@ -224,7 +231,7 @@ fn expired_processing_row_releases_payload_and_still_routes_completion() {
     let path = "C:/archive.fake";
     let member = "C:/archive.002";
     projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"run",
-        "processing":true,"ts":1,"groups":[{"path":path,"members":[path,member]}]}));
+        "ts":1,"group":{"path":path,"members":[path,member]}}));
     let (id, row) = projection.updates().0.pop().unwrap();
     let lifetime = Arc::downgrade(&row.unwrap().0);
     assert!(lifetime.upgrade().is_some());
@@ -249,10 +256,17 @@ fn completed_families_leave_no_resident_history_or_aliases() {
     let first = "C:/first.zip";
     let sibling = "C:/sibling.zip";
     let abandoned = "C:/abandoned.zip";
-    projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"parallel",
-        "processing":true,"groups":[{"path":first,"members":[first]},
-            {"path":sibling,"members":[sibling]},{"path":abandoned,"members":[abandoned]}]}));
-    assert!(projection.apply(&mut json!({"event":"done","path":first,"owner":"parallel"})));
+    for path in [first, sibling, abandoned] {
+        projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"parallel",
+            "group":{"path":path,"members":[path]}}));
+    }
+    let mut duplicate = json!({"event":"watch_deduplicated","owner":"parallel","path":first,
+        "ts":2,"output_dirs":[]});
+    assert!(state_event("watch_deduplicated") && projection.apply(&mut duplicate));
+    assert_eq!(duplicate["event"], "watch_deduplicated");
+    assert!(duplicate["task_id"].is_string() && duplicate.get("succeeded").is_none());
+    assert_eq!(duplicate["output_dirs"], json!([]));
+    assert_eq!(projection.tasks.len(), 2);
     projection.apply(&mut json!({"event":"pipeline_sources_released","owner":"parallel","path":first}));
     assert!(projection.alias_id(&key(first)).is_none());
     assert!(projection.apply(&mut json!({"event":"done","path":sibling,"owner":"parallel"})));
@@ -265,7 +279,7 @@ fn completed_families_leave_no_resident_history_or_aliases() {
         let path = format!("C:/carrier-{index}.fake");
         let sibling = format!("C:/opaque-{index}.002");
         let mut claim = json!({"event":"pipeline_sources_claimed","owner":"batch",
-            "processing":true,"ts":1,"groups":[{"path":path,"members":[path,sibling]}]});
+            "ts":1,"group":{"path":path,"members":[path,sibling]}});
         projection.apply(&mut claim);
         let mut completion =
             json!({"event":"done","path":sibling,"owner":"batch","ts":2});
@@ -279,7 +293,7 @@ fn completed_families_leave_no_resident_history_or_aliases() {
     // releases. A delayed old result must still be suppressed by path.
     let path = "C:/opaque-0.002";
     projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"next",
-        "processing":true,"ts":3,"groups":[{"path":path,"members":[path]}]}));
+        "ts":3,"group":{"path":path,"members":[path]}}));
     let next_id = projection.alias_id(&key(path)).unwrap().clone();
     assert!(!projection.apply(
         &mut json!({"event":"done","path":path,"owner":"batch","ts":4}),
@@ -303,23 +317,4 @@ fn completed_families_leave_no_resident_history_or_aliases() {
     let id = projection.tasks.keys().next().unwrap().clone();
     projection.expire_live(vec![id], 2_000_000);
     assert!(projection.tasks.is_empty() && projection.aliases.is_empty());
-}
-
-#[test]
-fn deduplicated_proposal_retires_live_owner_and_preserves_named_history() {
-    let mut projection = Projection::default();
-    let source = "C:/watch/copy.zip";
-    projection.apply(&mut json!({"event":"pipeline_sources_claimed","owner":"dedup-run",
-        "processing":true,"ts":1,"groups":[{"path":source,"members":[source]}]}));
-    let mut terminal = json!({"event":"watch_deduplicated","owner":"dedup-run","path":source,
-        "ts":2,"retire_group":true,"output_dirs":[]});
-    assert!(state_event("watch_deduplicated"));
-    assert!(projection.apply(&mut terminal), "deduplicated must enter ordinary history");
-    assert!(projection.tasks.is_empty(), "duplicate must not remain processing");
-    assert_eq!(terminal["event"], "watch_deduplicated");
-    assert!(terminal["task_id"].is_string());
-    assert!(terminal.get("succeeded").is_none());
-    assert_eq!(terminal["output_dirs"], json!([]));
-    projection.apply(&mut json!({"event":"pipeline_sources_released","owner":"dedup-run"}));
-    assert!(projection.retiring.is_empty());
 }

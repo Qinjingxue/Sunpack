@@ -16,7 +16,6 @@ use std::future::poll_fn;
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, JoinHandle};
@@ -38,7 +37,6 @@ enum ChildState {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
-    shutting_down: AtomicBool,
 }
 
 // Opaque stderr from a DLL or a crashing process is a fallback. Controlled
@@ -109,7 +107,7 @@ struct State {
     mode_waiter: Option<Waker>,
     closed: Option<WorkerExit>,
     write_failure: Option<String>,
-    input_closed: bool,
+    shutdown: bool,
     writes: VecDeque<InputFrame>,
     completion_epoch: u64,
     claimed_epoch: u64,
@@ -197,8 +195,7 @@ impl WriteCompletion {
         poll_fn(|cx| self.poll(cx)).await
     }
 
-    // Final shutdown and synchronous transport tests use the same ordered
-    // writer as asynchronous submissions and process-mode changes.
+    #[cfg(test)]
     fn wait_blocking(&self) -> io::Result<()> {
         super::scheduling::block_on(self.wait())
     }
@@ -508,7 +505,7 @@ impl Process {
             let frame = encode_worker_frame(
                 &json!({"worker_command":"set_process_mode", "mode":mode_name(mode)}),
             )?;
-            self.send(Arc::new(frame)).wait().await?;
+            self.shared.send(Arc::new(frame)).wait().await?;
         }
         poll_fn(|cx| {
             let mut state = self.shared.state.lock().unwrap();
@@ -538,13 +535,13 @@ impl Process {
     ) -> io::Result<WorkerFrame> {
         request.report_progress = interest == WorkerUpdates::All;
         cancellation.check_io()?;
-        let job_id = request.job_id.clone();
-        let payload = match small_request(&request)? {
+        let (job_id, payload) = match small_request(&request)? {
             Some(bytes) => {
+                let id = std::mem::take(&mut request.job_id);
                 drop(request);
-                InputPayload::Frame(Arc::new(bytes))
+                (id, InputPayload::Frame(Arc::new(bytes)))
             }
-            None => InputPayload::Request(Arc::new(request), cancellation.clone()),
+            None => (request.job_id.clone(), InputPayload::Request(Arc::new(request), cancellation.clone())),
         };
         self.submit_payload(&job_id, payload, cancellation, interest, on_update).await
     }
@@ -641,7 +638,7 @@ impl Process {
             if !sent_cancel && (cancel_requested || cancellation.cancelled()) {
                 let cancel =
                     encode_worker_frame(&json!({"worker_command":"cancel", "job_id":job_id}))?;
-                cancel_write = Some(self.send(Arc::new(cancel)));
+                cancel_write = Some(self.shared.send(Arc::new(cancel)));
                 // Keep the path/output leases until native writers and callbacks stop.
                 sent_cancel = true;
             }
@@ -656,10 +653,6 @@ impl Process {
             Poll::Pending
         })
         .await
-    }
-
-    fn send(&self, bytes: Arc<Vec<u8>>) -> Arc<WriteCompletion> {
-        self.shared.send(bytes)
     }
 
     fn abort(&self, message: String) {
@@ -692,13 +685,12 @@ impl Drop for Process {
             self.shared.changed.notify_all();
             return;
         }
+        // The single writer drains pending frames before shutdown. Joining
+        // the owner also joins that writer, so no separate write receipt is needed.
+        state.shutdown = true;
         let owner = state.owner.take();
         drop(state);
-        self.shared.shutting_down.store(true, Ordering::Release);
-        if let Ok(frame) = encode_worker_frame(&json!({"worker_command":"shutdown"})) {
-            let _ = self.send(Arc::new(frame)).wait_blocking();
-        }
-        self.shared.close_input();
+        self.shared.changed.notify_all();
         if let Some(owner) = owner {
             let _ = owner.join();
         }
@@ -794,7 +786,7 @@ fn run_process(
     let result = dispatch_stdout(output, shared);
     // EOF or invalid protocol ends every affected attempt. Reap before any
     // result/failure wake can release leases or start a replacement process.
-    let terminate = result.is_err() || !shared.shutting_down.load(Ordering::Acquire);
+    let terminate = result.is_err() || !shared.state.lock().unwrap().shutdown;
     let status = reap_child(child, terminate);
     let stderr = stderr_owner.and_then(|owner| owner.join().ok());
     let write_failure = shared.state.lock().unwrap().write_failure.take();
@@ -826,7 +818,7 @@ impl Shared {
         let mut state = self.state.lock().unwrap();
         if let Some(reason) = &state.closed {
             completion.finish(Err(reason.error()));
-        } else if state.input_closed {
+        } else if state.shutdown {
             completion.finish(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "worker input is closed",
@@ -839,11 +831,6 @@ impl Shared {
             self.changed.notify_all();
         }
         completion
-    }
-
-    fn close_input(&self) {
-        self.state.lock().unwrap().input_closed = true;
-        self.changed.notify_all();
     }
 
     fn register(&self, job_id: &str, mailbox: Arc<Mailbox>) -> io::Result<()> {
@@ -1059,7 +1046,6 @@ impl Shared {
             for write in &writes {
                 write.completion.finish(Err(exit.error()));
             }
-            state.input_closed = true;
             state.closed = Some(exit);
             state.pid = 0;
             // A live Process::drop takes this handle to join graceful
@@ -1186,7 +1172,8 @@ fn dispatch_stdin(mut input: impl Write, shared: &Shared, failed: impl FnOnce(&i
             let state = shared.state.lock().unwrap();
             let mut state = shared
                 .changed
-                .wait_while(state, |state| state.writes.is_empty() && !state.input_closed && state.abort_startup.is_none())
+                .wait_while(state, |state| state.writes.is_empty() && !state.shutdown
+                    && state.closed.is_none() && state.abort_startup.is_none())
                 .unwrap();
             if let Some(reason) = &state.abort_startup {
                 let error = reason.error();
@@ -1195,6 +1182,11 @@ fn dispatch_stdin(mut input: impl Write, shared: &Shared, failed: impl FnOnce(&i
                 return;
             }
             let Some(write) = state.writes.pop_front() else {
+                if state.closed.is_some() { return; }
+                drop(state);
+                let shutdown = encode_worker_frame(&json!({"worker_command":"shutdown"}))
+                    .and_then(|frame| input.write_all(&frame));
+                if let Err(error) = shutdown { failed(&error); }
                 return;
             };
             if state.writes.capacity() > 256 {

@@ -1166,15 +1166,17 @@ fn completion_routes_nested_terminal_failures_to_the_canonical_top_level_group()
     ]);
     let mut outer = completion_archive(head.to_str().unwrap(), 1, None);
     outer.source_paths.push(alias.into());
+    // Repeated views of one physical volume must not create extra segments.
+    outer.source_paths.push(r"C:\WATCH\OUTER.PART2.ZIP".into());
     let mut outcome = Outcome::default();
     outcome.archives = vec![outer, completion_archive(other.to_str().unwrap(), 1, None),
         completion_archive(r"C:\watch\outer\inner.zip", 2, Some(FailureKind::Damaged))];
     let failures = outcome.input_failures();
     let (projected, _) = completion_archives(&outcome, &outputs, &groups, &failures);
-    assert_eq!(projected[&key(head)].len(), 2);
-    assert_eq!(projected[&key(alias)].len(), 1);
-    assert_eq!(completion_failed_archive(&projected[&key(head)], &failures).unwrap().failure.as_ref().unwrap().kind, FailureKind::Damaged);
-    assert!(completion_failed_archive(&projected[&key(other)], &failures).is_none());
+    assert_eq!(projected[&key(head)].as_slice().len(), 2);
+    assert_eq!(projected[&key(alias)].as_slice().len(), 1);
+    assert_eq!(completion_failed_archive(projected[&key(head)].as_slice(), &failures).unwrap().failure.as_ref().unwrap().kind, FailureKind::Damaged);
+    assert!(completion_failed_archive(projected[&key(other)].as_slice(), &failures).is_none());
     assert!(output_owner(&outputs, &key(Path::new(r"C:\watch\outer-other\inner.zip"))).is_none());
     // Error projection uses this same durable owner even after its nested
     // source disappears. No new filesystem observation is involved.
@@ -1295,18 +1297,18 @@ fn retained_carrier_segments_share_blockers_without_hiding_independent_terminal_
         .map(|archive| key(&archive.path)).collect::<HashSet<_>>();
     assert_eq!(retry_paths.len(), 1, "one physical retry retains all logical receipts");
     let (projected, _) = completion_archives(&outcome, &outputs, &HashMap::new(), &failures);
-    assert!(completion_failed_archive(&projected[&key(owner)], &failures).is_none());
+    assert!(completion_failed_archive(projected[&key(owner)].as_slice(), &failures).is_none());
     // A terminal failure in another physical child still fails the owner.
     outcome.archives.push(completion_archive(r"C:\Watch\outer\broken.zip", 2, Some(FailureKind::Unsupported)));
     let failures = outcome.input_failures();
     let (projected, _) = completion_archives(&outcome, &outputs, &HashMap::new(), &failures);
-    assert_eq!(completion_failed_archive(&projected[&key(owner)], &failures).unwrap().failure.as_ref().unwrap().kind, FailureKind::Unsupported);
+    assert_eq!(completion_failed_archive(projected[&key(owner)].as_slice(), &failures).unwrap().failure.as_ref().unwrap().kind, FailureKind::Unsupported);
     outcome.archives.pop();
     // All-accepted partial evidence is successful, not a new blocker.
     outcome.archives.truncate(2);
     let failures = outcome.input_failures();
     let (projected, _) = completion_archives(&outcome, &outputs, &HashMap::new(), &failures);
-    assert!(completion_failed_archive(&projected[&key(owner)], &failures).is_none());
+    assert!(completion_failed_archive(projected[&key(owner)].as_slice(), &failures).is_none());
     assert!(!failures[&crate::path_keys::path_key(retained_path)].retryable());
 }
 
@@ -2093,6 +2095,12 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
         (key(output), head.to_string_lossy().into_owned()),
         (key(other_output), other.to_string_lossy().into_owned()),
     ]));
+    let flattened = key(Path::new(r"C:\watch\renamed"));
+    {
+        let mut outputs = observer.outputs.lock().unwrap();
+        outputs.insert(key(&output.join("nested")), head.to_string_lossy().into_owned());
+        outputs.replace_tree(&key(output), flattened.clone(), head.to_string_lossy().into_owned());
+    }
     let mut future = Box::pin(observer.root_finished(1, head, outcome, 1));
     assert!(future.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     let signals = hub.wait(None);
@@ -2101,6 +2109,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     assert_eq!(root.groups.len(), 1);
     assert_eq!(root.groups[&key(head)].path, head);
     assert_eq!(root.completed.outputs.len(), 1);
+    assert_eq!(root.completed.outputs[&flattened], head.to_string_lossy());
     assert_eq!(observer.groups.lock().unwrap().roots[&key(other)].path, other);
     assert_eq!(observer.outputs.lock().unwrap().paths.len(), 1);
     assert!(!observer.claimed.lock().unwrap().finished.contains(&key(alias)));

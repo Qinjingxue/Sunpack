@@ -157,14 +157,17 @@ struct VolumeAttemptPlan {
         if (longest == layouts.end()) { prepare_layout_pivots(); return; }
         variation.reserve(longest->size());
         for (const auto& slot : *longest) variation.push_back(summaries[slot.domain]);
-        for (const auto& slots : layouts) for (std::size_t i = 0; i < slots.size(); ++i) {
-            const auto& reference = (*longest)[i];
-            const auto& info = summaries[slots[i].domain];
-            auto& merged = variation[i];
-            const bool different_slot = reference.number != slots[i].number;
-            merged.variable |= info.variable || different_slot ||
-                domains[reference.domain].front() != domains[slots[i].domain].front();
-            merged.variable_length |= info.variable_length || different_slot || merged.length != info.length;
+        for (const auto& slots : layouts) {
+            if (&slots == &*longest) continue;
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const auto& reference = (*longest)[i];
+                const auto& info = summaries[slots[i].domain];
+                auto& merged = variation[i];
+                const bool different_slot = reference.number != slots[i].number;
+                merged.variable |= info.variable || different_slot ||
+                    domains[reference.domain].front() != domains[slots[i].domain].front();
+                merged.variable_length |= info.variable_length || different_slot || merged.length != info.length;
+            }
         }
         auto variable_from = shortest->size();
         for (std::size_t l = 0; l < layouts.size(); ++l) {
@@ -185,7 +188,11 @@ struct VolumeAttemptPlan {
 struct VolumeAttemptCursor {
     std::size_t layout = 0, attempts = 0, slot_count = 0, depth = 0;
     std::vector<std::size_t> digits, selected;
-    std::vector<unsigned char> used;
+    struct SourceState {
+        unsigned char used : 1;
+        unsigned char references : 2;
+    };
+    std::vector<SourceState> sources;
     std::vector<unsigned long long> remaining, suffix_capacity;
     std::vector<std::size_t> domain_remaining, shared_domains;
     // A stopped search retains its exact DFS depth. The worker requests the
@@ -200,7 +207,15 @@ struct VolumeAttemptCursor {
         if (!maximum) return;
         digits.reserve(maximum); selected.reserve(maximum);
         if (plan.minimum_size) { remaining.reserve(maximum + 1); suffix_capacity.reserve(maximum + 1); }
-        used.assign(plan.sources.size(), 0);
+        sources.assign(plan.sources.size(), {});
+        // Selecting a source unique to its domain cannot reduce any other
+        // domain's supply. Saturate at two; duplicates are conservative.
+        if (plan.domains.size() > 1) {
+            for (const auto& domain : plan.domains) for (auto source : domain) {
+                auto& state = sources[source];
+                if (state.references < 2) ++state.references;
+            }
+        }
         domain_remaining.resize(plan.domains.size());
     }
     // Necessary injectivity condition for each repeated domain, not a general
@@ -217,13 +232,13 @@ struct VolumeAttemptCursor {
             // At most depth choices can have been consumed by the prefix.
             if (depth <= choices.size() - needed) continue;
             for (auto source : choices)
-                if (!used[source] && --needed == 0) break;
+                if (!sources[source].used && --needed == 0) break;
             if (needed) return false;
         }
         return true;
     }
     void unselect(const VolumeAttemptPlan& plan, std::size_t depth) {
-        used[selected[depth]] = 0;
+        sources[selected[depth]].used = false;
         ++domain_remaining[plan.domain_for(layout, slot_count, depth)];
     }
     void skip_suffix(const VolumeAttemptPlan& plan, std::size_t last_read_slot) {
@@ -233,7 +248,7 @@ struct VolumeAttemptCursor {
         searching = true;
     }
     void skip_layout() {
-        for (auto source : selected) used[source] = 0;
+        for (auto source : selected) sources[source].used = false;
         ++layout;
         slot_count = 0;
         searching = false;
@@ -329,7 +344,7 @@ struct VolumeAttemptCursor {
                     continue;
                 }
                 const auto source = choices[digits[depth]];
-                if (used[source]) {
+                if (sources[source].used) {
                     ++digits[depth]; continue;
                 }
                 if (plan.minimum_size) {
@@ -341,9 +356,9 @@ struct VolumeAttemptCursor {
                     }
                 }
                 selected[depth] = source;
-                used[source] = 1;
+                sources[source].used = true;
                 --domain_remaining[domain];
-                if (!shared_domains_fit(plan, depth + 1, domain)) {
+                if (sources[source].references > 1 && !shared_domains_fit(plan, depth + 1, domain)) {
                     unselect(plan, depth); ++digits[depth]; continue;
                 }
                 if (++depth != slot_count) { digits[depth] = 0; continue; }

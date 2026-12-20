@@ -32,6 +32,7 @@
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include <utility>
 
@@ -735,17 +736,16 @@ namespace sunpack::sevenzip
               named_slot_(named_slot),
               named_volume_unconfirmed_(named_slot && *named_slot != 0 && ranges->unconfirmed_volume)
         {
-            // Slices of one carrier need only one stored path. Reserve for
-            // distinct volumes once a second physical path actually appears.
             ranges_.reserve(count);
             struct PhysicalInput
             {
                 std::size_t path_index = SIZE_MAX;
                 UInt64 size = 0;
             };
-            // Reuse geometry across adjacent slices and slices interleaved
-            // between two carriers without indexing all the volume paths.
-            PhysicalInput current, previous;
+            // Keep the common one- and two-carrier cases allocation-free.
+            // Extra keys borrow the input array only during construction.
+            PhysicalInput first, second;
+            std::optional<std::unordered_map<std::wstring_view, PhysicalInput>> others;
 
             for (std::size_t index = 0; index < count; ++index)
             {
@@ -757,34 +757,27 @@ namespace sunpack::sevenzip
                     continue;
                 }
 
-                const auto matches = [&](const PhysicalInput &source)
+                const auto available = [&](const PhysicalInput &source)
                 {
-                    return source.path_index < paths_.size() && paths_[source.path_index] == input.path;
+                    return source.path_index == SIZE_MAX || paths_[source.path_index] == input.path;
                 };
-                if (!matches(current))
+                auto &current = available(first) ? first : available(second) ? second :
+                    (others ? *others : others.emplace())[input.path];
+                if (current.path_index == SIZE_MAX)
                 {
-                    if (matches(previous))
-                    {
-                        std::swap(current, previous);
-                    }
-                    else
-                    {
-                        std::error_code error;
+                    std::error_code error;
 #ifdef SUP7Z_DEBUG
-                        ++observed_range_size_queries;
+                    ++observed_range_size_queries;
 #endif
-                        const auto size = input_file_size(input.path, error);
-                        if (error)
-                        {
-                            open_hresult_ = HRESULT_FROM_WIN32(error.value());
-                            record_input_error(trace_, input.path, open_hresult_);
-                            continue;
-                        }
-                        previous = current;
-                        current = {paths_.size(), size};
-                        if (paths_.size() == 1) paths_.reserve(count);
-                        paths_.push_back(input.path);
+                    const auto size = input_file_size(input.path, error);
+                    if (error)
+                    {
+                        open_hresult_ = HRESULT_FROM_WIN32(error.value());
+                        record_input_error(trace_, input.path, open_hresult_);
+                        continue;
                     }
+                    current = {paths_.size(), size};
+                    paths_.push_back(input.path);
                 }
 
                 const auto [path_index, file_size] = current;

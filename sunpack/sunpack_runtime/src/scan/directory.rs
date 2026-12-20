@@ -511,9 +511,11 @@ impl NativeDirectoryScanOptions {
                             let Some(row) = catalog.rows.get_mut(key) else {
                                 continue;
                             };
-                            let mut record = row.record();
                             let in_scope = scope.contains_key(key);
-                            if (in_scope || catalog.generated.contains_key(key)) && !state.is_owned(&record.path) {
+                            if (in_scope || catalog.generated.contains_key(key))
+                                && !crate::watch_store::active_outputs::covers_key(&state.outputs, key)
+                            {
+                                let mut record = row.record();
                                 let path = Path::new(&record.path);
                                 let root = if in_scope { root } else { path.parent().unwrap_or(root) };
                                 record.relation_member_eligible = self.accepts_mtime(record.mtime_ns)
@@ -1628,21 +1630,20 @@ impl NativeWatchCatalog {
         Ok(published)
     }
 
-    pub(crate) fn candidate_paths(
-        &self,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-    ) -> Vec<String> {
-        let mut paths: Vec<_> = {
-            let catalogs = self.catalogs.lock().unwrap_or_else(|error| error.into_inner());
-            let Some(catalog) = catalogs.scopes.get(scope.key()) else { return Vec::new(); };
-            catalog.rows_at_or_under(scope.key())
-                .filter(|(key, row)| row.persistent() && !row.is_dir() && scope.contains_key(key))
-                .map(|(_, row)| row.path())
-                .collect()
-        };
-        // Admission owns the fresh observation. The catalog supplies
-        // paths only, without opening each file before the actual probe.
-        paths.retain(|path| !self.is_owned(path));
+    fn extend_visible_paths(&self, scope: &NativeDiscoveryScope, directories: bool, paths: &mut impl Extend<String>) {
+        let tables = self.catalogs.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(catalog) = tables.scopes.get(scope.key()) else { return; };
+        // Catalog keys already name absolute Watch paths. Check the reservation
+        // before rebuilding the original spelling, just as for relation probes.
+        paths.extend(catalog.rows_at_or_under(scope.key())
+            .filter(|(key, row)| row.persistent() && row.is_dir() == directories
+                && scope.contains_key(key) && !crate::watch_store::active_outputs::covers_key(&self.outputs, key))
+            .map(|(_, row)| row.path()));
+    }
+
+    pub(crate) fn candidate_paths(&self, scope: &NativeDiscoveryScope) -> Vec<String> {
+        let mut paths = Vec::new();
+        self.extend_visible_paths(scope, false, &mut paths);
         paths
     }
 
@@ -1997,11 +1998,16 @@ impl NativeWatchCatalog {
         if start_usn == end_usn || scopes.is_empty() {
             return Ok(Vec::new());
         }
-        let directories: HashSet<_> = scopes.iter()
-            .flat_map(|scope| self.directory_paths(scope)).collect();
-        let roots: Vec<_> = scopes.iter().map(|scope| scope.root.clone()).collect();
+        let mut directories = HashSet::new();
+        for scope in scopes {
+            // Always query the root, even when its children are excluded.
+            directories.insert(scope.root.clone());
+            if scope.max_depth != Some(0) {
+                self.extend_visible_paths(scope, true, &mut directories);
+            }
+        }
         crate::filesystem::watch_directories_changes_cached_impl(
-            directories.into_iter().collect(), &roots, volume, journal, start_usn, end_usn, cache,
+            directories, scopes.iter().map(|scope| scope.root.as_str()), volume, journal, start_usn, end_usn, cache,
         )
     }
     pub(crate) fn set_cursor(
@@ -2080,30 +2086,6 @@ impl NativeWatchCatalog {
 }
 
 impl NativeWatchCatalog {
-    pub(crate) fn directory_paths(
-        &self,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-    ) -> Vec<String> {
-        if scope.max_depth == Some(0) {
-            return vec![scope.root.clone()];
-        }
-        let mut directories: Vec<_> = {
-            let tables = self.catalogs.lock().unwrap();
-            std::iter::once(scope.root.clone())
-                .chain(tables.scopes.get(scope.key())
-                    .into_iter()
-                    .flat_map(|table| table.rows_at_or_under(scope.key()))
-                    .filter(|(key, row)| row.persistent() && row.is_dir() && scope.contains_key(key))
-                    .map(|(_, row)| row.path()))
-                .collect()
-        };
-        // The root is always queried, including when its children are excluded.
-        let mut first = true;
-        directories.retain(|path| {
-            std::mem::take(&mut first) || !self.is_owned(path)
-        });
-        directories
-    }
     pub(crate) fn output_roots(&self, under: &str) -> Vec<String> {
         crate::watch_store::active_outputs::owned_roots(&self.outputs, under)
     }
@@ -2290,31 +2272,16 @@ fn apply_catalog_scan(
         Some(table) => table,
         None => catalogs.entry(scope_key.to_owned()).or_default(),
     };
-    // A newly published tree has no old rows to reconcile. Avoid indexing
-    // all its files a second time just to rediscover that nothing departed.
-    let needs_removal = errors.is_empty() && !catalog.rows.is_empty()
-        && (changed.is_none() || raw.len() <= 1 || catalog.rows_at_or_under(&target_key).next().is_some());
-    let mut present = HashSet::new();
+    let needs_removal = errors.is_empty() && catalog.begin_reconciliation(&target_key);
     let mut changed_paths = Vec::new();
     let mut mutated = false;
     let mut changed_keys = Vec::new();
+    let mut normalized = String::new();
     for record in raw {
-        let key = crate::path_keys::path_key(&record.path);
-        if !effective.contains_key(&key) || (baseline && record.is_dir && !scope.contains_key(&key)) {
+        crate::path_keys::path_key_into(&record.path, &mut normalized);
+        let key = normalized.as_str();
+        if !effective.contains_key(key) || (baseline && record.is_dir && !scope.contains_key(key)) {
             continue;
-        }
-        let (key, old) = match catalog.rows.get_key_value(key.as_str()) {
-            Some((key, row)) => (Arc::clone(key), Some(row)),
-            None => (Arc::from(key), None),
-        };
-        let unchanged = old.is_some_and(|old| old.matches(&record));
-        // Enumeration cannot prove that an observed path still names the same
-        // file. Reuse Watch admission's identity/USN check, retaining its old
-        // baseline and leaving unchanged catalog rows and caches untouched.
-        if report_changes && !record.is_dir
-            && (!unchanged || old.is_some_and(|old| old.observation.is_some()))
-        {
-            changed_paths.push(record.path.clone());
         }
         let observation = if (baseline || adopt_observations) && !record.is_dir && record.size.is_some_and(|size| size > 0) {
             // Enumeration already supplies size and mtime. Only read the
@@ -2325,24 +2292,33 @@ fn apply_catalog_scan(
                 Err(error) => return Err(error),
             }
         } else { None };
-        // The identity open can report a departure after enumeration.
-        // Such a row must not protect its previous generation from removal.
-        if needs_removal {
-            present.insert(Arc::clone(&key));
-        }
-        if !unchanged || observation.is_some() {
-            mutated = true;
-            if changed.is_some() {
-                changed_keys.push(Arc::clone(&key));
+        // Only a successful identity open can protect an observed file
+        // from removal. Ordinary scans update same-name rows in place.
+        let report = report_changes && !record.is_dir;
+        if let Some(row) = catalog.rows.get_mut(key).filter(|row| row.same_entry(&record)) {
+            let updated = row.refresh(&record, CatalogInput::Scan);
+            // Unchanged metadata cannot prove the accepted file still exists
+            // under this name. Admission checks its saved identity and USN.
+            if report && (updated || row.observation.is_some()) {
+                changed_paths.push(record.path);
             }
-            catalog.insert_row(Arc::clone(&key), record, CatalogInput::Scan);
-            if baseline { catalog.admit_member(&key, true, None); }
-            if let Some((size, mtime, observed)) = observation {
-                if baseline { catalog.set_generated(&key, GeneratedBaseline::new(size, mtime, &observed.file_id, observed.change_usn)); }
-                let row = catalog.rows.get_mut(key.as_ref()).unwrap();
-                if scope.contains_key(&key) {
-                    row.remember_observation(size, mtime, &observed.file_id, observed.change_usn, true);
-                }
+            if !updated && observation.is_none() { continue; }
+            if changed.is_some() {
+                changed_keys.push(Arc::clone(catalog.rows.get_key_value(key).unwrap().0));
+            }
+        } else {
+            if report { changed_paths.push(record.path.clone()); }
+            let stored: Arc<str> = Arc::from(key);
+            if changed.is_some() { changed_keys.push(Arc::clone(&stored)); }
+            catalog.insert_row(stored, record, CatalogInput::Scan);
+        }
+        mutated = true;
+        if baseline { catalog.admit_member(key, true, None); }
+        if let Some((size, mtime, observed)) = observation {
+            if baseline { catalog.set_generated(key, GeneratedBaseline::new(size, mtime, &observed.file_id, observed.change_usn)); }
+            if scope.contains_key(key) {
+                catalog.rows.get_mut(key).unwrap()
+                    .remember_observation(size, mtime, &observed.file_id, observed.change_usn, true);
             }
         }
     }
@@ -2351,7 +2327,7 @@ fn apply_catalog_scan(
             .rows_at_or_under(&target_key)
             .filter(|(key, row)| {
                 row.persistent()
-                    && !present.contains(*key)
+                    && row.unseen()
                     && (baseline || !catalog.generated.contains_key(*key) || effective.contains_key(key))
             })
             .map(|(key, _)| key.to_string())
