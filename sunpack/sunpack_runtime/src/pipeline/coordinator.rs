@@ -1388,7 +1388,7 @@ enum SegmentState {
 struct SegmentOutput {
     slot: SegmentSlot,
     executed: Executed,
-    attempted: Option<Vec<String>>,
+    attempted: Vec<String>,
     before_worker: bool,
     subtree: SegmentState,
     cleanup: super::results::Results<CleanupResult>,
@@ -1980,7 +1980,7 @@ impl<'run, O: Observer> Run<'run, O> {
             let execution = boxed_phase(move || async move {
                 let mut outcome = Outcome::default();
                 let mut shell = this.engine.shell.branch();
-                let (mut generations, missing, observations) = this.capture_generations(&task, watch_root);
+                let (mut generations, mut missing, observations) = this.capture_generations(&task, watch_root);
                 let admission = this.task_admission(&task, &generations, &missing, watch_root,
                     |path| requested.as_ref().and_then(|(members, _)| members.get(path))
                         .or_else(|| captured.as_ref().and_then(|members| members.get(path))),
@@ -2015,38 +2015,35 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                 }
                 this.notify(|| Event::Started { id: task_id });
-                let preflight_failures = if task.inputs.len() > 1
-                    && !missing.is_empty() {
-                    task.inputs.iter().map(|logical| logical.failure.clone()).collect::<Vec<_>>()
-                } else { Vec::new() };
-                this.admit_missing_inputs(&mut task, &missing);
                 // Claims belong to the dispatched request. Archive depth still
                 // belongs to the original recursive tree.
                 let dispatch_depth = depth - this.request.start_depth + 1;
                 this.observer.claim_sources(Path::new(&task.entry().entry_path), &task.owned_paths,
                     dispatch_depth, task.inputs.iter().map(|logical| &logical.input), observations)?;
                 let owner_path = PathBuf::from(&task.entry().entry_path);
-                // Task preflight precedes segment queueing. Keep single missing-
-                // volume failures on the existing one-replacement retry path.
-                let admission = task.inputs.iter().all(|logical| logical.failure.as_ref().is_some_and(|failure|
-                    matches!(failure.context.as_deref(), Some(super::FailureContext::InputAdmission { .. }))));
-                let discovery_blocked = task.inputs.iter().all(|logical| logical.failure.as_ref().is_some_and(|failure|
-                    matches!(failure.context.as_deref(), Some(super::FailureContext::Discovery { .. }))));
-                let single_volume_retry = task.inputs.len() == 1 && task.inputs[0].failure.as_ref()
+                let discovery_blocked = task.inputs.iter().all(failed_discovery);
+                // A shared admission failure belongs to the carrier. Preserve the
+                // original segment failures for display and scan receipts. Only a
+                // single input can continue through the volume replacement path.
+                let single = task.inputs.len() == 1;
+                let admission = !missing.is_empty() && !discovery_blocked;
+                if single && admission {
+                    task.inputs[0].failure = Some(missing_input_failure(std::mem::take(&mut missing)));
+                }
+                let single_volume_retry = single && task.inputs[0].failure.as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::MissingVolume);
                 if !single_volume_retry && (admission || discovery_blocked) {
-                    let failure = task.inputs[0].failure.as_ref().expect("task preflight failure");
+                    let failure = if admission { missing_input_failure(missing) }
+                        else { task.inputs[0].failure.as_ref().unwrap().clone() };
                     // task_started in main registers segment rows even when task
                     // preflight prevents execution. Queued here only registers the
                     // observer row; no segment is submitted to the scheduler.
                     if task.inputs.len() > 1 && this.observer.worker_updates() == super::WorkerUpdates::All {
                         for (index, id) in this.queue_inputs(&task, task_id, &[]).into_iter().enumerate() {
                             let logical = &task.inputs[index];
-                            let original = if discovery_blocked { logical.failure.as_ref() }
-                                else { preflight_failures.get(index).and_then(Option::as_ref) };
                             this.notify(|| Event::Finished {
                                 id,
-                                result: original.map_or_else(|| super::TaskCompletion {
+                                result: logical.failure.as_ref().map_or_else(|| super::TaskCompletion {
                                     status: super::TaskStatus::Skipped, failure: None, output: None,
                                 }, super::TaskCompletion::failed),
                             });
@@ -2055,17 +2052,16 @@ impl<'run, O: Observer> Run<'run, O> {
                     let show_segments = watch_root && task.inputs.len() > 1;
                     let mut completed: Vec<_> = if this.request.mode == Mode::Scan || discovery_blocked || show_segments {
                         // main scan_items still projects every original descriptor.
-                        task.inputs.iter().enumerate().map(|(index, logical)| {
+                        task.inputs.iter_mut().map(|logical| {
                             let mut result = receipt(&logical.input, task.source, depth);
                             if this.request.mode == Mode::Scan || this.watch_view_layout() {
                                 result.scan_layout = super::ScanLayout::from_input(&logical.input, this.request.mode);
                             }
-                            result.password = logical.password.clone();
-                            result.volume_attempts = logical.input.volume_attempts.clone();
+                            result.password = logical.password.take();
+                            result.volume_attempts = logical.input.volume_attempts.take();
                             // scan_items gives the original node failure precedence
                             // over the terminal task's admission failure.
-                            result.failure = if discovery_blocked { logical.failure.clone() }
-                                else { preflight_failures.get(index).cloned().flatten() };
+                            result.failure = logical.failure.take();
                             result
                         }).collect()
                     } else {
@@ -2101,7 +2097,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         outcome.scan_failures.push(ScanTaskFailure {
                             path: owner_path,
                             archives: 0..completed.len(),
-                            preflight: Some(Box::new(failure.clone())),
+                            preflight: Some(Box::new(failure)),
                         });
                     }
                     outcome.archives = completed.into();
@@ -2216,6 +2212,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut retry = retry.filter(|_| !multi);
                 let mut volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&task);
                 let mut physical_sources = task.owned_paths;
+                drop(task.primary);
                 let mut superseded_candidates = HashSet::new();
                 let source = task.source;
                 let mut slots = planned_slots.into_iter();
@@ -2287,9 +2284,13 @@ impl<'run, O: Observer> Run<'run, O> {
                     if let Some(context) = retry_context {
                         this.notify(|| Event::ResolvingVolumes { id });
                         stage("missing_volume", cancel).await?;
+                        let missing = match executed.result.failure.as_ref().and_then(|failure| failure.context.as_deref()) {
+                            Some(super::FailureContext::InputAdmission { missing_paths }) => missing_paths,
+                            _ => &missing,
+                        };
                         let replacement = discovery::retry_volume(
                             &executed.input, &executed.result.source_paths,
-                            &missing,
+                            missing,
                             &context,
                             this.options_at(depth)?,
                             &candidates,
@@ -2349,17 +2350,13 @@ impl<'run, O: Observer> Run<'run, O> {
                                 {
                                     completed_family = None;
                                 }
-                                this.admit_missing_inputs(&mut replacement, &missing);
+                                if !missing.is_empty() && !failed_discovery(&replacement.inputs[0]) {
+                                    replacement.inputs[0].failure = Some(missing_input_failure(missing));
+                                }
                                 this.observer.claim_sources(Path::new(&replacement.entry().entry_path),
                                     &replacement.owned_paths, dispatch_depth,
                                     replacement.inputs.iter().map(|logical| &logical.input), observations)?;
-                                attempted = replacement.entry().volume_attempts.as_ref().map(|_| {
-                                    replacement
-                                        .entry()
-                                        .physical_paths()
-                                        .map(path_key)
-                                        .collect::<Vec<_>>()
-                                });
+                                attempted = this.attempted_paths(replacement.entry(), depth);
                                 split_input = replacement.entry().mode.structured()
                                     || replacement.entry().physical_paths().nth(1).is_some();
                                 volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&replacement);
@@ -2405,7 +2402,9 @@ impl<'run, O: Observer> Run<'run, O> {
                         result.volume_attempts = input.volume_attempts.clone();
                     }
                     if this.request.mode == Mode::Scan {
-                        result.volume_attempts = Arc::make_mut(&mut input).volume_attempts.take();
+                        if input.volume_attempts.is_some() {
+                            result.volume_attempts = Arc::make_mut(&mut input).volume_attempts.take();
+                        }
                         if result
                             .failure
                             .as_ref()
@@ -2415,7 +2414,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         }
                     }
                     if result.failure.is_none() {
-                        superseded_candidates.extend(attempted.into_iter().flatten());
+                        superseded_candidates.extend(attempted);
                     }
                     let replacement_matches = replacement_checkpoint.as_ref()
                         .is_some_and(|previous| previous.same_report_input(&input));
@@ -3149,21 +3148,6 @@ impl<'run, O: Observer> Run<'run, O> {
         (generations, missing, observations)
     }
 
-    fn admit_missing_inputs(&self, task: &mut Task, missing: &[PathBuf]) {
-        if missing.is_empty() { return; }
-        // main has a task-level discovery blocker only when every segment
-        // failed discovery. Otherwise admission precedes all segment work.
-        if task.inputs.iter().all(|logical| logical.failure.as_ref().is_some_and(|failure|
-            matches!(failure.context.as_deref(), Some(super::FailureContext::Discovery { .. }))))
-        { return; }
-        let failure = Failure::new(FailureKind::MissingVolume,
-            crate::core::i18n::Language::En.text("failure.missing_volume"))
-            .with_context(super::FailureContext::InputAdmission { missing_paths: missing.to_vec() });
-        for logical in &mut task.inputs {
-            logical.failure = Some(failure.clone());
-        }
-    }
-
     fn requested_generation(&self, task: &Task, watch_root: bool) -> Option<SourceGenerations> {
         if !watch_root || task.owned_paths.len() < 2 { return None; }
         let mut generations = HashMap::new();
@@ -3272,6 +3256,17 @@ impl<'run, O: Observer> Run<'run, O> {
         }
     }
 
+    fn attempted_paths(&self, input: &ArchiveInput, depth: usize) -> Vec<String> {
+        // A root scan without generated inputs has neither source cleanup nor
+        // generated-source receipts to narrow to the selected volumes.
+        if input.volume_attempts.is_none() || (self.request.mode == Mode::Scan
+            && depth == self.request.start_depth && self.generated_sources.is_empty())
+        {
+            return Vec::new();
+        }
+        input.physical_paths().map(path_key).collect()
+    }
+
     async fn execute_segment(
         self: &Arc<Self>, logical: LogicalInput, slot: SegmentSlot, source: DiscoverySource,
         depth: usize, multi: bool, carrier: Option<&Path>, versions: Option<&SourceGenerations>,
@@ -3281,13 +3276,7 @@ impl<'run, O: Observer> Run<'run, O> {
         if multi { self.notify(|| Event::Started { id }); }
         let mut outcome = Outcome::default();
         let before_worker = logical.failure.is_some();
-        let attempted = logical.input.volume_attempts.as_ref().map(|_| {
-            logical
-                .input
-                .physical_paths()
-                .map(path_key)
-                .collect::<Vec<_>>()
-        });
+        let attempted = self.attempted_paths(&logical.input, depth);
         let mut executed = if let Some(checkpoint) = slot.recovery.retained(&self.request) {
             let input = checkpoint.shared_input();
             let mut result = checkpoint.result(depth);
@@ -4461,6 +4450,16 @@ fn output_create_failure(error: io::Error, path: &Path) -> Failure {
         }
     }
     failure
+}
+
+fn failed_discovery(logical: &LogicalInput) -> bool {
+    matches!(logical.failure.as_ref().and_then(|failure| failure.context.as_deref()),
+        Some(super::FailureContext::Discovery { .. }))
+}
+
+fn missing_input_failure(missing_paths: Vec<PathBuf>) -> Failure {
+    Failure::new(FailureKind::MissingVolume, crate::core::i18n::Language::En.text("failure.missing_volume"))
+        .with_context(super::FailureContext::InputAdmission { missing_paths })
 }
 
 fn file_failure(error: io::Error) -> Failure {

@@ -1246,20 +1246,6 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
             }
         }
         assert!(matches!(run.task_admission(&task, &generations, &absent, false, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
-        task.inputs[0].failure = Some(Failure::new(FailureKind::Unsupported, "discovery")
-            .with_context(super::super::FailureContext::Discovery {
-                discovery: DiscoverySource::Embedded, reason: "unsupported".into(),
-                path: path.clone(),
-            }));
-        run.admit_missing_inputs(&mut task, &absent);
-        assert_eq!(task.inputs[0].failure.as_ref().unwrap().kind, FailureKind::Unsupported);
-        let input = task.inputs[0].input.clone();
-        task.inputs.push(LogicalInput { input, password: None, failure: None });
-        run.admit_missing_inputs(&mut task, &absent);
-        assert!(task.inputs.iter().all(|logical| matches!(logical.failure.as_ref().unwrap().context.as_deref(),
-            Some(super::super::FailureContext::InputAdmission { .. }))));
-        task.inputs.pop();
-        task.inputs[0].failure = None;
         if count == 2 {
             let input = task.inputs[0].input.clone();
             task.inputs.push(LogicalInput { input, password: Some(Arc::from("known")), failure: None });
@@ -1328,17 +1314,20 @@ fn discovery_blocked_tasks_register_display_segments_without_executing_them() {
         let events = Mutex::new(Vec::new());
         let observer = |event: Event| { events.lock().unwrap().push(event); };
         let run = test_run(&engine, &request, &observer);
-        let inputs = (0..count).map(|index| LogicalInput {
-            input: ArchiveInput::file(path.to_string_lossy().into_owned(), "zip".into(), "carrier".into()),
+        // A departed sibling must not replace an already blocked group's diagnostics.
+        let owned_paths: Vec<_> = [path.clone(), path.with_extension("missing")].into_iter()
+            .take(count).map(|p| p.to_string_lossy().into_owned()).collect();
+        let inputs = owned_paths.iter().enumerate().map(|(index, member)| LogicalInput {
+            input: ArchiveInput::file(member.clone(), "zip".into(), "carrier".into()),
             password: Some(Arc::from("known")),
             failure: Some(Failure::new(if index == 0 { FailureKind::Unsupported } else { FailureKind::Damaged },
                 "discovery detail").with_context(super::super::FailureContext::Discovery {
                     discovery: DiscoverySource::Embedded, reason: "unsupported".into(),
-                    path: path.clone(),
+                    path: PathBuf::from(member),
                 })),
         }).collect();
         let task = Task {
-            primary: None, inputs, owned_paths: vec![path.to_string_lossy().into_owned()],
+            primary: None, inputs, owned_paths,
             source: DiscoverySource::Embedded,
             context: Some(discovery::TaskContext::Report(Arc::new(crate::scan::scope::NativeDiscoveryScope::new(
                 path.parent().unwrap().to_string_lossy().into_owned(), Some(0), Vec::new())))),

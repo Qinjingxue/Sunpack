@@ -1278,12 +1278,10 @@ impl ReaderManager {
             .handles
             .lock()
             .map_err(|_| io::Error::other("reader manager handle lock poisoned"))?;
-        let existing = handles.get(canonical.as_path()).and_then(Weak::upgrade);
-        if let Some(existing) = &existing {
-            if existing.physical == physical {
-                return Ok(Arc::clone(existing));
-            }
-        }
+        let existing = match handles.get(canonical.as_path()).and_then(Weak::upgrade) {
+            Some(source) if source.physical == physical => return Ok(source),
+            other => other,
+        };
         let source = Arc::new(FileSource {
             identity: FileIdentity {
                 path: Arc::from(canonical),
@@ -1437,9 +1435,13 @@ pub(crate) fn clear_idle_reader_bookkeeping() {
     }
 }
 
-pub(crate) fn invalidate_reader_path(path: &Path) {
+pub(crate) fn invalidate_reader_path<P: AsRef<Path>>(path: impl FnOnce() -> P) {
     let Some(manager) = MANAGER.get() else { return };
-    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // A catalog replay can visit every file while no reader is active.
+    // Only registered sources can be detached. Resolve aliases outside the lock.
+    if manager.handles.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+    let path = path();
+    let path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
     let mut handles = manager.handles.lock().unwrap_or_else(|e| e.into_inner());
     // Do not close a source used by an older request. Its late block loads
     // carry its source id and cannot repopulate the new source's cache.

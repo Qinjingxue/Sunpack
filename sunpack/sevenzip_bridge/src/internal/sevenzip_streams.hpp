@@ -735,8 +735,9 @@ namespace sunpack::sevenzip
               named_slot_(named_slot),
               named_volume_unconfirmed_(named_slot && *named_slot != 0 && ranges->unconfirmed_volume)
         {
+            // Slices of one carrier need only one stored path. Reserve for
+            // distinct volumes once a second physical path actually appears.
             ranges_.reserve(count);
-            paths_.reserve(count);
             struct PhysicalInput
             {
                 std::size_t path_index = SIZE_MAX;
@@ -781,6 +782,7 @@ namespace sunpack::sevenzip
                         }
                         previous = current;
                         current = {paths_.size(), size};
+                        if (paths_.size() == 1) paths_.reserve(count);
                         paths_.push_back(input.path);
                     }
                 }
@@ -1032,6 +1034,20 @@ namespace sunpack::sevenzip
         {
             // Both IInStream::Seek and Windows file positions use signed offsets.
             if (length > static_cast<UInt64>((std::numeric_limits<Int64>::max)()) - total_size_) return false;
+            // Observation uses logical offsets. Physically adjacent slices
+            // can share a read only under the same handle generation guard.
+            if (!ranges_.empty())
+            {
+                auto &last = ranges_.back();
+                if (last.path_index == path_index && last.view == view && last.reversed == reversed &&
+                    (reversed ? start + length == last.start : last.start + last.length == start))
+                {
+                    if (reversed) last.start = start;
+                    last.length += length;
+                    total_size_ += length;
+                    return true;
+                }
+            }
             ranges_.push_back({path_index, start, length, total_size_, reversed, view});
             total_size_ += length;
             return true;
@@ -1068,6 +1084,14 @@ namespace sunpack::sevenzip
                 const auto &cached = ranges_[cached_index_];
                 if (position >= cached.virtual_offset && position - cached.virtual_offset < cached.length)
                     return cached_index_;
+                // Sequential reads cross one extent at a time. Empty parts
+                // and seeks past the next extent still use the binary search.
+                if (cached_index_ + 1 < ranges_.size())
+                {
+                    const auto &next = ranges_[cached_index_ + 1];
+                    if (position >= next.virtual_offset && position - next.virtual_offset < next.length)
+                        return cached_index_ + 1;
+                }
             }
             const auto upper = std::upper_bound(
                 ranges_.begin(), ranges_.end(), position,

@@ -26,16 +26,6 @@ impl AsRef<[u8]> for Blob {
         self
     }
 }
-impl PartialEq<Vec<u8>> for Blob {
-    fn eq(&self, other: &Vec<u8>) -> bool {
-        self.as_ref() == other.as_slice()
-    }
-}
-impl<const N: usize> PartialEq<&[u8; N]> for Blob {
-    fn eq(&self, other: &&[u8; N]) -> bool {
-        self.as_ref() == other.as_slice()
-    }
-}
 impl From<Vec<u8>> for Blob {
     fn from(bytes: Vec<u8>) -> Self {
         Self::Memory(bytes)

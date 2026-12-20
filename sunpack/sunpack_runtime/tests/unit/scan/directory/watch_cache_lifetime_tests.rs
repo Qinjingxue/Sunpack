@@ -136,6 +136,7 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
         assert!(during.candidate_paths(&publish_scope).is_empty());
         let published = during.publish_outputs(&[publish_path], &[publish_scope], &publish_options, None).unwrap();
         assert_eq!(published.len(), 1);
+        assert_eq!(published[0].1, HashSet::from([String::from("result")]));
     }))));
 
     let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, None).unwrap();
@@ -211,7 +212,13 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();
     assert!(crate::postprocess::watch_content_changed(adopted.size, adopted.mtime,
         &adopted.file_id(), adopted.change_usn, &current));
-    fs::remove_file(&file).unwrap();
+    // A deletion between enumeration and identity capture must retire the
+    // earlier observation, even if the enumerated size and mtime match.
+    let departing = file.clone();
+    AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || fs::remove_file(departing).unwrap()))));
+    options.catalog_baseline(&catalog, &scope, None).unwrap();
+    assert!(catalog.observation(file.to_str().unwrap()).is_none());
+    assert!(catalog.candidate_paths(&scope).is_empty());
     fs::remove_dir(&root).unwrap();
 }
 

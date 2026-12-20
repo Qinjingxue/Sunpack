@@ -129,6 +129,21 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     assert_eq!(pending.output_identities[&moved], "moved-id");
     assert!(!pending.output_identities.contains_key(&second));
     drop(pending);
+    // Recovery can replay both the original and work-directory spelling.
+    // Once they converge, neither task's active output may disappear.
+    let work = base.join("work").to_string_lossy().into_owned();
+    append(5, outputs(vec![
+        OutputChange::Start { task: moved.clone(), output: first.clone(), identity: "one".into() },
+        OutputChange::Start { task: work.clone(), output: second.clone(), identity: "two".into() },
+        OutputChange::Relocate {
+            source: work.clone(), leaf: work, destination: moved.clone(), identity: "moved-id".into(),
+        },
+    ]));
+    resumed.replay_segment(&journal, 4, 5).unwrap();
+    let pending = resumed.pending(&owner).unwrap();
+    assert!(pending.active_outputs.contains(&moved, &first));
+    assert!(pending.active_outputs.contains(&moved, &second));
+    drop(pending);
     let mut operations = NativeWatchOperations::empty();
     operations.finish_pending(&owner, None);
     resumed.apply(&operations);

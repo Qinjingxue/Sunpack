@@ -1053,7 +1053,7 @@ impl Watch {
         // reservations. Other lookups can still reach the journal.
         let external = self.external.current.read().unwrap();
         if let Some(external) = external.as_ref() {
-            let published = external.catalog.publish_outputs(paths, &external.scopes, &external.options, None)?;
+            let published = external.catalog.publish_outputs(paths, external.scopes.iter(), &external.options, None)?;
             if let Some(hub) = external.hub.upgrade().filter(|_| !published.is_empty()) {
                 hub.update(|signals| signals.published_outputs.extend(published));
             }
@@ -1204,7 +1204,7 @@ struct Signals {
     monitor_commands: Vec<(bool, CommandReply<bool>)>,
     password_changed: bool,
     foreground_finished: bool,
-    published_outputs: Vec<(String, String)>,
+    published_outputs: Vec<(String, HashSet<String>)>,
     maintenance: bool,
     volumes: VolumeChanges,
     rebuild: Vec<CommandReply<bool>>,
@@ -2877,7 +2877,7 @@ impl Scheduler {
         request.deep = root.deep;
         request.passwords = Arc::clone(&self.settings.user_passwords);
         request.password_snapshot = Some(self.passwords.snapshot());
-        request.password_scope = Some(root.path.clone());
+        request.password_scope = Some(root.path);
         request.discovery_scope = Some(scope.clone());
         request.watch_catalog = Some(Arc::clone(&self.catalog));
         let index = Arc::clone(&self.dedup);
@@ -3511,7 +3511,7 @@ impl Scheduler {
         let confirmation = retry.take();
         let snapshot = self.engine.run_stage("watch_config_reload", Origin::Watch, || config::reload_snapshot(&self.cwd))??;
         let config_changed = *self.settings != snapshot.config;
-        let scheduler_changed = scheduler_configuration_changed(&self.settings, &snapshot.config);
+        let scheduler_changed = config_changed && scheduler_configuration_changed(&self.settings, &snapshot.config);
         // ReplaceFileW can briefly hide the user file. A replacement event
         // applies immediately. Only a deletion needs confirmation before
         // defaults can restart the scheduler and replay volume blockers.
@@ -3894,12 +3894,22 @@ impl Scheduler {
                 if let Some(error) = failure { return Err(error); }
             }
             if self.enabled() && !signals.published_outputs.is_empty() && self.journal.state().has_volume_waiters() {
-                let buckets: HashSet<_> = signals.published_outputs.into_iter().map(|(root, output)|
-                    (watch_path_key(&root), crate::scan::catalog::catalog_stem(&output))).collect();
+                // Merge overlapping publications outside the Hub lock. A single
+                // publication transfers its bucket set without rehashing it.
+                let mut buckets = HashMap::new();
+                for (root, stems) in signals.published_outputs {
+                    match buckets.entry(watch_path_key(&root)) {
+                        std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(stems); }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().extend(stems),
+                    }
+                }
                 let mut retried = HashSet::new();
-                for (root, stem) in buckets {
+                for (root, stems) in buckets {
                     if let Some((_, scope)) = self.roots.get(&root) {
-                        self.retry_volume_peers(&scope.clone(), &stem, &mut retried)?;
+                        let scope = scope.clone();
+                        for stem in stems {
+                            self.retry_volume_peers(&scope, &stem, &mut retried)?;
+                        }
                     }
                 }
             }
@@ -5256,7 +5266,7 @@ impl Scheduler {
         self.journal.commit(true, |_| {
             Ok(
                 crate::watch_store::NativeWatchOperations::password_generation(
-                    generation, signature.to_owned(),
+                    generation, signature,
                 ),
             )
         })?;
@@ -5386,6 +5396,14 @@ impl Scheduler {
         route_blocker(entry, &self.roots)
     }
 
+    fn publish_recovered_outputs(&self, paths: &[String], dependency: Option<&str>) -> io::Result<()> {
+        if paths.is_empty() { return Ok(()); }
+        let scopes = self.roots.values().map(|(_, scope)| scope);
+        let published = self.catalog.publish_outputs(paths, scopes, &self.deep_options, dependency)?;
+        if !published.is_empty() { self.hub.update(|signals| signals.published_outputs.extend(published)); }
+        Ok(())
+    }
+
     fn recover_pending(&mut self, roots: Option<&HashSet<String>>) -> io::Result<()> {
         let state = self.journal.state();
         let settled = recover_flattens(&self.journal, state.runtime_keys("flatten|"), |record| {
@@ -5404,9 +5422,7 @@ impl Scheduler {
         }, |batch, id| { self.flatten_retries.entry(batch.to_owned()).or_default().insert(id); })?;
         self.recover_source_cleanup(roots, SOURCE_DELETE_PREFIX)?;
         self.recover_continuations(roots)?;
-        let scopes = self.roots.values().map(|(_, scope)| scope.clone()).collect::<Vec<_>>();
-        let published = self.catalog.publish_outputs(&settled, &scopes, &self.deep_options, None)?;
-        if !published.is_empty() { self.hub.update(|signals| signals.published_outputs.extend(published)); }
+        self.publish_recovered_outputs(&settled, None)?;
         let journal = Arc::clone(&self.journal);
         let state = journal.state();
         let flatten_owners: HashSet<_> = state
@@ -5676,9 +5692,7 @@ impl Scheduler {
         })?;
         if !settled.is_empty() {
             self.recover_source_cleanup(None, &format!("{SOURCE_DELETE_PREFIX}{batch}|"))?;
-            let scopes: Vec<_> = self.roots.values().map(|(_, scope)| scope.clone()).collect();
-            let published = self.catalog.publish_outputs(&settled, &scopes, &self.deep_options, scope.as_deref())?;
-            if !published.is_empty() { self.hub.update(|signals| signals.published_outputs.extend(published)); }
+            self.publish_recovered_outputs(&settled, scope.as_deref())?;
         }
         Ok(())
     }
@@ -6596,8 +6610,8 @@ impl Scheduler {
         } else {
             let paths: Vec<_> = completed.outputs.keys().cloned().collect();
             self.ensure_dependency_observers(&active.root, paths.iter().map(PathBuf::from))?;
-            let scopes: Vec<_> = self.roots.values().map(|(_, scope)| scope.clone()).collect();
-            self.catalog.publish_outputs(&paths, &scopes, &self.deep_options, Some(&active.root))?
+            let scopes = self.roots.values().map(|(_, scope)| scope);
+            self.catalog.publish_outputs(&paths, scopes, &self.deep_options, Some(&active.root))?
         };
         let coalesced_from = completed.result.as_ref().ok().and_then(|outcome| outcome.coalesced_from);
         let mut unfinished = HashSet::new();

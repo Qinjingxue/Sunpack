@@ -733,7 +733,10 @@ void check_prefetch_virtual_inputs()
               "range prefetch respects embedded payload offsets and clipped range ends");
         auto view = std::make_shared<ReadView>();
         view->physical_size = 257;
-        view->spans = {{182, 257, true}, {107, 182, false}, {0, 107, false}};
+        // Split contiguous runs in each direction. Clipping the first
+        // reversed span must still preserve the logical stream after merging.
+        view->spans = {{215, 257, true}, {182, 215, true},
+                       {107, 148, false}, {148, 182, false}, {0, 107, false}};
         a.view = view;
         CMyComPtr<IInStream> mapped(new MultiRangeInStream({a, b, c}, nullptr, {true, 64}));
         for (unsigned offset = 0; offset < sizeof(bytes); offset += 17) {
@@ -857,11 +860,16 @@ void check_output_path_reservations()
     check(interrupted.directories && interrupted.directories->count(L"new") == 1,
         "resumed allocation updated the existing reservation table directly");
 
+    OutputPathAllocator concurrent(root);
+    concurrent.allocate(L"logs/a.txt", true);
     std::filesystem::create_directories(root / L"logs");
     { std::ofstream existing(root / L"logs" / L"a.txt"); existing << "existing"; }
+    { std::ofstream existing(root / L"logs" / L"a(1).txt"); existing << "numbered"; }
+    check(concurrent.allocate(L"logs/a.txt", true) == std::filesystem::path(L"logs\\a(2).txt"),
+        "duplicate output skips a numbered file created after the initial empty check");
     OutputPathAllocator populated(root);
-    check(populated.allocate(L"logs/a.txt", false) == std::filesystem::path(L"logs\\a(1).txt"),
-        "a populated output reuses its existing directory and leaves its original file untouched");
+    check(populated.allocate(L"logs/a.txt", false) == std::filesystem::path(L"logs\\a(2).txt"),
+        "a populated output reuses its existing directory and skips existing numbered files");
     std::filesystem::remove_all(root);
 }
 

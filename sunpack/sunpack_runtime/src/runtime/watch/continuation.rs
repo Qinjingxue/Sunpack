@@ -209,29 +209,15 @@ impl Scheduler {
                 continuation.relocate(&path, output.as_deref());
             }
         }
-        let paths = continuation.event["output_dirs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(watch_path_key)
-            .collect::<Vec<_>>();
-        if publish && !paths.is_empty() {
-            let scopes: Vec<_> = self
-                .roots
-                .values()
-                .map(|(_, scope)| scope.clone())
-                .collect();
-            let published = self.catalog.publish_outputs(
-                &paths,
-                &scopes,
-                &self.deep_options,
-                Some(&continuation.root),
-            )?;
-            self.hub
-                .update(|signals| signals.published_outputs.extend(published));
-        }
         if publish {
+            let paths = continuation.event["output_dirs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            self.publish_recovered_outputs(&paths, Some(&continuation.root))?;
             self.journal.log(continuation.event);
         }
         self.journal.commit(true, |_| {

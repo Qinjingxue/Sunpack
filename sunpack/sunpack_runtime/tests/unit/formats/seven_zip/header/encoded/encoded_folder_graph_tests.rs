@@ -16,7 +16,8 @@ fn lzma2_encoded_coder_requires_declared_size_and_end_marker() {
     let decode = |data: &[u8], size| {
         decode_seven_zip_encoded_coder(CoderInput::Borrowed(data), &coder, size)
     };
-    assert_eq!(decode(&packed, 512).unwrap(), b"test".repeat(128));
+    let expected = b"test".repeat(128);
+    assert_eq!(decode(&packed, 512).unwrap().as_ref(), expected);
     for wrong_size in [0, 1, 511, 513] {
         assert!(decode(&packed, wrong_size).is_err());
     }
@@ -31,8 +32,8 @@ fn lzma2_encoded_coder_requires_declared_size_and_end_marker() {
             &large_dictionary,
             512
         )
-        .unwrap(),
-        b"test".repeat(128)
+        .unwrap().as_ref(),
+        expected
     );
 }
 
@@ -52,7 +53,7 @@ fn lz4_encoded_coder_checks_size_properties_and_checksum() {
     };
     assert_eq!(
         decode_seven_zip_encoded_coder(CoderInput::Borrowed(bytes.as_slice()), &coder, 4)
-            .unwrap(),
+            .unwrap().as_ref(),
         b"test"
     );
     for wrong_size in [0, 3, 5, 64 * 1024 * 1024 + 1] {
@@ -481,7 +482,7 @@ fn decoder_follows_bind_pairs_instead_of_coder_declaration_order() {
     };
     let decoded =
         decode_seven_zip_encoded_folder(&[b"test".to_vec().into()], &folder).unwrap();
-    assert_eq!(decoded, b"test");
+    assert_eq!(decoded.as_ref(), b"test");
 }
 
 #[test]

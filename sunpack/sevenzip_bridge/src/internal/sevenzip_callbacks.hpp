@@ -487,7 +487,7 @@ namespace sunpack::sevenzip
         std::filesystem::path allocate(std::filesystem::path requested, bool initially_empty, bool is_directory = false)
         {
             requested.make_preferred();
-            if (is_directory) { return directory(requested, initially_empty); }
+            if (is_directory) { return directory(std::move(requested), initially_empty); }
             if (!requested.has_parent_path()) return allocate_name(std::move(requested), initially_empty, false);
             auto resolved = directory(requested.parent_path(), initially_empty);
             resolved /= requested.filename();
@@ -495,7 +495,7 @@ namespace sunpack::sevenzip
         }
 
     private:
-        std::filesystem::path directory(const std::filesystem::path &requested, bool initially_empty)
+        std::filesystem::path directory(std::filesystem::path cursor, bool initially_empty)
         {
             if (!directories_) directories_ = std::make_unique<DirectoryReservations>();
             auto &directories = *directories_;
@@ -505,7 +505,6 @@ namespace sunpack::sevenzip
                 std::filesystem::path name;
             };
             std::vector<MissingDirectory> missing;
-            auto cursor = requested;
             std::filesystem::path parent;
             for (;;)
             {
@@ -529,29 +528,31 @@ namespace sunpack::sevenzip
             return parent;
         }
 
-        std::filesystem::path allocate_name(std::filesystem::path requested, bool initially_empty, bool is_directory)
+        bool reserve_name(const std::filesystem::path &path, std::wstring &key,
+                          bool skip_lookup, bool reuse_directory)
         {
             auto &used = names_->used;
-            // The components were sanitized before allocation, and the
-            // resolved parent uses native separators. Only case varies here.
-            auto key = lower_text(requested.native());
-            // Keep the common empty-output case to one hash-set insertion.
-            if (initially_empty)
+            // Only original names in an initially empty root use this fast
+            // path. Another writer may already have taken a numbered name.
+            if (skip_lookup)
             {
                 const auto reservation = used.insert(std::move(key));
-                if (reservation.second) { return requested; }
-                key = *reservation.first;
+                if (!reservation.second) key = *reservation.first;
+                return reservation.second;
             }
-            if (!initially_empty && used.find(key) == used.end())
-            {
-                std::error_code error;
-                const auto status = std::filesystem::status(root_ / requested, error);
-                if (!std::filesystem::exists(status) || (is_directory && std::filesystem::is_directory(status)))
-                {
-                    used.insert(std::move(key));
-                    return requested;
-                }
-            }
+            if (used.find(key) != used.end()) return false;
+            std::error_code error;
+            const auto status = std::filesystem::status(root_ / path, error);
+            if (std::filesystem::exists(status) && !(reuse_directory && std::filesystem::is_directory(status)))
+                return false;
+            used.insert(std::move(key));
+            return true;
+        }
+
+        std::filesystem::path allocate_name(std::filesystem::path requested, bool initially_empty, bool is_directory)
+        {
+            auto key = lower_text(requested.native());
+            if (reserve_name(requested, key, initially_empty, is_directory)) return requested;
             auto &numbers = names_->next_numbers;
             auto &next = (numbers ? *numbers : numbers.emplace())[key];
             if (next == 0) { next = 1; }
@@ -562,23 +563,8 @@ namespace sunpack::sevenzip
             {
                 auto candidate = parent / (stem + L"(" + std::to_wstring(next++) + L")" + extension);
                 auto candidate_key = lower_text(candidate.native());
-                if (available(candidate, candidate_key))
-                {
-                    used.insert(std::move(candidate_key));
-                    return candidate;
-                }
+                if (reserve_name(candidate, candidate_key, false, false)) return candidate;
             }
-        }
-
-    private:
-        bool available(const std::filesystem::path &path, const std::wstring &key) const
-        {
-            // A queued or failed async write still owns its name. Never wait
-            // for it to appear on disk; every conflict advances the number.
-            const auto &used = names_->used;
-            if (used.find(key) != used.end()) { return false; }
-            std::error_code error;
-            return !std::filesystem::exists(root_ / path, error);
         }
 
         struct ReservedNames {

@@ -1764,10 +1764,10 @@ impl NativeWatchCatalog {
     /// Publish settled output trees as ordinary inventory, never as arrivals.
     /// The catalog lock also excludes concurrent scans until all aliases have
     /// baselines and the process-local reservations have been released.
-    pub(crate) fn publish_outputs(
-        &self, paths: &[String], scopes: &[crate::scan::scope::NativeDiscoveryScope],
+    pub(crate) fn publish_outputs<'a>(
+        &self, paths: &[String], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
         options: &NativeDirectoryScanOptions, dependency_root: Option<&str>,
-    ) -> std::io::Result<Vec<(String, String)>> {
+    ) -> std::io::Result<Vec<(String, HashSet<String>)>> {
         let records = crate::watch_store::active_outputs::records(&self.outputs, paths);
         if records.is_empty() { return Ok(Vec::new()); }
         let mut tables = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1775,6 +1775,7 @@ impl NativeWatchCatalog {
         let mut published = Vec::new();
         for scope in scopes {
             let mut covered = HashSet::new();
+            let mut buckets = HashSet::new();
             let dependency = dependency_root == Some(scope.key());
             for (key, record) in &records {
                 let contained = dependency || scope.contains_key(key);
@@ -1800,15 +1801,15 @@ impl NativeWatchCatalog {
                 let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
                 covered.insert(target_key.trim_end_matches('\\'));
-                let mut buckets = HashSet::new();
                 if let Some(table) = catalogs.get(scope.key()) {
                     for (_, row) in table.rows_at_or_under(target_key) {
-                        if !row.is_dir() && buckets.insert(catalog_stem(row.name())) {
-                            published.push((scope.root.clone(), row.path()));
-                        }
+                        if !row.is_dir() { buckets.insert(catalog_stem(row.name())); }
                     }
                 }
             }
+            // Volume retries consume stems. Keep one root per scope and avoid
+            // reconstructing a full output path only to split it again.
+            if !buckets.is_empty() { published.push((scope.root.clone(), buckets)); }
         }
         // Persist ordinary observations before releasing visibility. A restart
         // can then ignore old USN writes even before the root cursor catches up.
@@ -2480,7 +2481,10 @@ fn apply_catalog_scan(
         Some(table) => table,
         None => catalogs.entry(scope_key.to_owned()).or_default(),
     };
-    let needs_removal = !catalog.rows.is_empty();
+    // A newly published tree has no old rows to reconcile. Avoid indexing
+    // all its files a second time just to rediscover that nothing departed.
+    let needs_removal = errors.is_empty() && !catalog.rows.is_empty()
+        && (changed.is_none() || raw.len() <= 1 || catalog.rows_at_or_under(&target_key).next().is_some());
     let mut present = HashSet::new();
     let mut changed_paths = Vec::new();
     let mut mutated = false;
@@ -2494,9 +2498,6 @@ fn apply_catalog_scan(
             Some((key, row)) => (Arc::clone(key), Some(row)),
             None => (Arc::from(key), None),
         };
-        if needs_removal {
-            present.insert(Arc::clone(&key));
-        }
         let unchanged = old.is_some_and(|old| old.matches(&record));
         // Enumeration cannot prove that an observed path still names the same
         // file. Reuse Watch admission's identity/USN check, retaining its old
@@ -2515,6 +2516,11 @@ fn apply_catalog_scan(
                 Err(error) => return Err(error),
             }
         } else { None };
+        // The identity open can report a departure after enumeration.
+        // Such a row must not protect its previous generation from removal.
+        if needs_removal {
+            present.insert(Arc::clone(&key));
+        }
         if !unchanged || observation.is_some() {
             mutated = true;
             if changed.is_some() {
@@ -2531,7 +2537,7 @@ fn apply_catalog_scan(
             }
         }
     }
-    let removed_keys = if needs_removal && errors.is_empty() {
+    let removed_keys = if needs_removal {
         let removed: Vec<_> = catalog
             .rows_at_or_under(&target_key)
             .filter(|(key, row)| {

@@ -182,7 +182,7 @@ impl CatalogRow {
         });
         if !unchanged {
             self.cheap_anchor = None;
-            crate::io::reader::invalidate_reader_path(Path::new(&self.path()));
+            crate::io::reader::invalidate_reader_path(|| self.path());
         }
         let observation = match self.observation.as_mut() {
             Some(observation) => {
@@ -428,7 +428,7 @@ impl ScopeCatalog {
             {
                 if old.size() != record.size || old.mtime_ns() != record.mtime_ns {
                     old.cheap_anchor = None;
-                    crate::io::reader::invalidate_reader_path(Path::new(&record.path));
+                    crate::io::reader::invalidate_reader_path(|| &record.path);
                 }
                 old.size = record.size.unwrap_or(0);
                 old.mtime_ns = record.mtime_ns.unwrap_or(0);

@@ -410,7 +410,7 @@ fn compound_attempts_reuse_exact_layout_and_generation_only() {
     assert!(range_key != volume_key);
     assert!(attempts.proof(&volume_key).is_none());
     drop(sessions);
-    crate::io::reader::invalidate_reader_path(&tail);
+    crate::io::reader::invalidate_reader_path(|| &tail);
     let sessions = member_sessions(&input, NativeArchiveSession::new(input.entry_path.clone()).unwrap());
     assert!(Key::for_input(&input, &sessions).unwrap().0 != planned);
     let (fresh_key, fresh_attempts) = Key::for_input(&input, &sessions).unwrap();

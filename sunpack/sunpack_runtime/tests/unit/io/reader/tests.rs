@@ -767,7 +767,7 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     restore_generation_test_times(&writer, &metadata);
     set_generation_test_change_time(&writer, old_source.physical.windows.change_time);
     drop(writer);
-    invalidate_reader_path(&path);
+    invalidate_reader_path(|| &path);
     let current = manager().open_file(&path).unwrap();
     assert_eq!(old_source.physical, current.physical);
     manager()

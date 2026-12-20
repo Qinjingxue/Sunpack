@@ -1250,22 +1250,23 @@ impl NativeCandidateTable {
         }
         // Only other discovery routes consume the path claims. When Relations
         // covers the entire batch, no normalized path copies are needed here.
-        let mut claimed: HashSet<String> = HashSet::new();
+        // Both confirmed ownership and an unresolved relation exclude the
+        // path from ordinary detection. Speculative peers can still re-enter.
+        let mut excluded = HashSet::new();
         let mut speculative = HashSet::new();
-        let mut blocked: HashSet<String> = HashSet::new();
         let mut detection_residual = Vec::new();
         for &(index, confirmed) in &routes.relations {
             let Candidate::Relation(group) = &self.rows[index] else {
                 unreachable!();
             };
             if confirmed {
-                claimed.extend(group.owned_paths().map(path_key));
+                excluded.extend(group.owned_paths().map(path_key));
                 if include_embedded {
                     speculative.extend(group.speculative_paths()
                         .filter(|path| *path != group.entry_path()).map(path_key));
                 }
             } else {
-                blocked.extend(group.related_paths().map(path_key));
+                excluded.extend(group.related_paths().map(path_key));
             }
         }
         // Ordinary detection uses only the leading structure already read by
@@ -1279,7 +1280,7 @@ impl NativeCandidateTable {
             let anchor = table.relation_anchors[*file_index].as_ref().and_then(CheapAnchor::anchor);
             if super::root::RootRoute::from_facts(anchor, None) == super::root::RootRoute::Detection {
                 let key = path_key(&table.paths[*file_index]);
-                if !blocked.contains(&key) && claimed.insert(key) {
+                if excluded.insert(key) {
                     routes.detected.push(index);
                 }
             } else if include_embedded {
@@ -1290,12 +1291,12 @@ impl NativeCandidateTable {
         if !include_embedded { return Ok(routes); }
         // Preserve the former stage order: filesystem residuals, Relations
         // residuals, then Detection residuals.
-        let has_path_constraints =
-            !claimed.is_empty() || !blocked.is_empty() || !speculative.is_empty();
+        let unconstrained = excluded.is_empty() && speculative.is_empty();
+        let mut key = String::new();
         for (index, row) in self.rows.iter().enumerate() {
             if let Candidate::File(table, file_index) = row {
                 let residual = table.file_route(*file_index) == FILE_ROUTE_RESIDUAL;
-                if !has_path_constraints {
+                if unconstrained {
                     if residual {
                         routes.embedded.push(index);
                     }
@@ -1304,29 +1305,30 @@ impl NativeCandidateTable {
                 if !residual && speculative.is_empty() {
                     continue;
                 }
-                let key = path_key(&table.paths[*file_index]);
-                if speculative.contains(&key)
-                    || (residual && !claimed.contains(&key) && !blocked.contains(&key))
-                {
+                path_key_into(&table.paths[*file_index], &mut key);
+                if speculative.contains(&key) || (residual && !excluded.contains(&key)) {
                     routes.embedded.push(index);
                 }
             }
         }
         for index in relation_residual {
             if let Candidate::Relation(group) = &self.rows[index] {
-                if (claimed.is_empty() && blocked.is_empty())
-                    || group.related_paths().map(path_key)
-                        .all(|key| !claimed.contains(&key) && !blocked.contains(&key))
-                {
+                if excluded.is_empty() || group.related_paths().all(|path| {
+                    path_key_into(path, &mut key);
+                    !excluded.contains(&key)
+                }) {
                     routes.embedded.push(index);
                 }
             }
         }
+        if unconstrained {
+            routes.embedded.extend(detection_residual);
+            return Ok(routes);
+        }
         for index in detection_residual {
             if let Candidate::File(table, file_index) = &self.rows[index] {
-                let key = path_key(&table.paths[*file_index]);
-                if !speculative.contains(&key) && !claimed.contains(&key) && !blocked.contains(&key)
-                {
+                path_key_into(&table.paths[*file_index], &mut key);
+                if !speculative.contains(&key) && !excluded.contains(&key) {
                     routes.embedded.push(index);
                 }
             }
@@ -1449,18 +1451,21 @@ impl NativeCandidateTable {
             });
         }
         if ids.len() != self.rows.len() {
-            let positions: HashMap<_, _> = ids
-                .iter()
-                .enumerate()
-                .map(|(position, &index)| (index, position))
-                .collect();
+            // A single route already follows table order. Only interleaved
+            // routes need a reverse index to preserve their scan order.
+            let positions = (!ids.is_sorted()).then(|| {
+                ids.iter().enumerate().map(|(pos, &id)| (id, pos)).collect::<HashMap<_, _>>()
+            });
             let mut rows = Vec::with_capacity(ids.len());
             for (index, row) in std::mem::take(&mut self.rows).into_iter().enumerate() {
-                if let Some(&position) = positions.get(&index) {
-                    let remapped = rows.len();
-                    ids[position] = remapped;
-                    rows.push(row);
-                }
+                if rows.len() == ids.len() { break; }
+                let position = match &positions {
+                    Some(map) => map.get(&index).copied(),
+                    None => (ids[rows.len()] == index).then_some(rows.len()),
+                };
+                let Some(position) = position else { continue; };
+                ids[position] = rows.len();
+                rows.push(row);
             }
             self.rows = rows;
         }

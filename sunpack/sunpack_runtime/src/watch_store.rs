@@ -50,10 +50,6 @@ impl PathSet {
     pub(crate) fn contains(&self, path: &str) -> bool {
         self.0.contains_key(&watch_path_key(path))
     }
-    fn covers(&self, path: &str) -> bool {
-        let key = watch_path_key(path);
-        self.covers_key(&key)
-    }
     fn covers_key(&self, key: &str) -> bool {
         std::iter::successors(Some(key), |ancestor| ancestor.rsplit_once('\\').map(|(parent, _)| parent))
             .any(|ancestor| self.0.contains_key(ancestor))
@@ -69,8 +65,7 @@ impl PathSet {
         let spelling = (path != key).then_some(path);
         self.0.insert(key, spelling);
     }
-    fn retain_root(&mut self, path: &str) -> Vec<String> {
-        let key = watch_path_key(path);
+    fn retain_root(&mut self, path: &str, key: String) -> Vec<String> {
         if self.covers_key(&key) {
             return Vec::new();
         }
@@ -125,17 +120,31 @@ impl ActiveOutputs {
     }
 
     fn relocate(&mut self, relocate: impl Fn(&str) -> Option<String>) {
-        self.0 = std::mem::take(&mut self.0).into_iter()
-            .map(|(task, mut outputs)| {
-                let task = relocate(&task).unwrap_or(task);
-                for output in &mut outputs {
-                    if let Some(path) = relocate(output) {
-                        *output = path;
-                    }
+        // A wrapper and its promoted leaf can map to the same task. Move
+        // affected keys after traversal so neither reservation is overwritten.
+        let mut moved = Vec::new();
+        self.0.retain(|task, outputs| {
+            for output in outputs.iter_mut() {
+                if let Some(path) = relocate(output) {
+                    *output = path;
                 }
-                (task, outputs)
-            })
-            .collect();
+            }
+            let Some(target) = relocate(task) else { return true; };
+            moved.push((target, std::mem::take(outputs)));
+            false
+        });
+        for (task, outputs) in moved {
+            use std::collections::btree_map::Entry;
+            match self.0.entry(task) {
+                Entry::Vacant(slot) => { slot.insert(outputs); }
+                Entry::Occupied(mut slot) => {
+                    let target = slot.get_mut();
+                    target.extend(outputs);
+                    target.sort_unstable();
+                    target.dedup();
+                }
+            }
+        }
     }
 }
 
@@ -191,15 +200,17 @@ impl PendingRecord {
                     {
                         self.completed_sources.insert(task.clone());
                     }
-                    let mut removed = self.committed_roots.retain_root(output);
+                    let mut removed = Vec::new();
                     // Once a segment commits, its enclosing active carrier is
                     // no longer disposable. Unfinished siblings remain active
                     // and can still be removed individually on recovery.
                     for parent in remaining.into_iter().flatten() {
-                        if is_path_under(&output_key, &watch_path_key(parent)) {
-                            removed.extend(self.committed_roots.retain_root(parent));
+                        let parent_key = watch_path_key(parent);
+                        if is_path_under(&output_key, &parent_key) {
+                            removed.extend(self.committed_roots.retain_root(parent, parent_key));
                         }
                     }
+                    removed.extend(self.committed_roots.retain_root(output, output_key));
                     removed
                 } else {
                     self.completed_sources.drain_under(&output_key).for_each(drop);
@@ -233,7 +244,7 @@ impl PendingRecord {
                 for output in self.active_outputs.values() {
                     let root = watch_path_key(output);
                     if source == root || is_path_under(&source, &root) {
-                        for path in self.committed_roots.retain_root(output) {
+                        for path in self.committed_roots.retain_root(output, root) {
                             if !self.active_outputs.values().any(|p| p == &path) {
                                 self.output_identities.remove(&path);
                             }
@@ -266,7 +277,7 @@ impl PendingRecord {
         let committed: Vec<_> = self.committed_roots.drain_under(&source_key).collect();
         for path in committed {
             let relocated = relocate(&path).unwrap_or(path);
-            self.committed_roots.retain_root(&relocated);
+            self.committed_roots.retain_root(&relocated, watch_path_key(&relocated));
         }
         let completed: Vec<_> = self.completed_sources.drain_under(&source_key).collect();
         for path in completed {
@@ -1298,15 +1309,16 @@ impl NativeWatchState {
             if let OutputAction::Finish(keep) = action {
                 let active = record.active_outputs.contains(&task, &output);
                 if !active {
+                    let output_key = watch_path_key(&output);
                     if !keep {
                         // Rollback can remove a previously committed output.
                         // Finish must revoke its retained recovery output
                         // even after the active reservation has been cleared.
-                        if !record.committed_roots.covers(&output) {
+                        if !record.committed_roots.covers_key(&output_key) {
                             return Ok(None);
                         }
-                    } else if !record.committed_roots.contains(&output) {
-                        return Ok(record.committed_roots.covers(&output).then(NativeWatchOperations::empty));
+                    } else if !record.committed_roots.0.contains_key(&output_key) {
+                        return Ok(record.committed_roots.covers_key(&output_key).then(NativeWatchOperations::empty));
                     }
                 }
             }
