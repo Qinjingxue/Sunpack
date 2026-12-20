@@ -2,6 +2,8 @@
 import json
 import subprocess
 
+import pytest
+
 
 def _upgrade(repo_root, user, version, advanced=None, *, template=None):
     command = ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive",
@@ -16,6 +18,33 @@ def _upgrade(repo_root, user, version, advanced=None, *, template=None):
 def _snapshot(directory):
     return {str(p.relative_to(directory)): (p.read_bytes(), p.stat().st_mtime_ns)
             for p in directory.rglob("*") if p.is_file()}
+
+
+@pytest.mark.requires_watch_broker
+def test_upgrade_keeps_only_persistent_pause(package, tmp_path, repo_root):
+    # The switch survives retirement of the entire scheduler state directory.
+    watched = tmp_path / "in"
+    watched.mkdir()
+    package.json("watch", "add", watched, "-o", tmp_path / "out")
+    package.json("watch", "disable")
+    package.json("daemon", "stop")
+    state = package.data / ".sunpack_watch"
+    config = package.data / "sunpack_config.json"
+    for enabled in (False, True):
+        result = _upgrade(repo_root, config, "1.6.0")
+        assert result.returncode == 0, result.stderr
+        assert not state.exists()
+        assert (package.data / "sunpack_watch.paused").exists() == (not enabled)
+        follow = package.run("--watch-status-follow")
+        assert follow.returncode == 0
+        assert json.loads(follow.stdout) == {"running": False, "enabled": enabled, "phase": "stopped"}
+        status = package.json("watch", "status")["summary"]
+        assert status["running"] is False and status["enabled"] is enabled
+        package.json("daemon", "start", "-nt")
+        assert package.json("watch", "status")["summary"]["enabled"] is enabled
+        if not enabled:
+            package.json("watch", "enable")
+        package.json("daemon", "stop")
 
 
 def test_compatible_upgrade_retains_inputs_and_retires_state(tmp_path, repo_root):

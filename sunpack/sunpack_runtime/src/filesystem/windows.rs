@@ -83,7 +83,6 @@ pub(crate) enum WatchMount {
 
 impl WatchMount {
     pub(crate) fn query(path: &Path) -> io::Result<Self> {
-        use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
         let mount = volume_mount_path(path)?;
         let mut name = [0u16; 64];
         let mut flags = 0;
@@ -96,24 +95,28 @@ impl WatchMount {
             return Err(io::Error::last_os_error());
         }
         let name = String::from_utf16_lossy(nul_terminated(&name));
-        if !name.eq_ignore_ascii_case("NTFS") && !name.eq_ignore_ascii_case("ReFS") {
-            return Ok(Self::Unsupported(name));
+        if name.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown volume filesystem"));
         }
-        // Keep the configured root on a volume which lacks EA support. It may
-        // be mounted on another drive later, but cannot publish Watch outputs now.
-        if flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES == 0 {
-            return Err(io::Error::new(io::ErrorKind::Unsupported, format!(
-                "watch mode requires directory extended attributes on '{}': {name}", path.display()
-            )));
+        Ok(Self::from_volume(mount, name, flags))
+    }
+
+    fn from_volume(mount: Vec<u16>, name: String, flags: u32) -> Self {
+        use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_EXTENDED_ATTRIBUTES;
+        if flags & FILE_SUPPORTS_EXTENDED_ATTRIBUTES != 0
+            && (name.eq_ignore_ascii_case("NTFS") || name.eq_ignore_ascii_case("ReFS"))
+        {
+            Self::Supported(mount)
+        } else {
+            Self::Unsupported(name)
         }
-        Ok(Self::Supported(mount))
     }
 
     pub(crate) fn require(self, path: &Path) -> io::Result<Vec<u16>> {
         match self {
             Self::Supported(mount) => Ok(mount),
             Self::Unsupported(name) => Err(io::Error::new(io::ErrorKind::Unsupported, format!(
-                "watch mode requires NTFS or ReFS: '{}' is on {name}", path.display()
+                "watch mode requires NTFS or ReFS with extended attributes: '{}' is on {name}", path.display()
             ))),
         }
     }

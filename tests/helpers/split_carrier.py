@@ -80,7 +80,7 @@ def watch_encrypted_rar5_recovery(package, tmp_path, project=None):
     sibling, = output.rglob("sibling.txt")
     before = (sibling, sibling.stat().st_ino, sibling.stat().st_mtime_ns)
     assert all(path.is_file() for path in parts if path != parts[1])
-    package.configure(user_passwords=[PASSWORD])
+    package.json("password", "add", PASSWORD, "-p", case.archive_dir)
     with package.watch_session():
         package.await_watch_event("suspended_missing_volume", root=case.archive_dir)
     assert all(path.is_file() for path in parts if path != parts[1])

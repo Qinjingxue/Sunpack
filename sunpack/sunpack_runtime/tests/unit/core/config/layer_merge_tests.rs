@@ -26,8 +26,8 @@ fn observed_invalid_edit_is_consumed_while_inspection_stays_strict() {
 
 #[test]
 fn one_config_value_preserves_layer_precedence_and_named_filter_order() {
-    let advanced = crate::test_support::temp_file("merge_advanced", br#"{"cli":{"language":"en","language":"zh"},"user_passwords":["old"],"filesystem":{"scan_filters":[{"name":"a","z":0,"a":1},{"name":"b","keep":true},{"name":"c","untouched":7}]},"analysis":{"filesystem":{"scan_filters":[{"name":"a","old":true}]}}}"#);
-    let simple = crate::test_support::temp_file("merge_simple", br#"{"filesystem":{"scan_filters":[{"name":"b","extra":7},{"name":"a","a":2,"new":3}]},"user_passwords":["second","first"],"analysis":{"filesystem":{"scan_filters":[{"name":"a","new":true}]}}}"#);
+    let advanced = crate::test_support::temp_file("merge_advanced", br#"{"cli":{"language":"en","language":"zh"},"filesystem":{"scan_filters":[{"name":"a","z":0,"a":1},{"name":"b","keep":true},{"name":"c","untouched":7}]},"analysis":{"filesystem":{"scan_filters":[{"name":"a","old":true}]}}}"#);
+    let simple = crate::test_support::temp_file("merge_simple", br#"{"filesystem":{"scan_filters":[{"name":"b","extra":7},{"name":"a","a":2,"new":3}]},"analysis":{"filesystem":{"scan_filters":[{"name":"a","new":true}]}}}"#);
     let sources = ConfigSources {
         advanced: Some(advanced.clone()),
         simple: Some(simple.clone()),
@@ -39,7 +39,6 @@ fn one_config_value_preserves_layer_precedence_and_named_filter_order() {
     std::fs::remove_file(simple).unwrap();
     let expected = serde_json::json!({
         "cli":{"language":"zh","verbose":true},
-        "user_passwords":["second","first"],
         "analysis":{"filesystem":{"scan_filters":[{"name":"a","new":true}]}},
         "filesystem":{"scan_filters":[
             {"name":"a","z":0,"a":2,"new":3,"last":1,"later":2},

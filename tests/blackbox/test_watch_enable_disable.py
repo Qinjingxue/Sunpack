@@ -64,6 +64,7 @@ def test_disable_keeps_daemon_and_enable_skips_only_paused_arrivals(package, tmp
     owner = package.runtime_owner()
     package.json("watch", "disable")
     _status(package, False)
+    assert "Monitoring is paused" in package.run("watch", "status").stdout
     assert owner.is_running() and package.runtime_owner() == owner
     _archive(root, "paused")
     _archive(root, "original_modify", "paused_modified")

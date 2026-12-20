@@ -80,7 +80,8 @@ def test_cli_and_watch_localization_after_config_reload(package):
         status = package.run("watch", "status")
         assert status.returncode == 0 and watch_text in status.stdout
         report = package.json("watch", "status")
-        assert report["command"] == "watch" and report["summary"]["enabled"] is False
+        assert report["command"] == "watch"
+        assert report["summary"]["running"] is False and report["summary"]["enabled"] is True
 
 
 @pytest.mark.parametrize("invalid", [

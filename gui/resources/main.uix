@@ -1031,7 +1031,7 @@ export default {
         <div id="identity" class="identity">
           <img id="appIcon" class="app-icon" src="sunpack.png" width="40" height="40" object-fit="contain"/>
           <div id="brand" class="column fill" style="gap:3px"><label class="brand">SunPack</label><label class="muted">{{ texts.manager }}</label></div>
-          <div id="runtimeStatus" class="runtime-badge"><div id="runtimeDot" :class="runtime.known &amp;&amp; runtime.running &amp;&amp; runtime.enabled &amp;&amp; runtime.phase==='running'?'runtime-dot running':'runtime-dot'"/><label id="runtimeState" class="muted" v-show="runtime.known &amp;&amp; (runtime.phase==='stopped'||runtime.phase==='running'||runtime.phase==='disabled')">{{ !runtime.running?texts.runtimeStopped:!runtime.enabled?texts.runtimeDisabled:texts.runtimeRunning }}</label></div>
+          <div id="runtimeStatus" class="runtime-badge"><div id="runtimeDot" :class="runtime.known &amp;&amp; runtime.phase==='running'?'runtime-dot running':'runtime-dot'"/><label id="runtimeState" class="muted" v-show="runtime.known &amp;&amp; (runtime.phase==='stopped'||runtime.phase==='running'||runtime.phase==='disabled')">{{ runtime.phase==='stopped'?texts.runtimeStopped:runtime.phase==='disabled'?texts.runtimeDisabled:texts.runtimeRunning }}</label></div>
         </div>
         <div id="monitorControls" class="monitor-controls">
           <div class="row monitor-actions"><button id="watchStart" :enabled="cliAllowed" @click="send('cli',{action:'enable'})">{{ texts.startWatch }}</button><button id="watchStop" :enabled="cliAllowed" @click="send('cli',{action:'disable'})">{{ texts.stopWatch }}</button></div>

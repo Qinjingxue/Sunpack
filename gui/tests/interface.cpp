@@ -1297,9 +1297,9 @@ int runtime_status_contract(const fs::path& directory,const fs::path& launcher) 
         {
             Application app(options); app.open();
             pump([&]{return state(app.page(),"ready")==true;});
-            runtime_badge(app,true,false,false);
+            runtime_badge(app,true,false,true);
             command({L"config",L"show"});
-            runtime_badge(app,true,false,false);
+            runtime_badge(app,true,false,true);
             command({L"daemon",L"start",L"-nt"});
             runtime_badge(app,true,true,true);
             command({L"watch",L"disable"});
@@ -1402,7 +1402,7 @@ int fake_cli(int argc,wchar_t** argv) {
     for(int i=2;i<argc;++i) args.push_back(utf8(argv[i]));
     const auto dir=fs::current_path();
     if(args==Json::array({"--watch-status-follow"})) {
-        std::cout<<R"({"running":false,"enabled":true,"phase":"disabled"})"<<std::endl;
+        std::cout<<R"({"running":false,"enabled":true,"phase":"stopped"})"<<std::endl;
         return 0;
     }
     atomic_write(dir/"cli-arguments.json",args.dump());

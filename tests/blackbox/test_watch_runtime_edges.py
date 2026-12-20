@@ -348,12 +348,16 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(30)
     function Wait-ForExtraction([string]$name) {
         while (-not (Get-ChildItem $env:SUNPACK_CLIPBOARD_TEST_OUTPUT -Filter $name -File -Recurse -ErrorAction SilentlyContinue)) {
+            [System.Windows.Forms.Application]::DoEvents()
             if ([DateTime]::UtcNow -ge $deadline) { throw "Watch did not extract $name using the clipboard" }
             Start-Sleep -Milliseconds 25
         }
     }
     Wait-ForExtraction startup.txt
-    [System.Windows.Forms.Clipboard]::SetText(("discarded", "retained", "clipboard-only-key") -join [Environment]::NewLine)
+    # Keep ownership on this STA. Flushing a persistent OLE copy after
+    # notifying Watch competes with its immediate clipboard read.
+    $text = ("discarded", "retained", "clipboard-only-key") -join [Environment]::NewLine
+    [System.Windows.Forms.Clipboard]::SetDataObject($text, $false)
     Wait-ForExtraction secret.txt
 } finally {
     & $env:SUNPACK_CLIPBOARD_TEST_LAUNCHER daemon stop -j

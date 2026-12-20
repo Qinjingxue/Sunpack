@@ -5,7 +5,7 @@ use crate::pipeline::{block_on, AsyncGate, Stage};
 use std::future::poll_fn;
 use std::task::{Poll, Waker};
 use crate::core::config::{self, Config, Snapshot};
-use crate::core::passwords::{password_source_signature, BuiltinStore, History};
+use crate::core::passwords::{BuiltinStore, History};
 use crate::core::resources::{self, FileMutex, EDITABLE_FILE_RETRY};
 use crate::filesystem;
 use crate::filesystem::{directory_identity as output_identity, WatchSnapshotResult};
@@ -55,6 +55,7 @@ mod completion_tests;
 
 const ROOTS_FILE: &str = "sunpack_watch_roots.txt";
 const WATCH_METADATA: &str = ".sunpack_watch";
+const PAUSED: &str = "sunpack_watch.paused";
 const ROOTS_LOCK: &str = "SunPackWatchRoots";
 
 #[inline]
@@ -112,6 +113,11 @@ struct Root {
 }
 
 impl Root {
+    fn directories(&self) -> impl Iterator<Item = (&Path, &Path)> {
+        std::iter::once(self.path.as_path()).chain(self.output.as_deref())
+            .filter_map(|target| nearest_directory(target).map(|directory| (target, directory)))
+    }
+
     fn same_policy(&self, other: &Self) -> bool {
         let output_key = |root: &Self| {
             root.output.as_deref().or_else(|| (!root.recursive).then_some(root.path.as_path())).map(key)
@@ -388,8 +394,58 @@ fn state_dir(cwd: &Path) -> io::Result<PathBuf> {
     Ok(resources::writable_data_dir(cwd)?.join(WATCH_METADATA))
 }
 
+// Presence is the saved pause, including when there is no daemon. Never
+// replay tasks or start a scheduler to answer a status request.
+fn saved_enabled(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(false),
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "invalid Watch pause marker")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 fn nearest_directory(path: &Path) -> Option<&Path> {
-    path.ancestors().find(|ancestor| ancestor.is_dir())
+    // A missing child inherits its parent's volume. Never cross an inaccessible
+    // path or a dangling junction to classify it using the host filesystem.
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.is_symlink() => return ancestor.is_dir().then_some(ancestor),
+            Ok(meta) => return meta.is_dir().then_some(ancestor),
+            Err(error) if missing_path(&error) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn remove_unsupported_roots(
+    path: &Path,
+    entries: &mut Vec<Root>,
+    mounts: &mut HashMap<PathBuf, io::Result<filesystem::WatchMount>>,
+) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut rejected = Vec::new();
+    entries.retain(|entry| {
+        if !entry.enabled { return true; }
+        for (target, directory) in entry.directories() {
+            let mount = mounts.entry(directory.to_owned())
+                .or_insert_with(|| filesystem::WatchMount::query(directory));
+            if let Ok(filesystem::WatchMount::Unsupported(name)) = mount {
+                let description = if target == entry.path {
+                    format!("{} ({name})", target.display())
+                } else {
+                    format!("{} → {} ({name})", entry.path.display(), target.display())
+                };
+                rejected.push((entry.path.clone(), description));
+                return false;
+            }
+        }
+        true
+    });
+    if !rejected.is_empty() {
+        write_roots(path, entries)?;
+    }
+    Ok(rejected)
 }
 
 struct BrokerLease;
@@ -646,31 +702,33 @@ impl Watch {
 
     pub(super) fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
 
-    pub(super) fn activity(&self) -> WatchActivity {
+    fn snapshot(&self, dir: &Path) -> io::Result<(WatchActivity, u64, usize)> {
         let slot = self.running.lock().unwrap();
+        let generation = self.generation.load(Ordering::Relaxed);
         let run = slot.as_ref().filter(|run| run.active());
-        self.read_activity(run)
+        let pending = run.map_or(0, |run| run.hub.pending_count.load(Ordering::Relaxed));
+        let (phase, enabled) = match run {
+            Some(run) => {
+                let phase = self.status.phase.lock().unwrap();
+                (phase.name, (phase.name != "starting").then(|| run.hub.enabled()))
+            }
+            None => ("stopped", None),
+        };
+        drop(slot);
+        let enabled = match enabled {
+            Some(enabled) => enabled,
+            None => saved_enabled(&dir.with_file_name(PAUSED))?,
+        };
+        Ok((WatchActivity { running: phase != "stopped", enabled, phase }, generation, pending))
     }
 
-    fn read_activity(&self, run: Option<&Running>) -> WatchActivity {
-        WatchActivity {
-            running: run.is_some(),
-            enabled: run.is_some_and(|run| run.hub.enabled()),
-            phase: if run.is_some() { self.status.phase.lock().unwrap().name } else { "stopped" },
-        }
+    pub(super) fn activity(&self, cwd: &Path) -> io::Result<WatchActivity> {
+        Ok(self.snapshot(&state_dir(cwd)?)?.0)
     }
 
     pub(super) fn status(&self, cwd: &Path) -> io::Result<Value> {
         let state_dir = state_dir(cwd)?;
-        let (activity, generation, pending) = {
-            let slot = self.running.lock().unwrap();
-            let run = slot.as_ref().filter(|run| run.active());
-            (
-                self.read_activity(run),
-                self.generation.load(Ordering::Relaxed),
-                run.map_or(0, |run| run.hub.pending_count.load(Ordering::Relaxed)),
-            )
-        };
+        let (activity, generation, pending) = self.snapshot(&state_dir)?;
         Ok(json!({
             "running": activity.running, "enabled": activity.enabled, "phase": activity.phase,
             "generation": generation, "pending": pending,
@@ -680,10 +738,10 @@ impl Watch {
     }
 
     pub(super) async fn start_async(&self, cwd: &Path, engine: Arc<Engine>, tray: bool) -> io::Result<Value> {
-        self.start_with_intent(cwd, engine, tray, None).await
+        self.start_with_intent(cwd, engine, tray, false).await
     }
 
-    async fn start_with_intent(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, intent: Option<bool>) -> io::Result<Value> {
+    async fn start_with_intent(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<Value> {
         let lifecycle = self.lifecycle.lock().await;
         let previous = {
             let mut slot = self.running.lock().unwrap();
@@ -694,9 +752,11 @@ impl Watch {
             slot.take()
         };
         if let Some(previous) = previous { let _ = Self::join_run(previous).await; }
-        let (running, ready) = self.spawn_run(cwd, engine, tray, intent).await?;
+        let (running, ready) = self.spawn_run(cwd, engine, tray, pause_on_start).await?;
         let hub = Arc::clone(&running.hub);
         *self.running.lock().unwrap() = Some(running);
+        // Readiness may have been published before the run became visible.
+        self.status.notify();
         let generation = self.generation.load(Ordering::Relaxed);
         super::diagnostics::event("watch_starting", || json!({"tray_enabled":tray}));
         // Like main, publish the host-owned service before readiness and allow
@@ -716,7 +776,7 @@ impl Watch {
         Ok(json!({"running":true,"started":true,"generation":generation}))
     }
 
-    async fn spawn_run(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, intent: Option<bool>) -> io::Result<(Running, Arc<Reply<()>>)> {
+    async fn spawn_run(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<(Running, Arc<Reply<()>>)> {
         let cancel = Cancellation::new();
         Stage::Work.enter(&cancel).await?;
         let snapshot = config::load_snapshot(cwd)?;
@@ -730,8 +790,8 @@ impl Watch {
         let mut hub = Hub::new();
         hub.status = Arc::clone(&self.status);
         hub.wake_host = Some(Arc::clone(&self.wake_host));
-        *hub.initial_enabled.lock().unwrap() = intent;
-        hub.set_phase("starting");
+        *hub.enabled.get_mut() = !pause_on_start;
+        hub.status.phase.lock().unwrap().name = "starting";
         let hub = Arc::new(hub);
         let external = Arc::clone(&self.external);
         let last_error = Arc::clone(&self.last_error);
@@ -804,7 +864,7 @@ impl Watch {
     }
 
     pub(super) async fn set_enabled_async(&self, cwd: &Path, engine: Arc<Engine>, enabled: bool) -> io::Result<Value> {
-        self.start_with_intent(cwd, engine, true, Some(enabled)).await?;
+        self.start_with_intent(cwd, engine, true, !enabled).await?;
         let hub = self.running.lock().unwrap().as_ref().map(|run| Arc::clone(&run.hub))
             .ok_or_else(|| io::Error::other("Daemon stopped"))?;
         let (reply, wait) = command_reply();
@@ -1280,7 +1340,6 @@ impl RootChanges {
 
 pub(super) struct Hub {
     enabled: AtomicBool,
-    initial_enabled: Mutex<Option<bool>>,
     status: Arc<WatchStatus>,
     wake_host: Option<Arc<dyn Fn() + Send + Sync>>,
     stopped: AtomicBool,
@@ -1548,7 +1607,6 @@ impl Hub {
     pub(super) fn new() -> Self {
         Self {
             enabled: AtomicBool::new(true),
-            initial_enabled: Mutex::new(None),
             wake_host: None,
             status: Arc::default(),
             stopped: AtomicBool::new(false),
@@ -1575,6 +1633,22 @@ impl Hub {
             }
         }
         self.publish_status();
+    }
+
+    fn persist_enabled(&self, path: &Path, enabled: bool) -> io::Result<()> {
+        if enabled {
+            fs::remove_file(path)?;
+        } else {
+            fs::File::create_new(path)?;
+        }
+        // Once the directory entry changes, the live switch must agree with
+        // the next start even if the directory flush reports an error.
+        self.enabled.store(enabled, Ordering::Release);
+        crate::io::atomic_file::sync_parent(path)
+    }
+
+    fn publish_ready(&self) {
+        self.set_phase(if self.enabled() { "running" } else { "disabled" });
     }
 
     pub(super) fn set_tray_window(&self, window: Option<usize>) {
@@ -2719,7 +2793,6 @@ struct Scheduler {
     root_scope_records: HashMap<String, Arc<serde_json::Map<String, Value>>>,
     available_roots: HashSet<String>,
     settings: Arc<Config>,
-    user_password_signature: String,
     engine: Arc<Engine>,
     journal: Arc<journal::Journal>,
     catalog: Arc<NativeWatchCatalog>,
@@ -2837,7 +2910,7 @@ impl Scheduler {
         };
         let mut request = Request::with_config(
             vec![root.path.clone()], Mode::Scan, Arc::clone(&self.settings),
-            Arc::clone(&self.settings.user_passwords), job.cancel.clone(),
+            Arc::default(), job.cancel.clone(),
         );
         request.origin = Origin::Watch;
         request.recursive = root.recursive;
@@ -2872,10 +2945,14 @@ impl Scheduler {
         Ok(())
     }
 
-    fn persist_watch_control(journal: &journal::Journal, enabled: bool, baseline_roots: &HashSet<String>) -> io::Result<()> {
-        journal.commit(true, |_| {
+    fn persist_baseline(journal: &journal::Journal, baseline_roots: &HashSet<String>) -> io::Result<()> {
+        journal.commit(true, |state| {
             let mut operations = crate::watch_store::NativeWatchOperations::empty();
-            operations.set_runtime("watch_control".into(), Some(json!({"enabled":enabled, "baseline_roots":baseline_roots})));
+            if !baseline_roots.is_empty() {
+                operations.set_runtime("watch_baseline".into(), Some(json!(baseline_roots)));
+            } else if state.runtime_record("watch_baseline").is_some() {
+                operations.set_runtime("watch_baseline".into(), None);
+            }
             Ok(operations)
         })?;
         // A deferred stage must reach the same WAL boundary as a direct commit.
@@ -2903,12 +2980,12 @@ impl Scheduler {
                 self.password_update(true)?;
                 self.retry_missing_volumes(None)?;
                 self.root_progress.recovery = false;
-                Self::persist_watch_control(&self.journal, true, &self.baseline_roots)?;
-                self.hub.enabled.store(true, Ordering::Release);
-                Ok(())
+                Self::persist_baseline(&self.journal, &self.baseline_roots)?;
+                // Publish enabled only after the resume baseline is durable.
+                self.hub.persist_enabled(&self.root_file.with_file_name(PAUSED), true)
             })();
             self.resuming = false;
-            if result.is_err() {
+            if result.is_err() && !self.enabled() {
                 self.stop_watch_sources();
                 self.release_admission();
             }
@@ -2918,17 +2995,18 @@ impl Scheduler {
                 // Accepted work survives a pause; new arrivals after this
                 // explicit command are not turned into recovery intent.
                 self.persist_candidates(BTreeMap::new(), true)?;
-                self.journal.resume()?;
-                Self::persist_watch_control(&self.journal, false, &self.baseline_roots)?;
-                self.hub.enabled.store(false, Ordering::Release);
-                self.drain_active(&mut Ok(()))?;
-                self.persist_candidates(BTreeMap::new(), true)?;
-                self.release_admission();
-                Ok(())
+                self.journal.wait_before_mutation()?;
+                let result = self.hub.persist_enabled(&self.root_file.with_file_name(PAUSED), false);
+                if !self.enabled() {
+                    self.drain_active(&mut Ok(()))?;
+                    self.persist_candidates(BTreeMap::new(), true)?;
+                    self.release_admission();
+                }
+                result
             })()
         };
         self.reconcile_shell();
-        self.hub.set_phase(if self.enabled() { "running" } else { "disabled" });
+        self.hub.publish_ready();
         result?;
         self.journal.log(json!({"event":if enabled { "watch_enabled" } else { "watch_disabled" }}));
         self.suspend_empty_scheduler()?;
@@ -2981,20 +3059,18 @@ impl Scheduler {
         let deep_options = crate::pipeline::scan_options(&snapshot.config, true)?;
         let passwords = BuiltinStore::shared(&cwd)?;
         let config_observers = Self::observe_config(&cwd, &snapshot, &root_file, passwords.path(), &hub)?;
-        let control = journal.state().runtime_record("watch_control");
-        let baseline_roots = control.as_ref()
-            .and_then(|record| record.get("baseline_roots").and_then(Value::as_array))
+        let baseline_roots = journal.state().runtime_record("watch_baseline")
+            .as_deref().and_then(Value::as_array)
             .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        let saved_enabled = control.as_ref()
-            .and_then(|record| record.get("enabled").and_then(Value::as_bool)).unwrap_or(true);
-        let requested = hub.initial_enabled.lock().unwrap().take();
-        // A cold enable still has to cross the paused baseline barrier below
-        // via its queued command; a cold disable must suppress startup recovery.
-        let enabled = saved_enabled && requested != Some(false);
-        if requested.is_some() && enabled != saved_enabled {
-            Self::persist_watch_control(&journal, enabled, &baseline_roots)?;
+        // A cold disable suppresses startup recovery. A cold enable must
+        // first cross the ordinary resume barrier via its queued command.
+        let pause = dir.with_file_name(PAUSED);
+        if !saved_enabled(&pause)? {
+            hub.enabled.store(false, Ordering::Release);
+        } else if !hub.enabled() {
+            hub.persist_enabled(&pause, false)?;
         }
-        hub.enabled.store(enabled, Ordering::Release);
+        let enabled = hub.enabled();
         let dedup = Arc::new(Mutex::new(dedup::Index::open(&dir, snapshot.config.watch.deduplication, snapshot.config.watch.deduplication_scope, snapshot.config.filesystem.read_views.clone())?));
         let mut scheduler = Self {
             resuming: false,
@@ -3006,7 +3082,6 @@ impl Scheduler {
             roots: BTreeMap::new(),
             root_scope_records: HashMap::new(),
             available_roots: HashSet::new(),
-            user_password_signature: user_password_signature(&snapshot.config.user_passwords),
             settings: Arc::new(snapshot.config),
             engine,
             journal,
@@ -3058,7 +3133,7 @@ impl Scheduler {
             scheduler.retry_missing_volumes(None)?;
             scheduler.root_progress.recovery = false;
         }
-        scheduler.hub.set_phase(if enabled { "running" } else { "disabled" });
+        scheduler.hub.publish_ready();
         scheduler
             .hub
             .pending_count
@@ -3090,7 +3165,6 @@ impl Scheduler {
         self.release_admission();
         self.active = HashMap::new();
         self.active_paths = HashMap::new();
-        self.available_roots = HashSet::new();
         Ok(())
     }
 
@@ -3106,6 +3180,8 @@ impl Scheduler {
         // history and the transient admission tables with the paused queue.
         self.pending = HashMap::new();
         self.unpublished = HashSet::new();
+        // A drive can be replaced while volume notifications are paused.
+        self.available_roots = HashSet::new();
         self.journal.state().clear_volume_checks();
         self.root_scope_records = HashMap::new();
         self.recovery_ids = HashMap::new();
@@ -3258,31 +3334,11 @@ impl Scheduler {
                 }
                 result => result?,
             };
-            let mut rejected = Vec::new();
-            entries.retain(|entry| {
-                if !entry.enabled { return true; }
-                let Some(directory) = nearest_directory(&entry.path) else {
-                    return true;
-                };
-                let mount = mounts.entry(directory.to_owned()).or_insert_with(|| {
-                    filesystem::WatchMount::query(directory)
-                });
-                if let Ok(filesystem::WatchMount::Unsupported(name)) = mount {
-                    rejected.push((entry.path.clone(), name.clone()));
-                    false
-                } else {
-                    true
-                }
-            });
-            if !rejected.is_empty() {
-                write_roots(&self.root_file, &entries)?;
-            }
+            let rejected = remove_unsupported_roots(&self.root_file, &mut entries, &mut mounts)?;
             (entries, rejected)
         };
         if !rejected.is_empty() {
-            let paths = rejected.iter().map(|(path, filesystem)| {
-                format!("{} ({filesystem})", path.display())
-            }).collect::<Vec<_>>().join("\n");
+            let paths = rejected.iter().map(|(_, line)| line.as_str()).collect::<Vec<_>>().join("\n");
             let message = self.settings.cli.language.translate("watch.unsupported_filesystem_removed", &[("paths", &paths)]);
             self.journal.log(json!({
                 "event":"watch_unsupported_filesystem_roots_removed",
@@ -3366,7 +3422,7 @@ impl Scheduler {
         engine.run_watch_stage("watch_directory", || {
         if baseline_changed {
             // Publish disabled roots' intent before dropping their checkpoints.
-            Self::persist_watch_control(&self.journal, self.enabled(), &baseline_roots)?;
+            Self::persist_baseline(&self.journal, &baseline_roots)?;
             self.baseline_roots = baseline_roots;
         }
         let refresh_catalog = self.root_progress.observe(policy_changed, self.roots.is_empty());
@@ -3542,10 +3598,7 @@ impl Scheduler {
             }
         };
         let scheduler_changed = scheduler_changed || root_policy_changed;
-        let previous = config_changed.then(|| {
-            self.user_password_signature = user_password_signature(&snapshot.config.user_passwords);
-            std::mem::replace(&mut self.settings, Arc::new(snapshot.config))
-        });
+        let previous = config_changed.then(|| std::mem::replace(&mut self.settings, Arc::new(snapshot.config)));
 
         let apply = (|| {
             if roots_changed || config_changed { self.journal.state().clear_volume_checks(); }
@@ -3572,12 +3625,10 @@ impl Scheduler {
                 self.retry_missing_volumes(None)?;
                 self.root_progress.recovery = false;
             }
-            if config_changed { self.password_update(false)?; }
             Ok(())
         })();
         if let Err(error) = apply {
             if let Some(settings) = previous {
-                self.user_password_signature = user_password_signature(&settings.user_passwords);
                 self.settings = settings;
             }
             // Root edits are durable and are never rolled back. Recover
@@ -4322,9 +4373,30 @@ impl Scheduler {
             HashMap::new();
         let mut probes = Vec::new();
         let mut reopened = HashSet::new();
-        for (id, (root, scope)) in self.roots.iter()
+        'roots: for (id, (root, scope)) in self.roots.iter()
             .filter(|(id, _)| all_roots || changed.contains_key(*id))
         {
+            let reopening = !startup && !self.available_roots.contains(id);
+            if reopening {
+                let mut unavailable = None;
+                for (_, directory) in root.directories() {
+                    match filesystem::WatchMount::query(directory) {
+                        Ok(filesystem::WatchMount::Supported(_)) => {}
+                        Ok(filesystem::WatchMount::Unsupported(_)) => {
+                            // Only reload can confirm the current rule under the
+                            // shared file lock and retire its work and observers.
+                            self.hub.queue_reload(None);
+                            continue 'roots;
+                        }
+                        Err(error) => unavailable = Some(error),
+                    }
+                }
+                if let Some(error) = unavailable {
+                    self.root_observers.remove(id);
+                    self.journal.log(json!({"event":"watch_root_unavailable", "root":root.path,"error":error.to_string()}));
+                    continue;
+                }
+            }
             if !root.path.is_dir() {
                 self.available_roots.remove(id);
                 if self.settings.watch.deduplication != config::WatchDeduplication::None {
@@ -4332,21 +4404,8 @@ impl Scheduler {
                 }
                 continue;
             }
-            if !self.available_roots.contains(id) {
-                if !startup {
-                    // A remount or junction replacement can put an unchanged path
-                    // on a different filesystem. Leave unrelated roots running.
-                    let targets = std::iter::once(root.path.as_path())
-                        .chain(root.output.as_deref().and_then(nearest_directory));
-                    if let Err(error) = targets.into_iter().try_for_each(|path| {
-                        filesystem::WatchMount::query(path)?.require(path).map(drop)
-                    }) {
-                        self.root_observers.remove(id);
-                        self.journal.log(json!({"event":"watch_root_unavailable", "root":root.path,"error":error.to_string()}));
-                        continue;
-                    }
-                    reopened.insert(id.clone());
-                }
+            if reopening || startup {
+                if reopening { reopened.insert(id.clone()); }
                 self.available_roots.insert(id.clone());
             }
             // Use the same directory generation to validate and publish this
@@ -4731,7 +4790,7 @@ impl Scheduler {
             let pending = self.baseline_roots.difference(&baselined).cloned().collect();
             // Only an already-enabled scheduler publishes partial root recovery.
             // Explicit resume publishes intent once its complete barrier finishes.
-            if self.enabled() { Self::persist_watch_control(&self.journal, true, &pending)?; }
+            if self.enabled() { Self::persist_baseline(&self.journal, &pending)?; }
             self.baseline_roots = pending;
         }
         self.catalog.commit(false);
@@ -5204,9 +5263,9 @@ impl Scheduler {
 
     fn reconcile_password_snapshot(&mut self, snapshot: &crate::core::passwords::PasswordSnapshot, startup: bool) -> io::Result<()> {
         if self.journal.suspended() { return Ok(()); }
-        let signature = password_source_signature(&self.user_password_signature, snapshot.signature());
+        let signature = snapshot.signature();
         let state = self.journal.state();
-        let changed = state.password_source_signature() != signature;
+        let changed = !state.has_password_signature(signature);
         if changed { state.clear_volume_checks(); }
         if changed || startup {
             // A prior runtime can publish the password generation before
@@ -5223,7 +5282,7 @@ impl Scheduler {
         self.journal.commit(true, |_| {
             Ok(
                 crate::watch_store::NativeWatchOperations::password_generation(
-                    generation, signature,
+                    generation, signature.to_owned(),
                 ),
             )
         })?;
@@ -5248,7 +5307,7 @@ impl Scheduler {
             };
             let directory = candidate_password_scope(self.journal.state(), &entry.path, recovery.as_deref());
             if entry.password_signature()
-                .is_some_and(|before| before == password_source_signature(&self.user_password_signature, &snapshot.scope_signature(&directory)))
+                .is_some_and(|before| before == snapshot.scope_signature(&directory))
             {
                 continue;
             }
@@ -5303,7 +5362,7 @@ impl Scheduler {
         let policy = &self.roots[&root].0;
         let mut request = Request::with_config(
             vec![PathBuf::from(&entry.path)], Mode::Extract, Arc::clone(&self.settings),
-            Arc::clone(&self.settings.user_passwords), Cancellation::default(),
+            Arc::default(), Cancellation::default(),
         );
         request.origin = Origin::Watch;
         request.deep = policy.deep;
@@ -5710,12 +5769,6 @@ fn missing_path(error: &io::Error) -> bool {
     )
 }
 
-fn user_password_signature(user: &[Arc<str>]) -> String {
-    let mut hash = crate::fast_hash_core::Hash128::new();
-    hash.update(serde_json::to_string(user).unwrap().as_bytes());
-    hash.hexdigest()
-}
-
 fn recovery_output_matches(
     pending: &crate::watch_store::PendingRecord,
     path: &str,
@@ -6091,7 +6144,7 @@ impl Scheduler {
             candidates.iter().map(|(_, input)| PathBuf::from(&input.candidate.path)).collect(),
             Mode::Extract,
             Arc::clone(&self.settings),
-            Arc::clone(&self.settings.user_passwords),
+            Arc::default(),
             cancel.clone(),
         );
         request.origin = Origin::Watch;
@@ -6112,7 +6165,7 @@ impl Scheduler {
         request.start_depth = recovery.as_deref().map_or(1, Recovery::start_depth);
         request.deep = root.deep;
         let passwords = self.passwords.snapshot();
-        let password_signature = password_source_signature(&self.user_password_signature, &passwords.scope_signature(&password_scope));
+        let password_signature = passwords.scope_signature(&password_scope);
         request.password_snapshot = Some(passwords);
         request.password_store = Some(Arc::clone(&self.passwords));
         request.password_scope = Some(password_scope.clone());
@@ -6709,8 +6762,7 @@ impl Scheduler {
             record.password_signature()
                 .is_some_and(|before| {
                     before != current_password_signature.get_or_init(|| {
-                        let scope = scheduler.passwords.snapshot().scope_signature(&request.password_scope);
-                        password_source_signature(&scheduler.user_password_signature, &scope)
+                        scheduler.passwords.snapshot().scope_signature(&request.password_scope)
                     })
                 })
         };

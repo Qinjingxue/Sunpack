@@ -110,7 +110,9 @@ def test_plan7_disguised_encrypted_split_nested_carrier(package, tmp_path, scena
             assert retry.is_file()
             assert not marker_present(watch.output, case.blocked.marker_name)
         assert package.json(*add_leaf_password)["summary"]["added"]
-    watch.await_archive(case.blocked)
+    # Opening a child during flatten can deny the directory rename on Windows.
+    # The root completion covers the whole tree, which we verify after stop.
+    watch.await_event("done", path=case.parts[0].name)
     watch.stop()
     if retry is None:
         assert watch.event("failed_password", path=case.blocked_name) is None

@@ -1117,7 +1117,7 @@ void Application::open() {
             try {
                 exit_code=follow_watch_status(options_.cli,stop_,[this,&latest,&received](std::string_view line){
                     auto status=parse_json(line);
-                    if(!status.is_object() || !status.contains("enabled") || !status.contains("running"))
+                    if(!status["phase"].is_string() || !status["running"].is_boolean() || !status["enabled"].is_boolean())
                         throw std::runtime_error("runtimeSyncError");
                     status["known"]=true; status["syncError"]=false;
                     received=true; latest=std::move(status);

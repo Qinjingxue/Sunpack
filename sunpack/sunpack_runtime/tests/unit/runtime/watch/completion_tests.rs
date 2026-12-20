@@ -40,7 +40,6 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         root_scope_records: HashMap::new(),
         cwd: base.clone(), root_file: base.join(ROOTS_FILE),
         roots: BTreeMap::new(), available_roots: HashSet::new(),
-        user_password_signature: user_password_signature(&settings.user_passwords),
         settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
         options: None,
@@ -105,8 +104,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     let context = CompletionContext {
         batch: &WatchBatch {
             deep: true,
-            password_signature: password_source_signature(&scheduler.user_password_signature,
-                &scheduler.passwords.snapshot().scope_signature(&base)),
+            password_signature: scheduler.passwords.snapshot().scope_signature(&base),
             ..tests::watch_batch("one-batch", &base)
         },
         inputs,

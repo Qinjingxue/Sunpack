@@ -32,12 +32,11 @@ pub(super) fn audit_scheduler(base: &Path, worker: PathBuf) -> Scheduler {
         roots: BTreeMap::from([(root.clone(), (Root { enabled: true, path: watched, output: Some(base.join("output")),
             recursive: true, deep: false, scanned: true }, scope))]),
         available_roots: HashSet::from([root]),
-        user_password_signature: user_password_signature(&settings.user_passwords),
         settings: Arc::new(settings), engine: Arc::new(Engine::new(worker)),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
         options: Some(NativeDirectoryScanOptions::default()),
         deep_options: NativeDirectoryScanOptions::default(),
-        passwords: BuiltinStore::shared(base).unwrap(), hub: Arc::new(Hub::new()),
+        passwords: BuiltinStore::fixture(base), hub: Arc::new(Hub::new()),
         root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
         pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
@@ -571,7 +570,6 @@ fn checkpoint_submits_the_first_ready_generation() {
                 roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
                     recursive: true, deep: false, scanned: true }, scope))]),
                 available_roots: HashSet::from([root_id.clone()]),
-                user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
                 options: Some(NativeDirectoryScanOptions::default()),
@@ -749,40 +747,12 @@ fn watch_discovery_read_failure_retries_only_its_archive() {
         &payload, "payload.txt".into()), Some(fs::File::open(&payload).unwrap())).unwrap();
     archive.finish().unwrap();
 
-    let options = NativeDirectoryScanOptions::default();
     let root = key(&watched);
-    let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-    let mut settings = Config::default();
-    settings.embedded_scan.enabled = false;
-    settings.post_extract.archive_cleanup_mode = crate::core::config::CleanupMode::Keep;
-    settings.user_passwords = Arc::from([Arc::from("secret")]);
-    let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
-    let engine = Arc::new(Engine::new(worker));
-    let catalog = Arc::new(NativeWatchCatalog::new(journal.state(), None));
-    options.catalog_refresh(&catalog, &scope, None).unwrap();
-    let mut scheduler = Scheduler {
-        dedup_rebuild: None, dedup_job_id: 0,
-        dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-        resuming: false, baseline_roots: HashSet::new(),
-        candidate_diagnostics: CandidateDiagnostics::default(),
-        root_scope_records: HashMap::new(),
-        admission_checkpoint: None,
-        cwd: base.clone(), root_file: base.join(ROOTS_FILE),
-        roots: BTreeMap::from([(root.clone(), (Root { enabled: true, path: watched.clone(), output: Some(output.clone()),
-            recursive: true, deep: false, scanned: true }, scope))]),
-        available_roots: HashSet::from([root.clone()]),
-        user_password_signature: user_password_signature(&settings.user_passwords),
-        settings: Arc::new(settings), engine, catalog, recovery_ids: HashMap::new(), journal,
-        options: None, deep_options: options,
-        passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-        root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-        parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-        pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-        active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-        external: Arc::default(), broker_lease: None,
-    };
-    scheduler.options = Some(NativeDirectoryScanOptions::default());
+    let mut scheduler = audit_scheduler(&base, worker);
+    Arc::get_mut(&mut scheduler.settings).unwrap().embedded_scan.enabled = false;
+    scheduler.passwords.append_password("secret", &[]).unwrap();
+    scheduler.passwords.reload().unwrap();
+    scheduler.options.as_ref().unwrap().catalog_refresh(&scheduler.catalog, &scheduler.roots[&root].1, None).unwrap();
     for path in [&good, &bad] {
         scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
     }
@@ -844,7 +814,6 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
                 roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
                     recursive: true, deep: false, scanned: true }, scope))]),
                 available_roots: HashSet::from([root_id.clone()]),
-                user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
                 options: Some(NativeDirectoryScanOptions::default()),
@@ -942,7 +911,6 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
                 roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
                     recursive: true, deep: false, scanned: true }, scope))]),
                 available_roots: HashSet::from([root_id.clone()]),
-                user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
                 options: Some(NativeDirectoryScanOptions::default()),
@@ -1071,7 +1039,6 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
             roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
                 recursive: true, deep: false, scanned: true }, scope))]),
             available_roots: HashSet::from([root_id.clone()]),
-            user_password_signature: user_password_signature(&settings.user_passwords),
             settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
             options: Some(NativeDirectoryScanOptions::default()),
@@ -1294,13 +1261,13 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
     let source = directory.join("locked.7z");
     fs::write(&source, b"input").unwrap();
     let source = source.to_str().unwrap();
-    let signature = password_source_signature(&scheduler.user_password_signature,
-        &scheduler.passwords.snapshot().scope_signature(&directory));
+    let signature = scheduler.passwords.snapshot().scope_signature(&directory);
     let context = CompletionContext {
         batch: &WatchBatch { max_depth: 1, password_signature: signature.clone(), ..tests::watch_batch("request", &directory) },
         inputs: tests::admitted_inputs([watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()]), dirty: HashMap::new(), groups: HashMap::new(),
     };
-    scheduler.user_password_signature = user_password_signature(&["added after admission".into()]);
+    scheduler.passwords.append_password("added after admission", std::slice::from_ref(&directory)).unwrap();
+    scheduler.passwords.reload().unwrap();
     let mut outcome = Outcome::default();
     outcome.archives.push(super::tests::completion_archive(source, 1, Some(FailureKind::WrongPassword)));
     scheduler.apply_completion(context, Completed {
@@ -1375,7 +1342,6 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
                 recursive: true, deep: false, scanned: true }, scope))]),
             available_roots: HashSet::from([root_id.clone()]),
-            user_password_signature: user_password_signature(&settings.user_passwords),
             settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
             options: Some(NativeDirectoryScanOptions::default()),
@@ -1607,8 +1573,7 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         scheduler.active.insert("follower".into(), Active {
             batch: Arc::new(WatchBatch {
                 claimed: Mutex::new(ClaimedSources { coalesced: true, ..Default::default() }),
-                password_signature: password_source_signature(&scheduler.user_password_signature,
-                    &scheduler.passwords.snapshot().scope_signature(&watched)),
+                password_signature: scheduler.passwords.snapshot().scope_signature(&watched),
                 ..tests::watch_batch("follower", &watched)
             }),
             inputs: HashMap::from([(id.clone(), AdmittedInput {
@@ -1659,7 +1624,7 @@ fn monitor_disable_preserves_accepted_intent_without_accepting_offline_files() {
     assert!(!scheduler.set_enabled(false).unwrap());
     drop(scheduler);
     let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
-    assert_eq!(journal.state().runtime_record("watch_control").unwrap()["enabled"], false);
+    assert!(!saved_enabled(&base.join(PAUSED)).unwrap());
     assert!(journal.state().pending(source.to_str().unwrap()).is_some());
     assert!(journal.state().pending(offline.to_str().unwrap()).is_none());
 }

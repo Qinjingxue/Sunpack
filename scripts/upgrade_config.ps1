@@ -433,7 +433,7 @@ foreach ($record in $customRecords) {
     }
 }
 foreach ($record in @(if (Test-Path -LiteralPath $dataDirectory) { Get-ChildItem -LiteralPath $dataDirectory -Force })) {
-    if ($retainInputs -and -not $record.PSIsContainer -and $record.Name -in @('sunpack_config.json', 'sunpack_watch_roots.txt', 'builtin_passwords.json')) { continue }
+    if ($retainInputs -and -not $record.PSIsContainer -and $record.Name -in @('sunpack_config.json', 'sunpack_watch_roots.txt', 'builtin_passwords.json', 'sunpack_watch.paused')) { continue }
     Assert-PlainTree $record.FullName
     Remove-Item -LiteralPath $record.FullName -Recurse -Force
 }

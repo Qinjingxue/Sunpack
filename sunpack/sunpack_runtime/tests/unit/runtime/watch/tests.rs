@@ -886,6 +886,7 @@ fn configured_roots_expand_dos_aliases_without_resolving_junctions() {
     // The tilde forces the expansion path, but is part of this literal name.
     assert_eq!(configured_path(&alias).as_ref(), alias);
     assert_eq!(configured_path(&alias.join("offline/child")).as_ref(), alias.join("offline/child"));
+    assert_eq!(nearest_directory(&alias.join("offline/child")), Some(alias.as_path()));
 
     let input: Vec<_> = real.as_os_str().encode_wide().chain(Some(0)).collect();
     let length = unsafe { GetShortPathNameW(input.as_ptr(), std::ptr::null_mut(), 0) };
@@ -906,9 +907,53 @@ fn configured_roots_expand_dos_aliases_without_resolving_junctions() {
     assert_eq!(roots[0].output, Some(real.join("not-created/child")));
     write_roots(&marker, &roots).unwrap();
     assert_eq!(read_root_records(&marker).unwrap()[0].path, real);
+    fs::remove_dir(&real).unwrap();
+    // A disconnected mount must not be classified using the host volume.
+    assert_eq!(nearest_directory(&alias.join("offline/child")), None);
     fs::remove_dir(&alias).unwrap();
     fs::remove_dir_all(base).unwrap();
     fs::remove_file(marker).unwrap();
+}
+
+#[test]
+fn watch_removes_only_rules_with_confirmed_unsupported_inputs_or_outputs() {
+    use filesystem::WatchMount::{Supported, Unsupported};
+    let fixture = crate::test_support::Directory::new("watch_unsupported_volume");
+    let path = fixture.0.join("roots.txt");
+    let [valid, bad_input, bad_output, denied, unknown] =
+        ["valid", "exfat", "without_ea", "denied", "unknown"].map(|name| {
+            let dir = fixture.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            dir
+        });
+    let target = bad_output.join("not_created");
+    let mut mounts = HashMap::from([
+        (valid.clone(), Ok(Supported(Vec::new()))),
+        (bad_input.clone(), Ok(Unsupported("exFAT".into()))),
+        (bad_output.clone(), Ok(Unsupported("ReFS".into()))),
+        (denied.clone(), Err(io::ErrorKind::PermissionDenied.into())),
+        (unknown.clone(), Err(io::ErrorKind::Unsupported.into())),
+    ]);
+    let rule = |path, output, enabled| Root {
+        path, output, enabled, deep: true, recursive: false, scanned: true,
+    };
+    let mut entries = vec![
+        rule(bad_input.clone(), None, true),
+        rule(valid.join("a"), Some(target.clone()), true),
+        rule(valid.join("b"), Some(target.clone()), true),
+        rule(valid.join("c"), None, true),
+        rule(denied, Some(unknown), true),
+        rule(valid.join("paused"), Some(bad_output), false),
+    ];
+    write_roots(&path, &entries).unwrap();
+    let kept = entries[3..].to_vec();
+    let removed = remove_unsupported_roots(&path, &mut entries, &mut mounts).unwrap();
+    assert_eq!(removed.len(), 3);
+    assert_eq!(removed[0].0, bad_input);
+    assert!(removed[0].1.contains("exFAT"));
+    assert!(removed[1].1.contains(&format!("→ {} (ReFS)", target.display())));
+    assert_eq!(entries, kept);
+    assert_eq!(read_root_records(&path).unwrap(), kept);
 }
 
 #[test]
@@ -1268,8 +1313,7 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
         change_reasons: None,
     };
     let passwords = crate::core::passwords::PasswordSnapshot::default();
-    let user_signature = user_password_signature(&[]);
-    let password_signature = password_source_signature(&user_signature, &passwords.scope_signature(b));
+    let password_signature = passwords.scope_signature(b);
     for kind in [FailureKind::WrongPassword, FailureKind::MissingVolume] {
         let mut outcome = Outcome::default();
         outcome.archives.push(completion_archive(path, 1, Some(kind)));
@@ -1279,8 +1323,7 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
             &password_signature, None, None, b);
         assert_eq!(entry.failure_payload["password_scope_dir"], json!(b));
         if failure.password.is_some() {
-            assert_eq!(entry.failure_payload["password_signature"],
-                json!(password_source_signature(&user_signature, &passwords.scope_signature(b))));
+            assert_eq!(entry.password_signature(), Some(password_signature.as_str()));
         }
         let mut operations = NativeWatchOperations::empty();
         operations.put_entry(entry);
@@ -1347,7 +1390,7 @@ fn retained_carrier_segments_share_blockers_without_hiding_independent_terminal_
     };
     let passwords = crate::core::passwords::PasswordSnapshot::default();
     let directory = Path::new(retained_path).parent().unwrap();
-    let password_signature = password_source_signature(&user_password_signature(&[]), &passwords.scope_signature(directory));
+    let password_signature = passwords.scope_signature(directory);
     let entry = make_blocker(&candidate, "carrier blocked", carrier,
         &password_signature, None, None, directory);
     assert!(entry.is_missing_volume());
@@ -1452,16 +1495,6 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
     }
     fs::remove_dir_all(root).unwrap();
     fs::remove_file(owner).unwrap();
-}
-
-#[test]
-fn configured_passwords_participate_in_watch_blocker_signatures() {
-    let builtin = "a55be77812b08557859dab8291a7ac45";
-    assert_eq!(password_source_signature(&user_password_signature(&[]), builtin), "1dc1efb66b9a5c864c8abd4d5e769223");
-    assert_ne!(password_source_signature(&user_password_signature(&["new password".into()]), builtin),
-        password_source_signature(&user_password_signature(&[]), builtin));
-    assert_ne!(password_source_signature(&user_password_signature(&["new password".into()]), builtin),
-        password_source_signature(&user_password_signature(&["new password".into()]), "changed builtin"));
 }
 
 #[test]
@@ -1834,7 +1867,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         root_scope_records: HashMap::new(),
         cwd: base.clone(), root_file: base.join(ROOTS_FILE),
         roots: BTreeMap::new(), available_roots: HashSet::new(),
-        user_password_signature: user_password_signature(&settings.user_passwords), settings,
+        settings,
         engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
         options: Some(NativeDirectoryScanOptions::default()),

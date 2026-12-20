@@ -10,7 +10,7 @@ def test_daemon_stop_waits_and_absent_controls_do_not_start(package):
     assert result['summary'] == {'running': False}
     follow = package.run('--watch-status-follow')
     assert follow.returncode == 0 and not follow.stderr
-    assert json.loads(follow.stdout) == {"running": False, "enabled": False, "phase": "stopped"}
+    assert json.loads(follow.stdout) == {"running": False, "enabled": True, "phase": "stopped"}
     assert not list(package.data.glob('runtime-*.state'))
 
     assert package.json('config', 'show')['items']

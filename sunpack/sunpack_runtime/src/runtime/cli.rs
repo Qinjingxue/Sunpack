@@ -2712,12 +2712,8 @@ async fn watch_command(
                 let mut status = host.watch.status(cwd)?;
                 status["count"] = json!(result.items.len());
                 if !options.json {
-                    let message = if status["enabled"] == true {
-                        "cli.watch.running"
-                    } else {
-                        "cli.watch.stopped"
-                    };
-                    line(session, Stream::Out, language.text(message))?;
+                    let message = format!("cli.watch.{}", status["phase"].as_str().unwrap());
+                    line(session, Stream::Out, language.text(&message))?;
                 }
                 status
             };

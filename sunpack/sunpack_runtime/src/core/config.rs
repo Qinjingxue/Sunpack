@@ -23,7 +23,6 @@ pub struct Config {
     pub output: OutputConfig,
     pub watch: WatchConfig,
     pub passwords: PasswordConfig,
-    pub user_passwords: Arc<[Arc<str>]>,
     pub recursive_extract: Recursion,
     pub recursive_authorization: AuthorizationConfig,
     pub embedded_scan: EmbeddedConfig,
@@ -928,14 +927,7 @@ impl Config {
             .enumerate()
             .map(|(index, filter)| ScanFilter::parse(index, filter))
             .collect::<io::Result<Arc<[_]>>>()?;
-        let mut user_passwords: Vec<Arc<str>> = match value.get("user_passwords") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(value) => serde::Deserialize::deserialize(value)
-                .map_err(|_| invalid("user_passwords must be an array of strings"))?,
-        };
-        crate::password::lists::dedupe(&mut user_passwords);
         Ok(Self {
-            user_passwords: user_passwords.into(),
             cli: CliConfig {
                 language: Language::parse(field(value, &["cli", "language"]).as_str().unwrap_or_default()),
             },

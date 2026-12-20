@@ -23,7 +23,7 @@ def test_installer_applies_upgrade_policy_before_replacing_application(tmp_path,
         "PathWithoutEntry", "AddMachinePath", "RemoveMachinePath",
         "PowerShellSingleQuotedString", "InstalledVersion",
         "RemoveDataDirectory", "ExistingApplicationDirectory",
-        "ExistingLauncherPath", "QueryWatchRestoreAction", "RestoreWatchAfterUpgrade",
+        "ExistingLauncherPath", "IsDaemonRunning", "RestoreDaemonAfterUpgrade",
         "UpgradeConfigurationFields", "PrepareToInstall",
     ):
         match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", source, re.M | re.S)
@@ -72,8 +72,8 @@ const
   PathMarkerName = 'PathAddedByInstaller';
 var
   StopStage: Integer;
-  ExistingWatchStateCaptured: Boolean;
-  WatchRestoreAction: string;
+  DaemonStateCaptured: Boolean;
+  RestartDaemon: Boolean;
   InitializeLanguageOnInstall, UpgradePrepared: Boolean;
 {{ Task defaults consult the real desktop user's registry. }}
 procedure ApplyStartupTaskDefault;
@@ -104,7 +104,7 @@ begin
   if CurStep = ssPostInstall then
   begin
     if StopStage <> 2 then RaiseException('Installed before runtime/broker stop');
-    RestoreWatchAfterUpgrade;
+    RestoreDaemonAfterUpgrade;
     if ExpandConstant('{{param:AddPath|1}}') = '1' then
       if not AddMachinePath then RaiseException('Cannot add PATH');
     if InitializeLanguageOnInstall then
@@ -150,6 +150,8 @@ end;
             (custom / "state.snapshot").write_bytes(b"old state")
             (data / ".sunpack_watch").mkdir()
             (data / ".sunpack_watch/state.snapshot").write_bytes(b"old state")
+            if version == "v1.5.4":
+                (data / "sunpack_watch.paused").touch()
             config = {"cli": {"language": "en"}, "watch": {"tray_enabled": False}}
             (data / "sunpack_config.json").write_text(json.dumps(config), encoding="utf-8")
             (data / "builtin_passwords.json").write_bytes(b'{"passwords": [{"value":"old"}],"clipboard_history":["from clipboard"]}\r\n')
@@ -190,7 +192,7 @@ end;
                 assert result.returncode == 0, log.read_text(encoding="utf-8-sig", errors="replace")
                 assert (fixture / "completed").read_text() == ("ok" if migrate else "initialize language")
                 action = fixture / "watch-action"
-                expected_action = {"1.4.0": "StartDaemon", "v1.5.4": "DisableWatch"}.get(version)
+                expected_action = "StartDaemon" if status and status["running"] else None
                 assert (action.read_text() if action.exists() else None) == expected_action
                 assert not installed.exists()
                 assert not (app / "unrelated.txt").exists()
@@ -210,8 +212,10 @@ end;
                         "clipboard_history": ["from clipboard"],
                         "recent_success_history": [],
                     }
-                    assert {p.name for p in data.iterdir()} == {
-                        "sunpack_config.json", "builtin_passwords.json", "sunpack_watch_roots.txt"}
+                    retained = {"sunpack_config.json", "builtin_passwords.json", "sunpack_watch_roots.txt"}
+                    if version == "v1.5.4":
+                        retained.add("sunpack_watch.paused")
+                    assert {p.name for p in data.iterdir()} == retained
                     assert not (custom / "state.snapshot").exists()
                     assert (custom / "unrelated.txt").read_bytes() == b"user owned"
                 else:

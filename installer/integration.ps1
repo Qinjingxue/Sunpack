@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('RegisterToast', 'EnableContextMenu', 'DisableContextMenu', 'EnableStartup',
-        'DisableStartup', 'StartDaemon', 'DisableWatch', 'UninstallToast', 'RemoveGuiPreferences', 'GetContextMenuState')]
+        'DisableStartup', 'StartDaemon', 'UninstallToast', 'RemoveGuiPreferences', 'GetContextMenuState')]
     [string]$Action,
     [switch]$ShellUser,
     [switch]$MigrateContextMenu
@@ -225,8 +225,6 @@ switch ($Action) {
     'EnableStartup' { Invoke-Launcher @('daemon', 'startup', 'enable') }
     'DisableStartup' { Invoke-Launcher @('daemon', 'startup', 'disable') }
     'StartDaemon' { Invoke-Launcher @('daemon', 'start') }
-    # Cold disable starts paused and persists the setting before any Watch recovery.
-    'DisableWatch' { Invoke-Launcher @('watch', 'disable') }
     'UninstallToast' { Remove-Registration $toastAppId }
     'RemoveGuiPreferences' { Remove-Registration 'HKCU:\Software\SunPack\GUI' }
     default { throw "Invalid shell-user action: $Action" }

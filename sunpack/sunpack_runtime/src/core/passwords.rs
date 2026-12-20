@@ -244,13 +244,17 @@ impl PasswordSnapshot {
         &self.signature
     }
 
-    pub fn scope_signature(&self, path: &Path) -> [u8; 32] {
+    pub fn scope_signature(&self, path: &Path) -> String {
+        self.scope_hash(path).hexdigest()
+    }
+
+    pub(crate) fn scope_hash(&self, path: &Path) -> Hash128 {
         let mut hash = Hash128::new();
         hash.update(&self.global_digest);
         for bucket in self.scoped_buckets(path) {
             hash.update(&bucket.digest);
         }
-        hash.hex_digest()
+        hash
     }
 
     pub(crate) fn global(&self) -> PasswordList<'_> {

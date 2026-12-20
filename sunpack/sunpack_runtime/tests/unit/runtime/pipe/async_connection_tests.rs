@@ -390,7 +390,9 @@ fn status_stream_is_passive_and_disconnect_releases_subscription() {
     let length = read_u32(&mut client).unwrap() as usize;
     let bytes = read_field(&mut client, length).unwrap();
     let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(status, serde_json::json!({"running":false,"enabled":false,"phase":"stopped"}));
+    assert_eq!(status["phase"], "stopped");
+    assert_eq!(status["running"], false);
+    assert!(status["enabled"].is_boolean());
     assert!(!server.host.scheduler().pool_retained());
     {
         let activity = server.activity.lock().unwrap();

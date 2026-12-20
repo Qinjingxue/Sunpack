@@ -592,7 +592,7 @@ impl<'de> Deserialize<'de> for Operation {
                     5 => Operation::SetCursors(field(&mut seq)?),
                     6 => {
                         let key: String = field(&mut seq)?;
-                        if key != "watch_control" && !key.starts_with("flatten|")
+                        if key != "watch_baseline" && !key.starts_with("flatten|")
                             && !key.starts_with(CONTINUATION_PREFIX) && !key.starts_with(CONTINUATION_OUTPUT_PREFIX)
                             && !key.starts_with(SOURCE_DELETE_PREFIX)
                         {
@@ -1392,8 +1392,8 @@ impl NativeWatchState {
         self.lock().password_generation
     }
 
-    pub(crate) fn password_source_signature(&self) -> String {
-        self.lock().password_source_signature.clone()
+    pub(crate) fn has_password_signature(&self, signature: &str) -> bool {
+        self.lock().password_source_signature == signature
     }
 
     pub(crate) fn pending(&self, path: &str) -> Option<Arc<PendingRecord>> {

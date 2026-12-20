@@ -973,7 +973,11 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "추가된 폴더에서 전체 내장 스캔으로 압축 파일 검색",
     ]),
     ("cli.watch.disable", ["Disable monitoring", "禁用监控", "停用監控", "監視を無効化", "모니터링 끄기"]),
+    ("cli.watch.disabled", ["Monitoring is paused", "监控已暂停", "監控已暫停", "監視は一時停止中です", "모니터링이 일시 정지되었습니다"]),
+    ("cli.watch.disabling", ["Pausing monitoring", "正在暂停监控", "正在暫停監控", "監視を一時停止しています", "모니터링 일시 정지 중"]),
     ("cli.watch.enable", ["Enable monitoring", "启用监控", "啟用監控", "監視を有効化", "모니터링 켜기"]),
+    ("cli.watch.enabling", ["Resuming monitoring", "正在恢复监控", "正在恢復監控", "監視を再開しています", "모니터링 재개 중"]),
+    ("cli.watch.error", ["Watch service error", "监控服务异常", "監控服務異常", "監視サービスにエラーが発生しました", "모니터링 서비스 오류"]),
     ("cli.watch.help", ["Manage folder monitoring", "管理目录监控", "管理資料夾監控", "フォルダー監視を管理", "폴더 모니터링 관리"]),
     ("cli.watch.list", ["List watched folders", "列出监控目录", "列出監控資料夾", "監視フォルダーの一覧を表示", "모니터링 폴더 목록 표시"]),
     ("cli.watch.output_dir", [
@@ -1027,6 +1031,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "監視サービスは実行中です",
         "모니터링 서비스가 실행 중입니다",
     ]),
+    ("cli.watch.starting", ["Starting watch service", "监控服务正在启动", "監控服務正在啟動", "監視サービスを起動しています", "모니터링 서비스 시작 중"]),
     ("cli.watch.status", [
         "Show watch service status",
         "查看监控服务状态",
@@ -1041,6 +1046,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "監視サービスは停止しています",
         "모니터링 서비스가 중지되었습니다",
     ]),
+    ("cli.watch.stopping", ["Stopping watch service", "监控服务正在停止", "監控服務正在停止", "監視サービスを停止しています", "모니터링 서비스 중지 중"]),
     ("cli.watch.unknown_action", [
         "Unknown watch action: {action}",
         "未知监控操作：{action}",
@@ -1681,10 +1687,10 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "모니터링 처리에서 유효한 작업 결과가 반환되지 않았습니다",
     ]),
     ("watch.unsupported_filesystem_removed", [
-        "Folder monitoring only supports NTFS and ReFS. The following paths use unsupported filesystems and have been removed from the watch list:\n\n{paths}",
-        "目录监控仅支持 NTFS 和 ReFS。以下路径使用不支持的文件系统，已从监控列表中移除：\n\n{paths}",
-        "資料夾監控僅支援 NTFS 與 ReFS。以下路徑使用不支援的檔案系統，已從監控清單移除：\n\n{paths}",
-        "フォルダー監視は NTFS と ReFS にのみ対応しています。次のパスは未対応のファイルシステムにあるため、監視リストから削除しました：\n\n{paths}",
-        "폴더 모니터링은 NTFS 및 ReFS만 지원합니다. 다음 경로는 지원되지 않는 파일 시스템에 있어 모니터링 목록에서 제거되었습니다:\n\n{paths}",
+        "Watch input and output folders require NTFS or ReFS with extended attributes (EA). SunPack removed the following rules from the watch list. An arrow points to an unsupported output folder.\n\n{paths}",
+        "监控输入和输出目录都必须位于支持扩展属性（EA）的 NTFS 或 ReFS 卷上。以下规则已从监控列表中移除，箭头指向不受支持的输出目录。\n\n{paths}",
+        "監控輸入和輸出資料夾都必須位於支援延伸屬性（EA）的 NTFS 或 ReFS 磁碟區上。以下規則已從監控清單移除，箭頭指向不支援的輸出資料夾。\n\n{paths}",
+        "監視対象の入力・出力フォルダーには、拡張属性（EA）をサポートする NTFS または ReFS が必要です。次のルールを監視リストから削除しました。矢印は未対応の出力フォルダーを示します。\n\n{paths}",
+        "감시 입력 및 출력 폴더는 확장 특성(EA)을 지원하는 NTFS 또는 ReFS 볼륨에 있어야 합니다. 감시 목록에서 다음 규칙을 제거했습니다. 화살표는 지원되지 않는 출력 폴더를 가리킵니다.\n\n{paths}",
     ]),
 ];

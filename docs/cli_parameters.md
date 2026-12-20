@@ -170,7 +170,7 @@ Subcommands and options:
 | `reload`, `rl` | — | Re-read the configuration and monitored roots. |
 | `relog`, `rlg` | — | Rebuild logs. |
 | `disable`, `da` | — | Persistently pause monitoring; keep the daemon and tray running. |
-| `status`, `st` | — | Show whether the watch service is running. JSON also includes pending counts, the last error, and root directories. |
+| `status`, `st` | — | Show the current Watch phase. In JSON, `running` indicates whether the daemon is running, `enabled` is the saved monitoring switch even while stopped, and `phase` gives the current state. |
 
 `enable` resumes monitoring. `disable` persists across process restarts; resuming skips new changes made while paused. Restarting a daemon while monitoring is enabled still recovers offline changes. Writing, moving, or modifying a file triggers an active cycle. New candidates have no initial delay; subsequent content changes adapt the quiet window to observed write intervals, without a fixed minimum or maximum wait. Ready files are submitted for processing. The arrival of a new volume or a change in password sources reactivates the affected tasks.
 

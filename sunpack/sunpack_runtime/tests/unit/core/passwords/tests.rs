@@ -1,5 +1,15 @@
 use super::{atomic_file, fs, io, resources, Document, History, PasswordSnapshot, Write};
-use std::path::Path;
+use std::{path::Path, sync::Arc};
+
+impl super::BuiltinStore {
+    // shared() can resolve to the checkout even when the supplied directory
+    // belongs to a test. Keep edits and published snapshots local to the fixture.
+    pub(crate) fn fixture(directory: &Path) -> Arc<Self> {
+        let store = Self::open(directory.join(super::FILENAME)).unwrap();
+        store.reload().unwrap();
+        Arc::new(store)
+    }
+}
 
 #[test]
 fn builtin_password_documents_require_objects() {
@@ -57,15 +67,15 @@ fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
     // An editor can unlink the old name before publishing an invalid replacement.
     fs::remove_file(&path).unwrap();
     assert!(store.snapshot_for_request().global().iter().next().is_none());
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.snapshot()));
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.validated_fallback().unwrap()));
+    assert!(Arc::ptr_eq(&snapshot, &store.snapshot()));
+    assert!(Arc::ptr_eq(&snapshot, &store.validated_fallback().unwrap()));
     let invalid = br#"{"recent_success_history":[],"passwords":[],"clipboard_history":null}"#;
     fs::write(&path, invalid).unwrap();
 
     // A foreground fallback can keep using the last valid inputs. Watch
     // still needs to know that its explicit reload did not succeed.
     assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.observed_snapshot()));
+    assert!(Arc::ptr_eq(&snapshot, &store.observed_snapshot()));
     assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::InvalidData));
     assert_eq!(
         store.merge_history(History::RecentSuccess, &["extracted"], 30).unwrap_err().kind(),
@@ -73,12 +83,12 @@ fn explicit_reload_keeps_rejecting_an_unchanged_malformed_history() {
     );
     assert_eq!(fs::read(&path).unwrap(), invalid);
     fs::write(&path, valid).unwrap();
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &store.reload().unwrap()));
+    assert!(Arc::ptr_eq(&snapshot, &store.reload().unwrap()));
     fs::remove_file(&path).unwrap();
     assert!(matches!(store.reload(), Err(error) if error.kind() == io::ErrorKind::NotFound));
     store.state.lock().unwrap().missing_since = Some(std::time::Instant::now() - resources::EDITABLE_FILE_RETRY);
     assert!(store.reload().unwrap().global().iter().next().is_none());
-    assert_eq!(std::sync::Arc::strong_count(&snapshot), 1);
+    assert_eq!(Arc::strong_count(&snapshot), 1);
 }
 
 #[test]
@@ -97,13 +107,13 @@ fn repeated_success_respects_a_new_file_generation_and_current_limit() {
     assert!(store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
     store.observed_snapshot();
     assert!(store.merge_history(History::RecentSuccess, &["last"], 1).unwrap());
-    assert_eq!(store.observed_snapshot().recent_success(), [std::sync::Arc::<str>::from("last")]);
+    assert_eq!(store.observed_snapshot().recent_success(), [Arc::<str>::from("last")]);
 
     // Even when the newest value and size already match, normalize duplicates.
     fs::write(&path, br#"{"passwords":[],"recent_success_history":["last","last"]}"#).unwrap();
     store.reload().unwrap();
     assert!(store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
-    assert_eq!(store.observed_snapshot().recent_success(), [std::sync::Arc::<str>::from("last")]);
+    assert_eq!(store.observed_snapshot().recent_success(), [Arc::<str>::from("last")]);
     fs::remove_file(path).unwrap();
 }
 
@@ -127,7 +137,6 @@ fn concurrent_history_saves_recreate_deleted_password_file() {
 
 #[test]
 fn history_reload_shares_records_until_the_configured_passwords_change() {
-    use std::sync::Arc;
 
     let text = r#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"manual"},{"enabled":true,"value":"scoped","scopes":["C:\\Downloads"]}],"clipboard_history":["manual","copied"]}"#;
     let path = crate::test_support::temp_file("reuse_password_records", text.as_bytes());

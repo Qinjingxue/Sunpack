@@ -587,12 +587,12 @@ begin
     Result := AddBackslash(ExistingApplicationDirectory) + 'sunpack.exe';
 end;
 
-function QueryWatchRestoreAction: string;
+function IsDaemonRunning: Boolean;
 var
   ExistingApp, Command, Parameters: string;
   ResultCode: Integer;
 begin
-  Result := '';
+  Result := False;
   ExistingApp := ExistingLauncherPath;
   if not FileExists(ExistingApp) then
     Exit;
@@ -605,7 +605,6 @@ begin
     '  $status = $json | ConvertFrom-Json; ' +
     '  if ($status.summary.running -isnot [bool]) { exit 2 }; ' +
     '  if (-not $status.summary.running) { exit 1 }; ' +
-    '  if ($status.summary.enabled -is [bool] -and -not $status.summary.enabled) { exit 3 }; ' +
     '  exit 0; ' +
     '} catch { exit 2 }';
   Parameters := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ' + AddQuotes(Command);
@@ -614,16 +613,7 @@ begin
               Parameters, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Log('Failed to query the existing SunPack Watch state before upgrade.')
   else if ResultCode = 0 then
-  begin
-    { Older releases reported only running. }
-    Result := 'StartDaemon';
-    Log('Existing SunPack Watch is running and will be restored after upgrade.');
-  end
-  else if ResultCode = 3 then
-  begin
-    Result := 'DisableWatch';
-    Log('Existing SunPack Watch is paused and will be restored paused after upgrade.');
-  end
+    Result := True
   else if ResultCode = 1 then
     Log('Existing SunPack Watch is not running; upgrade will leave it stopped.')
   else
@@ -769,25 +759,25 @@ end;
 
 var
   StartupTaskDefaultApplied: Boolean;
-  ExistingWatchStateCaptured: Boolean;
-  WatchRestoreAction: string;
+  DaemonStateCaptured: Boolean;
+  RestartDaemon: Boolean;
   UpgradePrepared: Boolean;
   InitializeLanguageOnInstall: Boolean;
 
-procedure RestoreWatchAfterUpgrade;
+procedure RestoreDaemonAfterUpgrade;
 var
   ResultCode: Integer;
 begin
-  if WatchRestoreAction = '' then
+  if not RestartDaemon then
     Exit;
 
-  if not RunInstallerIntegration(WatchRestoreAction, ResultCode) then
+  if not RunInstallerIntegration('StartDaemon', ResultCode) then
     Log('Failed to run the unelevated SunPack Watch restore helper after upgrade.')
   else if ResultCode <> 0 then
     Log(Format('SunPack Watch restore helper exited with code %d.', [ResultCode]))
   else
   begin
-    WatchRestoreAction := '';
+    RestartDaemon := False;
     Log('SunPack Watch was restored after upgrade.');
   end;
 end;
@@ -942,10 +932,10 @@ begin
   ApplyStartupTaskDefault;
   ApplyContextMenuTaskDefault;
   { PrepareToInstall can be retried after Watch has already been stopped. }
-  if not ExistingWatchStateCaptured then
+  if not DaemonStateCaptured then
   begin
-    WatchRestoreAction := QueryWatchRestoreAction;
-    ExistingWatchStateCaptured := True;
+    RestartDaemon := IsDaemonRunning;
+    DaemonStateCaptured := True;
   end;
   if not StopExistingProcessesAndWait then
   begin
@@ -1013,7 +1003,7 @@ begin
         RaiseException(CustomMessage('TaskAddToPathFailed'));
     end;
     ApplySelectedStartupState;
-    RestoreWatchAfterUpgrade;
+    RestoreDaemonAfterUpgrade;
     CleanupInstallScripts;
   end;
 end;

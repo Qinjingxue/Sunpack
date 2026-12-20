@@ -32,6 +32,7 @@ benchmarks/results/
 *.log
 .sunpack_cache/
 .sunpack_watch/
+/sunpack_watch.paused
 
 # Local fixtures and private samples
 fixtures/samples/

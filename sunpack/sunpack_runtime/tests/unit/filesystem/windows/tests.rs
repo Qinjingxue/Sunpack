@@ -1,6 +1,18 @@
 use super::*;
 
 #[test]
+fn watch_requires_both_a_supported_filesystem_and_extended_attributes() {
+    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_EXTENDED_ATTRIBUTES as EA;
+    for (name, flags, supported) in [
+        ("NTFS", EA, true), ("ReFS", EA, true), ("exFAT", EA, false),
+        ("NTFS", 0, false), ("ReFS", 0, false),
+    ] {
+        let mount = WatchMount::from_volume(Vec::new(), name.into(), flags);
+        assert_eq!(matches!(mount, WatchMount::Supported(_)), supported, "{name} flags {flags}");
+    }
+}
+
+#[test]
 fn readiness_allows_rename_but_rejects_an_open_writer() {
     let staged = crate::test_support::temp_file("watch_publish", b"payload");
     let published = staged.with_extension("published");

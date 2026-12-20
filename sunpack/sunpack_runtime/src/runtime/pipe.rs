@@ -778,7 +778,7 @@ impl Server {
                 loop {
                     cancel.check_io()?;
                     let revision = self.host.watch.status_revision();
-                    let activity = self.host.watch.activity();
+                    let activity = self.host.watch.activity(&header.cwd)?;
                     if previous != Some(activity) {
                         let mut line = serde_json::to_vec(&activity).map_err(io::Error::other)?;
                         line.push(b'\n');

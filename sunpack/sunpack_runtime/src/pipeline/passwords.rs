@@ -89,12 +89,16 @@ impl CandidateSet {
         // once per request and share it with nested scopes; builtin snapshots
         // already cache each bucket, so rechecking N failures never rehashes P
         // password strings for every entry.
+        let scope = self.scope(path);
+        if self.sources.explicit.is_empty() {
+            return self.sources.snapshot.scope_signature(scope);
+        }
         let explicit = self.sources.explicit_signature.get_or_init(|| {
             let mut hash = crate::fast_hash_core::Hash128::new();
             hash_passwords(&mut hash, self.sources.explicit.len(), self.sources.explicit.iter());
             hash.hex_digest()
         });
-        password_source_signature(explicit, self.sources.snapshot.scope_signature(self.scope(path)))
+        password_source_signature(explicit, self.sources.snapshot.scope_hash(scope).hex_digest())
     }
 
     fn scope<'b>(&'b self, path: &'b str) -> &'b Path {

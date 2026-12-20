@@ -83,7 +83,8 @@ def test_watch_restart_keeps_carrier_outputs_and_retries_retained_child(package,
     source = watched / "carrier.bin"
     source.write_bytes(b"prefix" + first.getvalue() + b"between" + second.getvalue() + b"tail")
     output = tmp_path / "out"
-    package.configure(recursive_extract="*", recursive_authorization={"enabled": False},
+    # An obsolete inline password must not unlock the child before password add.
+    package.configure(user_passwords=["recovered-key"], recursive_extract="*", recursive_authorization={"enabled": False},
                       post_extract={"flatten_single_directory": True})
     package.json("watch", "add", watched, "-d", "-o", output)
     package.json("daemon", "start", "-nt")
@@ -100,7 +101,7 @@ def test_watch_restart_keeps_carrier_outputs_and_retries_retained_child(package,
     assert package.json("daemon", "stop")["summary"]["running"] is False
     identity = (ordinary.stat().st_ino, ordinary.stat().st_mtime_ns)
     assert ordinary.read_bytes() == b"retained ordinary"
-    package.configure(user_passwords=["recovered-key"])
+    package.json("password", "add", "recovered-key")
     with package.watch_session():
         package.await_watch_event("done", path=source.name)
     assert [path.read_bytes() for path in output.rglob("secret.txt")] == [b"retained child"]

@@ -351,7 +351,6 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 roots: BTreeMap::from([(key(&watched), (Root { enabled: true, path: watched.clone(), output: None,
                     recursive: true, deep: true, scanned: true }, scope))]),
                 available_roots: HashSet::from([key(&watched)]),
-                user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
                 options: None,

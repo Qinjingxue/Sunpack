@@ -982,7 +982,20 @@ int wmain(int argc, wchar_t** argv) {
         write_stream(STD_ERROR_HANDLE, std::string(localized(language(), kPersistentUnavailable)) + "\n");
     }
     if (status_follow && outcome == RequestOutcome::NotDelivered && stopped_runtime(context, false)) {
-        write_stream(STD_OUTPUT_HANDLE, "{\"running\":false,\"enabled\":false,\"phase\":\"stopped\"}\n");
+        // No runtime owns the endpoint. Read the switch without starting one.
+        if (context.data_dir.empty()) return 1;
+        const auto marker = join_config_path(context.data_dir, L"sunpack_watch.paused");
+        const DWORD attrs = GetFileAttributesW(marker.c_str());
+        const bool enabled = attrs == INVALID_FILE_ATTRIBUTES;
+        if (enabled) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return 1;
+        } else if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+            return 1;
+        }
+        write_stream(STD_OUTPUT_HANDLE, enabled
+            ? "{\"running\":false,\"enabled\":true,\"phase\":\"stopped\"}\n"
+            : "{\"running\":false,\"enabled\":false,\"phase\":\"stopped\"}\n");
         code = 0;
     }
     if (outcome == RequestOutcome::NotDelivered && !shutdown && !status_follow) {

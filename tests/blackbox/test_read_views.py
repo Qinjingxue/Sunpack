@@ -772,7 +772,8 @@ def test_watch_restores_views_after_missing_volume_restart(package, tmp_path):
     parts[1].unlink()
     output = tmp_path / "out"
     package.configure(filesystem={"read_views": ["plain", "apate:1", "apate:2"]},
-                      user_passwords=[PASSWORD], post_extract={"archive_cleanup_mode": "k"})
+                      post_extract={"archive_cleanup_mode": "k"})
+    package.json("password", "add", PASSWORD, "-p", case.archive_dir)
     package.json("watch", "add", "-d", "-o", output, case.archive_dir)
     with package.watch_session():
         package.await_watch_event("suspended_missing_volume", root=case.archive_dir)

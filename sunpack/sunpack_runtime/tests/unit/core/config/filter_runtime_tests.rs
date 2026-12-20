@@ -42,24 +42,6 @@ fn saved_output_mapping_participates_in_runtime_configuration() {
 }
 
 #[test]
-fn configured_user_passwords_are_literal_ordered_and_deduplicated() {
-    let mut raw = defaults().clone();
-    raw["user_passwords"] = serde_json::json!([" first ", "", " first ", "second\0"]);
-    let config = Config::parse(&raw).unwrap();
-    assert_eq!(config.user_passwords.iter().map(AsRef::as_ref).collect::<Vec<_>>(), [" first ", "", "second\0"]);
-    let old = Arc::clone(&config.user_passwords);
-    let second_batch = Arc::clone(&config.user_passwords);
-    assert!(Arc::ptr_eq(&old, &second_batch));
-    let copied_config = config.clone();
-    assert!(Arc::ptr_eq(&old, &copied_config.user_passwords));
-    raw["user_passwords"] = serde_json::json!(["new", " first "]);
-    let updated = Config::parse(&raw).unwrap();
-    assert!(!Arc::ptr_eq(&old, &updated.user_passwords));
-    assert_eq!(old[0].as_ref(), " first ");
-    assert_eq!(updated.user_passwords[0].as_ref(), "new");
-}
-
-#[test]
 fn normalized_configuration_equality_ignores_syntax_but_not_runtime_changes() {
     let mut raw = serde_json::json!({"runtime":{"process_mode":"normal"}});
     let before = Config::parse(&raw).unwrap();
