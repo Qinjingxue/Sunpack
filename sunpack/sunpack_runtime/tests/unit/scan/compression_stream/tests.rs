@@ -95,7 +95,7 @@ fn gzip_optional_headers_keep_crc_terminators_and_concatenated_boundaries() {
                 let data = member.repeat(2);
                 let source = reader(data.clone());
                 let mut members = Vec::new();
-                let end = validate_gzip_structure(&source, 0, source.len(), |start| {
+                let end = validate_gzip_structure(&source, 0..0, source.len(), |start| {
                     members.push(start);
                     Ok(())
                 })
@@ -107,7 +107,7 @@ fn gzip_optional_headers_keep_crc_terminators_and_concatenated_boundaries() {
                     damaged[header_len - 1] ^= 1;
                     let source = reader(damaged);
                     assert_eq!(
-                        validate_gzip_structure(&source, 0, source.len(), |_| Ok(()))
+                        validate_gzip_structure(&source, 0..0, source.len(), |_| Ok(()))
                             .unwrap_err()
                             .code(),
                         "gzip_header_crc_bad"
@@ -119,7 +119,7 @@ fn gzip_optional_headers_keep_crc_terminators_and_concatenated_boundaries() {
                     member.len() - 1,
                 ] {
                     let source = reader(member[..end].to_vec());
-                    assert!(validate_gzip_structure(&source, 0, source.len(), |_| Ok(())).is_err());
+                    assert!(validate_gzip_structure(&source, 0..0, source.len(), |_| Ok(())).is_err());
                 }
             }
         }
@@ -189,14 +189,21 @@ fn fixed_deflate_constants_decode_all_rfc_codes_and_short_eof() {
 // existing whole-file fixtures do not detect reads of unrelated tail data.
 #[test]
 fn tiny_gzip_boundary_preserves_unrelated_carrier_read_budget() {
-    let member = gzip_member(b"");
-    let end = member.len() as u64;
-    let mut data = member;
+    struct Source(Vec<u8>);
+    impl crate::io::reader::ByteSource for Source {
+        fn len(&self) -> u64 { self.0.len() as u64 }
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            assert_eq!((offset, len), (0, INITIAL_PROBE_BYTES), "re-read a buffered member header");
+            Ok(self.0[..len].to_vec())
+        }
+    }
+    let mut data = gzip_member(b"").repeat(3);
+    let end = data.len() as u64;
     data.extend_from_slice(b"carrier-tail");
     data.resize(2 * BUFFER_SIZE, 0);
-    let source = ManagedReader::from_bytes(data);
+    let source = ManagedReader::new(std::sync::Arc::new(Source(data)));
     assert_eq!(
-        validate_gzip_structure(&source, 0, source.len(), |_| Ok(())).unwrap(),
+        validate_gzip_structure(&source, 0..0, source.len(), |_| Ok(())).unwrap(),
         end
     );
 }
@@ -306,7 +313,7 @@ fn gzip_token_walk_handles_dynamic_and_concatenated_members() {
     data.extend_from_slice(&first);
     let source = reader(data.clone());
     let mut members = Vec::new();
-    let end = validate_gzip_structure(&source, 0, source.len(), |start| {
+    let end = validate_gzip_structure(&source, 0..0, source.len(), |start| {
         members.push(start);
         Ok(())
     })
@@ -356,7 +363,7 @@ fn gzip_boundary_walk_rejects_wrong_later_member_size() {
 
     let source = reader(data);
     assert_eq!(
-        validate_gzip_structure(&source, 0, source.len(), |_| Ok(()))
+        validate_gzip_structure(&source, 0..0, source.len(), |_| Ok(()))
             .unwrap_err()
             .code(),
         "gzip_isize_mismatch"
@@ -374,7 +381,7 @@ fn gzip_boundary_walk_stops_before_multi_member_carrier_tail() {
 
     let source = reader(data);
     assert_eq!(
-        validate_gzip_structure(&source, 0, source.len(), |_| Ok(())).unwrap(),
+        validate_gzip_structure(&source, 0..0, source.len(), |_| Ok(())).unwrap(),
         archive_end as u64
     );
 }
@@ -388,7 +395,7 @@ fn bzip2_huffman_walk_reaches_stream_end() {
             .unwrap();
     let source = reader(data.clone());
     assert_eq!(
-        validate_bzip2_structure(&source, 0, source.len(), None, |_| Ok(())).unwrap(),
+        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
         (data.len() as u64, false)
     );
 }
@@ -433,7 +440,7 @@ fn bzip2_walk_skips_unused_selector_records() {
     assert_eq!(decoded, b"B");
     let source = reader(data);
     assert_eq!(
-        validate_bzip2_structure(&source, 0, source.len(), None, |_| Ok(())).unwrap(),
+        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
         (source.len(), false),
     );
 }
@@ -442,7 +449,7 @@ fn bzip2_walk_skips_unused_selector_records() {
 fn zstd_block_walk_rejects_truncation() {
     let data = zstd::stream::encode_all(&vec![b'Z'; 1024 * 1024][..], 3).unwrap();
     let source = reader(data[..data.len() - 1].to_vec());
-    assert!(validate_zstd_structure(&source, 0, (data.len() - 1) as u64, |_| Ok(())).is_err());
+    assert!(validate_zstd_structure(&source, 0..0, (data.len() - 1) as u64, |_| Ok(())).is_err());
 }
 
 // One coarse regression covers the former million-block quotas and the
@@ -457,10 +464,10 @@ fn long_streams_validate_without_archive_wide_quotas() {
     zstd.extend(b"carrier tail");
     let source = reader(zstd);
     assert_eq!(
-        validate_zstd_structure(&source, 0, source.len(), |_| Ok(())).unwrap(),
+        validate_zstd_structure(&source, 0..0, source.len(), |_| Ok(())).unwrap(),
         end
     );
-    assert!(validate_zstd_structure(&source, 0, end - 1, |_| Ok(())).is_err());
+    assert!(validate_zstd_structure(&source, 0..0, end - 1, |_| Ok(())).is_err());
 
     // Repeat the actual encoder's block bits. Eight copies are byte
     // aligned; 64 identical CRCs fold to zero in the combined CRC.
@@ -487,7 +494,7 @@ fn long_streams_validate_without_archive_wide_quotas() {
     bzip.extend([0x17, 0x72, 0x45, 0x38, 0x50, 0x90, 0, 0, 0, 0]);
     let source = reader(bzip);
     assert_eq!(
-        validate_bzip2_structure(&source, 0, source.len(), None, |_| Ok(())).unwrap(),
+        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
         (source.len(), false)
     );
 

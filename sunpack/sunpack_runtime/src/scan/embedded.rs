@@ -117,14 +117,13 @@ pub(crate) struct EmbeddedCandidate {
 }
 
 impl EmbeddedCandidate {
-    /// Only self-contained archive formats have stable framing across an
-    /// append. Concatenated streams must still resolve their new end.
+    /// Recover only a proven prefix. The current reader resolves its continuation.
     pub(crate) fn delivered(input: &crate::io::archive_state::ArchiveInput, view: Option<&crate::io::view::ReadView>) -> Option<Self> {
         let format = match input.format_hint.as_str() {
             "zip" => "zip",
             "7z" => "7z",
             "rar" => "rar",
-            _ => return None,
+            name => StreamFormat::from_name(name)?.name(),
         };
         let (start, end) = input.closed_segment()?.project_into(view)?;
         let mut item = Self::bounded_archive(format, start, end);
@@ -498,12 +497,19 @@ fn scan_embedded_chunks(
     chunk_bytes: usize,
     generation: Option<&PhysicalFileGeneration>,
     shared_empty: Option<&mut std::ops::Range<u64>>,
-    delivered: Vec<EmbeddedCandidate>,
+    mut delivered: Vec<EmbeddedCandidate>,
 ) -> io::Result<NativeScanResult> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
     let file_size = reader.len();
     let view = reader.read_view();
+    // Resolve suffixes before hiding any hit or chunk. An invalid continuation
+    // can invalidate the whole stream and expose previously nested signatures.
+    let single_chunk = file_size <= chunk_bytes as u64;
+    let mut suffixes = Default::default();
+    if !single_chunk {
+        resume_streams(reader, &mut delivered, &mut suffixes)?;
+    }
     let generation = generation.or_else(|| view.and(reader.physical_generation()));
     debug_assert!((64 * 1024..=(HIT_OFFSET_MASK - HIT_LOOKBEHIND) as usize - embedded_overlap()).contains(&chunk_bytes));
     #[cfg(test)]
@@ -592,7 +598,7 @@ fn scan_embedded_chunks(
     let mut discarded_results = 0;
     // A single read cannot overlap other reads. Use the open reader
     // and skip the second file handle, completion port and job queue.
-    let full_buffer = if file_size <= chunk_bytes as u64 {
+    let full_buffer = if single_chunk {
         let data = reader.read_direct_at(0, file_size as usize)?;
         let complete = data.len() as u64 == file_size;
         if generation.is_some() && !complete {
@@ -698,9 +704,13 @@ fn scan_embedded_chunks(
             Some(data) => ManagedReader::from_bytes(data),
             None => reader.probe_reader(),
         };
+        // A one-chunk scan already holds all bytes, including the suffix.
+        if single_chunk {
+            resume_streams(&probe_reader, &mut delivered, &mut suffixes)?;
+        }
         validate_raw_hits(
             &probe_reader, file_size, raw_hits, xz_footer_hits,
-            leading_legacy_tar.into_inner(), delivered,
+            leading_legacy_tar.into_inner(), delivered, &mut suffixes,
         )?
     };
     candidates.sort_by_key(|candidate| {
@@ -785,12 +795,12 @@ fn validate_raw_hits(
     xz_footer_hits: HitView<'_>,
     leading_legacy_tar: bool,
     delivered: Vec<EmbeddedCandidate>,
+    suffixes: &mut [FailedSuffixEvidence; StreamFormat::COUNT],
 ) -> io::Result<Vec<EmbeddedCandidate>> {
     let cancellation = crate::io::cancellation::Cancellation::current();
-    let mut suffixes: [FailedSuffixEvidence; StreamFormat::COUNT] = std::array::from_fn(|_| Default::default());
     // A V7 TAR can have no byte signature. A complete leading walk owns its
     // members, while hits after its validated end remain independent peers.
-    let leading_tar = if leading_legacy_tar {
+    let leading_tar = if leading_legacy_tar && !delivered.first().is_some_and(|c| c.offset == 0 && c.format == "tar") {
         validate_tar(reader, file_size, 0, &mut suffixes[StreamFormat::Tar as usize])?
     } else {
         None
@@ -878,19 +888,20 @@ fn validate_raw_hits(
     // hit in physical order. Once a resolver proves [start,end), signatures
     // inside that interval cannot add a peer carrier boundary and are skipped
     // before invoking any potentially size-proportional parser.
-    let mut seeded_ranges = candidates
-        .iter()
-        .filter_map(|candidate| candidate.end_offset.map(|end| (candidate.offset, end)))
-        .collect::<Vec<_>>();
-    seeded_ranges.sort_unstable();
+    // Refer to the candidates in place. Recovered XZ streams join fresh
+    // footer hits in scan order without storing a second copy of the bounds.
+    let mut seeded_ranges: Vec<_> = (0..candidates.len())
+        .filter(|&i| candidates[i].end_offset.is_some()).collect();
+    seeded_ranges.sort_unstable_by_key(|&i| (candidates[i].offset, candidates[i].end_offset));
     // An exact older end is valid byte geometry, but not permission to publish
     // a prefix of an already-visible append. An independently verified ZIP
     // rooted at that end is a peer, not a continuation of this segment.
-    for item in &mut candidates {
+    for index in 0..candidates.len() {
+        let item = &candidates[index];
         if item.format != "zip" { continue; }
         let Some(end) = item.end_offset else { continue };
         if file_size.saturating_sub(end) < 10
-            || seeded_ranges.binary_search_by_key(&end, |range| range.0).is_ok()
+            || seeded_ranges.binary_search_by_key(&end, |&i| candidates[i].offset).is_ok()
         {
             continue;
         }
@@ -901,14 +912,14 @@ fn validate_raw_hits(
         }
         let header = read_at(reader, end, 30)?;
         if crate::formats::zip::zip_continuation_prefix(&header) {
-            item.kind = CandidateKind::ZipAwaitingTail;
+            candidates[index].kind = CandidateKind::ZipAwaitingTail;
         }
     }
 
-    let mut range_index = 0usize;
+    let mut seeds = seeded_ranges.iter().copied().peekable();
+    let mut previous_xz = None;
     let mut covered_until = leading_end;
     candidates.extend(leading_tar);
-    let mut previous_xz: Option<usize> = None;
     // Follow contiguous, sized locals outside proven ranges. Only the last
     // chain can reach EOF through its directory. Payload hits cannot reset it.
     let mut zip_chain: Option<(usize, u64, usize)> = None;
@@ -917,12 +928,18 @@ fn validate_raw_hits(
     if covered_until != 0 {
         cursor.seek_ge(covered_until);
     }
-    while let Some(hit) = cursor.next() {
+    loop {
         cancellation.check_io()?;
-        while range_index < seeded_ranges.len() && seeded_ranges[range_index].0 <= hit.offset() {
-            covered_until = covered_until.max(seeded_ranges[range_index].1);
-            range_index += 1;
+        let hit = cursor.next();
+        let at = hit.as_ref().map_or(file_size, |h| h.offset());
+        while let Some(index) = seeds.next_if(|&i| candidates[i].offset <= at) {
+            covered_until = covered_until.max(candidates[index].end_offset.unwrap());
+            if candidates[index].format == "xz" {
+                // The outer-range pass drops a seed absorbed by its predecessor.
+                join_xz(reader, &mut candidates, &mut previous_xz, index)?;
+            }
         }
+        let Some(hit) = hit else { break; };
         if hit.offset() < covered_until {
             cursor.seek_ge(covered_until);
             continue;
@@ -947,7 +964,7 @@ fn validate_raw_hits(
             }
         }
         let resolved = if HAS_EXTENDED && hit.pattern as usize == EXTENDED_TAG {
-            validate_extended_candidate(reader, file_size, hit.offset(), &PATTERNS[EXTENDED_TAG..], &mut suffixes)?
+            validate_extended_candidate(reader, file_size, hit.offset(), &PATTERNS[EXTENDED_TAG..], suffixes)?
         } else if kind == "zip" {
             let Some((local, end)) = validate_zip(reader, file_size, hit.offset(), &mut zip_bzip2_ends)? else {
                 continue;
@@ -996,34 +1013,37 @@ fn validate_raw_hits(
         if let Some(end) = candidate.end_offset {
             covered_until = covered_until.max(end);
         }
-        if candidate.format == "xz" {
-            if let Some(previous) = previous_xz {
-                if let Some(end) = candidates[previous].end_offset {
-                    if xz_stream_padding(reader, end, candidate.offset)? {
-                        // Both boundaries were already proved by the shared
-                        // footer/index evidence. Reuse them; do not analyze the
-                        // payload again or expose TAR fragments as peer inputs.
-                        candidates[previous].end_offset = candidate.end_offset;
-                        continue;
-                    }
-                }
-            }
-            previous_xz = Some(candidates.len());
-        }
+        let index = candidates.len();
         candidates.push(candidate);
+        if candidates[index].format == "xz" && join_xz(reader, &mut candidates, &mut previous_xz, index)? {
+            candidates.pop();
+        }
     }
     if let Some((head, start, entries)) = zip_chain {
-        let local = &mut candidates[head];
+        let local = &candidates[head];
         if local.kind == CandidateKind::InteriorZipLocal
             && local.offset >= covered_until
             // A local directly after an EOCD already deferred that archive.
-            && seeded_ranges.last().is_none_or(|&(_, end)| end < local.offset)
+            && seeded_ranges.last().is_none_or(|&i| candidates[i].end_offset.unwrap() < local.offset)
             && zip_directory_cut(reader, local.offset, start, entries)?
         {
-            local.kind = CandidateKind::ZipAwaitingTail;
+            candidates[head].kind = CandidateKind::ZipAwaitingTail;
         }
     }
     Ok(candidates)
+}
+
+fn join_xz(
+    reader: &ManagedReader, candidates: &mut [EmbeddedCandidate], previous: &mut Option<usize>, index: usize,
+) -> io::Result<bool> {
+    if let Some(prior) = *previous {
+        if xz_stream_padding(reader, candidates[prior].end_offset.unwrap(), candidates[index].offset)? {
+            candidates[prior].end_offset = candidates[index].end_offset;
+            return Ok(true);
+        }
+    }
+    *previous = Some(index);
+    Ok(false)
 }
 
 fn xz_stream_padding(reader: &ManagedReader, mut start: u64, end: u64) -> io::Result<bool> {
@@ -1468,9 +1488,13 @@ fn validate_stream_candidate(
     file: &ManagedReader, file_size: u64, stream: StreamFormat, kind: &str, offset: u64,
     suffixes: &mut FailedSuffixEvidence,
 ) -> io::Result<Option<EmbeddedCandidate>> {
+    if kind == "lz4_skippable" {
+        let magic = read_at(file, offset, 4)?;
+        if !magic.first_chunk().is_some_and(|&m| crate::formats::lz4::skippable(u32::from_le_bytes(m))) {
+            return Ok(None);
+        }
+    }
     match stream.validation() {
-        StreamValidation::Bzip2 => Ok(validate_bzip2(file, file_size, offset, suffixes, None)?
-            .map(|(end, _)| EmbeddedCandidate::bounded_archive(stream.name(), offset, end))),
         StreamValidation::Xz => Ok(super::compression_stream::xz_streams_fill(file, offset, file_size)?
             .then(|| EmbeddedCandidate::bounded_archive(stream.name(), offset, file_size))),
         StreamValidation::Enc => {
@@ -1481,44 +1505,60 @@ fn validate_stream_candidate(
                 // candidate cannot claim other hits; decryption uses EOF.
                 .map(|_| candidate("enc", offset, None, CandidateKind::Archive)))
         }
-        StreamValidation::Frames(walk) => Ok(suffixes.validate(offset, true, |visit| walk(file, offset, file_size, visit))?
+        StreamValidation::Frames(walk) => Ok(suffixes.validate(offset, true, |visit| walk(file, offset..offset, file_size, visit))?
             .map(|end| EmbeddedCandidate::bounded_archive(stream.name(), offset, end))),
         StreamValidation::Tar => validate_tar(file, file_size, offset, suffixes),
-        StreamValidation::Lz4 => {
-            if kind == "lz4_skippable" {
-                let magic = read_at(file, offset, 4)?;
-                if magic.len() != 4
-                    || !crate::formats::lz4::skippable(u32::from_le_bytes(
-                        magic.as_slice().try_into().unwrap(),
-                    ))
-                {
-                    return Ok(None);
-                }
-            }
-            let Some(index) = suffixes.validate(offset, true, |visit| {
-                let index =
-                    crate::formats::lz4::walk_observed(file, offset, file_size, &mut |node| {
-                        visit(node).map_err(|_| "known_failed_suffix")
-                    });
-                if index.complete {
-                    Ok(index)
-                } else {
-                    Err(ValidationError::Invalid(index.error))
-                }
-            })? else {
-                return Ok(None);
-            };
-            if index.frames == 0 {
-                return Ok(None);
-            }
-            Ok(Some(candidate(
-                "lz4",
-                offset,
-                Some(index.end),
-                CandidateKind::Archive,
-            )))
-        }
     }
+}
+
+pub(crate) fn walk_lz4(
+    file: &ManagedReader, prefix: std::ops::Range<u64>, limit: u64,
+    visit: &mut dyn FnMut(u64) -> ValidationResult<()>,
+) -> ValidationResult<u64> {
+    let index = crate::formats::lz4::walk_observed(file, prefix, limit, &mut |node| {
+        visit(node).map_err(|_| "known_failed_suffix")
+    });
+    if index.complete { Ok(index.end) } else { Err(ValidationError::Invalid(index.error)) }
+}
+
+fn resume_streams(
+    reader: &ManagedReader, delivered: &mut Vec<EmbeddedCandidate>,
+    suffixes: &mut [FailedSuffixEvidence; StreamFormat::COUNT],
+) -> io::Result<()> {
+    let size = reader.len();
+    let mut covered = 0;
+    let mut kept = 0;
+    for index in 0..delivered.len() {
+        let item = &mut delivered[index];
+        if item.offset < covered { continue; }
+        let Some(end) = item.end_offset else { continue; };
+        let mut stop = end;
+        if let Some(stream) = StreamFormat::from_name(item.format) {
+            stop = match stream.validation() {
+                StreamValidation::Frames(walk) if end < size => {
+                    match walk(reader, item.offset..end, size, &mut |_| Ok(())) {
+                        Ok(stop) => stop,
+                        Err(ValidationError::Invalid(code)) => {
+                            // Rediscover inner hits, but do not walk the failed
+                            // prefix or its continuation a second time.
+                            suffixes[stream as usize].record(code, [item.offset, end]);
+                            continue;
+                        }
+                        Err(ValidationError::Io(error)) => return Err(error),
+                    }
+                }
+                StreamValidation::Tar => tar_padding_end(reader, end, size)?,
+                StreamValidation::Enc => continue,
+                _ => end,
+            };
+        }
+        covered = stop;
+        item.end_offset = Some(stop);
+        if index != kept { delivered.swap(index, kept); }
+        kept += 1;
+    }
+    delivered.truncate(kept);
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -2029,6 +2069,14 @@ struct FailedSuffixEvidence {
 }
 
 impl FailedSuffixEvidence {
+    fn record(&mut self, code: &str, nodes: impl IntoIterator<Item = u64>) {
+        // Overflow depends on accumulation from the caller's root.
+        // A shorter suffix may stay within its own limit.
+        if !matches!(code, "decoded_size_overflow" | "lz4_size_overflow" | "os_error") {
+            self.failed.extend(nodes);
+        }
+    }
+
     fn validate<T>(
         &mut self,
         offset: u64,
@@ -2055,16 +2103,7 @@ impl FailedSuffixEvidence {
             Ok(value) => Ok(Some(value)),
             Err(ValidationError::Io(error)) => Err(error),
             Err(ValidationError::Invalid(code)) => {
-                // These failures depend on accumulation from the caller's
-                // root. A shorter suffix may stay within its own limit.
-                if !matches!(
-                    code,
-                    "decoded_size_overflow"
-                        | "lz4_size_overflow"
-                        | "os_error"
-                ) {
-                    self.failed.extend(visited);
-                }
+                self.record(code, visited);
                 Ok(None)
             }
         }
@@ -2080,7 +2119,7 @@ fn validate_bzip2(
     zip_member_end: Option<u64>,
 ) -> io::Result<Option<(u64, bool)>> {
     suffixes.validate(offset, true, |visit| {
-        validate_bzip2_structure(file, offset, size, zip_member_end, visit)
+        validate_bzip2_structure(file, offset..offset, size, zip_member_end, visit)
     })
 }
 

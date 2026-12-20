@@ -91,13 +91,17 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
         Ok(&self.buffer.as_ref()[start..])
     }
 
+    fn buffered_from(&self, at: u64) -> Option<&[u8]> {
+        let start = usize::try_from(at.checked_sub(self.buffer_start)?).ok()?;
+        self.buffer.as_ref().get(start..)
+    }
+
     fn take_buffered_word(&mut self) -> Option<u32> {
         // Only consume bytes already in this cursor window. A short window
         // still uses the byte path and its existing refill and EOF checks.
-        let start = self.pos.checked_sub(self.buffer_start)? as usize;
-        let word = self.buffer.as_ref().get(start..)?.first_chunk()?;
+        let word = *self.buffered_from(self.pos)?.first_chunk()?;
         self.pos += 4;
-        Some(u32::from_be_bytes(*word))
+        Some(u32::from_be_bytes(word))
     }
 
     // Keep refill policy out of the per-byte Huffman/deflate hot path.
@@ -159,6 +163,20 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
             filled += chunk.len();
         })?;
         Ok(output)
+    }
+
+    // The first member must validate. Later members require a matching
+    // prefix. Reuse the cursor window, probing only N bytes on a miss.
+    fn next_member<const N: usize>(
+        &mut self, root: u64, accepts: impl FnOnce(&[u8; N]) -> bool,
+    ) -> ValidationResult<bool> {
+        if self.pos == root { return Ok(true); }
+        if self.limit.saturating_sub(self.pos) < N as u64 { return Ok(false); }
+        if let Some(head) = self.buffered_from(self.pos).and_then(|bytes| bytes.first_chunk()) {
+            return Ok(accepts(head));
+        }
+        let probe = (self.read)(self.pos, N)?;
+        Ok(probe.as_ref().first_chunk().is_some_and(accepts))
     }
 
     fn skip_header_string(&mut self, mut crc: Option<&mut Hasher>) -> ValidationResult<()> {
@@ -885,9 +903,7 @@ fn stored_gzip_truncated(cursor: &mut ByteCursor<'_, impl AsRef<[u8]>>) -> Valid
     // final block. A possible ending leaves all validation to the decoder.
     let window = cursor.limit.min(u64::from(first_length) + 13) as usize;
     let start = cursor.limit - window as u64;
-    let buffered_tail = start.checked_sub(cursor.buffer_start)
-        .and_then(|offset| usize::try_from(offset).ok())
-        .and_then(|offset| cursor.buffer.as_ref().get(offset..)?.get(..window));
+    let buffered_tail = cursor.buffered_from(start).and_then(|tail| tail.get(..window));
     let may_end = if let Some(tail) = buffered_tail {
         gzip_may_end_in_stored_block(tail)
     } else {
@@ -953,14 +969,14 @@ fn stored_gzip_truncated(cursor: &mut ByteCursor<'_, impl AsRef<[u8]>>) -> Valid
 
 pub(crate) fn validate_gzip_structure(
     reader: &ManagedReader,
-    offset: u64,
+    prefix: std::ops::Range<u64>,
     limit: u64,
     mut visit: impl FnMut(u64) -> ValidationResult<()>,
 ) -> ValidationResult<u64> {
     let mut read = |offset, count| reader.read_cached_at(offset, count);
-    let mut cursor = ByteCursor::new(&mut read, offset, limit, CachedBytes::default());
+    let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
     let mut decoded_size = 0u64;
-    loop {
+    while cursor.next_member::<3>(prefix.start, |head| head == GZIP_MAGIC)? {
         visit(cursor.position())?;
         read_gzip_header(&mut cursor)?;
         let member_size = parse_deflate(&mut LsbBits::new(&mut cursor))?;
@@ -970,13 +986,6 @@ pub(crate) fn validate_gzip_structure(
             return invalid("gzip_isize_mismatch");
         }
         decoded_size = add_decoded_size(decoded_size, member_size)?;
-        if cursor.position() + 3 > limit {
-            break;
-        }
-        let next = reader.read_cached_at(cursor.position(), 3)?;
-        if next.as_slice() != GZIP_MAGIC {
-            break;
-        }
     }
     Ok(cursor.position())
 }
@@ -1085,17 +1094,17 @@ fn read_bzip2_block_header(
 
 pub(crate) fn validate_bzip2_structure(
     reader: &ManagedReader,
-    offset: u64,
+    prefix: std::ops::Range<u64>,
     limit: u64,
     mut expected_first_end: Option<u64>,
     mut visit: impl FnMut(u64) -> ValidationResult<()>,
 ) -> ValidationResult<(u64, bool)> {
     let mut read = |offset, count| reader.read_cached_at(offset, count);
-    let mut cursor = ByteCursor::new(&mut read, offset, limit, CachedBytes::default());
+    let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
     let mut selectors = Vec::new();
     let mut tables: [Huffman; 6] = std::array::from_fn(|_| Huffman::default());
     let mut lengths = [0u8; 258];
-    loop {
+    while cursor.next_member(prefix.start, |head| bzip2_header_block_limit(head).is_ok())? {
         visit(cursor.position())?;
         let header = cursor.read_array::<4>()?;
         let block_limit = bzip2_header_block_limit(&header)?;
@@ -1193,13 +1202,6 @@ pub(crate) fn validate_bzip2_structure(
         let end = cursor.position();
         if expected_first_end.take() == Some(end) {
             return Ok((end, true));
-        }
-        if end + 4 > limit {
-            break;
-        }
-        let next = reader.read_cached_at(cursor.position(), 4)?;
-        if next.len() != 4 || !next.starts_with(BZIP2_MAGIC) || !(b'1'..=b'9').contains(&next[3]) {
-            break;
         }
     }
     Ok((cursor.position(), false))
@@ -1625,13 +1627,13 @@ pub(crate) fn validate_xz_identity(
 
 pub(crate) fn validate_zstd_structure(
     reader: &ManagedReader,
-    offset: u64,
+    prefix: std::ops::Range<u64>,
     limit: u64,
     visit: impl FnMut(u64) -> ValidationResult<()>,
 ) -> ValidationResult<u64> {
     let mut read = |offset, count| reader.read_cached_at(offset, count);
-    let mut bytes = ByteCursor::new(&mut read, offset, limit, CachedBytes::default());
-    walk_zstd_frames(&mut bytes, visit, &mut false)
+    let mut bytes = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
+    walk_zstd_frames(&mut bytes, visit, !prefix.is_empty(), &mut false)
 }
 
 pub(crate) fn zstd_head_extent(
@@ -1653,7 +1655,7 @@ pub(crate) fn zstd_head_extent(
     };
     let mut bytes = ByteCursor::new(&mut sparse, 0, size, Cow::Borrowed(head));
     let mut saw_block = false;
-    let extent = walk_zstd_frames(&mut bytes, |_| Ok(()), &mut saw_block);
+    let extent = walk_zstd_frames(&mut bytes, |_| Ok(()), false, &mut saw_block);
     saw_block.then(|| match extent {
         Ok(end) if end < size && size - end < 4 => StreamReadiness::Truncated,
         Err(ValidationError::Invalid("unexpected_end_of_stream")) => StreamReadiness::Truncated,
@@ -1664,10 +1666,10 @@ pub(crate) fn zstd_head_extent(
 fn walk_zstd_frames(
     bytes: &mut ByteCursor<'_, impl AsRef<[u8]>>,
     mut visit: impl FnMut(u64) -> ValidationResult<()>,
+    mut has_frame: bool,
     saw_block: &mut bool,
 ) -> ValidationResult<u64> {
     let mut end = bytes.position();
-    let mut has_frame = false;
     while bytes.limit.saturating_sub(end) >= 4 {
         let magic = u32::from_le_bytes(bytes.read_array()?);
         if (0x184d2a50..=0x184d2a5f).contains(&magic) {

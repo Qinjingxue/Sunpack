@@ -19,9 +19,9 @@ use crate::scan::embedded;
 use std::io;
 
 pub(crate) enum StreamValidation {
-    Bzip2, Xz, Lz4, Tar, Enc,
-    // One call per frame walk. All reads and block iterations remain inside the format's parser.
-    Frames(fn(&ManagedReader, u64, u64, &mut dyn FnMut(u64) -> ValidationResult<()>) -> ValidationResult<u64>),
+    Xz, Tar, Enc,
+    // The range is the already verified prefix, empty for a fresh walk.
+    Frames(fn(&ManagedReader, std::ops::Range<u64>, u64, &mut dyn FnMut(u64) -> ValidationResult<()>) -> ValidationResult<u64>),
 }
 use StreamValidation::Frames;
 
@@ -97,13 +97,13 @@ signatures! {
     Rar4        => (RAR4, "rar4", "rar4", Some("rar")) archive(embedded::validate_rar);
     Rar5        => (RAR5, "rar5", "rar5", Some("rar")) archive(embedded::validate_rar);
     Gzip        => (GZIP, "gzip", "gzip", Some("gzip"))
-        stream(Gzip, root::gzip_readiness, Frames(|r, at, end, v| stream::validate_gzip_structure(r, at, end, v)), "gz", "tgz");
-    Bzip2       => (BZIP2, "bzip2", "bzip2", Some("bzip2")) stream(Bzip2, root::bzip2_readiness, StreamValidation::Bzip2, "bz2", "tbz", "tbz2");
+        stream(Gzip, root::gzip_readiness, Frames(|r, prefix, end, v| stream::validate_gzip_structure(r, prefix, end, v)), "gz", "tgz");
+    Bzip2       => (BZIP2, "bzip2", "bzip2", Some("bzip2")) stream(Bzip2, root::bzip2_readiness, Frames(|r, prefix, end, v| stream::validate_bzip2_structure(r, prefix, end, None, v).map(|(end, _)| end)), "bz2", "tbz", "tbz2");
     Xz          => (XZ, "xz", "xz", Some("xz")) stream(Xz, root::xz_readiness, StreamValidation::Xz, "txz");
     Zstd        => (ZSTD, "zstd", "zstd", Some("zstd"))
-        stream(Zstd, stream::zstd_head_extent, Frames(|r, at, end, v| stream::validate_zstd_structure(r, at, end, v)), "zst");
+        stream(Zstd, stream::zstd_head_extent, Frames(|r, prefix, end, v| stream::validate_zstd_structure(r, prefix, end, v)), "zst");
     Tar         => (TAR_USTAR, "tar_ustar", "tar", None) stream(Tar, root::tar_readiness, StreamValidation::Tar);
-    Lz4         => (super::lz4::MAGIC, "lz4", "lz4", Some("lz4")) stream(Lz4, root::lz4_readiness, StreamValidation::Lz4);
+    Lz4         => (super::lz4::MAGIC, "lz4", "lz4", Some("lz4")) stream(Lz4, root::lz4_readiness, Frames(embedded::walk_lz4));
     Lz4Skip     => (LZ4_SKIP_SUFFIX, "lz4_skippable", "lz4_skippable", None);
     Zip64Eocd   => (b"PK\x06\x06", "zip64_eocd", "zip64_eocd", None);
     Enc         => (sunpack_enc::MAGIC, "enc", "enc", None) stream(Enc, root::enc_readiness, StreamValidation::Enc);

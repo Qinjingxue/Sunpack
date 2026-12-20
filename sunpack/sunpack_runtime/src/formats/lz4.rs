@@ -141,7 +141,7 @@ pub(crate) fn standalone_truncated(
         Ok(())
     };
     let mut input = StructureReader::new(size, prefix, &mut refill);
-    let index = inspect(&mut input, first.offset, &mut |_| Ok(()));
+    let index = inspect(&mut input, first.offset..first.offset, &mut |_| Ok(()));
     Some(matches!(index.error, "lz4_stream_truncated" | "lz4_header_truncated"))
 }
 
@@ -294,12 +294,12 @@ fn advance(cursor: &mut u64, n: u64, limit: u64) -> Result<(), &'static str> {
 }
 #[cfg(test)]
 fn walk(reader: &ManagedReader, offset: u64, limit: u64) -> Index {
-    walk_observed(reader, offset, limit, &mut |_| Ok(()))
+    walk_observed(reader, offset..offset, limit, &mut |_| Ok(()))
 }
 
 pub(crate) fn walk_observed(
     reader: &ManagedReader,
-    offset: u64,
+    prefix: std::ops::Range<u64>,
     limit: u64,
     visit: &mut dyn FnMut(u64) -> Result<(), &'static str>,
 ) -> Index {
@@ -320,32 +320,33 @@ pub(crate) fn walk_observed(
         Ok(())
     };
     let mut input = StructureReader::new(limit.min(reader.len()), &[], &mut read);
-    inspect(&mut input, offset, visit)
+    inspect(&mut input, prefix, visit)
 }
 
 fn inspect(
     input: &mut StructureReader<'_>,
-    offset: u64,
+    prefix: std::ops::Range<u64>,
     visit: &mut dyn FnMut(u64) -> Result<(), &'static str>,
 ) -> Index {
     let mut index = Index {
-        start: offset,
-        end: offset,
-        decoded_size: Some(0),
+        start: prefix.start,
+        end: prefix.end,
+        decoded_size: prefix.is_empty().then_some(0),
         ..Index::default()
     };
-    let result = walk_inner(input, &mut index, visit);
+    let result = walk_inner(input, &mut index, !prefix.is_empty(), visit);
     index.error = result.err().unwrap_or("");
-    index.complete = index.error.is_empty() && index.frames > 0;
+    index.complete = index.error.is_empty() && (!prefix.is_empty() || index.frames > 0);
     index
 }
 fn walk_inner(
     input: &mut StructureReader<'_>,
     index: &mut Index,
+    resumed: bool,
     visit: &mut dyn FnMut(u64) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let limit = input.limit;
-    let mut cursor = index.start;
+    let mut cursor = index.end;
     loop {
         if cursor == limit {
             index.end = cursor;
@@ -363,7 +364,7 @@ fn walk_inner(
             {
                 return Err("lz4_stream_truncated");
             }
-            if index.frames > 0 {
+            if resumed || index.frames > 0 {
                 return Ok(());
             }
             return Err("lz4_magic_not_found");
@@ -403,7 +404,7 @@ fn walk_inner(
                 _ => None,
             };
         } else {
-            if index.frames > 0 {
+            if resumed || index.frames > 0 {
                 return Ok(());
             }
             return Err("lz4_magic_not_found");

@@ -210,7 +210,7 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false, Vec::new(),
+        false, Vec::new(), &mut Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -276,7 +276,7 @@ fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
             source.len(),
             stored_hits(&hits).view(0),
             stored_hits(&[]).view(0),
-            false, Vec::new(),
+            false, Vec::new(), &mut Default::default(),
         )
         .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -332,7 +332,7 @@ fn xz_index_evidence_keeps_future_roots_under_read_budget_and_propagates_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false, Vec::new(),
+        false, Vec::new(), &mut Default::default(),
     )
     .unwrap();
     assert_eq!(
@@ -604,7 +604,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
                 source.len(),
                 stored_hits(&hits).view(0),
                 stored_hits(&[]).view(0),
-                false, Vec::new(),
+                false, Vec::new(), &mut Default::default(),
             )
             .unwrap_or_else(|error| panic!("{kind}: {error}")),
             expected,
@@ -628,7 +628,7 @@ fn long_zstd_concatenations_keep_their_original_root() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&[]).view(0),
-        false, Vec::new(),
+        false, Vec::new(), &mut Default::default(),
     )
     .unwrap();
     assert_eq!(candidates.len(), 1);
@@ -730,6 +730,62 @@ fn delivered_chunks_are_not_read_and_the_next_archive_can_straddle_the_seam() {
     assert_eq!(scan.candidates()[0], old);
     assert_eq!((scan.candidates()[1].offset, scan.candidates()[1].end_offset), (start, Some(stop)));
     assert!(!scan.zip_eocd_absent && scan.unique_zip_eocd.is_none() && scan.empty_middle.is_none());
+
+    // A fresh walk of the stored DEFLATE blocks would read the forbidden
+    // interior. The appended member must extend the original root in place.
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::none());
+    gzip.write_all(&vec![7; 4 * CHUNK]).unwrap();
+    let mut bytes = gzip.finish().unwrap();
+    use crate::io::archive_state::{ArchiveInput, InputExtent, InputPart, OpenMode};
+    let mut input = ArchiveInput::file("carrier".into(), "gzip".into(), "member".into());
+    input.mode = OpenMode::FileRange;
+    input.parts = Box::new([InputPart::range(InputExtent {
+        path: input.entry_path.clone(), start: 0, end: Some(bytes.len() as u64),
+        view: None, unconfirmed_volume: false,
+    })]);
+    let old = EmbeddedCandidate::delivered(&input, None).unwrap();
+    let mut suffix = GzEncoder::new(Vec::new(), Compression::fast());
+    suffix.write_all(b"next").unwrap();
+    bytes.extend(suffix.finish().unwrap());
+    let reader = ManagedReader::new(Arc::new(Source(bytes)));
+    let result = scan_embedded_chunks(&reader, CHUNK, None, None, vec![old]).unwrap();
+    assert_eq!(result.candidates(), &[EmbeddedCandidate::bounded_archive("gzip", 0, reader.len())]);
+}
+
+#[test]
+fn resumed_streams_match_fresh_boundaries_and_failed_suffix_discovery() {
+    const CHUNK: usize = 64 * 1024;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::none());
+    let mut bz = BzEncoder::new(Vec::new(), BzCompression::fast());
+    let mut xz = XzEncoder::new(Vec::new(), 1);
+    let lz4 = b"\x04\x22\x4d\x18\x60\x40\x82\0\0\0\0";
+    let zstd = b"\x28\xb5\x2f\xfd\x20\0\x01\0\0";
+    let skip = b"\x50\x2a\x4d\x18\x01\0\0\0x";
+    // A malformed next member can expose an inner archive in the old payload.
+    gz.write_all(lz4).unwrap();
+    bz.write_all(b"one").unwrap();
+    xz.write_all(b"two").unwrap();
+    let mut tar = Vec::new();
+    append_tar_member(&mut tar, "file", lz4);
+    tar.extend([0; 1024]);
+    let scan = |data: Vec<u8>, saved| {
+        scan_embedded_chunks(&ManagedReader::from_bytes(data), CHUNK, None, None, saved).unwrap().candidates
+    };
+    for frame in [gz.finish().unwrap(), bz.finish().unwrap(), xz.finish().unwrap(),
+                  zstd.to_vec(), lz4.to_vec(), tar] {
+        let old = scan(frame.clone(), Vec::new());
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].end_offset, Some(frame.len() as u64));
+        for suffix in [frame.as_slice(), &frame[..frame.len() - 1], b"broken", &lz4[..2], skip,
+                       &[0; 8], &[0; 3], &[skip.as_slice(), &frame].concat()] {
+            let data = [frame.as_slice(), suffix].concat();
+            assert_eq!(scan(data.clone(), old.clone()), scan(data, Vec::new()), "{}", old[0].format);
+        }
+        for gap in [b"junk".as_slice(), &[0; 4], &[0; 3]] {
+            let data = [frame.as_slice(), gap, &frame].concat();
+            assert_eq!(scan(data.clone(), old.clone()), scan(data, Vec::new()), "{}", old[0].format);
+        }
+    }
 }
 
 #[test]
