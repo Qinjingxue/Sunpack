@@ -70,6 +70,23 @@ impl FileId {
     }
 }
 
+// Only the learned state survives admission. The sample window stays with
+// the active writer and is released when the activity ends.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct QuietSummary {
+    pub seconds: f64,
+    pub cadence: f64,
+    pub tentative: f64,
+    pub last: Option<f64>,
+}
+
+impl QuietSummary {
+    pub(crate) fn end_phase(&mut self) {
+        self.tentative = 0.0;
+        self.last = None;
+    }
+}
+
 /// Accepted-event metadata, independent of a newer directory scan.
 #[derive(Clone, PartialEq)]
 pub(crate) struct NativeWatchObservation {
@@ -79,10 +96,7 @@ pub(crate) struct NativeWatchObservation {
     pub mtime: f64,
     file_id: FileId,
     pub change_usn: i64,
-    pub quiet_seconds: f64,
-    pub cadence_seconds: f64,
-    pub pending_interval_seconds: f64,
-    pub last_content_event_at: Option<f64>,
+    pub quiet: QuietSummary,
 }
 
 impl NativeWatchObservation {
@@ -96,19 +110,14 @@ impl NativeWatchObservation {
         bytes[..usize::from(len)].reverse();
         Some(bytes)
     }
-}
 
-impl NativeWatchObservation {
     fn new(size: u64, mtime: f64, file_id: FileId, change_usn: i64) -> Self {
         Self {
             size,
             mtime,
             file_id,
             change_usn,
-            quiet_seconds: 0.0,
-            cadence_seconds: 0.0,
-            pending_interval_seconds: 0.0,
-            last_content_event_at: None,
+            quiet: QuietSummary::default(),
         }
     }
     fn update(&mut self, size: u64, mtime: f64, file_id: FileId, change_usn: i64) {
@@ -185,8 +194,7 @@ impl CatalogRow {
             ))),
         };
         if phase_boundary {
-            observation.last_content_event_at = None;
-            observation.pending_interval_seconds = 0.0;
+            observation.quiet.end_phase();
         }
         !unchanged
     }
@@ -370,15 +378,34 @@ impl ScopeCatalog {
         self.rows.get(key).map(|row| CatalogRowView(row, self.generated.get(key)))
     }
 
-    pub fn invalidate_member(&mut self, key: &str) {
-        if let Some(row) = self.rows.get_mut(key) { row.flags &= !READY_MEMBER; }
+    pub fn invalidate_member(&mut self, key: &str, sealed_empty: bool) {
+        self.generated.remove(key);
+        let Some(row) = self.rows.get_mut(key) else { return; };
+        row.flags &= !READY_MEMBER;
+        // No admission follows a writer-excluding open of an empty file.
+        // Keep persistent inventory, but retire the old generation now.
+        if sealed_empty {
+            if row.persistent() {
+                row.observation = None;
+                row.cheap_anchor = None;
+            } else {
+                self.remove(key);
+            }
+        }
     }
 
     // A new pathname or a changed generation becomes a dependency only
     // when the existing Watch admission has accepted it as ready.
-    pub fn admit_member(&mut self, key: &str, newly_available: bool) -> bool {
+    pub fn admit_member(&mut self, key: &str, newly_available: bool, quiet: Option<QuietSummary>) -> bool {
         let Some(row) = self.rows.get_mut(key) else { return false; };
-        if !row.persistent() || row.flags & (DIRECTORY | READY_MEMBER) != 0 { return false; }
+        if !row.persistent() {
+            self.remove(key);
+            return false;
+        }
+        if let (Some(observation), Some(summary)) = (row.observation.as_mut(), quiet) {
+            observation.quiet = summary;
+        }
+        if row.flags & (DIRECTORY | READY_MEMBER) != 0 { return false; }
         row.flags |= READY_MEMBER;
         if !newly_available { return false; }
         let stem = catalog_stem(row.name());

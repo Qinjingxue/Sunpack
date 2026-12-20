@@ -350,7 +350,9 @@ void replay_trims_already_written_tail(const std::filesystem::path &directory) {
     {
         CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
         const auto size = static_cast<UInt32>(expected.size());
-        UInt32 done = 0;
+        UInt32 done = 1;
+        require(stream->Write(nullptr, size, &done) == E_POINTER && done == 0,
+            "replay accepted an invalid buffer for confirmed bytes");
         require(stream->Write(expected.data(), size, &done) == S_OK && done == size, "tail replay rejected confirmed bytes");
         writer->record_operation_result(file, 0);
     }
@@ -400,7 +402,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
             UInt32 done = 0;
             if (writer->write(file, payload.data(), payload.size(), &done) != S_OK) break;
         }
-        writer->close_file(file, {});
+        writer->close_file(file);
         const auto result = writer->finish_job(job);
         AsyncFileWriter::save_drained_receipt(*file, replay);
         return result;

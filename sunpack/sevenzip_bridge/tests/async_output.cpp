@@ -154,7 +154,7 @@ bool write_zero_length_file(const std::filesystem::path& directory) {
         job, (directory / L"empty.bin").wstring(), 1, 1, times);
     // Force close to finish before the decoder result, without a timing race
     // or sleep. Other tests record the result before close and miss this case.
-    writer.close_file(file, {});
+    writer.close_file(file);
     if (writer.finish_job(job) != S_OK) {
         return false;
     }
@@ -182,7 +182,7 @@ bool file_opened_by_its_tail_has_exact_contents(const std::filesystem::path& dir
     UInt32 processed = 0;
     if (writer.write(file, expected.data(), size, &processed) != S_OK || processed != size) return false;
     writer.record_operation_result(file, 0);
-    writer.close_file(file, {});
+    writer.close_file(file);
     if (writer.finish_job(job) != S_OK) return false;
 
     const auto snapshot = writer.take_file_snapshot(file);
@@ -212,7 +212,7 @@ bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directo
     });
     const auto blocked_job = writer.make_job();
     const auto blocked = writer.make_file(blocked_job, blocked_path.wstring(), 0, 0);
-    writer.close_file(blocked, {});
+    writer.close_file(blocked);
     const bool began = entered_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     auto sibling = std::async(std::launch::async, [&] {
         writer.cancel_job(blocked_job);
@@ -221,7 +221,7 @@ bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directo
         const unsigned char payload = 0x73;
         UInt32 processed = 0;
         writer.write(file, &payload, 1, &processed);
-        writer.close_file(file, {});
+        writer.close_file(file);
         return writer.finish_job(job) == S_OK && processed == 1 && writer.take_file_snapshot(file).closed;
     });
     const bool independent = began && sibling.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
@@ -249,7 +249,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
     const auto closes = writer.make_job();
     for (unsigned i = 0; i < 3; ++i) {
         auto file = writer.make_file(closes, (directory / (L"close-latch-" + std::to_wstring(i))).wstring(), i, i);
-        writer.close_file(file, {});
+        writer.close_file(file);
     }
     bool full = false;
     {
@@ -275,7 +275,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
         release = true;
     }
     gate.notify_all();
-    writer.close_file(file, {});
+    writer.close_file(file);
     const bool data_ok = writer.finish_job(job) == S_OK;
     const bool closes_ok = writer.finish_job(closes) == S_OK;
     return full && capped && drained && hr == S_OK && processed == payload.size() && data_ok && closes_ok;
@@ -311,7 +311,7 @@ bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::pa
     if (writer.finish_job(writer.make_job(), &cpu) != S_OK || latch.began || latch.ended) return false;
     const auto job = writer.make_job();
     const auto file = writer.make_file(job, path, 0, 0);
-    writer.close_file(file, {});
+    writer.close_file(file);
     return writer.finish_job(job, &cpu) == S_OK && latch.began == 1 && latch.ended == 1 &&
         writer.take_file_snapshot(file).closed;
 }
@@ -338,9 +338,9 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
         }
     });
 
-    writer.close_file(first, {});
+    writer.close_file(first);
     const bool began = entering.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-    writer.close_file(queued, {}); // The only queue slot is still occupied.
+    writer.close_file(queued); // The only queue slot is still occupied.
     UInt32 processed = 0;
     const auto staged = writer.write(output, payload.data(), static_cast<UInt32>(payload.size()), &processed);
     release.set_value();
@@ -355,7 +355,7 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
         if (!ready) writer.cancel_job(job);
         resumed = tail.get() && ready;
     }
-    writer.close_file(output, {});
+    writer.close_file(output);
     const auto result = writer.finish_job(job);
     if (!began || staged != S_OK || processed != payload.size() || !resumed || result != S_OK) {
         std::cerr << "queue saturation lost a fully staged buffer or prevented its publication\n";
@@ -381,7 +381,7 @@ bool timestamp_failure_does_not_fail_content(const std::filesystem::path& direct
     if (writer.write(file, payload, sizeof(payload), &processed) != S_OK || processed != sizeof(payload))
         return false;
     writer.record_operation_result(file, 0);
-    writer.close_file(file, {});
+    writer.close_file(file);
     if (writer.finish_job(job) != S_OK) return false;
     const auto snapshot = writer.take_file_snapshot(file);
     if (snapshot.hresult != S_OK || !snapshot.closed || !snapshot.metadata_errors.first_error() ||
@@ -392,7 +392,7 @@ bool timestamp_failure_does_not_fail_content(const std::filesystem::path& direct
     const auto next_path = directory / L"valid-time.bin";
     const auto next = writer.make_file(next_job, next_path.wstring(), 1, 1, historical_times());
     writer.record_operation_result(next, 0);
-    writer.close_file(next, {});
+    writer.close_file(next);
     if (writer.finish_job(next_job) != S_OK) return false;
     const auto next_snapshot = writer.take_file_snapshot(next);
     return !next_snapshot.metadata_errors.first_error() && !next_snapshot.has_mtime_ns &&
@@ -415,7 +415,7 @@ bool closes_after_delayed_open_failure(const std::filesystem::path& directory) {
         return false;
     }
     writer.record_operation_result(file, 0);
-    writer.close_file(file, {});
+    writer.close_file(file);
     if (writer.finish_job(job) == S_OK) {
         return false;
     }
@@ -713,7 +713,7 @@ bool registry_reclaims_aggregate_small_pools(const std::filesystem::path& direct
             if (writer.write(file, payload.data(), static_cast<UInt32>(payload.size()), &processed) != S_OK ||
                 processed != payload.size()) return false;
             writer.record_operation_result(file, 0);
-            writer.close_file(file, {});
+            writer.close_file(file);
             if (writer.finish_job(job) != S_OK || writer.idle_memory_bytes() < payload.size() ||
                 writer.idle_memory_bytes() >= (8U << 20)) return false;
             std::vector<unsigned char> actual(payload.size());
@@ -853,7 +853,7 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
     }
     for (const auto& file : files) {
         writer->record_operation_result(file, 0);
-        writer->close_file(file, {});
+        writer->close_file(file);
     }
     if (writer->finish_job(job) != S_OK || writer->idle_memory_bytes() != (12U << 20)) return false;
     lease.reset();
@@ -871,7 +871,7 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
     UInt32 processed = 0;
     if (writer->write(tiny_file, payload.data(), 64, &processed) != S_OK || processed != 64) return false;
     writer->record_operation_result(tiny_file, 0);
-    writer->close_file(tiny_file, {});
+    writer->close_file(tiny_file);
     if (writer->finish_job(tiny_job) != S_OK) return false;
     writer->trim_completed_batch(std::chrono::steady_clock::now() + config.idle_timeout, config.idle_timeout);
     if (writer->idle_memory_bytes() >= (1U << 20)) {

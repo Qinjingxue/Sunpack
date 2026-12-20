@@ -253,6 +253,24 @@ fn journal_read_requires_a_bounded_usn_interval_and_file_identity() {
     assert!(request_shape_is_valid(&request));
     request.previous_usn = -1;
     assert!(!request_shape_is_valid(&request));
+
+    // Valid framing alone cannot detect a dispatch error that leaks a
+    // directory response or loses the request ID on volume rejection.
+    let dispatcher = JournalDispatcher::new().unwrap();
+    request.previous_usn = 0;
+    request.volume_guid = "invalid";
+    let mut parents = DirectoryParents::default();
+    parents.insert([1; FILE_ID_BYTES], 0);
+    let query = DirectoryQuery { journal: 42, parents };
+    let (response, payload) = handle_request(&dispatcher, request, Some(query));
+    assert_eq!(
+        response,
+        Response {
+            status: Status::InvalidRequest,
+            ..Response::ok(1)
+        }
+    );
+    assert!(payload.is_empty());
 }
 
 #[test]

@@ -61,3 +61,24 @@ fn scoped_readers_keep_promotion_protection_until_handles_close() {
     std::fs::remove_dir(root).unwrap();
     std::fs::remove_file(outside).unwrap();
 }
+
+// A component prefix orders differently from a byte prefix (a.b vs a\b).
+// Both lookup directions matter: promotion waits for ancestor scopes too.
+#[test]
+fn batched_promotion_distinguishes_ancestor_scopes_from_cached_children() {
+    let roots = [
+        r"\\?\C:\in\a\part.001", r"\\?\C:\in\a.b", r"\\?\C:\in\a",
+        r"\\?\C:\in\b\part.002", r"\\?\C:\in\a\", r"\\?\D:\more",
+    ].map(PathBuf::from);
+    let index = ResourceRoots::new(roots.iter().cloned());
+    for path in [
+        r"\\?\C:\", r"\\?\C:\in\a", r"\\?\C:\in\a\part.002", r"\\?\C:\in\a.b\child",
+        r"\\?\C:\in\a!", r"\\?\C:\in\b", r"\\?\C:\in\b\part.003", r"\\?\D:\more\file",
+        r"\\?\D:\other",
+    ].map(PathBuf::from) {
+        let covered = roots.iter().any(|root| path.starts_with(root));
+        assert_eq!(index.covers(&path), covered, "{path:?}");
+        assert_eq!(index.overlaps(std::slice::from_ref(&path)),
+            covered || roots.iter().any(|root| root.starts_with(&path)), "{path:?}");
+    }
+}

@@ -45,7 +45,7 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
             after(now, candidate.mtime), candidate.mtime, false, None);
     }
     let before = owner.summary();
-    assert!((before.0 - 0.26572734408646687).abs() < 1e-9);
+    assert!((before.seconds - 0.26572734408646687).abs() < 1e-9);
     assert_eq!(owner.sample_count(), WINDOW);
     let deadline = owner.deadline().unwrap();
     assert_eq!(owner.content_deadline(&candidate, after(now, 100.0), 100.0,
@@ -92,9 +92,9 @@ fn admission_boundary_preserves_zero_quiet_and_caps_learned_windows() {
     assert_eq!(quiet.boundary_deadline(now, 0.5), now);
     quiet.observe(2.0, false, false, false);
     assert_eq!(quiet.boundary_deadline(now, 0.5), now);
-    quiet.seconds = 2.0;
+    quiet.summary.seconds = 2.0;
     assert_eq!(quiet.boundary_deadline(now, 0.5), after(now, 0.5));
-    quiet.seconds = 0.2;
+    quiet.summary.seconds = 0.2;
     assert_eq!(quiet.boundary_deadline(now, 0.5), after(now, 0.2));
     quiet.observe(3.0, true, true, false);
     assert_eq!(quiet.boundary_deadline(now, 0.5), now);
@@ -121,7 +121,7 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
         advance(&mut row, at, 1);
         state.record(&row, after(now, at), at, false, None);
     }
-    let window = state.quiet.seconds;
+    let window = state.quiet.summary.seconds;
     assert!(window > CONTENT_CLOSE_QUIET_CAP_SECONDS);
     assert_eq!(state.due, Some(after(now, 4.0 + window)));
 
@@ -130,8 +130,8 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     state.record(&row, before, 6.0, false, None);
     let close_due = Some(after(before, CONTENT_CLOSE_QUIET_CAP_SECONDS));
     assert_eq!(state.due, close_due);
-    assert_eq!(state.quiet.seconds, window);
-    assert!(state.quiet.last.is_none()); // CLOSE still ends cadence learning
+    assert_eq!(state.quiet.summary.seconds, window);
+    assert!(state.quiet.summary.last.is_none()); // CLOSE still ends cadence learning
     let close_row = row.clone();
     // The scheduler receives the callback's snapshot after capture; it must
     // neither apply the cap a second time nor move the existing deadline.
@@ -148,7 +148,7 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     state.record(&close_row, before, 6.0, false, None);
     assert_eq!(state.due, resumed_due);
 
-    state.quiet.seconds = 0.1;
+    state.quiet.summary.seconds = 0.1;
     advance(&mut row, 6.3, 1 | CLOSE);
     let short = after(now, 6.3);
     state.record(&row, short, 6.3, false, None);
@@ -160,5 +160,5 @@ fn folded_close_caps_only_new_content_and_never_overrides_newer_writes() {
     let replaced = after(now, 6.4);
     state.record(&row, replaced, 6.4, false, None);
     assert_eq!(state.due, Some(replaced));
-    assert_eq!(state.quiet.seconds, 0.0);
+    assert_eq!(state.quiet.summary.seconds, 0.0);
 }

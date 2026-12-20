@@ -82,7 +82,7 @@ impl ResourcePaths {
 }
 
 struct ActivePromotion {
-    roots: Vec<PathBuf>,
+    roots: ResourceRoots,
     // The gate rejects overlapping registrations, so this count only falls.
     remaining: usize,
     after_release: Vec<Box<dyn FnOnce() + Send>>,
@@ -348,7 +348,7 @@ impl NativeResourceGuard {
             .lock()
             .map_err(|_| io::Error::other("native resource registry poisoned"))?;
         if let Some((&id, _)) = registry.promotions.iter()
-            .find(|(_, promotion)| paths_overlap(paths.as_slice(), &promotion.roots)) {
+            .find(|(_, promotion)| promotion.roots.overlaps(paths.as_slice())) {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 PromotionConflict { completion: PromotionCompletion(id), paths },
@@ -368,7 +368,7 @@ impl Drop for NativeResourceGuard {
             };
             let mut ready = false;
             for promotion in registry.promotions.values_mut() {
-                if promotion.remaining > 0 && paths_overlap(paths.as_slice(), &promotion.roots) {
+                if promotion.remaining > 0 && promotion.roots.overlaps(paths.as_slice()) {
                     promotion.remaining -= 1;
                     ready |= promotion.remaining == 0;
                 }
@@ -427,12 +427,36 @@ fn resource_key(resolved: &Path) -> PathBuf {
     }
 }
 
-fn paths_overlap(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
-    paths.iter().any(|path| {
-        roots
-            .iter()
-            .any(|root| path.starts_with(root) || root.starts_with(path))
-    })
+/// Path ordering compares components. After removing nested roots, only
+/// the predecessor can cover a path, and only the first successor needs
+/// checking for the reverse relation (a reader covering a promoted child).
+pub(crate) struct ResourceRoots(Vec<PathBuf>);
+
+impl ResourceRoots {
+    pub(crate) fn new(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut roots: Vec<_> = paths.into_iter().collect();
+        roots.sort_unstable();
+        roots.dedup_by(|child, parent| child.starts_with(parent));
+        Self(roots)
+    }
+
+    fn matches(&self, path: &Path, bidirectional: bool) -> bool {
+        if let [root] = self.0.as_slice() {
+            return path.starts_with(root) || bidirectional && root.starts_with(path);
+        }
+        let split = self.0.partition_point(|root| root.as_path() <= path);
+        let (before, after) = self.0.split_at(split);
+        before.last().is_some_and(|root| path.starts_with(root))
+            || bidirectional && after.first().is_some_and(|root| root.starts_with(path))
+    }
+
+    pub(crate) fn covers(&self, path: &Path) -> bool {
+        self.matches(path, false)
+    }
+
+    fn overlaps(&self, paths: &[PathBuf]) -> bool {
+        paths.iter().any(|path| self.matches(path, true))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -476,29 +500,31 @@ pub(crate) struct Promotion(u64);
 impl Promotion {
     pub(crate) fn begin(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let resolved = crate::path_keys::merge_roots(paths.into_iter().map(resolve_path), |path| {
-            crate::path_keys::path_key(&path.to_string_lossy())
-        });
-        let keys: Vec<_> = resolved.iter().map(|path| resource_key(path)).collect();
+        // Readers use canonical handle spellings. The registry uses folded
+        // Windows keys, whose ordering can differ. Build both before locking.
+        let resolved = ResourceRoots::new(paths.into_iter().map(resolve_path));
+        let keys = ResourceRoots::new(resolved.0.iter().map(|path| resource_key(path)));
         let state = registry();
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         {
             let mut registry = state.registry.lock()
                 .map_err(|_| io::Error::other("native resource registry poisoned"))?;
-            if registry.promotions.values().any(|promotion| paths_overlap(&keys, &promotion.roots)) {
+            if registry.promotions.values().any(|promotion| promotion.roots.overlaps(&keys.0)) {
                 return Err(io::Error::other("overlapping native promotion already active"));
             }
             let remaining = registry
                 .resources
                 .values()
-                .filter(|paths| paths_overlap(paths.as_slice(), &keys))
+                .filter(|paths| keys.overlaps(paths.as_slice()))
                 .count();
             registry.promotions.insert(id, ActivePromotion { roots: keys, remaining, after_release: Vec::new() });
         }
         let guard = Self(id);
         // Evict cached handles before joining live readers. The published gate
         // prevents new overlapping readers from registering during the wait.
-        crate::io::reader::release_reader_resources_under_resolved_roots(&resolved)?;
+        if !resolved.0.is_empty() {
+            crate::io::reader::release_reader_resources_under_resolved_roots(resolved)?;
+        }
         let registry = state.registry.lock()
             .map_err(|_| io::Error::other("native resource registry poisoned"))?;
         let _registry = state.changed.wait_while(registry, |registry| {

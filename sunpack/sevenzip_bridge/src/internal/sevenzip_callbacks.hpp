@@ -374,67 +374,64 @@ namespace sunpack::sevenzip
             AsyncFileWriter::FileStatePtr file)
             : writer_(std::move(writer)),
               file_(std::move(file)),
-              prefix_limit_(file_ && file_->captures_inventory() ? 512 : 0)
+              prefix_limit_(file_ && file_->job->capture_inventory ? 512 : 0)
         {}
 
         ~AsyncFileOutStream()
         {
             if (writer_ && file_)
             {
-                writer_->close_file(file_, &magic_);
+                writer_->close_file(file_);
             }
         }
 
 
         HRESULT STDMETHODCALLTYPE Write(const void *data, UInt32 size, UInt32 *processedSize) SUP7Z_NOEXCEPT override
         {
-            if (!writer_ || !file_)
-            {
-                if (processedSize)
-                {
-                    *processedSize = 0;
-                }
-                return E_FAIL;
-            }
+            if (processedSize) *processedSize = 0;
+            if (!writer_ || !file_) return E_FAIL;
+            if (size == 0) return S_OK;
+            if (!data) return E_POINTER;
             std::lock_guard<std::mutex> lock(file_->producer_mutex);
-            const auto prefix_size = magic_.size() + std::min<std::size_t>(prefix_limit_ - magic_.size(), size);
-            if (prefix_size > magic_.capacity())
+            if (file_->close_requested) return E_ABORT;
+            auto &magic = file_->magic;
+            const auto prefix_size = magic.size() + std::min<std::size_t>(prefix_limit_ - magic.size(), size);
+            if (prefix_size > magic.capacity())
             {
                 // Reserve before accepting output so recording the prefix
                 // cannot allocate after the writer consumes bytes.
-                try { magic_.reserve(std::min(prefix_limit_, std::max(prefix_size, magic_.capacity() * 2))); }
+                try { magic.reserve(std::min(prefix_limit_, std::max(prefix_size, magic.capacity() * 2))); }
                 catch (const std::bad_alloc &)
                 {
-                    if (processedSize) *processedSize = 0;
                     return E_OUTOFMEMORY;
                 }
             }
             UInt32 consumed = 0;
             HRESULT hr = S_OK;
-            if (const auto *previous = file_->previous_writes()) {
+            const auto *bytes = static_cast<const unsigned char *>(data);
+            if (file_->replay) {
+                const auto &previous = file_->replay->written;
                 while (consumed < size) {
-                    const auto [covered, length] = previous->next(position_, size - consumed);
+                    const auto [covered, length] = previous.next(position_, size - consumed);
                     const auto amount = static_cast<UInt32>(length);
                     UInt32 done = 0;
                     if (covered) {
                         hr = writer_->skip_written_for_producer(file_, amount);
                         if (hr == S_OK) done = amount;
                     } else {
-                        const auto *source = static_cast<const unsigned char *>(data);
-                        hr = writer_->write_for_producer(file_, source ? source + consumed : nullptr, amount, &done);
+                        hr = writer_->write_for_producer(file_, bytes + consumed, amount, done);
                     }
                     consumed += done;
                     position_ += done;
                     if (hr != S_OK || done != amount) break;
                 }
             } else {
-                hr = writer_->write_for_producer(file_, data, size, &consumed);
+                hr = writer_->write_for_producer(file_, bytes, size, consumed);
             }
-            if (consumed != 0 && magic_.size() < prefix_limit_)
+            if (consumed != 0 && magic.size() < prefix_limit_)
             {
-                const auto *bytes = static_cast<const unsigned char *>(data);
-                const std::size_t take = std::min<std::size_t>(prefix_limit_ - magic_.size(), consumed);
-                magic_.insert(magic_.end(), bytes, bytes + take);
+                const std::size_t take = std::min<std::size_t>(prefix_limit_ - magic.size(), consumed);
+                magic.insert(magic.end(), bytes, bytes + take);
             }
             if (processedSize)
             {
@@ -447,7 +444,6 @@ namespace sunpack::sevenzip
         std::shared_ptr<AsyncFileWriter> writer_;
         AsyncFileWriter::FileStatePtr file_;
         const std::size_t prefix_limit_;
-        std::vector<unsigned char> magic_;
         UInt64 position_ = 0;
     };
 
@@ -752,8 +748,6 @@ namespace sunpack::sevenzip
 
                 async_writer_(std::move(shared_writer)),
 
-                cancel_token_(std::move(cancel_token)),
-
                 output_root_(std::move(output_root)),
 
                 replay_(current_extraction_replay),
@@ -783,7 +777,7 @@ namespace sunpack::sevenzip
             reserve_output_items(deferred_item_reservation_ ? kSnapshotBatch : estimated_items);
             // Register only after callback setup succeeds. A failed
             // constructor cannot unregister a writer job in its destructor.
-            async_job_ = async_writer_->make_job(0, cancel_token_, output_inventory && output_root_initially_empty_
+            async_job_ = async_writer_->make_job(0, std::move(cancel_token), output_inventory && output_root_initially_empty_
 #ifdef SUP7Z_DEBUG
                 , pipeline_timing
 #endif
@@ -853,7 +847,7 @@ namespace sunpack::sevenzip
             if (!hard_links_.empty()) finalize_hard_links();
             decltype(hard_links_){}.swap(hard_links_);
             restore_directory_metadata();
-            if (!is_cancelled())
+            if (!async_job_->cancelled())
             {
                 const auto hr = sync_output_directories();
                 if (hr != S_OK)
@@ -904,10 +898,10 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE SetTotal(UInt64 total) SUP7Z_NOEXCEPT override
         {
-            if (!progress_) return is_cancelled() ? E_ABORT : S_OK;
+            if (!progress_) return async_job_->cancelled() ? E_ABORT : S_OK;
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
 
-            if (is_cancelled())
+            if (async_job_->cancelled())
             {
                 return E_ABORT;
             }
@@ -921,10 +915,10 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *completeValue) SUP7Z_NOEXCEPT override
         {
-            if (!progress_ || !completeValue) return is_cancelled() ? E_ABORT : S_OK;
+            if (!progress_ || !completeValue) return async_job_->cancelled() ? E_ABORT : S_OK;
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
 
-            if (is_cancelled())
+            if (async_job_->cancelled())
             {
                 return E_ABORT;
             }
@@ -947,7 +941,7 @@ namespace sunpack::sevenzip
 
             *outStream = nullptr;
 
-            if (is_cancelled())
+            if (async_job_->cancelled())
             {
                 return E_ABORT;
             }
@@ -1212,7 +1206,7 @@ namespace sunpack::sevenzip
 
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
 
-            if (is_cancelled())
+            if (async_job_->cancelled())
             {
                 return E_ABORT;
             }
@@ -1447,7 +1441,7 @@ namespace sunpack::sevenzip
                                     volume_space_gate(), [&] { return space_terminal_predicate(); }, path.native(),
                                     [&]() noexcept -> AttemptResult
                                     {
-                                        if (is_cancelled()) return {AttemptResult::Kind::Terminal, 0};
+                                        if (async_job_->cancelled()) return {AttemptResult::Kind::Terminal, 0};
                                         if (CreateHardLinkW(path.c_str(), target.c_str(), nullptr)) return {};
                                         const DWORD code = GetLastError();
                                         return {is_space_exhaustion_error(code) ? AttemptResult::Kind::SpaceFailure : AttemptResult::Kind::PermanentFailure, code};
@@ -1625,8 +1619,7 @@ namespace sunpack::sevenzip
         {
             return [this]
             {
-                return (cancel_token_ && cancel_token_->load(std::memory_order_acquire)) ||
-                    async_writer_->stopping();
+                return async_job_->cancelled() || async_writer_->stopping();
             };
         }
 
@@ -1777,8 +1770,6 @@ namespace sunpack::sevenzip
 
         std::shared_ptr<AsyncFileWriter> async_writer_;
 
-        std::shared_ptr<std::atomic<bool>> cancel_token_;
-
         AsyncFileWriter::JobStatePtr async_job_;
 
         mutable std::recursive_mutex state_mutex_;
@@ -1787,11 +1778,6 @@ namespace sunpack::sevenzip
         static constexpr std::size_t kSnapshotBatch = 64;
         std::size_t next_snapshot_sweep_ = kSnapshotBatch;
         std::size_t deferred_item_reservation_ = 0;
-
-        bool is_cancelled() const noexcept
-        {
-            return cancel_token_ && cancel_token_->load(std::memory_order_acquire);
-        }
 
         std::filesystem::path output_root_;
         ExtractionReplay *replay_ = nullptr;

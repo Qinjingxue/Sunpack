@@ -996,7 +996,7 @@ impl OutputNames {
     ) -> io::Result<Result<PathBuf, Failure>> {
         loop {
             let (path, claim_key) = match Self::plan_checked(
-                registry, preferred.clone(), &result.path, owner, input,
+                registry, &preferred, &result.path, owner, input,
                 |path| observer.output_exists(&result.path, path),
             )? {
                 Ok(plan) => plan,
@@ -1029,18 +1029,17 @@ impl OutputNames {
         registry: &Mutex<Self>, preferred: PathBuf, source: &Path,
         owner: u64, input: Option<&Path>,
     ) -> io::Result<Result<PathBuf, Failure>> {
-        Self::plan_checked(registry, preferred, source, owner, input, Path::try_exists)
+        Self::plan_checked(registry, &preferred, source, owner, input, Path::try_exists)
             .map(|result| result.map(|(path, _)| path))
     }
 
     fn plan_checked(
-        registry: &Mutex<Self>, preferred: PathBuf, source: &Path,
+        registry: &Mutex<Self>, preferred: &Path, source: &Path,
         owner: u64, input: Option<&Path>, mut exists: impl FnMut(&Path) -> io::Result<bool>,
     ) -> io::Result<Result<(PathBuf, String), Failure>> {
         // Resolve aliases before taking the naming lock. All keys below are
         // derived from this namespace; the lock protects only memory claims.
         let mut parent = output_key(preferred.parent().unwrap_or(Path::new(".")));
-        let mut preferred_key = Self::candidate_key(&preferred, &parent);
         let source = resolved_key(source);
         let input = input.map(output_key);
         let mut occupied_preferred = None;
@@ -1050,7 +1049,7 @@ impl OutputNames {
                 let mut names = registry.lock().unwrap();
                 let (base, base_parent, suffix) = match names.conflicting_ancestor(&parent, owner, input.as_deref()) {
                     Some(ancestor) => {
-                        let (base, suffix) = conflicting_output_base(&preferred, &preferred_key, ancestor)?;
+                        let (base, suffix) = conflicting_output_base(preferred, &parent, ancestor)?;
                         // Number the caller's spelling, which may be a junction
                         // at a different depth from its physical destination.
                         // Resolve that sibling namespace outside the lock, then
@@ -1064,13 +1063,13 @@ impl OutputNames {
                         if names.conflicting_ancestor(base_parent, owner, input.as_deref()).is_some() {
                             // The alias's containing tree can itself belong to
                             // another request. Rebase that tree before claiming.
-                            preferred_key = format!("{}\\{}", Self::candidate_key(base, base_parent), path_key(&suffix.to_string_lossy()));
+                            let preferred_key = format!("{}\\{}", Self::candidate_key(base, base_parent), path_key(&suffix.to_string_lossy()));
                             parent = preferred_key.rsplit_once('\\').unwrap().0.to_owned();
                             continue;
                         }
                         (base, base_parent, Some(suffix))
                     }
-                    None => (preferred.as_path(), parent.as_str(), None),
+                    None => (preferred, parent.as_str(), None),
                 };
                 let (path, key, slot) = names.next_available(base, base_parent, occupied_preferred.as_deref());
                 (path, key, slot, suffix)
@@ -1144,11 +1143,13 @@ impl OutputNames {
 
 fn conflicting_output_base<'a>(
     preferred: &'a Path,
-    key: &str,
+    parent: &str,
     ancestor_key: &str,
 ) -> io::Result<(&'a Path, PathBuf)> {
-    let prefix = format!("{}\\", ancestor_key.trim_end_matches('\\'));
-    let count = key.strip_prefix(&prefix).map(|tail| tail.split('\\').count())
+    // Each separator below the ancestor adds a directory to the leaf.
+    let count = parent.trim_end_matches('\\').strip_prefix(ancestor_key)
+        .filter(|tail| tail.is_empty() || tail.starts_with('\\'))
+        .map(|tail| tail.split('\\').count())
         .ok_or_else(|| io::Error::other("unable to relocate conflicting output ancestor"))?;
     let base = preferred.ancestors().nth(count).ok_or_else(|| {
         io::Error::other("unable to locate conflicting output ancestor")
@@ -1241,9 +1242,11 @@ impl CreatedOutputs {
         self.0.extract_if(descendant_key_range(key), |_, _| true).for_each(drop);
     }
 
-    fn owns(&self, path: &Path) -> bool {
-        !self.0.is_empty() && crate::path_keys::path_ancestors(&output_key(path))
-            .any(|ancestor| self.0.contains_key(ancestor))
+    fn owns(registry: &Mutex<Self>, path: &Path) -> bool {
+        let key = output_key(path);
+        let mut ancestors = crate::path_keys::path_ancestors(&key);
+        let outputs = registry.lock().unwrap();
+        ancestors.any(|ancestor| outputs.0.contains_key(ancestor))
     }
 
     fn relocate_flatten(&mut self, root: &Path, source: &Path, destination: &Path) {
@@ -1278,23 +1281,24 @@ impl CreatedOutputs {
     }
 
     fn rollback(&mut self, observer: &impl Observer, outcome: &mut Outcome) -> io::Result<()> {
-        let mut visited = HashSet::new();
-        let mut roots = HashSet::new();
+        if self.0.is_empty() { return Ok(()); }
+        // Parents precede children. A failed removal also covers its tree:
+        // don't retry the descendants or discard their recovery records.
+        let mut roots = HashMap::new();
         for (key, output) in &self.0 {
-            if crate::path_keys::path_ancestors(key).any(|ancestor| visited.contains(ancestor)) {
+            if crate::path_keys::path_ancestors(key).skip(1).any(|ancestor| roots.contains_key(ancestor)) {
                 continue;
             }
-            visited.insert(key.clone());
-            match cleanup_owned_output(&output.path) {
-                Ok(()) => { roots.insert(key.clone()); }
-                Err(error) => record_cleanup(outcome, &output.path, "rollback", Err(error)),
+            let result = cleanup_owned_output(&output.path);
+            roots.insert(key.clone(), result.is_ok());
+            if let Err(error) = result {
+                record_cleanup(outcome, &output.path, "rollback", Err(error));
             }
         }
-        let discarded = |path: &Path| {
-            let key = output_key(path);
-            let removed = crate::path_keys::path_ancestors(&key).any(|ancestor| roots.contains(ancestor));
-            removed
-        };
+        if !roots.values().any(|&removed| removed) { return Ok(()); }
+        let removed = |key: &str| crate::path_keys::path_ancestors(key)
+            .find_map(|ancestor| roots.get(ancestor)).copied().unwrap_or(false);
+        let discarded = |path: &Path| removed(&output_key(path));
         outcome.archives.retain_mut(|archive| {
             if archive.output.as_deref().is_some_and(&discarded) {
                 archive.output = None;
@@ -1311,8 +1315,8 @@ impl CreatedOutputs {
         // journal failure is not a filesystem cleanup failure: propagate it,
         // but still finish independent notifications and outcome accounting.
         let mut observer_error = None;
-        self.0.retain(|_, output| {
-            if !discarded(&output.path) {
+        self.0.retain(|key, output| {
+            if !removed(key) {
                 return true;
             }
             match observer.discard_output(&output.archive, &output.sources, &output.path) {
@@ -1843,13 +1847,21 @@ impl<'run, O: Observer> Run<'run, O> {
                 Some((password, archive.output.as_deref()))
             })
             .peekable();
-        if passwords.peek().is_some() {
-            let limit = self.request.config.passwords.recent_success_max_entries;
-            let owned = self.created_outputs.lock().unwrap();
+        if passwords.peek().is_none() { return; }
+        let limit = self.request.config.passwords.recent_success_max_entries;
+        if self.created_outputs.lock().unwrap().0.is_empty() {
             let mut completed = self.completed_passwords.lock().unwrap();
-            for (password, output) in passwords {
-                completed.record(password, !output.is_some_and(|path| owned.owns(path)), limit);
-            }
+            for (password, _) in passwords { completed.record(password, true, limit); }
+            return;
+        }
+        // A settled root cannot gain new descendants. Resolve its paths
+        // outside both locks, then publish the batch in completion order.
+        let records: Vec<_> = passwords.map(|(password, output)| {
+            (password, !output.is_some_and(|path| CreatedOutputs::owns(&self.created_outputs, path)))
+        }).collect();
+        let mut completed = self.completed_passwords.lock().unwrap();
+        for (password, committed) in records {
+            completed.record(password, committed, limit);
         }
     }
 
@@ -2183,7 +2195,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             Some(slot.to_owned())
                         } else {
                             let source = Path::new(&logical.input.entry_path);
-                            match OutputNames::plan_checked(&this.output_names.registry, root.join(archive_name(&logical.input)),
+                            match OutputNames::plan_checked(&this.output_names.registry, &root.join(archive_name(&logical.input)),
                                 source, this.output_names.owner, Some(root), |path| this.observer.output_exists(source, path))?
                             {
                                 Ok((slot, _)) => Some(slot),
@@ -3933,22 +3945,23 @@ impl<'run, O: Observer> Run<'run, O> {
     fn preferred_output(&self, input: &ArchiveInput, depth: usize) -> PathBuf {
         let path = Path::new(&input.entry_path);
         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-        let mut root = parent.to_path_buf();
-        if let Some(output_root) = self.request.output_root.as_ref().filter(|_| depth == 1) {
-            root = output_root.clone();
-            if self.request.origin == Origin::Foreground && !self.request.config.output.fixed_root {
-                if let Some(relative) = relative_to(parent, output_root) {
+        let Some(output_root) = self.request.output_root.as_ref().filter(|_| depth == 1) else {
+            return parent.join(archive_name(input));
+        };
+        let mut root = output_root.clone();
+        if self.request.origin == Origin::Foreground && !self.request.config.output.fixed_root {
+            if let Some(relative) = relative_to(parent, output_root) {
+                root.push(relative);
+            } else if let Some(base) = &self.output_base {
+                if let Some(relative) = relative_to(parent, base) {
                     root.push(relative);
-                } else if let Some(base) = &self.output_base {
-                    if let Some(relative) = relative_to(parent, base) {
-                        root.push(relative);
-                    } else {
-                        root.push(mirrored_parent_component(parent));
-                    }
+                } else {
+                    root.push(mirrored_parent_component(parent));
                 }
             }
         }
-        root.join(archive_name(input))
+        root.push(archive_name(input));
+        root
     }
 
     async fn recreate_reserved_output(&self, path: &Path, result: &ArchiveResult) -> io::Result<Result<PathBuf, Failure>> {
@@ -4136,7 +4149,7 @@ async fn flatten_result(
                 destination = alias.insert(preferred);
             } else {
                 destination_claim = Some(OutputNames::plan_checked(
-                    &names.registry, preferred, &result.path, names.owner, Some(output), Path::try_exists,
+                    &names.registry, &preferred, &result.path, names.owner, Some(output), Path::try_exists,
                 )?.map_err(|failure| io::Error::other(failure.message))?);
                 destination = &destination_claim.as_ref().unwrap().0;
             }
@@ -4145,7 +4158,7 @@ async fn flatten_result(
         work.push(".__sunpack_flatten_work__");
         let work = PathBuf::from(work);
         let (available, available_key) = OutputNames::plan_checked(&names.registry,
-            work, &result.path, names.owner, Some(output), Path::try_exists,
+            &work, &result.path, names.owner, Some(output), Path::try_exists,
         )?.map_err(|failure| io::Error::other(failure.message))?;
         let attempt: io::Result<_> = async {
             let _promotion = Promotion::begin(std::iter::once(output.to_owned())

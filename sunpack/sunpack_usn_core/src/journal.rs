@@ -466,26 +466,30 @@ struct DirectoryPageBuilder {
 }
 
 impl DirectoryPageBuilder {
-    fn contains(&self, hash: u64, (index, name): DirectoryChange<'_>) -> bool {
-        let matches = |offset: u32| {
-            let record = &self.payload[offset as usize..];
-            record[..4] == index.to_le_bytes()
-                && record[4..8] == (name.len() as u32).to_le_bytes()
-                && record[8..8 + name.len()] == *name.as_bytes()
-        };
-        // Hashes only index the existing wire records, including collisions.
-        self.offsets.get(&hash).is_some_and(|&offset| {
-            matches(offset)
+    // A duplicate fits even on a full page. Probe the index only once.
+    fn try_append(&mut self, hash: u64, (index, name): DirectoryChange<'_>) -> bool {
+        let entry = self.offsets.entry(hash);
+        if let Entry::Occupied(existing) = &entry {
+            let matches = |offset: u32| {
+                let record = &self.payload[offset as usize..];
+                record[..4] == index.to_le_bytes()
+                    && record[4..8] == (name.len() as u32).to_le_bytes()
+                    && record[8..8 + name.len()] == *name.as_bytes()
+            };
+            if matches(*existing.get())
                 || self
                     .collisions
                     .iter()
                     .any(|&(key, other)| key == hash && matches(other))
-        })
-    }
-
-    fn append(&mut self, hash: u64, (index, name): DirectoryChange<'_>) {
+            {
+                return true;
+            }
+        }
         let offset = self.payload.len() as u32;
         let needed = self.payload.len() + 8 + name.len();
+        if needed > MAX_DIRECTORY_RESPONSE_BYTES {
+            return false;
+        }
         if needed > self.payload.capacity() {
             let capacity = needed.next_power_of_two().min(MAX_DIRECTORY_RESPONSE_BYTES);
             self.payload.reserve_exact(capacity - self.payload.len());
@@ -494,18 +498,23 @@ impl DirectoryPageBuilder {
         self.payload
             .extend_from_slice(&(name.len() as u32).to_le_bytes());
         self.payload.extend_from_slice(name.as_bytes());
-        match self.offsets.entry(hash) {
+        match entry {
             Entry::Vacant(entry) => {
                 entry.insert(offset);
             }
             Entry::Occupied(_) => self.collisions.push((hash, offset)),
         }
+        true
+    }
+
+    fn count(&self) -> u32 {
+        (self.offsets.len() + self.collisions.len()) as u32
     }
 
     fn finish(self, journal_id: u64, next_usn: i64) -> DirectoryChangesPage {
         DirectoryChangesPage {
+            count: self.count(),
             payload: self.payload,
-            count: (self.offsets.len() + self.collisions.len()) as u32,
             next_usn,
             journal_id,
         }
@@ -540,34 +549,24 @@ fn scan_directories_page(
             if record.usn >= end_usn {
                 break 'journal;
             }
-            let changes = record.changes.map(|change| {
-                let change = change?;
+            let start = page.payload.len();
+            let count = page.count();
+            for change in record.changes.into_iter().flatten() {
                 let hash = page.offsets.hasher().hash_one(change);
-                (!page.contains(hash, change)).then_some((hash, change))
-            });
-            let added: usize = changes
-                .iter()
-                .flatten()
-                .map(|(_, change)| 8 + change.1.len())
-                .sum();
-            if added > MAX_DIRECTORY_RESPONSE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "USN name exceeds response frame",
-                ));
-            }
-            if page.payload.len() + added > MAX_DIRECTORY_RESPONSE_BYTES {
-                let next_usn = record.usn;
-                if next_usn <= start_usn {
+                if page.try_append(hash, change) {
+                    continue;
+                }
+                if start == 0 || record.usn <= start_usn {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "non-progressing USN page",
                     ));
                 }
-                return Ok(page.finish(journal_id, next_usn));
-            }
-            for (hash, change) in changes.into_iter().flatten() {
-                page.append(hash, change);
+                // Discard the index and undo any prefix of this record.
+                let mut result = page.finish(journal_id, record.usn);
+                result.payload.truncate(start);
+                result.count = count;
+                return Ok(result);
             }
         }
         cursor = returned_next;

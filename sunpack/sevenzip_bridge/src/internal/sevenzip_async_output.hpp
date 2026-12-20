@@ -159,6 +159,9 @@ namespace sunpack::sevenzip
             std::size_t active_index = kUnregistered;
             const std::size_t max_inflight_bytes;
             std::shared_ptr<std::atomic<bool>> cancel_token;
+            bool cancelled() const noexcept {
+                return cancel_token && cancel_token->load(std::memory_order_acquire);
+            }
             const bool capture_inventory;
 #ifdef SUP7Z_DEBUG
             PipelineTiming *pipeline_timing = nullptr;
@@ -257,11 +260,6 @@ namespace sunpack::sevenzip
             const UInt32 item_index = 0;
             const std::size_t trace_index = 0;
 
-            bool captures_inventory() const noexcept { return job->capture_inventory; }
-            const WrittenRanges *previous_writes() const noexcept {
-                return replay ? &replay->written : nullptr;
-            }
-
             // finish_job synchronizes with the last close. Once the decoder
             // has returned, the caller owns the finalized output state.
             FileSnapshot take_drained_snapshot() noexcept
@@ -282,8 +280,10 @@ namespace sunpack::sevenzip
                 snapshot.decoder_succeeded = decoder_succeeded.load(std::memory_order_relaxed);
                 snapshot.has_mtime_ns = has_mtime_ns;
                 snapshot.mtime_ns = mtime_ns;
-                snapshot.magic = std::move(magic);
                 snapshot.closed = closed.load(std::memory_order_relaxed);
+                // Until close the producer exclusively owns the prefix. A
+                // diagnostic snapshot may inspect an in-progress file.
+                if (snapshot.closed) snapshot.magic = std::move(magic);
 #ifdef SUP7Z_DEBUG
                 snapshot.metadata_errors = metadata_errors;
                 snapshot.accepted_bytes = accepted_bytes;
@@ -536,13 +536,13 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
         HRESULT write(const FileStatePtr &file, const void *data, UInt32 size, UInt32 *processed_size)
         {
-            if (!file)
-            {
-                if (processed_size) *processed_size = 0;
-                return E_POINTER;
-            }
+            if (processed_size) *processed_size = 0;
+            if (!file || (size && !data)) return E_POINTER;
+            UInt32 consumed = 0;
             std::lock_guard<std::mutex> producer_lock(file->producer_mutex);
-            return write_for_producer(file, data, size, processed_size);
+            const HRESULT hr = write_for_producer(file, static_cast<const unsigned char *>(data), size, consumed);
+            if (processed_size) *processed_size = consumed;
+            return hr;
         }
 #endif
 
@@ -553,25 +553,11 @@ namespace sunpack::sevenzip
         // replay cursor updates, and staging.
         HRESULT write_for_producer(
             const FileStatePtr &file,
-            const void *data,
+            const unsigned char *source,
             UInt32 size,
-            UInt32 *processed_size)
+            UInt32 &consumed)
         {
-            if (processed_size)
-            {
-                *processed_size = 0;
-            }
-            if (size != 0 && data == nullptr)
-            {
-                return E_POINTER;
-            }
-            if (size == 0)
-            {
-                return S_OK;
-            }
-
-            const auto *source = static_cast<const unsigned char *>(data);
-            UInt32 consumed = 0;
+            consumed = 0;
             const auto &job = file->job;
 
             while (consumed < size)
@@ -590,10 +576,6 @@ namespace sunpack::sevenzip
                     const HRESULT error = terminal_result(job);
                     if (error != S_OK || file->close_requested)
                     {
-                        if (processed_size)
-                        {
-                            *processed_size = consumed;
-                        }
                         return error == S_OK ? E_ABORT : error;
                     }
 
@@ -603,10 +585,6 @@ namespace sunpack::sevenzip
                         const HRESULT enqueue_error = terminal_result(job);
                         if (enqueue_error != S_OK)
                         {
-                            if (processed_size)
-                            {
-                                *processed_size = consumed;
-                            }
                             return enqueue_error;
                         }
                         continue;
@@ -669,10 +647,6 @@ namespace sunpack::sevenzip
                             buffer->size = 0;
                             free_buffers_.push_back(buffer);
                         }
-                        if (processed_size)
-                        {
-                            *processed_size = consumed;
-                        }
                         enqueue_result = error == S_OK ? E_ABORT : error;
                     }
                     else
@@ -700,18 +674,10 @@ namespace sunpack::sevenzip
                 if (enqueue_result != S_OK)
                 {
                     producer_cv_.notify_all();
-                    if (processed_size)
-                    {
-                        *processed_size = consumed;
-                    }
                     return enqueue_result;
                 }
             }
 
-            if (processed_size)
-            {
-                *processed_size = consumed;
-            }
             return S_OK;
         }
 
@@ -730,9 +696,7 @@ namespace sunpack::sevenzip
         }
 
     public:
-        void close_file(
-            const FileStatePtr &file,
-            std::vector<unsigned char> *magic = nullptr) noexcept
+        void close_file(const FileStatePtr &file) noexcept
         {
             if (!file)
             {
@@ -752,7 +716,6 @@ namespace sunpack::sevenzip
                 file->close_requested = true;
                 assert(file->job->unsealed_files != 0);
                 --file->job->unsealed_files;
-                if (magic) file->magic = std::move(*magic);
                 if (terminal_result(file->job) != S_OK)
                 {
                     discard_staging_locked(file);
@@ -876,7 +839,7 @@ namespace sunpack::sevenzip
         {
             // The usual post-item check only reads the published status.
             // Take the writer lock when cancellation needs to set first_error.
-            if (job && job->cancel_token && job->cancel_token->load(std::memory_order_acquire))
+            if (job && job->cancelled())
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 synchronize_cancellation_locked(job);
@@ -1100,7 +1063,7 @@ namespace sunpack::sevenzip
 
         void synchronize_cancellation_locked(const JobStatePtr &job) noexcept
         {
-            if (job && job->cancel_token && job->cancel_token->load(std::memory_order_acquire))
+            if (job && job->cancelled())
             {
                 set_job_error_locked(job, E_ABORT);
             }
@@ -1747,8 +1710,7 @@ namespace sunpack::sevenzip
             {
                 return stopping_.load(std::memory_order_acquire) || !job ||
                        job->first_error.load(std::memory_order_acquire) != S_OK ||
-                       (job->cancel_token &&
-                        job->cancel_token->load(std::memory_order_acquire));
+                       job->cancelled();
             };
         }
 

@@ -146,24 +146,3 @@ pub(crate) fn output_path_aliases_from(path: &std::path::Path, file: Option<&std
         Ok(vec![absolute, resolved])
     }
 }
-
-/// A trailing separator keeps each parent's descendants adjacent in sort order,
-/// even when a sibling name contains punctuation before '\\'. Only the last
-/// retained root can contain the next key, so reduction is linear after sorting.
-pub(crate) fn merge_roots<T>(
-    roots: impl IntoIterator<Item = T>,
-    key: impl Fn(&T) -> String,
-) -> Vec<T> {
-    let mut keyed: Vec<_> = roots
-        .into_iter()
-        .map(|root| {
-            let mut key = key(&root);
-            key.truncate(key.trim_end_matches('\\').len());
-            key.push('\\');
-            (key, root)
-        })
-        .collect();
-    keyed.sort_by(|left, right| left.0.cmp(&right.0));
-    keyed.dedup_by(|child, parent| child.0.starts_with(&parent.0));
-    keyed.into_iter().map(|(_, root)| root).collect()
-}

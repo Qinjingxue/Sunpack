@@ -2492,19 +2492,6 @@ fn ancestor_rebases_share_number_history_and_reuse_released_slots() {
     fs::remove_file(source).unwrap();
 }
 
-#[test]
-fn conflicting_output_ancestor_preserves_alias_spelling() {
-    for spelling in ["physical", "junction-alias"] {
-        let path = PathBuf::from(spelling).join("branch").join("archive");
-        let (base, tail) = conflicting_output_base(
-            &path, "physical\\branch\\archive", "physical",
-        ).unwrap();
-        assert_eq!(base, Path::new(spelling));
-        assert_eq!(numbered(base, 1).join(tail),
-            PathBuf::from(format!("{spelling}(1)")).join("branch").join("archive"));
-    }
-}
-
 // Registration-only tests miss filesystem probes under the naming lock.
 // Inject peers at that exact boundary, including an alias of the same tree;
 // no sleeps or timing assumptions are needed to expose lost reservations.
@@ -2525,7 +2512,7 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     fs::create_dir(numbered(&base, 1)).unwrap();
     let mut probes = 0;
     let (output, key) = OutputNames::plan_checked(
-        &names, aliased.join("child"), &source, 2, None, |path| {
+        &names, &aliased.join("child"), &source, 2, None, |path| {
             drop(names.try_lock().expect("path query held the global naming gate"));
             probes += 1;
             assert_eq!(path, numbered(&aliased, [1, 2, 4][probes - 1]));
@@ -2551,7 +2538,7 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     names.lock().unwrap().release(2);
     // A failed query must return its numbered ancestor slot, even though
     // the previous probe transferred that slot to a descendant claim.
-    let failure = OutputNames::plan_checked(&names, base.join("failed"), &source, 5, None, |path| {
+    let failure = OutputNames::plan_checked(&names, &base.join("failed"), &source, 5, None, |path| {
         assert_eq!(path, numbered(&base, 2));
         Err(io::ErrorKind::PermissionDenied.into())
     }).unwrap().unwrap_err();
@@ -2567,13 +2554,13 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     // stay beside the alias, not beside its deeper physical destination.
     let names = Mutex::new(OutputNames::default());
     assert!(OutputNames::retain(&names, &root, 6, &source, None));
-    let (moved, key) = OutputNames::plan_checked(&names, alias.join("branch/leaf"),
+    let (moved, key) = OutputNames::plan_checked(&names, &alias.join("branch/leaf"),
         &source, 7, None, Path::try_exists).unwrap().unwrap();
     assert_eq!(moved, numbered(&alias, 1).join("branch/leaf"));
     assert_eq!(key, output_key(&moved));
     names.lock().unwrap().release(7);
     assert!(OutputNames::retain(&names, alias.parent().unwrap(), 8, &source, None));
-    let (moved, key) = OutputNames::plan_checked(&names, alias.join("branch/leaf"),
+    let (moved, key) = OutputNames::plan_checked(&names, &alias.join("branch/leaf"),
         &source, 9, None, Path::try_exists).unwrap().unwrap();
     assert_eq!(moved, numbered(alias.parent().unwrap(), 1).join("shortcut/branch/leaf"));
     assert_eq!(key, output_key(&moved));

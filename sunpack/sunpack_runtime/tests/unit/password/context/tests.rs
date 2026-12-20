@@ -30,7 +30,7 @@ fn replaced_password_snapshot_returns_typed_retirement() {
     assert_eq!(new.unwrap().status, "not_required");
 
     let canonical = current.file_identity().unwrap().path.to_path_buf();
-    release_under_roots(&[canonical]);
+    release_under_roots(&ResourceRoots::new([canonical]));
     let error = current_plan.verify_prepared(&[]).unwrap_err();
     assert!(error.get_ref().is_some_and(|error| error.is::<InputChanged>()));
     drop((reader, current));

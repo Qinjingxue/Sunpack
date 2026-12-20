@@ -1,13 +1,13 @@
 use crate::io::cancellation::Cancellation;
 use crate::io::read_fault::ReadFault;
-use crate::io::resource_lifecycle::TrackedFile;
+use crate::io::resource_lifecycle::{ResourceRoots, TrackedFile};
 use crate::password::attempts::AttemptCache;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Deref;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 use std::time::SystemTime;
@@ -1223,17 +1223,14 @@ impl CacheShard {
 impl ReaderManager {
     fn release_resources_under_roots(
         &self,
-        roots: &[PathBuf],
+        roots: &ResourceRoots,
     ) -> io::Result<()> {
-        if roots.is_empty() {
-            return Ok(());
-        }
         let mut handles = self
             .handles
             .lock()
             .map_err(|_| io::Error::other("reader manager handle lock poisoned"))?;
         let sources: Vec<_> = handles
-            .extract_if(|path, _| path_is_under_roots(path, roots))
+            .extract_if(|path, _| roots.covers(path))
             .filter_map(|(_, source)| source.upgrade())
             .collect();
         // Detached sources no longer have a table entry to retire on drop.
@@ -1251,7 +1248,7 @@ impl ReaderManager {
             let source_ids = shard
                 .by_source
                 .iter()
-                .filter_map(|(&id, source)| path_is_under_roots(&source.path, roots).then_some(id))
+                .filter_map(|(&id, source)| roots.covers(&source.path).then_some(id))
                 .collect::<Vec<_>>();
             if source_ids.is_empty() {
                 continue;
@@ -1388,21 +1385,6 @@ impl ReaderManager {
 
 }
 
-fn path_is_under_roots(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|root| path.starts_with(root))
-}
-
-#[cfg(test)]
-fn canonical_release_roots(paths: &[String]) -> Vec<PathBuf> {
-    let roots = paths
-        .iter()
-        .filter(|path| !path.is_empty())
-        .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path)));
-    crate::path_keys::merge_roots(roots, |path| {
-        crate::path_keys::path_key(&path.to_string_lossy())
-    })
-}
-
 fn cache_shard_index(key: &BlockKey) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     key.hash(&mut hasher);
@@ -1420,17 +1402,19 @@ fn cache_tier(source: &FileSource, index: u64) -> CacheTier {
     }
 }
 
-pub(crate) fn release_reader_resources_under_resolved_roots(roots: &[PathBuf]) -> io::Result<()> {
-    crate::password::context::release_under_roots(roots);
+pub(crate) fn release_reader_resources_under_resolved_roots(roots: ResourceRoots) -> io::Result<()> {
+    crate::password::context::release_under_roots(&roots);
     if let Some(manager) = MANAGER.get() {
-        manager.release_resources_under_roots(roots)?;
+        manager.release_resources_under_roots(&roots)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 pub(crate) fn release_reader_resources_under_roots(paths: Vec<String>) -> io::Result<()> {
-    release_reader_resources_under_resolved_roots(&canonical_release_roots(&paths))
+    let roots = paths.into_iter().filter(|path| !path.is_empty())
+        .map(|path| std::fs::canonicalize(&path).unwrap_or_else(|_| path.into()));
+    release_reader_resources_under_resolved_roots(ResourceRoots::new(roots))
 }
 
 static MANAGER: OnceLock<ReaderManager> = OnceLock::new();

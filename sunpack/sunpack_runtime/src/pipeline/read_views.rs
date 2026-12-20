@@ -339,14 +339,21 @@ impl ZipClips {
             anchors.sort_unstable_by_key(|a| a.at);
             anchors.dedup_by(|a, b| a.at == b.at && a.size == b.size && a.view == b.view);
         }
-        // Never retire a separately proven head at the same coordinates.
+        // A separately proven head protects its own view. Clip matching
+        // locals to an empty interval, then compact once per carrier.
         for a in facts.filter(|a| a.format == "zip" && (a.strong || a.multivolume || a.zip_directory.is_some())) {
             if let (Some(locals), Some(at)) = (self.locals.get_mut(&a.path), a.structure_offset) {
-                if locals.binary_search_by_key(&at, |weak| weak.at).is_ok() {
-                    locals.retain(|weak| weak.at != at || weak.view != a.view);
+                let first = locals.partition_point(|weak| weak.at < at);
+                for weak in locals[first..].iter_mut().take_while(|weak| weak.at == at) {
+                    if weak.view == a.view { weak.size = at; }
                 }
             }
         }
+        self.locals.retain(|_, locals| {
+            locals.retain(|weak| weak.at < weak.size);
+            !locals.is_empty()
+        });
+        if self.locals.is_empty() { return; }
         for logical in tasks.iter().flat_map(|task| &task.inputs) {
             let input = &logical.input;
             if logical.failure.is_some() || input.format_hint != "zip" || input.mode.structured() {

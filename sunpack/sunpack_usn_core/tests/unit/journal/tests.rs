@@ -210,12 +210,16 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
     // Record-only tests cannot catch lost entries when a reused buffer is
     // drained across journal reads or a response page ends mid-buffer.
     let mut records = Vec::new();
-    let mut expected = HashSet::from([(1, String::new())]);
-    for index in 0..600 {
+    let mut expected = HashSet::new();
+    let mut parents = directory_parents([(11, 0)]);
+    for index in 0..600u16 {
+        let id = u128::from(index) + 22;
+        parents.insert(id.to_le_bytes(), index + 1);
+        expected.insert((u32::from(index) + 1, String::new()));
         let name = format!("{index:04}-{}-新🔐.001", "x".repeat(120));
         expected.insert((0, name.clone()));
         for _ in 0..2 {
-            let mut row = record(2, 22, records.len() as i64, 0x1000);
+            let mut row = record(2, id, records.len() as i64, 0x1000);
             row[16..24].copy_from_slice(&11u64.to_le_bytes());
             let encoded: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
             row[56..58].copy_from_slice(&(encoded.len() as u16).to_le_bytes());
@@ -232,7 +236,6 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
     let mut cursor = 0;
     let mut actual = HashSet::new();
     let mut pages = 0;
-    let parents = directory_parents([(11, 0), (22, 1)]);
     while cursor < end_usn {
         let page = scan_directories_page(
             42,
@@ -268,6 +271,10 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
             input = &input[8 + length..];
         }
         assert!(input.is_empty());
+        // Each directory and name occur together, then repeat immediately.
+        // A full page must defer both even if the directory alone would fit.
+        assert_eq!(distinct.len() % 2, 0);
+        assert!(actual.is_disjoint(&distinct));
         actual.extend(distinct);
         cursor = page.next_usn;
         pages += 1;
@@ -282,13 +289,11 @@ fn directory_page_keeps_distinct_names_with_the_same_hash() {
     let first = (2, "same-length.7z");
     let second = (2, "same-length.01");
     let other_parent = (3, second.1);
-    for change in [first, second, other_parent] {
-        // Force the collision path without relying on the hash seed.
-        assert!(!page.contains(0, change));
-        page.append(0, change);
-    }
-    for change in [first, second, other_parent] {
-        assert!(page.contains(0, change));
+    for _ in 0..2 {
+        for change in [first, second, other_parent] {
+            // Force the collision path without relying on the hash seed.
+            assert!(page.try_append(0, change));
+        }
     }
     assert_eq!(page.finish(1, 2).count, 3);
 }

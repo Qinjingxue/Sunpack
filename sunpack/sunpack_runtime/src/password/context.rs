@@ -6,7 +6,7 @@ use crate::io::cancellation::{CancellableOnce, Cancellation};
 use crate::io::read_fault::ReadFault;
 use crate::io::reader::{FileIdentity, ManagedReader};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use crate::io::resource_lifecycle::ResourceRoots;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -422,14 +422,10 @@ fn input_changed() -> std::io::Error {
     std::io::Error::other(InputChanged)
 }
 
-pub(crate) fn release_under_roots(roots: &[PathBuf]) {
+pub(crate) fn release_under_roots(roots: &ResourceRoots) {
     let mut active = ACTIVE.lock().unwrap_or_else(|error| error.into_inner());
     let retired = retire_where(&mut active, |key| {
-        key.members.iter().any(|member| {
-            roots
-                .iter()
-                .any(|root| member.generation.path.starts_with(root))
-        })
+        key.members.iter().any(|member| roots.covers(&member.generation.path))
     });
     if active.capacity() > 256.max(active.len().saturating_mul(4)) {
         active.shrink_to_fit();

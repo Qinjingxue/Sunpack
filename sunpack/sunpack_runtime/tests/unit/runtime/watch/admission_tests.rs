@@ -379,6 +379,18 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.cache_deadline.is_some());
 
+    // A file truncated before admission stays on disk. It must release
+    // the transient catalog row even without a later deletion event.
+    let empty = base.join("input/empty.part");
+    let path = empty.to_str().unwrap();
+    fs::write(&empty, b"unfinished").unwrap();
+    scheduler.enqueue(&key(&base.join("input")), path.to_owned(), CandidateAdmission::Retry).unwrap();
+    assert!(scheduler.catalog.observation(path).is_some());
+    fs::write(&empty, b"").unwrap();
+    scheduler.dispatch_ready().unwrap();
+    assert!(scheduler.pending.is_empty() && scheduler.catalog.observation(path).is_none());
+    assert!(scheduler.cache_deadline.is_some());
+
     let directory = base.join("input/removed");
     fs::create_dir(&directory).unwrap();
     let root = key(&base.join("input"));
@@ -1098,8 +1110,11 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
             .catalog_update(&scheduler.catalog, scope, None).unwrap();
         scheduler.catalog.remember_observation(path, candidate.size, candidate.mtime,
             &candidate.observation.file_id, candidate.observation.change_usn, false);
-        scheduler.catalog.retire_observation(path, Some(10.0), Some(2.0), 1.0, 0.0, true);
-        assert_eq!(scheduler.catalog.observation(path).unwrap().quiet_seconds, 10.0);
+        let summary = crate::scan::catalog::QuietSummary {
+            seconds: 10.0, last: Some(2.0), cadence: 1.0, tentative: 0.0,
+        };
+        scheduler.catalog.retire_observation(path, summary, true);
+        assert_eq!(scheduler.catalog.observation(path).unwrap().quiet, summary);
         scheduler.journal.commit(true, |_| {
             let mut entry = observed_entry(&candidate, "suspended_missing_volume");
             entry.failure_payload.insert("blockers".into(), json!(["missing_volume"]));
@@ -1120,7 +1135,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
             None, None, None, Some(&CandidateEvent::Business("volume_changed")), None).unwrap();
         assert!(scheduler.pending[&id].due >= before + Duration::from_secs(9),
             "quiet summary after volume arrival: {:?}", scheduler.pending[&id].quiet.summary());
-        assert_eq!(scheduler.pending[&id].quiet.summary(), (10.0, Some(2.0), 1.0, 0.0));
+        assert_eq!(scheduler.pending[&id].quiet.summary(), summary);
         let pending = scheduler.pending.remove(&id).unwrap();
         scheduler.due.remove(&(pending.due, id.clone()));
         scheduler.observe_candidate_with_quiet(&root_id, path.into(),

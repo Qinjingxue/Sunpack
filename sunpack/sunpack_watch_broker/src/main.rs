@@ -246,33 +246,33 @@ fn serve_client(
     journals: &JournalDispatcher,
     ever_had_lease: &AtomicBool,
 ) -> io::Result<()> {
+    use PipeBuffer::{Read, Write};
+
     // A lease belongs to this connection and ends with it.
     let mut leased = false;
     // Requests on one connection are serial. Each operation drains before
     // returning, so its event can be reused for the entire connection.
     let io_event = OwnedHandle::event()?;
+    let transfer = |buffer: PipeBuffer<'_>| pipe_io(pipe.raw(), stop_event, io_event.raw(), buffer);
     loop {
         let mut request_bytes = [0u8; REQUEST_BYTES];
         // A connected client may be descheduled between writes under load.
         // A clock is not evidence of disconnection; service stop and broken
         // pipes still end the pending overlapped read.
-        let request =
-            match read_overlapped(pipe.raw(), stop_event, io_event.raw(), &mut request_bytes)? {
-                IoResult::Stopped | IoResult::Disconnected | IoResult::MoreData => break,
-                IoResult::Completed(size) if size == REQUEST_BYTES => {
-                    Request::decode(&request_bytes).ok()
-                }
-                IoResult::Completed(_) => None,
-            };
+        let request = match transfer(Read(&mut request_bytes))? {
+            IoResult::Stopped | IoResult::Disconnected | IoResult::MoreData => break,
+            IoResult::Completed(REQUEST_BYTES) => Request::decode(&request_bytes).ok(),
+            IoResult::Completed(_) => None,
+        };
         let Some(request) = request else {
             let response = Response {
                 status: Status::InvalidRequest,
                 ..Response::ok(0)
             };
-            let _ = write_overlapped(pipe.raw(), stop_event, io_event.raw(), &response.encode());
+            let _ = transfer(Write(&response.encode()));
             break;
         };
-        let response =
+        let (response, payload) =
             if !request_shape_is_valid(&request) || (request.opcode != Opcode::Hello && !leased) {
                 (
                     Response {
@@ -288,7 +288,7 @@ fn serve_client(
                 }
                 let query = if request.opcode == Opcode::ReadDirectoriesChanges {
                     let Some(query) = read_directory_query(
-                        |buffer| read_overlapped(pipe.raw(), stop_event, io_event.raw(), buffer),
+                        |buffer| transfer(Read(buffer)),
                         || remaining_pipe_message_bytes(pipe.raw()),
                     )?
                     else {
@@ -300,16 +300,11 @@ fn serve_client(
                 };
                 handle_request(journals, request, query)
             };
-        let (response, payload) = response;
-        match write_overlapped(pipe.raw(), stop_event, io_event.raw(), &response.encode())? {
-            IoResult::Completed(size) if size == RESPONSE_BYTES => {}
-            _ => break,
-        }
-        if !payload.is_empty() {
-            match write_overlapped(pipe.raw(), stop_event, io_event.raw(), &payload)? {
-                IoResult::Completed(size) if size == payload.len() => {}
-                _ => break,
-            }
+        if transfer(Write(&response.encode()))? != IoResult::Completed(RESPONSE_BYTES)
+            || (!payload.is_empty()
+                && transfer(Write(&payload))? != IoResult::Completed(payload.len()))
+        {
+            break;
         }
     }
     unsafe {
@@ -639,72 +634,62 @@ fn handle_request(
     query: Option<DirectoryQuery>,
 ) -> (Response, Vec<u8>) {
     let mut response = Response::ok(request.request_id);
-    let mut payload = Vec::new();
-    let result: io::Result<(u64, i64, sunpack_usn_core::ChangeReasons)> = match request.opcode {
-        Opcode::Hello => Ok((0, 0, Default::default())),
-        Opcode::ProbeVolume => journals
-            .with_reader(request.volume_guid, JournalReader::probe_volume)
-            .map(|(journal_id, next_usn)| (journal_id, next_usn, Default::default())),
-        Opcode::ReadChangeReasons => journals
-            .with_reader(request.volume_guid, |journal| {
-                journal.read_change_reasons(
+    if request.opcode == Opcode::Hello {
+        return (response, Vec::new());
+    }
+    let result = journals.with_reader(request.volume_guid, |reader| {
+        let mut payload = Vec::new();
+        match request.opcode {
+            Opcode::Hello => unreachable!(),
+            Opcode::ProbeVolume => {
+                (response.journal_id, response.next_usn) = reader.probe_volume()?;
+            }
+            Opcode::ReadChangeReasons => {
+                let (journal_id, reasons) = reader.read_change_reasons(
                     &request.file_id,
                     request.file_id_len,
                     request.previous_usn,
                     request.current_usn,
-                )
-            })
-            .map(|(journal_id, reasons)| (journal_id, 0, reasons)),
-        Opcode::ReadDirectoriesChanges => {
-            let DirectoryQuery { journal, parents } = query.expect("validated directory query");
-            journals
-                .with_reader(request.volume_guid, move |reader| {
-                    reader.read_directories_changes(
-                        journal,
-                        &parents,
-                        request.previous_usn,
-                        request.current_usn,
-                    )
-                })
-                .map(|page| {
-                    payload = page.payload;
-                    (
-                        page.journal_id,
-                        page.next_usn,
-                        sunpack_usn_core::ChangeReasons {
-                            all: payload.len() as u32,
-                            without_close: page.count,
-                        },
-                    )
-                })
+                )?;
+                response.journal_id = journal_id;
+                response.reasons_all = reasons.all;
+                response.reasons_without_close = reasons.without_close;
+            }
+            Opcode::ReadDirectoriesChanges => {
+                let query = query.as_ref().expect("validated directory query");
+                let page = reader.read_directories_changes(
+                    query.journal,
+                    &query.parents,
+                    request.previous_usn,
+                    request.current_usn,
+                )?;
+                response.journal_id = page.journal_id;
+                response.next_usn = page.next_usn;
+                response.reasons_all = page.payload.len() as u32;
+                response.reasons_without_close = page.count;
+                payload = page.payload;
+            }
         }
-    };
-    match result {
-        Ok((journal_id, next_usn, reasons)) => {
-            response.journal_id = journal_id;
-            response.next_usn = next_usn;
-            response.reasons_all = reasons.all;
-            response.reasons_without_close = reasons.without_close;
-        }
-        Err(error) => {
-            response.win32_error = error.raw_os_error().unwrap_or(0) as u32;
-            response.status =
-                if matches!(error.raw_os_error(), Some(1178) | Some(1179) | Some(1181)) {
-                    Status::JournalReset
-                } else if error.kind() == io::ErrorKind::InvalidInput {
-                    Status::InvalidRequest
-                } else if error.kind() == io::ErrorKind::NotFound {
-                    Status::NotFound
-                } else if error.raw_os_error().is_some() {
-                    Status::JournalUnavailable
-                } else if error.kind() == io::ErrorKind::Unsupported {
-                    Status::ScanLimit
-                } else {
-                    Status::InternalError
-                };
-        }
-    }
-    (response, payload)
+        Ok((response, payload))
+    });
+    result.unwrap_or_else(|error| {
+        let mut response = Response::ok(request.request_id);
+        response.win32_error = error.raw_os_error().unwrap_or(0) as u32;
+        response.status = if matches!(error.raw_os_error(), Some(1178 | 1179 | 1181)) {
+            Status::JournalReset
+        } else if error.kind() == io::ErrorKind::InvalidInput {
+            Status::InvalidRequest
+        } else if error.kind() == io::ErrorKind::NotFound {
+            Status::NotFound
+        } else if error.raw_os_error().is_some() {
+            Status::JournalUnavailable
+        } else if error.kind() == io::ErrorKind::Unsupported {
+            Status::ScanLimit
+        } else {
+            Status::InternalError
+        };
+        (response, Vec::new())
+    })
 }
 
 fn create_pipe(
@@ -847,38 +832,9 @@ impl Drop for PipeListener {
     }
 }
 
-fn read_overlapped(
-    pipe: HANDLE,
-    stop_event: HANDLE,
-    io_event: HANDLE,
-    buffer: &mut [u8],
-) -> io::Result<IoResult> {
-    pipe_io(pipe, stop_event, io_event, |overlapped| unsafe {
-        ReadFile(
-            pipe,
-            buffer.as_mut_ptr(),
-            buffer.len() as u32,
-            null_mut(),
-            overlapped,
-        )
-    })
-}
-
-fn write_overlapped(
-    pipe: HANDLE,
-    stop_event: HANDLE,
-    io_event: HANDLE,
-    buffer: &[u8],
-) -> io::Result<IoResult> {
-    pipe_io(pipe, stop_event, io_event, |overlapped| unsafe {
-        WriteFile(
-            pipe,
-            buffer.as_ptr(),
-            buffer.len() as u32,
-            null_mut(),
-            overlapped,
-        )
-    })
+enum PipeBuffer<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
 }
 
 fn cancel_io(pipe: HANDLE, overlapped: &mut OVERLAPPED) {
@@ -895,17 +851,40 @@ fn pipe_io(
     pipe: HANDLE,
     stop_event: HANDLE,
     io_event: HANDLE,
-    start: impl FnOnce(&mut OVERLAPPED) -> i32,
+    buffer: PipeBuffer<'_>,
 ) -> io::Result<IoResult> {
     let mut overlapped = OVERLAPPED {
         hEvent: io_event,
         ..Default::default()
     };
-    if start(&mut overlapped) == 0 {
+    let writing = matches!(buffer, PipeBuffer::Write(_));
+    let started = unsafe {
+        match buffer {
+            PipeBuffer::Read(bytes) => ReadFile(
+                pipe,
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                null_mut(),
+                &mut overlapped,
+            ),
+            PipeBuffer::Write(bytes) => WriteFile(
+                pipe,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+                null_mut(),
+                &mut overlapped,
+            ),
+        }
+    };
+    if started == 0 {
         let error = unsafe { GetLastError() };
         if error != ERROR_IO_PENDING {
             return pipe_io_error(error);
         }
+    } else if writing {
+        // The write has already completed. Reads still observe stop
+        // priority, even if a client keeps requests queued.
+        return completed_io(pipe, &mut overlapped);
     }
     wait_io(pipe, stop_event, &mut overlapped)
 }
@@ -923,6 +902,10 @@ fn wait_io(pipe: HANDLE, stop_event: HANDLE, overlapped: &mut OVERLAPPED) -> io:
         cancel_io(pipe, overlapped);
         return Err(error);
     }
+    completed_io(pipe, overlapped)
+}
+
+fn completed_io(pipe: HANDLE, overlapped: &mut OVERLAPPED) -> io::Result<IoResult> {
     let mut transferred = 0u32;
     if unsafe { GetOverlappedResult(pipe, overlapped, &mut transferred, 0) } == 0 {
         return pipe_io_error(unsafe { GetLastError() });

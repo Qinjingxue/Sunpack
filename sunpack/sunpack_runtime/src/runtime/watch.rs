@@ -3419,8 +3419,7 @@ impl Scheduler {
                 let scopes: Arc<[_]> = self.roots.values()
                     .map(|(_, scope)| scope.clone()).collect::<Vec<_>>().into();
                 let mut external = self.external.current.write().unwrap();
-                self.catalog.retain_roots(self.roots.values()
-                    .map(|(root, _)| root.path.to_string_lossy().into_owned()).collect());
+                self.catalog.retain_roots(&scopes);
                 *external = Some(ExternalOutputs {
                     journal: Arc::downgrade(&self.journal),
                     scopes: Arc::clone(&scopes),
@@ -5026,7 +5025,7 @@ impl Scheduler {
             return Ok(());
         }
         if !unchanged {
-            self.catalog.content_changed(&path);
+            self.catalog.content_changed(&lexical_key, false);
             // A writer may still be replacing the peer in place. Preserve
             // its heads until either new content or a sealed empty file.
             if candidate.size != 0 && (returned || previous.is_some() || captured.is_some() || blocked.is_some()) {
@@ -5101,7 +5100,7 @@ impl Scheduler {
                 "event_type":event.map_or("unknown", CandidateEvent::kind),
                 "src_path":event.map_or_else(|| "".into(), CandidateEvent::source),
                 "size":candidate.size, "mtime":candidate.mtime,
-                "quiet_seconds":quiet.summary().0, "pending":self.pending.len() + 1,
+                "quiet_seconds":quiet.summary().seconds, "pending":self.pending.len() + 1,
             }));
         }
         self.due.insert((due, id.clone()), ());
@@ -5805,14 +5804,14 @@ impl Scheduler {
         let mut prepared: Vec<(String, Pending)> = Vec::new();
         let mut ready = ready.into_iter();
         let mut heads = Vec::new();
-        while let Some((due, id)) = ready.next().or_else(|| heads.pop()) {
+        while let Some((due, queued_id)) = ready.next().or_else(|| heads.pop()) {
             if self.hub.stopped.load(Ordering::Acquire) {
                 break;
             }
-            let Some(mut pending) = self.pending.remove(&id) else {
+            let Some((id, mut pending)) = self.pending.remove_entry(&queued_id) else {
                 continue;
             };
-            self.due.remove(&(due, id.clone()));
+            self.due.remove(&(due, queued_id));
             let recheck = pending.quiet.deadline().max(pending.busy_retry.until);
             if let Some(deadline) = recheck.filter(|deadline| *deadline > now && *deadline > pending.due) {
                 self.requeue(id, pending, deadline);
@@ -5837,7 +5836,7 @@ impl Scheduler {
                     }
                     self.unpublished.remove(&id);
                     self.retire_recovery(std::iter::once(path.clone()))?;
-                    self.catalog.content_changed(path);
+                    self.catalog.content_changed(&crate::path_keys::path_key(path), true);
                     self.invalidate_member(&id, false, None)?;
                     continue;
                 }
@@ -5894,7 +5893,7 @@ impl Scheduler {
             }
             let content_changed = quiet::changed(&pending.candidate, &current);
             if content_changed && current.size != 0 {
-                self.catalog.content_changed(&current.path);
+                self.catalog.content_changed(&crate::path_keys::path_key(&current.path), false);
                 self.invalidate_member(&id, false, Some(&pending.quiet))?;
             }
             if content_changed && !captured {
@@ -6068,16 +6067,13 @@ impl Scheduler {
     #[inline]
     fn retire_admitted_observation(&self, id: &str, pending: &Pending) -> bool {
         if pending.recovery.is_some() { return false; }
-        let (seconds, last, cadence, tentative) = pending.quiet.summary();
         // A restored blocker already proves that its own head was admitted.
         let newly_available = !pending.force || !self.journal.state().entry_by_key(id).is_some_and(|e| e.waits_for_volume());
-        self.catalog.retire_observation(
-            &pending.candidate.path, Some(seconds), last, cadence, tentative, newly_available,
-        )
+        self.catalog.retire_observation(&pending.candidate.path, pending.quiet.summary(), newly_available)
     }
 
     fn retire_owned_admission(&mut self, id: &str, pending: &Pending) -> io::Result<bool> {
-        if pending.recovery.is_some() || !self.journal.state().owns_path(&pending.candidate.path) {
+        if pending.recovery.is_some() || !crate::watch_store::active_outputs::covers_key(&self.journal.state().outputs, id) {
             return Ok(false);
         }
         // A checkpoint may have queued another generation under this key.

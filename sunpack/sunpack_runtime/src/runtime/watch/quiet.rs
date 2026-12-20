@@ -1,5 +1,5 @@
 use crate::postprocess::WatchCandidateRow;
-use crate::scan::catalog::NativeWatchObservation;
+use crate::scan::catalog::{NativeWatchObservation, QuietSummary};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -82,7 +82,7 @@ impl Activity {
 
     pub(super) fn saved(value: &NativeWatchObservation) -> Self {
         Self::from_state(ActivityState {
-            quiet: Quiet::saved(value),
+            quiet: Quiet { summary: value.quiet, samples: None },
             baseline: Some((value.size, value.mtime, value.file_id(), value.change_usn)),
             ..Default::default()
         })
@@ -183,9 +183,8 @@ impl Activity {
         self.0.state.lock().unwrap().baseline.as_ref().map(|baseline| baseline.0)
     }
     pub(super) fn deadline(&self) -> Option<Instant> { self.0.state.lock().unwrap().due }
-    pub(super) fn summary(&self) -> (f64, Option<f64>, f64, f64) {
-        let state = self.0.state.lock().unwrap();
-        (state.quiet.seconds, state.quiet.last, state.quiet.cadence, state.quiet.tentative)
+    pub(super) fn summary(&self) -> QuietSummary {
+        self.0.state.lock().unwrap().quiet.summary
     }
     pub(super) fn boundary_deadline(&self, now: Instant, confirmation: f64) -> Instant {
         self.0.state.lock().unwrap().quiet.boundary_deadline(now, confirmation)
@@ -197,7 +196,7 @@ impl Activity {
     pub(super) fn metadata(&self, candidate: &WatchCandidateRow, now: Instant) {
         let mut state = self.0.state.lock().unwrap();
         if state.observed.is_some_and(|previous| previous > now) { return; }
-        if is_boundary(candidate) { state.quiet.end_phase(); }
+        if is_boundary(candidate) { state.quiet.summary.end_phase(); }
         state.remember(candidate, now);
     }
     pub(super) fn boundary_observation(&self, candidate: &WatchCandidateRow,
@@ -211,18 +210,18 @@ impl Activity {
         state.due = Some(state.quiet.boundary_deadline(now, confirmation));
     }
     #[cfg(test)]
-    pub(super) fn end_phase(&self) { self.0.state.lock().unwrap().quiet.end_phase(); }
+    pub(super) fn end_phase(&self) { self.0.state.lock().unwrap().quiet.summary.end_phase(); }
     #[cfg(test)]
     pub(super) fn observe(&self, now: f64, boundary: bool, reset: bool, learn: bool) {
         self.0.state.lock().unwrap().quiet.observe(now, boundary, reset, learn);
     }
     #[cfg(test)]
-    pub(super) fn set_seconds(&self, seconds: f64) { self.0.state.lock().unwrap().quiet.seconds = seconds; }
+    pub(super) fn set_seconds(&self, seconds: f64) { self.0.state.lock().unwrap().quiet.summary.seconds = seconds; }
 }
 
 impl ActivityState {
     fn retry_cadence(&self) -> Option<f64> {
-        self.quiet.samples.as_ref().filter(|samples| samples.len >= 2).map(|_| self.quiet.cadence)
+        self.quiet.samples.as_ref().filter(|samples| samples.len >= 2).map(|_| self.quiet.summary.cadence)
     }
 
     fn remember(&mut self, candidate: &WatchCandidateRow, now: Instant) {
@@ -249,7 +248,7 @@ impl ActivityState {
         if changed {
             self.quiet.observe(at, boundary, reset, true);
         } else if boundary {
-            self.quiet.end_phase();
+            self.quiet.summary.end_phase();
         }
         if changed || forced_content_change.is_some() {
             self.due = Some(after(now, self.quiet.content_wait(changed && boundary)));
@@ -277,10 +276,7 @@ pub(super) fn is_boundary(candidate: &WatchCandidateRow) -> bool {
 
 #[derive(Default)]
 pub(super) struct Quiet {
-    pub(super) seconds: f64,
-    pub(super) cadence: f64,
-    pub(super) tentative: f64,
-    pub(super) last: Option<f64>,
+    summary: QuietSummary,
     samples: Option<Box<Samples>>,
 }
 
@@ -311,28 +307,18 @@ impl Samples {
 }
 
 impl Quiet {
-    pub(super) fn saved(value: &NativeWatchObservation) -> Self {
-        Self {
-            seconds: value.quiet_seconds,
-            cadence: value.cadence_seconds,
-            tentative: value.pending_interval_seconds,
-            last: value.last_content_event_at,
-            samples: None,
-        }
-    }
-
     #[inline]
     fn content_wait(&self, content_close: bool) -> f64 {
         // A CLOSE folded into a new content observation ends the handle
         // epoch, not the download. Cap this deadline without altering the
         // learned cadence or bypassing the strict readiness check.
-        if content_close { self.seconds.min(CONTENT_CLOSE_QUIET_CAP_SECONDS) } else { self.seconds }
+        if content_close { self.summary.seconds.min(CONTENT_CLOSE_QUIET_CAP_SECONDS) } else { self.summary.seconds }
     }
 
     pub(super) fn boundary_deadline(&self, now: Instant, confirmation: f64) -> Instant {
         // A fresh/reset tracker has no learned quiet window. Main keeps its
         // boundary retry immediately eligible, including a busy-file recheck.
-        after(now, self.seconds.min(confirmation))
+        after(now, self.summary.seconds.min(confirmation))
     }
 
     pub(super) fn observe(&mut self, now: f64, boundary: bool, reset: bool, learn: bool) {
@@ -340,15 +326,15 @@ impl Quiet {
             *self = Self::default();
         }
         if boundary {
-            self.end_phase();
+            self.summary.end_phase();
             return;
         }
         if !learn {
-            self.tentative = 0.0;
-            self.last = Some(now);
+            self.summary.tentative = 0.0;
+            self.summary.last = Some(now);
             return;
         }
-        if let Some(last) = self.last.replace(now) {
+        if let Some(last) = self.summary.last.replace(now) {
             let interval = now - last;
             if interval > 0.0 && interval.is_finite() {
                 self.interval(interval, last, now);
@@ -356,31 +342,26 @@ impl Quiet {
         }
     }
 
-    pub(super) fn end_phase(&mut self) {
-        self.tentative = 0.0;
-        self.last = None;
-    }
-
     fn interval(&mut self, value: f64, last: f64, now: f64) {
-        let new_phase = self.cadence == 0.0 || value > 8.0 * self.cadence;
+        let new_phase = self.summary.cadence == 0.0 || value > 8.0 * self.summary.cadence;
         if new_phase
-            && (self.tentative == 0.0
-                || value.max(self.tentative) > 2.0 * value.min(self.tentative))
+            && (self.summary.tentative == 0.0
+                || value.max(self.summary.tentative) > 2.0 * value.min(self.summary.tentative))
         {
-            self.tentative = value;
+            self.summary.tentative = value;
             return;
         }
         let samples = self.samples.get_or_insert_with(Box::default);
         if new_phase {
             samples.start = 0;
             samples.len = 0;
-            samples.push((self.tentative, last));
+            samples.push((self.summary.tentative, last));
         }
-        self.tentative = 0.0;
+        self.summary.tentative = 0.0;
         samples.push((value, now));
-        self.cadence = quantile(samples, now);
-        let scaled = self.cadence / 0.65;
-        self.seconds = 1.05 * (0.5 * scaled + 0.5 * scaled.ln_1p()).ln_1p();
+        self.summary.cadence = quantile(samples, now);
+        let scaled = self.summary.cadence / 0.65;
+        self.summary.seconds = 1.05 * (0.5 * scaled + 0.5 * scaled.ln_1p()).ln_1p();
     }
 }
 

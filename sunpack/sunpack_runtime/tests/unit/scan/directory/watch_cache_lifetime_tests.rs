@@ -127,7 +127,8 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     let catalog = Arc::new(NativeWatchCatalog::new(&state, Some(cache_path.to_owned())));
     let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
     let during = Arc::clone(&catalog);
-    let publish_scope = scope.clone();
+    // Publication and refresh must address the same catalog with either spelling.
+    let publish_scope = NativeDiscoveryScope::new(format!("{}\\", scope.root), None, Vec::new());
     let publish_options = options.clone();
     let publish_path = path.to_owned();
     AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || {

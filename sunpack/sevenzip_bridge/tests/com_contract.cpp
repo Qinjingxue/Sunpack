@@ -246,7 +246,7 @@ void check_completed_outputs_release_past_decoder_failure()
         // sentinel proves all earlier closes have completed before the sweep.
         const auto sentinel_job = writer->make_job();
         const auto sentinel = writer->make_file(sentinel_job, (root / L"sentinel").wstring(), 0, 0);
-        writer->close_file(sentinel, {});
+        writer->close_file(sentinel);
         check(writer->finish_job(sentinel_job) == S_OK, "all earlier output closes drained");
         {
             CMyComPtr<ISequentialOutStream> stream;

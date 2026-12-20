@@ -145,7 +145,7 @@ fn directory_walk_releases_its_windows_without_populating_shared_blocks() {
     let source = manager().open_file(&path).unwrap();
     assert!(!cached_source_has_blocks(source.identity.source_id));
     manager()
-        .release_resources_under_roots(&[source.identity.path.to_path_buf()])
+        .release_resources_under_roots(&ResourceRoots::new([source.identity.path.to_path_buf()]))
         .unwrap();
     std::fs::remove_file(path).unwrap();
 }
@@ -209,7 +209,7 @@ fn rar_header_walk_releases_windows_without_retaining_shared_blocks() {
             let identity = reader.file_identity().unwrap();
             assert!(!cached_source_has_blocks(identity.source_id), "rar5={rar5}, direct={direct}");
             manager()
-                .release_resources_under_roots(&[identity.path.to_path_buf()])
+                .release_resources_under_roots(&ResourceRoots::new([identity.path.to_path_buf()]))
                 .unwrap();
             std::fs::remove_file(path).unwrap();
             assert!(reads < 32, "RAR header walk issued {reads} physical reads");
@@ -242,7 +242,7 @@ fn probe_reads_keep_ranges_and_generation_without_retaining_shared_blocks() {
     let identity = reader.file_identity().unwrap();
     assert!(!cached_source_has_blocks(identity.source_id));
     manager()
-        .release_resources_under_roots(&[identity.path.to_path_buf()])
+        .release_resources_under_roots(&ResourceRoots::new([identity.path.to_path_buf()]))
         .unwrap();
     let error = probe.read_at(2, 4).unwrap_err();
     let fault = error.get_ref().unwrap().downcast_ref::<ReadFault>().unwrap();
@@ -305,7 +305,7 @@ fn scan_probe_windows_preserve_borrowed_ranges_and_generation() {
         io::ErrorKind::UnexpectedEof
     );
     let root = reader.file_identity().unwrap().path.to_path_buf();
-    manager().release_resources_under_roots(&[root]).unwrap();
+    manager().release_resources_under_roots(&ResourceRoots::new([root])).unwrap();
     assert!(probe
         .read_cached_at(BLOCK_SIZE as u64 * 2 + 200, 30)
         .is_err());
@@ -462,7 +462,7 @@ fn targeted_cache_cleanup_drops_peak_allocations_and_keeps_live_borrows() {
     );
     assert_eq!(&*payload, b"payload");
     manager()
-        .release_resources_under_roots(&[source.identity.path.to_path_buf()])
+        .release_resources_under_roots(&ResourceRoots::new([source.identity.path.to_path_buf()]))
         .unwrap();
     let _ = std::fs::remove_file(path);
 }
@@ -491,7 +491,7 @@ fn batched_release_removes_only_indexed_file_identities() {
         std::fs::canonicalize(&first_path).unwrap_or_else(|_| first_path.clone()),
         std::fs::canonicalize(&second_path).unwrap_or_else(|_| second_path.clone()),
     ];
-    manager().release_resources_under_roots(&roots).unwrap();
+    manager().release_resources_under_roots(&ResourceRoots::new(roots)).unwrap();
 
     assert!(first.closed.load(Ordering::Acquire));
     assert!(second.closed.load(Ordering::Acquire));
@@ -503,7 +503,7 @@ fn batched_release_removes_only_indexed_file_identities() {
 
     let other_root = std::fs::canonicalize(&other_path).unwrap_or_else(|_| other_path.clone());
     manager()
-        .release_resources_under_roots(&[other_root])
+        .release_resources_under_roots(&ResourceRoots::new([other_root]))
         .unwrap();
     let _ = std::fs::remove_file(first_path);
     let _ = std::fs::remove_file(second_path);
