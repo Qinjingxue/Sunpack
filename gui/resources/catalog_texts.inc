@@ -1044,7 +1044,7 @@ constexpr Message ui_messages[] = {
         "필요한 형식: input ｜ output ｜ deep_detect ｜ initial_scanned ｜ recursive ｜ enabled.",
     }},
     {"runtimeDisabled", {
-        "未启用监控",
+        "监控已停止",
         "Monitoring disabled",
         "監控已停用",
         "監視は無効",
