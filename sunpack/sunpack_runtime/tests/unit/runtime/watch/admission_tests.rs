@@ -395,11 +395,24 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     fs::create_dir(&directory).unwrap();
     let root = key(&base.join("input"));
     let paths = ["queued.zip", "recover.zip", "memory-only.zip"].map(|name| directory.join(name));
-    for path in &paths[..2] {
+    for (path, admission) in paths.iter().zip([CandidateAdmission::Observe, CandidateAdmission::Retry]) {
         fs::write(path, b"archive generation").unwrap();
-        scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+        scheduler.enqueue(&root, path.to_string_lossy().into_owned(), admission).unwrap();
     }
     scheduler.persist_candidates(BTreeMap::new(), true).unwrap();
+    // A cursor checkpoint must preserve a durable observation while still
+    // publishing a changed forced retry in the same transaction.
+    let ordinary = key(&paths[0]);
+    let saved = scheduler.journal.state().pending_by_key(&ordinary).unwrap();
+    let forced = key(&paths[1]);
+    scheduler.pending.get_mut(&forced).unwrap().candidate.observation.change_usn += 1;
+    scheduler.unpublished.extend([ordinary.clone(), forced.clone()]);
+    let cursor = crate::watch_store::Cursor { journal_id: 1, next_usn: 33 };
+    scheduler.persist_candidates(BTreeMap::from([("volume".to_owned(), cursor)]), true).unwrap();
+    let state = scheduler.journal.state();
+    assert_eq!(state.watch_cursor("volume"), Some(cursor));
+    assert!(Arc::ptr_eq(&saved, &state.pending_by_key(&ordinary).unwrap()));
+    assert!(state.pending_by_key(&forced).unwrap().matches_observation(&scheduler.pending[&forced].candidate));
     let owner = paths[1].to_str().unwrap();
     let output = base.join("output/recover").to_string_lossy().into_owned();
     scheduler.journal.commit(true, |state| Ok(state.output_operation(owner,
@@ -833,12 +846,12 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
             };
             let owner = source.to_str().unwrap();
             let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
-            scheduler.journal.commit(true, |state| {
-                Ok(state.pending_operations(
+            scheduler.journal.commit(true, |_| {
+                Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                     [(PendingObservation(owner.into(), candidate.size as i64, candidate.mtime,
                         candidate.observation.file_id.clone(), candidate.observation.change_usn),
                         watched.to_string_lossy().into_owned(), None)],
-                    false, watched.to_str().unwrap(), false, None,
+                    false, watched.to_str().unwrap(), false,
                 ))
             }).unwrap();
             if case == "active" {
@@ -932,12 +945,12 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
             };
             let owner = source.to_str().unwrap();
             let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
-            scheduler.journal.commit(true, |state| {
-                Ok(state.pending_operations(
+            scheduler.journal.commit(true, |_| {
+                Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                     [(PendingObservation(owner.into(), candidate.size as i64, candidate.mtime,
                         candidate.observation.file_id.clone(), candidate.observation.change_usn),
                         watched.to_string_lossy().into_owned(), None)],
-                    false, watched.to_str().unwrap(), false, None,
+                    false, watched.to_str().unwrap(), false,
                 ))
             }).unwrap();
 
@@ -1205,9 +1218,9 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         fs::write(path, b"volume").unwrap();
         watch_candidate_for_path(path, None).unwrap().unwrap()
     });
-    scheduler.journal.commit(true, |state| Ok(state.pending_operations(
+    scheduler.journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
         candidates.iter().map(|c| (pending_observation(c), directory.to_string_lossy().into_owned(), None)),
-        false, "", false, None,
+        false, "", false,
     ))).unwrap();
     let [first, last] = candidates;
     scheduler.active_paths.insert(key(&head), Arc::from("head-request"));
@@ -1560,12 +1573,12 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let id = watch_path_key(&candidate.path);
         let blocker = Arc::new(observed_entry(&candidate, "failed_password"));
-        scheduler.journal.commit(true, |state| {
-            let mut operations = state.pending_operations(
+        scheduler.journal.commit(true, |_| {
+            let mut operations = crate::watch_store::NativeWatchOperations::pending_fixture(
                 [(PendingObservation(candidate.path.clone(), candidate.size as i64,
                     candidate.mtime, candidate.observation.file_id.clone(),
                     candidate.observation.change_usn), String::new(), None)],
-                false, "", false, None,
+                false, "", false,
             );
             operations.put_entry(Arc::clone(&blocker));
             Ok(operations)

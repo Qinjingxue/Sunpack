@@ -23,7 +23,7 @@ const ALL_USN_REASONS: u32 = 0xffff_ffff;
 #[cfg(test)]
 const USN_REASON_CLOSE: u32 = 0x8000_0000;
 const JOURNAL_BUFFER_BYTES: usize = 64 * 1024;
-const JOURNAL_PROBE_BYTES: usize = 1024;
+const SMALL_JOURNAL_BYTES: usize = 1024;
 
 pub struct DirectoryChangesPage {
     pub payload: Vec<u8>,
@@ -42,26 +42,24 @@ impl DirectoryParents {
     // Each fragment contains consecutive wire positions. A repeated ID
     // takes its last position even when its run crosses a fragment boundary.
     pub fn insert_fragment(&mut self, ids: &[[u8; FILE_ID_BYTES]], start: usize, total: usize) {
-        let mut groups = ids.chunk_by(|a, b| a == b).peekable();
-        let Some(first) = groups.next() else { return; };
+        let Some(first) = ids.first() else { return };
         if start == 0 {
-            // Estimate at most two fragments. Repeated or alternating IDs
-            // should not reserve a dense index for a sparse message.
-            let capacity = groups.peek().map_or(1, |second| {
-                let grouped = first.len() + second.len();
-                if ids[grouped..].iter().all(|id| *id == first[0] || *id == second[0]) {
-                    return 2;
+            // Sample a fixed prefix before allocating. Dense queries get one
+            // initial allocation, recurring IDs grow only as keys arrive.
+            let short = short_directory_id(first).is_some();
+            if ids.iter().take(8).enumerate().all(|(i, id)| {
+                short_directory_id(id).is_some() == short && !ids[..i].contains(id)
+            }) {
+                let capacity = total.min(2 * ids.len());
+                if short {
+                    self.short.reserve(capacity);
+                } else {
+                    self.wide.reserve(capacity);
                 }
-                (ids.len() - grouped + 2) * total.min(2 * ids.len()) / ids.len()
-            });
-            if short_directory_id(&first[0]).is_some() {
-                self.short.reserve(capacity);
-            } else {
-                self.wide.reserve(capacity);
             }
         }
         let mut next = start;
-        for group in std::iter::once(first).chain(groups) {
+        for group in ids.chunk_by(|a, b| a == b) {
             next += group.len();
             self.insert(group[0], (next - 1) as u16);
         }
@@ -186,21 +184,11 @@ impl JournalReader {
         self.with_volume(|volume, volume_guid| {
             let (journal_id, next_usn) =
                 query_or_create_journal(|| query_journal(volume), || create_journal(volume_guid))?;
-            let check_reply = |output: &mut [u8]| {
-                let bytes_returned = read_journal_page(volume, journal_id, next_usn, output)?;
-                split_journal_reply(output, bytes_returned).map(|_| ())
-            };
             // At the journal head, the probe only needs to confirm read access.
             // Concurrent writes may place new records there before the read.
-            if let Err(error) = check_reply(&mut [0; JOURNAL_PROBE_BYTES]) {
-                if !matches!(
-                    error.raw_os_error().map(|code| code as u32),
-                    Some(ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
-                ) {
-                    return Err(error);
-                }
-                check_reply(&mut vec![0; JOURNAL_BUFFER_BYTES])?;
-            }
+            JournalBuffer::new().read(next_usn, next_usn, |cursor, output| {
+                read_journal_page(volume, journal_id, cursor, output)
+            })?;
             Ok((journal_id, next_usn))
         })
     }
@@ -424,6 +412,48 @@ fn split_journal_reply(output: &[u8], bytes_returned: usize) -> io::Result<(i64,
     Ok((next, &output[8..bytes_returned]))
 }
 
+struct JournalBuffer {
+    small: [u8; SMALL_JOURNAL_BYTES],
+    large: Vec<u8>,
+}
+
+impl JournalBuffer {
+    fn new() -> Self {
+        Self {
+            small: [0; SMALL_JOURNAL_BYTES],
+            large: Vec::new(),
+        }
+    }
+
+    fn read(
+        &mut self,
+        cursor: i64,
+        end: i64,
+        mut read: impl FnMut(i64, &mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<(i64, &[u8])> {
+        // USN distance is only a sizing hint. Leave room for the final
+        // record, and retry the same cursor if a larger record won't fit.
+        if self.large.is_empty() && end - cursor <= (SMALL_JOURNAL_BYTES / 2) as i64 {
+            match read(cursor, &mut self.small) {
+                Ok(size) => {
+                    let reply = split_journal_reply(&self.small, size)?;
+                    if cursor == end || reply.0 > cursor {
+                        return Ok(reply);
+                    }
+                }
+                Err(error) if matches!(
+                    error.raw_os_error().map(|code| code as u32),
+                    Some(ERROR_INSUFFICIENT_BUFFER | ERROR_MORE_DATA)
+                ) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.large.resize(JOURNAL_BUFFER_BYTES, 0);
+        let size = read(cursor, &mut self.large)?;
+        split_journal_reply(&self.large, size)
+    }
+}
+
 fn next_journal_record<'a>(records: &mut &'a [u8]) -> io::Result<&'a [u8]> {
     if records.len() < 8 {
         return Err(io::Error::new(
@@ -547,10 +577,9 @@ fn scan_directories_page(
     let mut cursor = start_usn;
     let mut page = DirectoryPageBuilder::default();
     let mut name = String::new();
-    let mut output = vec![0u8; JOURNAL_BUFFER_BYTES];
+    let mut output = JournalBuffer::new();
     'journal: while cursor < end_usn {
-        let bytes_returned = read(cursor, &mut output)?;
-        let (returned_next, mut records) = split_journal_reply(&output, bytes_returned)?;
+        let (returned_next, mut records) = output.read(cursor, end_usn, &mut read)?;
         if returned_next <= cursor {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -696,10 +725,11 @@ fn scan_change_reasons(
     let mut next_usn = previous_usn;
     let mut reasons = ChangeReasons::default();
     let mut found_current = false;
-    let mut output = vec![0u8; JOURNAL_BUFFER_BYTES];
+    let mut output = JournalBuffer::new();
     'journal: while next_usn <= current_usn {
-        let bytes_returned = read(next_usn, &mut output)?;
-        let (returned_next, mut records) = split_journal_reply(&output, bytes_returned)?;
+        // Reason scans include the record at current_usn.
+        let (returned_next, mut records) =
+            output.read(next_usn, current_usn.saturating_add(1), &mut read)?;
         if returned_next <= next_usn {
             return Err(io::Error::other("USN observation made no progress"));
         }

@@ -29,7 +29,7 @@ use windows_service::{
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-    ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_FAILED, WAIT_OBJECT_0,
+    ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{
@@ -109,7 +109,7 @@ fn service_main(_arguments: Vec<OsString>) {
 }
 
 fn run_service() -> windows_service::Result<()> {
-    let stop_event = Arc::new(OwnedHandle::event().map_err(windows_service::Error::Winapi)?);
+    let stop_event = Arc::new(OwnedHandle::event(true).map_err(windows_service::Error::Winapi)?);
     let handler_event = Arc::clone(&stop_event);
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
@@ -161,55 +161,29 @@ fn serve_watch_lifetimes(stop_event: &OwnedHandle, mut listener: PipeListener) -
             loop {
                 let clients = connected_clients.load(Ordering::Acquire);
                 let had_lease = ever_had_lease.load(Ordering::Acquire);
-                // Before the first lease, only an explicit stop proves nobody will use us.
-                let retiring = had_lease && clients == 0;
-                if retiring && !listener.is_listening() {
+                let timeout = journals.listener_timeout(clients, had_lease)?;
+                if timeout == 0 && !listener.is_listening() {
                     break;
                 }
 
                 if clients < MAX_CONNECTED_CLIENTS as usize && !listener.is_listening() {
                     listener.listen(false)?;
                 }
-                let timeout = if retiring {
-                    // An accepted connection may already be waiting when the
-                    // previous client closes. Give that connection precedence.
-                    0
+                let handles: &[HANDLE] = if listener.is_listening() {
+                    &[stop_event.raw(), listener.event.raw(), state_changed.raw()]
                 } else {
-                    journals
-                        .reap_idle(Instant::now())?
-                        .map_or(INFINITE, |deadline| {
-                            // Wait accepts whole milliseconds. Round up to avoid waking
-                            // repeatedly before the expiry can be observed.
-                            (deadline
-                                .saturating_duration_since(Instant::now())
-                                .as_millis()
-                                + 1) as u32
-                        })
+                    &[stop_event.raw(), state_changed.raw()]
                 };
-                let wait = if listener.is_listening() {
-                    let handles = [stop_event.raw(), listener.event.raw(), state_changed.raw()];
-                    unsafe {
-                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout)
-                    }
-                } else {
-                    let handles = [stop_event.raw(), state_changed.raw()];
-                    unsafe {
-                        WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout)
-                    }
+                let wait = unsafe {
+                    WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, timeout)
                 };
-                if wait == WAIT_OBJECT_0 {
+                if wait == WAIT_OBJECT_0 || (wait == WAIT_TIMEOUT && timeout == 0) {
                     break;
                 }
-                if wait == WAIT_FAILED {
-                    return Err(io::Error::last_os_error());
-                }
-                if wait == WAIT_TIMEOUT {
-                    if retiring {
-                        break;
-                    }
+                if wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 + handles.len() as u32 - 1 {
                     continue;
                 }
-                if listener.is_listening() && wait == WAIT_OBJECT_0 + 1 {
+                if wait == WAIT_OBJECT_0 + 1 {
                     let pipe = listener.accept()?;
                     connected_clients.fetch_add(1, Ordering::AcqRel);
                     // Drop the join handle immediately. The scope still waits for
@@ -225,10 +199,7 @@ fn serve_watch_lifetimes(stop_event: &OwnedHandle, mut listener: PipeListener) -
                     })?;
                     continue;
                 }
-                let state_index = if listener.is_listening() { 2 } else { 1 };
-                if wait != WAIT_OBJECT_0 + state_index {
-                    return Err(io::Error::last_os_error());
-                }
+                return Err(io::Error::last_os_error());
             }
             Ok(())
         }))
@@ -252,7 +223,7 @@ fn serve_client(
     let mut leased = false;
     // Requests on one connection are serial. Each operation drains before
     // returning, so its event can be reused for the entire connection.
-    let io_event = OwnedHandle::event()?;
+    let io_event = OwnedHandle::event(true)?;
     let transfer = |buffer: PipeBuffer<'_>| pipe_io(pipe.raw(), stop_event, io_event.raw(), buffer);
     loop {
         let mut request_bytes = [0u8; REQUEST_BYTES];
@@ -424,8 +395,19 @@ impl JournalDispatcher {
     fn new() -> io::Result<Self> {
         Ok(Self {
             volumes: Mutex::default(),
-            state_changed: OwnedHandle::auto_reset_event()?,
+            state_changed: OwnedHandle::event(false)?,
         })
+    }
+
+    fn listener_timeout(&self, clients: usize, had_lease: bool) -> io::Result<u32> {
+        // Only retire after a lease. Prefer an already connected client to exit.
+        if had_lease && clients == 0 {
+            return Ok(0);
+        }
+        Ok(self.reap_idle(Instant::now())?.map_or(INFINITE, |deadline| {
+            // Reserve zero for retirement and round up to whole milliseconds.
+            (deadline.saturating_duration_since(Instant::now()).as_millis() + 1) as u32
+        }))
     }
 
     fn reap_idle(&self, now: Instant) -> io::Result<Option<Instant>> {
@@ -706,7 +688,7 @@ struct PipeListener {
 
 impl PipeListener {
     fn new(name: &str) -> io::Result<Self> {
-        let event = OwnedHandle::event()?;
+        let event = OwnedHandle::event(true)?;
         let overlapped = Box::new(OVERLAPPED::default());
         let mut listener = Self {
             name: wide(name),
@@ -887,17 +869,8 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
-    fn event() -> io::Result<Self> {
-        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if handle.is_null() {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(Self(handle))
-        }
-    }
-
-    fn auto_reset_event() -> io::Result<Self> {
-        let handle = unsafe { CreateEventW(null(), 0, 0, null()) };
+    fn event(manual_reset: bool) -> io::Result<Self> {
+        let handle = unsafe { CreateEventW(null(), manual_reset.into(), 0, null()) };
         if handle.is_null() {
             Err(io::Error::last_os_error())
         } else {

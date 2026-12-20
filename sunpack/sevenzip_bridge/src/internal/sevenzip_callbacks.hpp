@@ -489,14 +489,20 @@ namespace sunpack::sevenzip
         {
             requested.make_preferred();
             if (is_directory) { return directory(std::move(requested), initially_empty); }
-            if (!requested.has_parent_path()) return allocate_name(std::move(requested), initially_empty, false);
-            auto resolved = directory(requested.parent_path(), initially_empty);
-            resolved /= requested.filename();
-            return allocate_name(std::move(resolved), initially_empty, false);
+            if (auto parent = requested.parent_path(); !parent.empty())
+            {
+                const auto &resolved = directory(std::move(parent), initially_empty);
+                // Most parents keep their spelling. Rebuild only after a
+                // collision, a case change or a remapped replay directory.
+                const auto &path = requested.native();
+                if (path.compare(0, path.rfind(L'\\'), resolved.native()) != 0)
+                    requested = resolved / requested.filename();
+            }
+            return allocate_name(std::move(requested), initially_empty, false);
         }
 
     private:
-        std::filesystem::path directory(std::filesystem::path cursor, bool initially_empty)
+        const std::filesystem::path &directory(std::filesystem::path cursor, bool initially_empty)
         {
             if (!directories_) directories_ = std::make_unique<DirectoryReservations>();
             auto &directories = *directories_;
@@ -506,13 +512,13 @@ namespace sunpack::sevenzip
                 std::filesystem::path name;
             };
             std::vector<MissingDirectory> missing;
-            std::filesystem::path parent;
-            for (;;)
+            // References to mapped paths survive unordered_map rehashes.
+            const std::filesystem::path *parent = nullptr;
+            while (!cursor.empty())
             {
-                if (cursor.empty()) break;
                 auto key = lower_text(cursor.native());
                 const auto found = directories.find(key);
-                if (found != directories.end()) { parent = found->second; break; }
+                if (found != directories.end()) { parent = &found->second; break; }
                 auto ancestor = cursor.parent_path();
                 if (cursor == ancestor)
                 {
@@ -523,10 +529,11 @@ namespace sunpack::sevenzip
             }
             for (auto item = missing.rbegin(); item != missing.rend(); ++item)
             {
-                parent = allocate_name(parent / item->name, initially_empty, true);
-                directories.emplace(std::move(item->key), parent);
+                auto path = allocate_name(parent ? *parent / item->name : std::move(item->name), initially_empty, true);
+                parent = &directories.emplace(std::move(item->key), std::move(path)).first->second;
             }
-            return parent;
+            if (!parent) throw std::invalid_argument("empty output directory name");
+            return *parent;
         }
 
         bool reserve_name(const std::filesystem::path &path, std::wstring &key,
@@ -1114,7 +1121,12 @@ namespace sunpack::sevenzip
                 }
                 else
                 {
-                    directory_ready = ensure_directory(target.parent_path(), &directory_error);
+                    // Avoid allocating an absolute parent path just to hit
+                    // the previous directory. Let filesystem handle roots.
+                    const auto &path = target.native();
+                    directory_ready = (last_created_directory_ &&
+                        path.compare(0, path.find_last_of(L"/\\"), *last_created_directory_) == 0) ||
+                        ensure_directory(target.parent_path(), &directory_error);
 
                     if (directory_ready)
                     {

@@ -1579,7 +1579,7 @@ impl NativeWatchCatalog {
     pub(crate) fn publish_outputs<'a>(
         &self, paths: &[String], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
         options: &NativeDirectoryScanOptions, dependency_root: Option<&str>,
-    ) -> std::io::Result<Vec<(String, HashSet<String>)>> {
+    ) -> std::io::Result<Vec<(String, HashSet<Arc<str>>)>> {
         let records = crate::watch_store::active_outputs::records(&self.outputs, paths);
         if records.is_empty() { return Ok(Vec::new()); }
         let mut tables = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1587,7 +1587,6 @@ impl NativeWatchCatalog {
         let mut published = Vec::new();
         for scope in scopes {
             let mut covered = HashSet::new();
-            let mut buckets = HashSet::new();
             let dependency = dependency_root == Some(scope.key());
             for (key, record) in &records {
                 let contained = dependency || scope.contains_key(key);
@@ -1612,22 +1611,34 @@ impl NativeWatchCatalog {
                 let prepared = scan_catalog(options, self, scope, target, true)?;
                 let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
-                covered.insert(target_key.trim_end_matches('\\'));
-                if let Some(table) = catalogs.get(scope.key()) {
-                    for (_, row) in table.rows_at_or_under(target_key) {
-                        if !row.is_dir() { buckets.insert(catalog_stem(row.name())); }
-                    }
-                }
+                let target_key = target_key.trim_end_matches('\\');
+                covered.insert(if target_key == key.as_ref() { Arc::clone(key) } else { Arc::from(target_key) });
             }
-            // Volume retries consume stems. Keep one root per scope and avoid
-            // reconstructing a full output path only to split it again.
-            if !buckets.is_empty() { published.push((scope.root.clone(), buckets)); }
+            // A waiter can be registered by the same completion, after this
+            // publication. Hand off the covered ranges, not every file stem.
+            if !covered.is_empty() { published.push((scope.root.clone(), covered)); }
         }
         // Persist ordinary observations before releasing visibility. A restart
         // can then ignore old USN writes even before the root cursor catches up.
         if let Some(store) = self.store.lock().unwrap().as_mut() { store.commit()?; }
         crate::watch_store::active_outputs::release(&self.outputs, &records);
         Ok(published)
+    }
+
+    pub(crate) fn published_stems(&self, scope: &NativeDiscoveryScope, targets: &HashSet<Arc<str>>) -> HashSet<String> {
+        let mut stems = HashSet::new();
+        let tables = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(table) = tables.scopes.get(scope.key()) else { return stems; };
+        for target in targets {
+            // Different completions may have published nested directories.
+            if targets.len() > 1 && crate::path_keys::path_ancestors(target).skip(1).any(|key| targets.contains(key)) {
+                continue;
+            }
+            for (_, row) in table.rows_at_or_under(target) {
+                if !row.is_dir() { stems.insert(catalog_stem(row.name())); }
+            }
+        }
+        stems
     }
 
     fn extend_visible_paths(&self, scope: &NativeDiscoveryScope, directories: bool, paths: &mut impl Extend<String>) {

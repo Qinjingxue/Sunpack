@@ -844,6 +844,24 @@ impl NativeWatchOperations {
         Self::default()
     }
 
+    /// Merge at the WAL position so an intervening output claim survives.
+    pub(crate) fn observe_pending(
+        &mut self, update: PendingUpdate, force: bool, password_scope_dir: String, internal_recovery: bool,
+    ) {
+        let (PendingObservation(path, ..), ..) = &update;
+        self.0.push(Operation::ObservePending(crate::path_keys::path_key(path), Box::new(PendingRefresh {
+            update, password_scope_dir, force, internal_recovery,
+        })));
+    }
+
+    pub(crate) fn merge_cursors(&mut self, state: &NativeWatchState, cursors: BTreeMap<String, Cursor>) {
+        if !cursors.is_empty() {
+            let mut merged = state.watch_cursors();
+            merged.extend(cursors);
+            self.0.push(Operation::SetCursors(merged));
+        }
+    }
+
     pub(crate) fn set_runtime(&mut self, key: String, value: Option<Value>) {
         self.0.push(Operation::Runtime(key, value.map(Arc::new)));
     }
@@ -1241,49 +1259,6 @@ impl NativeWatchState {
         }
     }
 
-    /// Preserve output ownership while updating the input observation. The same
-    /// operations back in-memory queues, admissions and durable USN checkpoints.
-    pub(crate) fn pending_operations(
-        &self,
-        updates: impl IntoIterator<Item = PendingUpdate>,
-        force: bool,
-        password_scope_dir: &str,
-        internal_recovery: bool,
-        cursors: Option<BTreeMap<String, Cursor>>,
-    ) -> NativeWatchOperations {
-        let recovery_batch = cursors.is_some();
-        let mut operations = Vec::with_capacity(1);
-        for update in updates {
-            let (PendingObservation(path, size, mtime, file_id, change_usn), root, scope) = &update;
-            let key = crate::path_keys::path_key(path);
-            // The cursor barrier also covers previously persisted observations.
-            if recovery_batch && self.lock().pending.get(&key).is_some_and(|record| {
-                record.durable_owner
-                    && record.size == *size
-                    && record.mtime == *mtime
-                    && record.file_id == *file_id
-                    && record.change_usn == *change_usn
-                    && record.force == force
-                    && (root.is_empty() || record.source_input_root == *root)
-                    && scope.as_ref().is_none_or(|scope| record.discovery_scope == *scope)
-            }) {
-                continue;
-            }
-            operations.push(Operation::ObservePending(key, Box::new(PendingRefresh {
-                update,
-                password_scope_dir: password_scope_dir.to_owned(),
-                force,
-                internal_recovery,
-            })));
-        }
-        if let Some(cursors) = cursors {
-            let mut merged = self.lock().cursors.clone();
-            merged.extend(cursors);
-            operations.push(Operation::SetCursors(merged));
-        }
-        NativeWatchOperations(operations)
-    }
-
     pub(crate) fn protect_output_operation(
         &self,
         owner: &str,
@@ -1664,7 +1639,6 @@ impl NativeWatchState {
         operations
     }
 
-    #[cfg(test)]
     pub(crate) fn watch_cursors(&self) -> BTreeMap<String, Cursor> {
         self.lock().cursors.clone()
     }

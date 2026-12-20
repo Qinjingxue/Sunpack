@@ -62,12 +62,12 @@ fn request_read_pins_share_sources_but_mutation_and_other_requests_wait() {
     let leases = Arc::new(Leases::default());
     let cancel = Cancellation::new();
     let keys = || HashSet::from([Arc::from("tail.002")]);
-    let first = super::super::scheduling::block_on(leases.acquire_shared(keys(), 1, &cancel)).unwrap();
-    let second = super::super::scheduling::block_on(leases.acquire_shared(keys(), 1, &cancel)).unwrap();
+    let first = super::super::scheduling::block_on(leases.acquire_paths(keys(), Some(1), &cancel)).unwrap();
+    let second = super::super::scheduling::block_on(leases.acquire_paths(keys(), Some(1), &cancel)).unwrap();
     let waker = Waker::from(Arc::new(Noop));
     let mut cx = Context::from_waker(&waker);
-    let mut other = Box::pin(leases.acquire_shared(keys(), 2, &cancel));
-    let mut mutation = Box::pin(leases.acquire(keys(), &cancel));
+    let mut other = Box::pin(leases.acquire_paths(keys(), Some(2), &cancel));
+    let mut mutation = Box::pin(leases.acquire_paths(keys(), None, &cancel));
     assert!(other.as_mut().poll(&mut cx).is_pending());
     assert!(mutation.as_mut().poll(&mut cx).is_pending());
     drop(first);
@@ -100,20 +100,24 @@ fn lease_notifications_follow_blockers_and_unregister_cancelled_waiters() {
     let leases = Arc::new(Leases::default());
     let cancel = Cancellation::new();
     let keys = |paths: &[&str]| paths.iter().copied().map(Arc::from).collect();
-    let first = super::super::scheduling::block_on(leases.acquire(keys(&["a"]), &cancel)).unwrap();
-    let second = super::super::scheduling::block_on(leases.acquire(keys(&["b"]), &cancel)).unwrap();
-    let unrelated = super::super::scheduling::block_on(leases.acquire(keys(&["c"]), &cancel)).unwrap();
+    let first = super::super::scheduling::block_on(leases.acquire_paths(keys(&["a"]), None, &cancel)).unwrap();
+    let second = super::super::scheduling::block_on(leases.acquire_paths(keys(&["b"]), None, &cancel)).unwrap();
+    let unrelated = super::super::scheduling::block_on(leases.acquire_paths(keys(&["c"]), None, &cancel)).unwrap();
     let wakes = Arc::new(CountWake::default());
     let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
-    let mut waiting = Box::pin(leases.acquire(keys(&["a", "b"]), &cancel));
+    let mut waiting = Box::pin(leases.acquire_paths(keys(&["a", "b"]), None, &cancel));
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
     drop(unrelated);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
     drop(first);
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    // A different owner may reacquire the first path before the last wake.
+    let replacement = super::super::scheduling::block_on(leases.acquire_paths(keys(&["a"]), None, &cancel)).unwrap();
+    drop(second);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     assert!(waiting.as_mut().poll(&mut cx).is_pending());
-    drop(second);
+    drop(replacement);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 2);
     let held = match waiting.as_mut().poll(&mut cx) {
         Poll::Ready(Ok(lease)) => lease,
@@ -124,12 +128,12 @@ fn lease_notifications_follow_blockers_and_unregister_cancelled_waiters() {
     // Cancellation and dropping a pending future remove both directions
     // of the dependency index, not just its stored waker.
     let stopped = Cancellation::new();
-    let mut cancelled = Box::pin(leases.acquire(keys(&["a"]), &stopped));
+    let mut cancelled = Box::pin(leases.acquire_paths(keys(&["a"]), None, &stopped));
     assert!(cancelled.as_mut().poll(&mut cx).is_pending());
     stopped.cancel();
     assert!(matches!(cancelled.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     drop(cancelled);
-    let mut abandoned = Box::pin(leases.acquire(keys(&["b"]), &cancel));
+    let mut abandoned = Box::pin(leases.acquire_paths(keys(&["b"]), None, &cancel));
     assert!(abandoned.as_mut().poll(&mut cx).is_pending());
     drop(abandoned);
     let state = leases.state.lock().unwrap();
@@ -157,7 +161,7 @@ fn request_notifications_are_separate_from_physical_family_leases() {
     let first = leases.reserve_request(1, Origin::Foreground, &first_path, &cancel).unwrap();
     let family: HashSet<_> = ["claim-family.7z.001", "claim-family.7z.002"]
         .into_iter().map(Arc::from).collect();
-    let held = super::super::scheduling::block_on(leases.acquire(family.clone(), &cancel)).unwrap();
+    let held = super::super::scheduling::block_on(leases.acquire_paths(family.clone(), None, &cancel)).unwrap();
     // A different original volume remains admissible while the resolved
     // physical family is in use; the same original selection is still busy.
     let other = leases.reserve_request(2, Origin::Foreground, &other_path, &cancel).unwrap();
@@ -171,7 +175,7 @@ fn request_notifications_are_separate_from_physical_family_leases() {
     let physical_wakes = Arc::new(CountWake::default());
     let physical_waker = Waker::from(Arc::clone(&physical_wakes));
     let mut physical_cx = Context::from_waker(&physical_waker);
-    let mut physical = Box::pin(leases.acquire(family, &cancel));
+    let mut physical = Box::pin(leases.acquire_paths(family, None, &cancel));
     assert!(physical.as_mut().poll(&mut physical_cx).is_pending());
     drop(other);
     assert_eq!(request_wakes.0.load(Ordering::SeqCst), 0);
@@ -1727,7 +1731,7 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
         let (checked, check) = mpsc::channel();
         spawner.spawn(Box::pin(async move {
             let cancel = Cancellation::new();
-            let mut next = Box::pin(leases.acquire_shared(HashSet::from([source_key]), 2, &cancel));
+            let mut next = Box::pin(leases.acquire_paths(HashSet::from([source_key]), Some(2), &cancel));
             let blocked = poll_fn(|cx| {
                 use std::future::Future;
                 Poll::Ready(next.as_mut().poll(cx).is_pending())
@@ -4111,7 +4115,9 @@ fn discovery_baseline_visits_archive_without_starting_worker() {
     let visited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = Arc::clone(&visited);
     let expected_source = source.clone();
+    let request_config = Arc::downgrade(&request.config);
     let job = engine.submit_discovery(request, move |owner, inputs| {
+        assert!(request_config.upgrade().is_none());
         assert!(super::super::scheduling::in_stage());
         assert_eq!(owner, expected_source);
         assert_eq!(inputs.len(), 1);

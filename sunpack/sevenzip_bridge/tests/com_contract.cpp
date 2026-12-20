@@ -876,9 +876,10 @@ void check_output_path_reservations()
     OutputPathAllocator resumed(root, &interrupted);
     check(resumed.allocate(L"LOGS/a.txt", true) == std::filesystem::path(L"logs(1)\\a(1).txt"),
         "resumed allocation keeps the directory and protects an existing file receipt");
-    resumed.allocate(L"new/b.txt", true);
-    check(interrupted.directories && interrupted.directories->count(L"new") == 1,
-        "resumed allocation updated the existing reservation table directly");
+    check(resumed.allocate(L"logs/New/child/b.txt", true) == L"logs(1)\\New\\child\\b.txt" &&
+          resumed.allocate(L"LOGS/new/CHILD/c.txt", true) == L"logs(1)\\New\\child\\c.txt" &&
+          interrupted.directories->count(L"logs\\new\\child") == 1,
+        "new descendants inherit a replayed rename and reuse the reserved directory spelling");
 
     OutputPathAllocator concurrent(root);
     concurrent.allocate(L"logs/a.txt", true);

@@ -1204,7 +1204,7 @@ struct Signals {
     monitor_commands: Vec<(bool, CommandReply<bool>)>,
     password_changed: bool,
     foreground_finished: bool,
-    published_outputs: Vec<(String, HashSet<String>)>,
+    published_outputs: Vec<(String, HashSet<Arc<str>>)>,
     maintenance: bool,
     volumes: VolumeChanges,
     rebuild: Vec<CommandReply<bool>>,
@@ -3911,20 +3911,20 @@ impl Scheduler {
                 if let Some(error) = failure { return Err(error); }
             }
             if self.enabled() && !signals.published_outputs.is_empty() && self.journal.state().has_volume_waiters() {
-                // Merge overlapping publications outside the Hub lock. A single
-                // publication transfers its bucket set without rehashing it.
-                let mut buckets = HashMap::new();
-                for (root, stems) in signals.published_outputs {
-                    match buckets.entry(watch_path_key(&root)) {
-                        std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(stems); }
-                        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().extend(stems),
+                // Resolve file stems only for live waiters, after completions
+                // have installed their blockers and released output ownership.
+                let mut publications = HashMap::new();
+                for (root, targets) in signals.published_outputs {
+                    match publications.entry(watch_path_key(&root)) {
+                        std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(targets); }
+                        std::collections::hash_map::Entry::Occupied(mut slot) => slot.get_mut().extend(targets),
                     }
                 }
                 let mut retried = HashSet::new();
-                for (root, stems) in buckets {
+                for (root, targets) in publications {
                     if let Some((_, scope)) = self.roots.get(&root) {
                         let scope = scope.clone();
-                        for stem in stems {
+                        for stem in self.catalog.published_stems(&scope, &targets) {
                             self.retry_volume_peers(&scope, &stem, &mut retried)?;
                         }
                     }
@@ -5169,60 +5169,47 @@ impl Scheduler {
         let keys = &self.unpublished;
         let root_scope_records = &mut self.root_scope_records;
         self.journal.commit(durable, |state| {
-            let mut ordinary = Vec::new();
-            let mut forced = Vec::new();
-            let mut recoveries = Vec::new();
-            let pending = keys.iter().filter_map(|key| self.pending.get(key))
-                .chain(prepared.iter().filter(|(key, _)| keys.contains(key)).map(|(_, pending)| pending));
-            for pending in pending {
-                let Some((root, scope)) = self.roots.get(&pending.root) else {
-                    continue;
-                };
+            use crate::watch_store::NativeWatchOperations;
+            let mut operations = NativeWatchOperations::empty();
+            let mut forced = NativeWatchOperations::empty();
+            let mut recoveries = NativeWatchOperations::empty();
+            let pending = keys.iter().filter_map(|key| self.pending.get(key).map(|p| (key, p)))
+                .chain(prepared.iter().filter(|(key, _)| keys.contains(key)).map(|(key, p)| (key, p)));
+            for (id, pending) in pending {
+                let Some((_, scope)) = self.roots.get(&pending.root) else { continue; };
                 let candidate = &pending.candidate;
-                let observation = pending_observation(candidate);
                 if let Some(recovery) = &pending.recovery {
-                    let update = (
-                        observation,
-                        root.path.to_string_lossy().into_owned(),
-                        Some(Arc::new(recovery.record())),
-                    );
-                    recoveries.push((update, pending.force, &recovery.password_scope));
-                } else {
-                    let target = if pending.force {
-                        &mut forced
-                    } else {
-                        &mut ordinary
-                    };
-                    // All queued observations for this root share the same
-                    // immutable scope until reconciliation installs new policy.
-                    let record = root_scope_records.get(&pending.root).cloned().unwrap_or_else(|| {
-                        let record = Arc::new(scope_record(scope));
-                        root_scope_records.insert(pending.root.clone(), Arc::clone(&record));
-                        record
-                    });
-                    target.push((observation, scope.root.clone(), Some(record)));
+                    let update = (pending_observation(candidate), scope.root.clone(), Some(Arc::new(recovery.record())));
+                    recoveries.observe_pending(update, pending.force, recovery.password_scope.to_string_lossy().into_owned(), true);
+                    continue;
                 }
+                // All queued observations for this root share the same immutable scope.
+                let record = root_scope_records.get(&pending.root).cloned().unwrap_or_else(|| {
+                    let record = Arc::new(scope_record(scope));
+                    root_scope_records.insert(pending.root.clone(), Arc::clone(&record));
+                    record
+                });
+                // A cursor barrier covers unchanged ordinary observations. Compare
+                // before copying the path, file identity and root into a WAL record.
+                if !pending.force && !cursors.is_empty() && state.pending_by_key(id).is_some_and(|saved| {
+                    saved.durable_owner && !saved.force && saved.matches_observation(candidate)
+                        && saved.source_input_root == scope.root
+                        && (Arc::ptr_eq(&saved.discovery_scope, &record) || saved.discovery_scope == record)
+                }) { continue; }
+                let target = if pending.force { &mut forced } else { &mut operations };
+                target.observe_pending((pending_observation(candidate), scope.root.clone(), Some(record)),
+                    pending.force, String::new(), false);
             }
-            let cursors = (!cursors.is_empty()).then_some(cursors);
-            let mut operations = state.pending_operations(ordinary, false, "", false, cursors);
-            if !forced.is_empty() {
-                operations.extend(state.pending_operations(forced, true, "", false, None));
-            }
-            for (update, force, password_scope) in recoveries {
-                operations.extend(state.pending_operations(
-                    std::iter::once(update),
-                    force,
-                    &password_scope.to_string_lossy(),
-                    true,
-                    None,
-                ));
-            }
+            operations.merge_cursors(state, cursors);
+            operations.extend(forced);
+            operations.extend(recoveries);
             if let Some(owner) = retire {
                 operations.finish_pending(owner, state.entry(owner));
             }
             Ok(operations)
         })?;
-        self.unpublished.clear();
+        if self.unpublished.capacity() > 256 { self.unpublished = HashSet::new(); }
+        else { self.unpublished.clear(); }
         Ok(())
     }
 
@@ -6930,8 +6917,7 @@ impl Scheduler {
             // admission in the same transaction as its parent and recovery receipts.
             if retry_execution {
                 let update = (pending_observation(&candidate), scope.root.clone(), Some(Arc::new(recovery.record())));
-                operations.extend(self.journal.state().pending_operations(
-                    [update], true, &recovery.password_scope.to_string_lossy(), true, None));
+                operations.observe_pending(update, true, recovery.password_scope.to_string_lossy().into_owned(), true);
             }
             handoff_nested_blocker(&mut entry, route_root, root,
                 recovery, pending);
@@ -7298,8 +7284,7 @@ impl Scheduler {
                 if admitted.is_some() || !self.active_paths.contains_key(&watch_path_key(&candidate.path)) {
                     let update = (pending_observation(&candidate), self.roots[&active.root].1.root.clone(),
                         recovery.map(|r| Arc::new(r.record())));
-                    operations.extend(self.journal.state().pending_operations([update], true,
-                        &active.password_scope.to_string_lossy(), recovery.is_some(), None));
+                    operations.observe_pending(update, true, active.password_scope.to_string_lossy().into_owned(), recovery.is_some());
                 }
                 if let Some(entry) = record { operations.put_entry(entry); }
             } else {

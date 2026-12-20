@@ -29,23 +29,27 @@ fn record(major: u16, file_id: u128, usn: i64, reason: u32) -> Vec<u8> {
 fn sparse_directory_fragments_keep_last_index_without_dense_reservation() {
     let mut other = [0; FILE_ID_BYTES];
     other[FILE_ID_BYTES - 1] = 1;
-    for alternating in [false, true] {
+    for period in [0, 2, 3] {
         let mut ids = [[0; FILE_ID_BYTES]; 1024];
         let mut parents = DirectoryParents::default();
-        if alternating {
-            for id in ids.iter_mut().step_by(2) { *id = other; }
+        if period != 0 {
+            for group in ids.rchunks_exact_mut(period) {
+                group[0] = other;
+                if period == 3 { group[1][0] = 1; }
+            }
         } else {
             ids[1023] = other;
         }
         let total = usize::from(u16::MAX) + 1;
         for start in (0..total).step_by(ids.len()) {
             parents.insert_fragment(&ids, start, total);
-            if !alternating { ids[1023] = [0; FILE_ID_BYTES]; }
+            if period == 0 { ids[1023] = [0; FILE_ID_BYTES]; }
         }
-        assert_eq!(parents.len(), 2);
+        assert_eq!(parents.len(), period.max(2));
         assert!(parents.short.capacity() + parents.wide.capacity() <= 4 * parents.len());
         assert_eq!(parents.get(&[0; FILE_ID_BYTES]), Some(u16::MAX));
-        assert_eq!(parents.get(&other), Some(if alternating { u16::MAX - 1 } else { 1023 }));
+        let last_other = if period == 0 { 1023 } else { (total - period) as u16 };
+        assert_eq!(parents.get(&other), Some(last_other));
     }
 }
 
@@ -144,6 +148,7 @@ fn scans_v2_v3_and_v4_reasons_between_usn_bounds() {
         page.push(0);
         let reasons = scan_change_reasons(expected, 100, 102, |start, output| {
             assert_eq!(start, 100);
+            assert_eq!(output.len(), SMALL_JOURNAL_BYTES);
             output[..page.len()].copy_from_slice(&page);
             Ok(page.len())
         }).unwrap();
@@ -153,6 +158,9 @@ fn scans_v2_v3_and_v4_reasons_between_usn_bounds() {
         incomplete.extend(record(major, expected, 101, 0x02));
         incomplete.extend(record(major, expected ^ 1, 102, 0x04));
         let error = scan_change_reasons(expected, 100, 102, |_, output| {
+            if output.len() < JOURNAL_BUFFER_BYTES {
+                return Err(io::Error::from_raw_os_error(ERROR_MORE_DATA as i32));
+            }
             output[..incomplete.len()].copy_from_slice(&incomplete);
             Ok(incomplete.len())
         }).unwrap_err();

@@ -750,7 +750,7 @@ struct CommandResult {
     items: Vec<Value>,
     password_sources: Option<Box<PasswordSources>>,
     scan_report: Option<Box<json::ScanReport>>,
-    tasks: Vec<Value>,
+    extract: Option<Box<ExtractReport>>,
     logs: Vec<String>,
 }
 
@@ -764,7 +764,7 @@ impl CommandResult {
             items: Vec::new(),
             password_sources: None,
             scan_report: None,
-            tasks: Vec::new(),
+            extract: None,
             logs: Vec::new(),
         }
     }
@@ -1142,57 +1142,110 @@ fn password_retry_paths(archives: &[ArchiveResult]) -> Vec<PathBuf> {
 
 use super::failure::message as failure_message;
 
-#[derive(Default)]
-struct ArchiveSummary<'a> {
-    success: usize,
-    partial: usize,
-    failed: usize,
-    input_errors: usize,
-    processed: usize,
-    nested: usize,
-    depth: usize,
-    recovered: Vec<RecoveredOutput<'a>>,
-    errors: Vec<String>,
+// A single extraction round is exposed both as the summary and as the
+// only task. Keep one owned projection until the session writes the envelope.
+#[derive(Default, Serialize)]
+struct ExtractTotals {
+    success_count: usize,
+    failed_count: usize,
+    input_error_count: usize,
+    scan_error_count: usize,
+    processed_count: usize,
+    partial_success_count: usize,
+    recovered_outputs: Vec<RecoveredOutput>,
+}
+
+#[derive(Default, Serialize)]
+struct ExtractReport {
+    #[serde(flatten)]
+    totals: ExtractTotals,
+    failures: Vec<Arc<Value>>,
+    wrong_password_failure: bool,
+    #[serde(skip)]
+    cleanup_results: Vec<crate::pipeline::CleanupResult>,
+    #[serde(skip)]
+    scan_failures: Vec<Value>,
 }
 
 #[derive(Serialize)]
-struct RecoveredOutput<'a> {
-    archive: &'a Path,
+struct RecoveredOutput {
+    archive: PathBuf,
     out_dir: PathBuf,
     complete_files: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    warning: Option<Value>,
-    #[serde(skip)]
-    has_warning: bool,
+    warning: Option<Arc<Value>>,
+}
+
+#[derive(Default)]
+struct ArchiveSummary<'a> {
+    report: ExtractReport,
+    nested: usize,
+    depth: usize,
+    partials: Vec<(&'a Path, u64, bool)>,
+    errors: Vec<String>,
 }
 
 impl<'a> ArchiveSummary<'a> {
     fn collect(
         archives: impl IntoIterator<Item = &'a ArchiveResult>,
+        errors: &[InputError],
         language: Language,
         json: bool,
     ) -> Self {
+        let mut summary = Self::default();
+        let report = &mut summary.report;
+        let totals = &mut report.totals;
+        // Preserve the public order: scan and embedded errors, invalid inputs,
+        // then carrier messages. Structured failures put invalid inputs last.
+        for error in errors {
+            match error.kind {
+                InputErrorKind::FilesystemScan => {
+                    totals.scan_error_count += 1;
+                    if json { report.scan_failures.push(json!(failures::Report::filesystem_scan(error, language))); }
+                }
+                InputErrorKind::EmbeddedDiscovery => {
+                    totals.failed_count += 1;
+                    if json { report.failures.push(Arc::new(json!(failures::Report::input_error(error, language)))); }
+                }
+                _ => continue,
+            }
+            summary.errors.push(input_error_message(error, language, json));
+        }
+        let invalid_inputs = errors.iter().filter(|error| error.kind == InputErrorKind::InvalidInput);
+        for error in invalid_inputs.clone() {
+            totals.input_error_count += 1;
+            summary.errors.push(input_error_message(error, language, json));
+        }
         let groups = crate::pipeline::group_archives(archives, crate::watch_store::watch_path_key);
-        Self::from_groups(&groups, language, json)
-    }
-
-    fn from_groups(groups: &[crate::pipeline::ArchiveGroup<&'a ArchiveResult>], language: Language, json: bool) -> Self {
-        let mut summary = Self {
-            processed: groups.len(),
-            ..Self::default()
-        };
-        for group in groups {
+        totals.processed_count = groups.len();
+        for group in &groups {
             let entries = group.as_slice();
-            let depth = entries[0].depth;
-            summary.depth = summary.depth.max(depth);
-            summary.nested += usize::from(depth > 1);
+            if !json {
+                let depth = entries[0].depth;
+                summary.depth = summary.depth.max(depth);
+                summary.nested += usize::from(depth > 1);
+            }
             let failure = entries
                 .iter()
                 .find_map(|entry| (!entry.partial).then_some(entry.failure.as_ref()).flatten());
+            if failure.is_none() && !entries.iter().any(|entry| entry.partial) {
+                totals.success_count += 1;
+                continue;
+            }
+            let warning = failure.is_none() && failures::has_recovery_warning(entries);
+            let mut warning_report = None;
+            if json {
+                report.wrong_password_failure |= entries.iter().any(|entry| password_failure(entry));
+                if let Some(detail) = failures::archive_report(entries, language) {
+                    let detail = Arc::new(json!(detail));
+                    if warning { warning_report = Some(Arc::clone(&detail)); }
+                    report.failures.push(detail);
+                }
+            }
             if let Some(failure) = failure {
                 let invalid = failure.kind == FailureKind::InvalidInput;
-                summary.input_errors += usize::from(invalid);
-                summary.failed += usize::from(!invalid);
+                totals.input_error_count += usize::from(invalid);
+                totals.failed_count += usize::from(!invalid);
                 let message = failures::carrier_message(entries, language);
                 let path = &entries[0].path;
                 let task = if invalid || entries.iter().any(|entry| entry.depth > 1) {
@@ -1209,15 +1262,10 @@ impl<'a> ArchiveSummary<'a> {
                     };
                     language.translate(key, &[("task", &text)])
                 });
-            } else if entries.iter().any(|entry| entry.partial) {
-                summary.partial += 1;
-                let output = if json {
-                    crate::pipeline::common_ancestor(entries.iter().filter_map(|entry| entry.output.as_deref()))
-                        .unwrap_or_default()
-                } else { PathBuf::new() };
+            } else {
+                totals.partial_success_count += 1;
                 let complete = entries
                     .iter()
-                    .filter(|entry| entry.failure.is_none() || entry.partial)
                     .map(|entry| {
                         if entry.partial {
                             entry.recovered_complete_files
@@ -1226,20 +1274,24 @@ impl<'a> ArchiveSummary<'a> {
                         }
                     })
                     .sum::<u64>();
-                let (warning, has_warning) = if json {
-                    let report = failures::recovery_warning(entries, language);
-                    let value = report.map(|warning| serde_json::to_value(warning).expect("failure report is serializable"));
-                    (value, false)
+                let path = &entries[0].path;
+                if json {
+                    totals.recovered_outputs.push(RecoveredOutput {
+                        archive: path.clone(),
+                        out_dir: crate::pipeline::common_ancestor(entries.iter().filter_map(|entry| entry.output.as_deref()))
+                            .unwrap_or_default(),
+                        complete_files: complete,
+                        warning: warning_report,
+                    });
                 } else {
-                    (None, failures::has_recovery_warning(entries))
-                };
-                summary.recovered.push(RecoveredOutput {
-                    archive: &entries[0].path, out_dir: output,
-                    complete_files: complete, warning, has_warning,
-                });
-            } else {
-                summary.success += 1;
+                    summary.partials.push((path, complete, warning));
+                }
             }
+        }
+        if json {
+            report.failures.extend(invalid_inputs.map(|error| Arc::new(json!(failures::Report::input_error(error, language)))));
+        } else if totals.scan_error_count != 0 {
+            summary.errors.push(language.text("report.scan_incomplete").into());
         }
         summary
     }
@@ -1751,33 +1803,8 @@ async fn archives(
             if let Some(path) = &output {
                 overrides.insert("output_dir".into(), json!(path));
             }
-            let groups = crate::pipeline::group_archives(&current.archives, crate::watch_store::watch_path_key);
-            let counts = ArchiveSummary::from_groups(&groups, language, true);
-            let filesystem_errors = current.errors.iter().filter(|error| error.kind == InputErrorKind::FilesystemScan);
-            let scan_errors = filesystem_errors.clone().count();
-            let invalid_inputs = current
-                .errors
-                .iter()
-                .filter(|error| error.kind == InputErrorKind::InvalidInput);
-            let input_errors = invalid_inputs.clone().count() + counts.input_errors;
-            let embedded_failures = current.errors.iter().filter(|error| error.kind == InputErrorKind::EmbeddedDiscovery);
-            let failed = counts.failed + embedded_failures.clone().count();
-            let mut failures: Vec<_> = embedded_failures
-                .map(|error| failures::Report::input_error(error, language)).collect();
-            failures.extend(groups.iter().filter_map(|group| failures::archive_report(group.as_slice(), language)));
-            failures.extend(invalid_inputs.clone().map(|error| failures::Report::input_error(error, language)));
-            result.errors.extend(current.errors.iter()
-                .filter(|error| matches!(error.kind, InputErrorKind::FilesystemScan | InputErrorKind::EmbeddedDiscovery))
-                .chain(invalid_inputs)
-                .map(|error| input_error_message(error, language, true)));
-            result.errors.extend(counts.errors);
-            result.tasks.push(json!({
-                "success_count": counts.success, "failed_count": failed,
-                "input_error_count": input_errors, "scan_error_count": scan_errors,
-                "processed_count": counts.processed, "partial_success_count": counts.partial,
-                "recovered_outputs": &counts.recovered, "wrong_password_failure": current.archives.iter().any(password_failure),
-                "failures": failures,
-            }));
+            let mut counts = ArchiveSummary::collect(&current.archives, &current.errors, language, true);
+            result.errors = counts.errors;
             let mut cleanup = ReceiptOrder::new();
             for receipt in current.cleanup_results {
                 cleanup.insert(path_key(&receipt.path), receipt);
@@ -1786,13 +1813,8 @@ async fn archives(
                 "paths": inputs, "common_root": common_root, "json": true, "verbose": options.verbose,
                 "deep_detect": options.deep, "config_overrides": overrides,
             });
-            result.summary = json!({
-                "success_count": counts.success, "failed_count": failed, "scan_error_count": scan_errors,
-                "scan_failures": filesystem_errors.map(|error| failures::Report::filesystem_scan(error, language)).collect::<Vec<_>>(),
-                "input_error_count": input_errors, "processed_count": counts.processed,
-                "partial_success_count": counts.partial, "recovered_outputs": counts.recovered,
-                "password_retry_count": 0, "cleanup_results": cleanup.values,
-            });
+            counts.report.cleanup_results = cleanup.values;
+            result.extract = Some(Box::new(counts.report));
             result.password_sources = Some(Box::new(PasswordSources::new(
                 user, clipboard, store.observed_snapshot(),
             )));
@@ -1857,20 +1879,8 @@ fn report_extract_round(
     current: &Outcome, output_location: crate::pipeline::CommonAncestor, elapsed: u64,
     session: &dyn Session, language: Language,
 ) -> io::Result<()> {
-    let counts = ArchiveSummary::collect(&current.archives, language, false);
-    let scan_errors = current.errors.iter()
-        .filter(|error| error.kind == InputErrorKind::FilesystemScan)
-        .count();
-    let input_errors = current.errors.iter()
-        .filter(|error| error.kind == InputErrorKind::InvalidInput).count() + counts.input_errors;
-    let failed = counts.failed + current.errors.iter()
-        .filter(|error| error.kind == InputErrorKind::EmbeddedDiscovery).count();
-    let mut errors: Vec<_> = current.errors.iter()
-        .filter(|error| matches!(error.kind, InputErrorKind::FilesystemScan | InputErrorKind::EmbeddedDiscovery))
-        .chain(current.errors.iter().filter(|error| error.kind == InputErrorKind::InvalidInput))
-        .map(|error| input_error_message(error, language, false)).collect();
-    errors.extend(counts.errors);
-    if scan_errors != 0 { errors.push(language.text("report.scan_incomplete").into()); }
+    let counts = ArchiveSummary::collect(&current.archives, &current.errors, language, false);
+    let totals = &counts.report.totals;
     line(session, Stream::Out, &format!("\n{}", "-".repeat(54)))?;
     let seconds = (elapsed % 60).to_string();
     let duration = if elapsed >= 60 {
@@ -1895,11 +1905,11 @@ fn report_extract_round(
         &language.translate(
             "report.counts",
             &[
-                ("complete", &counts.success.to_string()),
-                ("partial", &counts.partial.to_string()),
-                ("failed", &failed.to_string()),
-                ("scan_errors", &scan_errors.to_string()),
-                ("input_errors", &input_errors.to_string()),
+                ("complete", &totals.success_count.to_string()),
+                ("partial", &totals.partial_success_count.to_string()),
+                ("failed", &totals.failed_count.to_string()),
+                ("scan_errors", &totals.scan_error_count.to_string()),
+                ("input_errors", &totals.input_error_count.to_string()),
             ],
         ),
     )?;
@@ -1928,31 +1938,17 @@ fn report_extract_round(
             &language.translate("report.output", &[("output", &display)]),
         )?;
     }
-    for recovery in &counts.recovered {
-        let name = recovery.archive
-            .file_name()
-            .unwrap_or(recovery.archive.as_os_str())
-            .to_string_lossy();
-        let complete = recovery.complete_files.to_string();
-        line(
-            session,
-            Stream::Out,
-            &language.translate(
-                "report.partial",
-                &[("archive", &name), ("complete_files", &complete)],
-            ),
-        )?;
-        if recovery.has_warning {
-            let warning = language.text("failure.possible_missing_volume");
-            line(
-                session,
-                Stream::Out,
-                &language.translate("report.partial_warning", &[("warning", warning)]),
-            )?;
+    for (path, complete, warning) in counts.partials {
+        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+        line(session, Stream::Out, &language.translate("report.partial",
+            &[("archive", &name), ("complete_files", &complete.to_string())]))?;
+        if warning {
+            line(session, Stream::Out, &language.translate("report.partial_warning",
+                &[("warning", language.text("failure.possible_missing_volume"))]))?;
         }
     }
-    for error in &errors { line(session, Stream::Err, error)?; }
-    if counts.partial > 0 && errors.is_empty() {
+    for error in &counts.errors { line(session, Stream::Err, error)?; }
+    if totals.partial_success_count > 0 && counts.errors.is_empty() {
         line(
             session,
             Stream::Out,

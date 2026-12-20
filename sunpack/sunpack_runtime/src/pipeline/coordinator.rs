@@ -19,7 +19,7 @@ use crate::io::archive_state::{
 };
 #[cfg(test)]
 use crate::io::archive_state::OpenMode;
-use crate::io::cancellation::is_cancellation;
+use crate::io::cancellation::{is_cancellation, Subscription};
 use crate::io::directory_errors::DirectoryReadErrors;
 use crate::io::reader::{
     capture_directory_identity, capture_file_generation, PhysicalFileGeneration,
@@ -27,7 +27,7 @@ use crate::io::reader::{
 #[cfg(test)]
 use crate::io::reader::release_reader_resources_under_roots;
 use crate::io::resource_lifecycle::Promotion;
-use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_key};
+use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_ancestors, path_key, resolved_path_key as output_key};
 use crate::postprocess::{
     discover_flatten_leaf, flatten_single_branch_directories, remove_owned_tree,
     watch_candidate_with_generation, FlattenLeaf, FlattenOutcome, WatchCandidateRow,
@@ -298,17 +298,20 @@ impl Engine {
                         request.password_snapshot.clone(),
                         request.password_scope.as_deref());
                     let options = discovery::scan_options(&request.config, request.deep)?;
-                    // The dedup visitor consumes projected inputs only. Drop the
-                    // discovery inventories as each table finishes projecting.
-                    let mut discovered = discovery::discover(&request, &options, &candidates, false)?;
-                    drop(candidates);
-                    discovered.tasks.retain(|task|
-                        !task.inputs.is_empty() && task.inputs.iter().all(|input| input.failure.is_none()));
-                    let expected = discovered.tasks.len();
+                    // Keep only projected inputs and the first scan error while
+                    // visitors process the batch, which can outlive the catalog.
+                    let Discovered { mut tasks, scan_errors, .. } =
+                        discovery::discover(&request, &options, &candidates, false)?;
+                    let scan_error = scan_errors.into_messages().into_iter().next();
                     let cancel = request.cancel.clone();
+                    drop((request, candidates, options));
+                    tasks.retain(|task|
+                        !task.inputs.is_empty() && task.inputs.iter().all(|input| input.failure.is_none()));
+                    let expected = tasks.len();
+                    let visitor_cancel = cancel.clone();
                     let visit = Arc::new(visit);
-                    let results = spawner.bounded_map(discovered.tasks.into_iter(), move |task| {
-                        let cancel = cancel.clone();
+                    let results = spawner.bounded_map(tasks.into_iter(), move |task| {
+                        let cancel = visitor_cancel.clone();
                         let visit = Arc::clone(&visit);
                         Box::pin(async move {
                             stage("watch_dedup", &cancel).await?;
@@ -321,10 +324,10 @@ impl Engine {
                             }
                         })
                     }).await;
-                    request.cancel.check_io()?;
+                    cancel.check_io()?;
                     debug_assert_eq!(expected, results.len());
                     for result in results { result?; }
-                    if let Some((operation, path, detail)) = discovered.scan_errors.into_messages().into_iter().next() {
+                    if let Some((operation, path, detail)) = scan_error {
                         return Err(io::Error::other(format!("{operation}: {path}: {detail}")));
                     }
                     Ok(())
@@ -893,14 +896,13 @@ impl OutputNames {
 
     fn release_key(&mut self, key: &str) {
         self.claimed.remove(key);
-        for candidate in crate::path_keys::path_ancestors(key) {
+        for candidate in path_ancestors(key) {
             if let Some(slots) = self.slots.remove(candidate) {
                 for (family, index) in slots {
                     if let Some(history) = self.indices.peek_mut(&family) {
                         history.observed.remove(candidate);
-                        let live = history.observed.len();
-                        if history.observed.capacity() > 256.max(live.saturating_mul(4)) {
-                            history.observed.shrink_to(live.saturating_mul(2));
+                        if history.observed.capacity() > 256 {
+                            crate::collections::trim_set(&mut history.observed);
                         }
                         history.release(index);
                     }
@@ -958,7 +960,7 @@ impl OutputNames {
     fn conflicting_ancestor<'a>(&self, parent: &'a str, owner: u64, input: Option<&str>) -> Option<&'a str> {
         // Keep the root-most conflict so rerouting leaves every owning tree.
         let mut conflict = None;
-        for ancestor in crate::path_keys::path_ancestors(parent) {
+        for ancestor in path_ancestors(parent) {
             if let Some(claim) = self.claimed.get(ancestor) {
                 if claim.owner == owner && input.is_some_and(|input| {
                     input == ancestor || input.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('\\'))
@@ -1159,12 +1161,6 @@ fn conflicting_output_base<'a>(
     Ok((base, relative))
 }
 
-/// Canonicalize the existing prefix too: a new leaf below a directory alias
-/// must collide with a reservation reached through its physical spelling.
-fn output_key(path: &Path) -> String {
-    crate::path_keys::resolved_path_key(path)
-}
-
 /// Newly created trees only. Continued roots are never registered here; their
 /// newly created children are. Completed subtrees retire once no other tracked
 /// uncommitted ancestor owns them, before their archive source can be deleted.
@@ -1225,7 +1221,7 @@ impl CreatedOutputs {
     fn commit_if_unowned(registry: &Mutex<Self>, root: &Path) {
         let key = output_key(root);
         let mut outputs = registry.lock().unwrap();
-        if !crate::path_keys::path_ancestors(&key).skip(1)
+        if !path_ancestors(&key).skip(1)
             .any(|ancestor| outputs.0.contains_key(ancestor))
         {
             outputs.commit_key(&key);
@@ -1244,7 +1240,7 @@ impl CreatedOutputs {
 
     fn owns(registry: &Mutex<Self>, path: &Path) -> bool {
         let key = output_key(path);
-        let mut ancestors = crate::path_keys::path_ancestors(&key);
+        let mut ancestors = path_ancestors(&key);
         let outputs = registry.lock().unwrap();
         ancestors.any(|ancestor| outputs.0.contains_key(ancestor))
     }
@@ -1284,7 +1280,7 @@ impl CreatedOutputs {
         // don't retry the descendants or discard their recovery records.
         let mut roots = HashMap::new();
         for (key, output) in &self.0 {
-            if crate::path_keys::path_ancestors(key).skip(1).any(|ancestor| roots.contains_key(ancestor)) {
+            if path_ancestors(key).skip(1).any(|ancestor| roots.contains_key(ancestor)) {
                 continue;
             }
             let result = cleanup_owned_output(&output.path);
@@ -1294,7 +1290,7 @@ impl CreatedOutputs {
             }
         }
         if !roots.values().any(|&removed| removed) { return Ok(()); }
-        let removed = |key: &str| crate::path_keys::path_ancestors(key)
+        let removed = |key: &str| path_ancestors(key)
             .find_map(|ancestor| roots.get(ancestor)).copied().unwrap_or(false);
         let discarded = |path: &Path| removed(&output_key(path));
         outcome.archives.retain_mut(|archive| {
@@ -3103,7 +3099,7 @@ impl<'run, O: Observer> Run<'run, O> {
 
     async fn claim_task(&self, task: &Task, keys: Option<HashSet<Arc<str>>>) -> io::Result<Lease> {
         let keys = keys.unwrap_or_else(|| source_lease_keys(task, &HashMap::new()));
-        self.engine.leases.acquire_shared(keys, self.output_names.owner, &self.request.cancel).await
+        self.engine.leases.acquire_paths(keys, Some(self.output_names.owner), &self.request.cancel).await
     }
 
     fn capture_generations(&self, task: &Task, watch_root: bool)
@@ -5053,7 +5049,8 @@ impl Drop for WatchFamilyOwner {
         let removed = owners.swap_remove(index);
         if owners.is_empty() { state.watch.remove(&self.key); }
         crate::collections::trim_map(&mut state.watch);
-        let wakes = state.released(&LeaseBlocker::Watch(self.id));
+        let mut wakes = Vec::new();
+        state.released(&LeaseBlocker::Watch(self.id), &mut wakes);
         drop(state);
         drop(removed);
         for wake in wakes { wake.wake(); }
@@ -5091,9 +5088,22 @@ impl LeaseState {
         self.waiters.insert(id, LeaseWaiter { waker: waker.clone(), blockers });
     }
 
-    fn released(&mut self, blocker: &LeaseBlocker) -> Vec<Waker> {
-        let Some(ids) = self.blocked_by.remove(blocker) else { return Vec::new(); };
-        ids.iter().filter_map(|id| self.remove_waiter(*id)).collect()
+    fn released(&mut self, blocker: &LeaseBlocker, wakes: &mut Vec<Waker>) {
+        let Some(ids) = self.blocked_by.remove(blocker) else { return; };
+        // Every blocker must change before admission can succeed. Remove each
+        // edge once; the final wake rechecks all claims under this same lock.
+        for id in ids.iter() {
+            let waiter = self.waiters.get_mut(id).expect("indexed lease waiter");
+            waiter.blockers.remove(blocker);
+            if waiter.blockers.is_empty() {
+                wakes.push(self.waiters.remove(id).unwrap().waker);
+            } else if waiter.blockers.capacity() > 256 {
+                crate::collections::trim_set(&mut waiter.blockers);
+            }
+        }
+        if self.blocked_by.capacity() > 256 {
+            crate::collections::trim_map(&mut self.blocked_by);
+        }
     }
 }
 
@@ -5148,19 +5158,7 @@ impl RequestClaim {
     }
 
     fn includes_directory(&self, path: &str) -> bool {
-        if self.directories.is_empty() {
-            return false;
-        }
-        let mut current = path.trim_end_matches('\\');
-        loop {
-            if self.directories.contains(current) {
-                return true;
-            }
-            let Some((parent, _)) = current.rsplit_once('\\') else {
-                return false;
-            };
-            current = parent;
-        }
+        path_ancestors(path).any(|ancestor| self.directories.contains(ancestor))
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -5285,7 +5283,8 @@ impl Engine {
             crate::collections::trim_map(&mut claim.paths);
             crate::collections::trim_map(&mut claim.objects);
         }
-        let waiters = state.released(&LeaseBlocker::Request(request));
+        let mut waiters = Vec::new();
+        state.released(&LeaseBlocker::Request(request), &mut waiters);
         drop(state);
         for waiter in waiters { waiter.wake(); }
     }
@@ -5294,11 +5293,13 @@ impl Engine {
 impl Drop for RequestClaimGuard {
     fn drop(&mut self) {
         let mut state = self.registry.state.lock().unwrap();
-        state.requests.remove(&self.id);
+        let removed = state.requests.remove(&self.id);
         crate::collections::trim_map(&mut state.requests);
-        let waiters = state.released(&LeaseBlocker::Request(self.id));
+        let mut waiters = Vec::new();
+        state.released(&LeaseBlocker::Request(self.id), &mut waiters);
         drop(state);
         for waker in waiters { waker.wake(); }
+        drop(removed);
     }
 }
 
@@ -5351,31 +5352,17 @@ impl Leases {
     async fn join_watch(
         self: &Arc<Self>, key: &str, owner: u64, settlement: &WatchSettlement, cancel: &Cancellation,
     ) -> io::Result<()> {
-        let mut waiting = LeaseWait { owner: self, id: None };
-        let mut subscription = None;
+        let mut waiting = LeaseWait::new(self);
         poll_fn(|cx| {
+            let state = self.state.lock().unwrap();
             if cancel.cancelled() { return Poll::Ready(Ok(())); }
-            let mut state = self.state.lock().unwrap();
             if !state.watch.get(key).is_some_and(|owners| owners.iter().any(|active| active.id == owner)) {
                 return Poll::Ready(settlement.get().map_or_else(
                     || Err(io::Error::other("Watch extraction request failed")),
                     |result| result.as_ref().copied().map_err(copy_io_error),
                 ));
             }
-            let id = *waiting.id.get_or_insert_with(|| {
-                state.next_waiter += 1;
-                state.next_waiter
-            });
-            state.wait(id, HashSet::from([LeaseBlocker::Watch(owner)]), cx.waker());
-            drop(state);
-            if subscription.is_none() {
-                let leases = Arc::clone(self);
-                subscription = cancel.subscribe(move || {
-                    let wake = leases.state.lock().unwrap().remove_waiter(id);
-                    if let Some(wake) = wake { wake.wake(); }
-                });
-            }
-            Poll::Pending
+            waiting.park(state, HashSet::from([LeaseBlocker::Watch(owner)]), cancel, cx.waker())
         }).await
     }
 
@@ -5404,8 +5391,7 @@ impl Leases {
             claim.add(ClaimedInput::new(path)?);
         }
         let mut claim = Some(claim);
-        let mut waiting = LeaseWait { owner: self, id: None };
-        let mut subscription = None;
+        let mut waiting = LeaseWait::new(self);
         poll_fn(|cx| {
             let mut state = self.state.lock().unwrap();
             if let Err(error) = cancel.check_io() { return Poll::Ready(Err(error)); }
@@ -5422,47 +5408,15 @@ impl Leases {
                 state.requests.insert(id, claim.take().unwrap());
                 return Poll::Ready(Ok(RequestClaimGuard { registry: Arc::clone(self), id }));
             }
-            let waiter = *waiting.id.get_or_insert_with(|| {
-                state.next_waiter += 1;
-                state.next_waiter
-            });
-            state.wait(waiter, blockers, cx.waker());
-            drop(state);
-            if subscription.is_none() {
-                let owner = Arc::clone(self);
-                subscription = cancel.subscribe(move || {
-                    let wake = owner.state.lock().unwrap().remove_waiter(waiter);
-                    if let Some(wake) = wake { wake.wake(); }
-                });
-            }
-            Poll::Pending
+            waiting.park(state, blockers, cancel, cx.waker())
         }).await
-    }
-
-    #[cfg(test)]
-    async fn acquire(
-        self: &Arc<Self>,
-        keys: HashSet<Arc<str>>,
-        cancel: &Cancellation,
-    ) -> io::Result<Lease> {
-        self.acquire_paths(keys, None, cancel).await
-    }
-
-    async fn acquire_shared(
-        self: &Arc<Self>, keys: HashSet<Arc<str>>, request: u64, cancel: &Cancellation,
-    ) -> io::Result<Lease> {
-        self.acquire_paths(keys, Some(request), cancel).await
     }
 
     async fn acquire_paths(
         self: &Arc<Self>, keys: HashSet<Arc<str>>,
         request: Option<u64>, cancel: &Cancellation,
     ) -> io::Result<Lease> {
-        let mut waiting = LeaseWait {
-            owner: self,
-            id: None,
-        };
-        let mut subscription = None;
+        let mut waiting = LeaseWait::new(self);
         poll_fn(|cx| {
             let mut state = self.state.lock().unwrap();
             if let Err(error) = cancel.check_io() {
@@ -5477,22 +5431,7 @@ impl Leases {
                 }
                 return Poll::Ready(Ok(()));
             }
-            let id = *waiting.id.get_or_insert_with(|| {
-                state.next_waiter += 1;
-                state.next_waiter
-            });
-            state.wait(id, blockers, cx.waker());
-            drop(state);
-            if subscription.is_none() {
-                let owner = Arc::clone(self);
-                subscription = cancel.subscribe(move || {
-                    let waker = owner.state.lock().unwrap().remove_waiter(id);
-                    if let Some(waker) = waker {
-                        waker.wake();
-                    }
-                });
-            }
-            Poll::Pending
+            waiting.park(state, blockers, cancel, cx.waker())
         })
         .await?;
         Ok(Lease { owner: Arc::clone(self), keys })
@@ -5500,8 +5439,36 @@ impl Leases {
 }
 
 struct LeaseWait<'a> {
-    owner: &'a Leases,
+    owner: &'a Arc<Leases>,
     id: Option<u64>,
+    subscription: Option<Subscription>,
+}
+
+impl<'a> LeaseWait<'a> {
+    fn new(owner: &'a Arc<Leases>) -> Self {
+        Self { owner, id: None, subscription: None }
+    }
+
+    fn park<T>(
+        &mut self, mut state: std::sync::MutexGuard<'_, LeaseState>,
+        blockers: HashSet<LeaseBlocker>, cancel: &Cancellation, waker: &Waker,
+    ) -> Poll<T> {
+        let id = *self.id.get_or_insert_with(|| {
+            state.next_waiter += 1;
+            state.next_waiter
+        });
+        state.wait(id, blockers, waker);
+        // subscribe can invoke the callback inline if cancellation won the race.
+        drop(state);
+        if self.subscription.is_none() {
+            let owner = Arc::clone(self.owner);
+            self.subscription = cancel.subscribe(move || {
+                let wake = owner.state.lock().unwrap().remove_waiter(id);
+                if let Some(wake) = wake { wake.wake(); }
+            });
+        }
+        Poll::Pending
+    }
 }
 
 impl Drop for LeaseWait<'_> {
@@ -5528,7 +5495,7 @@ impl Drop for Lease {
             *count -= 1;
             if *count == 0 {
                 state.active.remove(&key);
-                waiters.extend(state.released(&LeaseBlocker::Path(key)));
+                state.released(&LeaseBlocker::Path(key), &mut waiters);
             }
         }
         if state.active.capacity() > 256 {

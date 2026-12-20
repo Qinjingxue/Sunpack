@@ -10,18 +10,7 @@ fn config_items_preserve_all_values_without_parallel_order_metadata() {
     result.items.push(document.clone());
     let encoded = serde_json::to_value(result).unwrap();
     assert_eq!(encoded["items"], json!([document]));
-}
-
-#[test]
-fn cli_reports_preserve_values_and_array_order() {
-    let mut result = CommandResult::new("password");
-    result.inputs = json!({"json":true});
-    result.summary = json!({"user_password_count":1,"recent_password_count":2});
-    let item = json!({"user_passwords":["second", "first"], "new_field":{"extra":42}});
-    result.items.push(item.clone());
-    let encoded = serde_json::to_value(result).unwrap();
-    assert_eq!(encoded["items"], json!([item]));
-    assert_eq!(encoded["summary"]["recent_password_count"], 2);
+    assert_eq!(encoded["tasks"], json!([]));
 }
 
 #[test]
@@ -41,9 +30,28 @@ fn open_diagnostics_preserve_values_without_shape_based_ordering() {
         "new_report_field": {"value": 42}
     });
     let mut result = CommandResult::new("extract");
-    let value = json!({"failures": [failure]});
-    result.tasks.push(value.clone());
+    let warning = std::sync::Arc::new(failure);
+    result.extract = Some(Box::new(super::super::ExtractReport {
+        totals: super::super::ExtractTotals {
+            partial_success_count: 1, processed_count: 1,
+            recovered_outputs: vec![super::super::RecoveredOutput {
+                archive: "input".into(), out_dir: "out".into(), complete_files: 7,
+                warning: Some(warning.clone()),
+            }],
+            ..Default::default()
+        },
+        failures: vec![warning.clone()], wrong_password_failure: false,
+        ..Default::default()
+    }));
     let text = serde_json::to_string(&result).unwrap();
     let parsed = serde_json::from_str::<Value>(&text).unwrap();
-    assert_eq!(parsed["tasks"], json!([value]));
+    let task = &parsed["tasks"][0];
+    assert_eq!(task["failures"][0], *warning);
+    assert_eq!(task["recovered_outputs"][0]["warning"], *warning);
+    for key in ["success_count", "failed_count", "scan_error_count", "input_error_count",
+        "partial_success_count", "processed_count", "recovered_outputs"] {
+        assert_eq!(task.get(key).unwrap(), &parsed["summary"][key]);
+    }
+    assert!(task.get("cleanup_results").is_none());
+    assert!(parsed["summary"].get("failures").is_none());
 }

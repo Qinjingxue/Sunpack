@@ -274,15 +274,6 @@ fn aggregate<'a>(causes: Vec<Report<'a>>, count: usize, language: Language) -> R
         details: json!({"segment_count": count, "failed_segment_count": causes.len()}), causes, recovery: None }
 }
 
-pub(in crate::runtime) fn archive_report<'a>(entries: &[&'a ArchiveResult], language: Language) -> Option<Report<'a>> {
-    archive_projection(entries, language, has_recovery_warning(entries))
-}
-
-pub(in crate::runtime) fn recovery_warning<'a>(entries: &[&'a ArchiveResult], language: Language) -> Option<Report<'a>> {
-    if !has_recovery_warning(entries) { return None; }
-    archive_projection(entries, language, true)
-}
-
 pub(in crate::runtime) fn has_recovery_warning(entries: &[&ArchiveResult]) -> bool {
     let mut possible = false;
     for failure in entries.iter().filter_map(|entry| entry.failure.as_ref()) {
@@ -292,7 +283,7 @@ pub(in crate::runtime) fn has_recovery_warning(entries: &[&ArchiveResult]) -> bo
     possible
 }
 
-fn archive_projection<'a>(entries: &[&'a ArchiveResult], language: Language, warning: bool) -> Option<Report<'a>> {
+pub(in crate::runtime) fn archive_report<'a>(entries: &[&'a ArchiveResult], language: Language) -> Option<Report<'a>> {
     let mut failures = entries.iter().filter_map(|entry| entry.failure.as_ref());
     let first = failures.next()?;
     let recovery = recovery(first).or_else(|| failures.clone().find_map(recovery));
@@ -310,7 +301,7 @@ fn archive_projection<'a>(entries: &[&'a ArchiveResult], language: Language, war
         Report::from_failure(first, language)
     };
     if let Some(recovery) = recovery { report.attach_recovery(recovery, language); }
-    if warning {
+    if has_recovery_warning(entries) {
         let partial = entries.iter().any(|entry| entry.partial)
             && entries.iter().all(|entry| entry.failure.is_none() || entry.partial);
         let key = "failure.possible_missing_volume";

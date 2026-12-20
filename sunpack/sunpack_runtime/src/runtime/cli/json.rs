@@ -8,7 +8,22 @@ impl Serialize for CommandResult {
         let mut result = serializer.serialize_struct("CliCommandResult", 7)?;
         result.serialize_field("command", &self.command)?;
         result.serialize_field("inputs", &self.inputs)?;
-        result.serialize_field("summary", &self.summary)?;
+        if let Some(report) = &self.extract {
+            #[derive(Serialize)]
+            struct Summary<'a> {
+                #[serde(flatten)]
+                totals: &'a super::ExtractTotals,
+                cleanup_results: &'a [crate::pipeline::CleanupResult],
+                scan_failures: &'a [serde_json::Value],
+                password_retry_count: usize,
+            }
+            result.serialize_field("summary", &Summary {
+                totals: &report.totals, cleanup_results: &report.cleanup_results,
+                scan_failures: &report.scan_failures, password_retry_count: 0,
+            })?;
+        } else {
+            result.serialize_field("summary", &self.summary)?;
+        }
         result.serialize_field("errors", &self.errors)?;
         if let Some(sources) = &self.password_sources {
             result.serialize_field("items", &[sources.item()])?;
@@ -17,7 +32,7 @@ impl Serialize for CommandResult {
         } else {
             result.serialize_field("items", &self.items)?;
         }
-        result.serialize_field("tasks", &self.tasks)?;
+        result.serialize_field("tasks", self.extract.as_slice())?;
         result.serialize_field("logs", &self.logs)?;
         result.end()
     }

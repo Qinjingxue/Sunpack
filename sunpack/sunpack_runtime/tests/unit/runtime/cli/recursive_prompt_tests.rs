@@ -507,8 +507,9 @@ fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missi
         "had_checkpoints":false, "retry_output":true,
     })).unwrap()));
     archive.failure = Some(failure);
-    let summary = ArchiveSummary::collect([&archive], Language::En, true);
-    let warning = summary.recovered[0].warning.as_ref().unwrap();
+    let summary = ArchiveSummary::collect([&archive], &[], Language::En, true);
+    let warning = summary.report.totals.recovered_outputs[0].warning.as_deref().unwrap();
+    assert!(std::ptr::eq(warning, summary.report.failures[0].as_ref()));
     assert_eq!(warning.as_object().unwrap().len(), 8);
     assert_eq!(warning, &serde_json::to_value(failures::archive_report(&[&archive], Language::En).unwrap()).unwrap());
     assert_eq!(warning["stage"], "extraction_report");
@@ -523,8 +524,8 @@ fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missi
     outcome.archives.push(archive);
     for confirmed in [false, true] {
         if confirmed { outcome.archives[0].failure.as_mut().unwrap().kind = FailureKind::MissingVolume; }
-        let summary = ArchiveSummary::collect(&outcome.archives, Language::En, true);
-        assert_eq!(summary.recovered[0].warning.is_some(), !confirmed);
+        let summary = ArchiveSummary::collect(&outcome.archives, &[], Language::En, true);
+        assert_eq!(summary.report.totals.recovered_outputs[0].warning.is_some(), !confirmed);
         let input = Input::default();
         report_extract_round(&outcome, crate::pipeline::CommonAncestor::default(), 0, &input, Language::En).unwrap();
         let text = String::from_utf8(input.combined.lock().unwrap().clone()).unwrap();
@@ -536,15 +537,15 @@ fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missi
 fn final_failure_summary_uses_main_names_and_keeps_carrier_status() {
     let mut archive = report_archive("C:/inputs/blocked.zip", 0);
     archive.failure = Some(crate::pipeline::Failure::new(FailureKind::Damaged, "native detail"));
-    let summary = ArchiveSummary::collect([&archive], Language::En, true);
+    let summary = ArchiveSummary::collect([&archive], &[], Language::En, true);
     assert_eq!(summary.errors, [format!("blocked.zip [{}]", Language::En.text("failure.damaged"))]);
     archive.depth = 2;
-    let summary = ArchiveSummary::collect([&archive], Language::En, true);
+    let summary = ArchiveSummary::collect([&archive], &[], Language::En, true);
     assert_eq!(summary.errors, [format!("C:/inputs/blocked.zip [{}]", Language::En.text("failure.damaged"))]);
     archive.depth = 1;
     let mut sibling = report_archive("C:/inputs/blocked.zip", 10);
     sibling.failure = Some(crate::pipeline::Failure::new(FailureKind::WrongPassword, "native password"));
-    let summary = ArchiveSummary::collect([&archive, &sibling], Language::En, false);
+    let summary = ArchiveSummary::collect([&archive, &sibling], &[], Language::En, false);
     let message = format!("blocked.zip [{}]", Language::En.text("failure.embedded_extract_failed"));
     assert_eq!(summary.errors, [Language::En.translate("report.failed", &[("task", &message)])]);
 }

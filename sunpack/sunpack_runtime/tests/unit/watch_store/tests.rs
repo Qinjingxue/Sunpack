@@ -1,5 +1,17 @@
 use super::*;
 
+impl NativeWatchOperations {
+    pub(crate) fn pending_fixture(
+        updates: impl IntoIterator<Item = PendingUpdate>, force: bool, password_scope: &str, recovery: bool,
+    ) -> Self {
+        let mut operations = Self::empty();
+        for update in updates {
+            operations.observe_pending(update, force, password_scope.to_owned(), recovery);
+        }
+        operations
+    }
+}
+
 #[test]
 fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     use std::fs;
@@ -13,9 +25,9 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     fs::create_dir_all(&base).unwrap();
 
     let state = NativeWatchState::new();
-    state.apply(&state.pending_operations(
+    state.apply(&crate::watch_store::NativeWatchOperations::pending_fixture(
         [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
-        false, "", false, None,
+        false, "", false,
     ));
     let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
     state.apply(&started);
@@ -55,9 +67,9 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     let second = base.join("carrier").join("second").to_string_lossy().into_owned();
     let moved = base.join("relocated").to_string_lossy().into_owned();
     let state = NativeWatchState::new();
-    let mut operations = state.pending_operations(
+    let mut operations = crate::watch_store::NativeWatchOperations::pending_fixture(
         [(PendingObservation(owner.clone(), 0, 0.0, String::new(), 0), String::new(), None)],
-        false, "", false, None,
+        false, "", false,
     );
     operations.0.push(Operation::Output(watch_path_key(&owner), OutputChange::Start {
         task: task.clone(),
@@ -79,9 +91,9 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     // The completion path can prepare an observation before a different
     // worker publishes a new output. Replay must merge the observation into
     // the ownership present at its WAL position.
-    let refresh = state.pending_operations(
+    let refresh = crate::watch_store::NativeWatchOperations::pending_fixture(
         [(PendingObservation(owner.clone(), 42, 1.0, "file-id".into(), 7), String::new(), None)],
-        false, "", false, None,
+        false, "", false,
     );
     let mut operations = outputs(vec![
         OutputChange::Start { task: task.clone(), output: first.clone(), identity: "first-id".into() },

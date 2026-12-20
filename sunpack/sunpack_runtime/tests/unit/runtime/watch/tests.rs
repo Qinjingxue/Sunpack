@@ -1047,14 +1047,14 @@ fn retained_regroup_handoff_persists_the_new_current_root() {
     let recovery = pending.recovery.as_ref().unwrap();
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
-        journal.commit(true, |state| {
+        journal.commit(true, |_| {
             let candidate = &pending.candidate;
-            let mut operations = state.pending_operations([(
+            let mut operations = crate::watch_store::NativeWatchOperations::pending_fixture([(
                 PendingObservation(candidate.path.clone(), candidate.size as i64,
                     candidate.mtime, candidate.observation.file_id.clone(),
                     candidate.observation.change_usn),
                 current.path.to_string_lossy().into_owned(), Some(Arc::new(recovery.record())),
-            )], pending.force, &recovery.password_scope.to_string_lossy(), true, None);
+            )], pending.force, &recovery.password_scope.to_string_lossy(), true);
             operations.put_entry(Arc::clone(&entry));
             Ok(operations)
         }).unwrap();
@@ -1234,10 +1234,10 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
     };
     assert_eq!(candidate_password_scope(&state, r"C:\output\nested\inner.zip", Some(&retained)), b);
     let pending_path = r"C:\watch\A\pending.zip";
-    let operations = state.pending_operations([(
+    let operations = crate::watch_store::NativeWatchOperations::pending_fixture([(
         PendingObservation(pending_path.into(), 42, 1.0, String::new(), 0),
         r"C:\watch".into(), None,
-    )], false, b.to_str().unwrap(), false, None);
+    )], false, b.to_str().unwrap(), false);
     state.apply(&operations);
     assert_eq!(candidate_password_scope(&state, pending_path, None), b);
     // An existing retry entry takes precedence over pending, as in main.
@@ -1355,10 +1355,10 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
     let carrier_text = carrier.to_str().unwrap();
     {
         let journal = journal::Journal::open(&root, 7).unwrap();
-        journal.commit(true, |state| {
-            Ok(state.pending_operations(
+        journal.commit(true, |_| {
+            Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                 [(PendingObservation(owner_text.into(), 13, 1.0, String::new(), 0), String::new(), None)],
-                false, "", false, None,
+                false, "", false,
             ))
         }).unwrap();
         let mut blocker = crate::watch_store::EntryRecord {
@@ -2191,11 +2191,11 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
     let owner = source.to_str().unwrap();
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
-        journal.commit(true, |state| {
-            Ok(state.pending_operations(
+        journal.commit(true, |_| {
+            Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                 [(PendingObservation(owner.to_owned(), 13, 1.0, String::new(), 0),
                     String::new(), None)],
-                false, "", false, None,
+                false, "", false,
             ))
         }).unwrap();
         journal.commit(true, |state| {
@@ -2311,8 +2311,8 @@ fn flatten_recovery_rebases_durable_output_identities() {
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
         journal
-            .commit(true, |state| {
-                Ok(state.pending_operations(
+            .commit(true, |_| {
+                Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                     [(
                         PendingObservation(owner.to_owned(), 13, 1.0, String::new(), 0),
                         String::new(),
@@ -2321,7 +2321,6 @@ fn flatten_recovery_rebases_durable_output_identities() {
                     false,
                     "",
                     false,
-                    None,
                 ))
             })
             .unwrap();

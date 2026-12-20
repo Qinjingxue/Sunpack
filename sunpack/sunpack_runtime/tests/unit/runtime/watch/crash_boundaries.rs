@@ -50,10 +50,10 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         fs::write(base.join("identity"), payload_identity).unwrap();
         let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
         let owner_text = owner.to_str().unwrap();
-        journal.commit(true, |state| {
-            Ok(state.pending_operations(
+        journal.commit(true, |_| {
+            Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
                 [(PendingObservation(owner_text.into(), 13, 1.0, String::new(), 0),
-                    String::new(), None)], false, "", false, None,
+                    String::new(), None)], false, "", false,
             ))
         }).unwrap();
         journal.commit(true, |state| {
@@ -179,9 +179,9 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         fs::write(&source, b"archive").unwrap();
         let deletes = [CleanupSource { recycle: false, path: source.clone(), generation: capture_file_generation(&source).unwrap() }];
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
-        journal.commit(true, |state| Ok(state.pending_operations(
+        journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
             [(PendingObservation(path.into(), 7, 1.0, String::new(), 0), String::new(), None)],
-            false, "", false, None,
+            false, "", false,
         ))).unwrap();
         let catalog = Arc::new(NativeWatchCatalog::new(journal.state(), None));
         let observer = WatchObserver {

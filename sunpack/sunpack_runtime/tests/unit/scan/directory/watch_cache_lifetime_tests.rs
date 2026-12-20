@@ -141,9 +141,11 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || {
         assert!(during.catalogs.try_lock().is_ok());
         assert!(during.candidate_paths(&publish_scope).is_empty());
-        let published = during.publish_outputs(&[publish_path], &[publish_scope], &publish_options, None).unwrap();
+        let published = during.publish_outputs(&[publish_path], std::slice::from_ref(&publish_scope), &publish_options, None).unwrap();
         assert_eq!(published.len(), 1);
-        assert_eq!(published[0].1, HashSet::from([String::from("result")]));
+        let targets = &published[0].1;
+        assert_eq!(targets.len(), 1);
+        assert_eq!(during.published_stems(&publish_scope, targets), HashSet::from([String::from("result")]));
     }))));
 
     let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, None).unwrap();

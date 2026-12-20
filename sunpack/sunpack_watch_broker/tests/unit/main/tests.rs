@@ -24,7 +24,7 @@ fn listener_recovers_when_peer_disconnects_before_connect_named_pipe() {
 fn lifetime_waits_for_first_lease_and_exits_on_stop_or_last_client() {
     // The shape/dispatcher tests never run the accept loop. This single
     // real-pipe test covers initial standby, stop, overlapping short leases
-    // and a connected client without a lease, including the old 5s/1s exits.
+    // and a connected client without a lease.
     use std::io::{Read, Write};
     use std::sync::mpsc::{self, RecvTimeoutError};
 
@@ -39,7 +39,7 @@ fn lifetime_waits_for_first_lease_and_exits_on_stop_or_last_client() {
     }
     impl Server {
         fn start(name: &str) -> Self {
-            let stop = Arc::new(OwnedHandle::event().unwrap());
+            let stop = Arc::new(OwnedHandle::event(true).unwrap());
             let worker_stop = Arc::clone(&stop);
             let (tx, done) = mpsc::channel();
             let name = name.to_owned();
@@ -90,11 +90,13 @@ fn lifetime_waits_for_first_lease_and_exits_on_stop_or_last_client() {
     }
 
     {
+        // Check the actual wait deadlines without sleeping through a former
+        // five-second grace period or relying on the test thread's scheduling.
+        let dispatcher = JournalDispatcher::new().unwrap();
+        assert_eq!(dispatcher.listener_timeout(0, false).unwrap(), INFINITE);
+        assert_eq!(dispatcher.listener_timeout(1, true).unwrap(), INFINITE);
+        assert_eq!(dispatcher.listener_timeout(0, true).unwrap(), 0);
         let server = Server::start(&name);
-        assert_eq!(
-            server.done.recv_timeout(Duration::from_millis(5_100)),
-            Err(RecvTimeoutError::Timeout)
-        );
         server.stop.signal();
         server.done.recv_timeout(Duration::from_secs(3)).unwrap();
     }
@@ -160,9 +162,9 @@ fn lifetime_waits_for_first_lease_and_exits_on_stop_or_last_client() {
             WAIT_OBJECT_0
         );
         let pipe = listener.accept().unwrap();
-        let stop = OwnedHandle::event().unwrap();
+        let stop = OwnedHandle::event(true).unwrap();
         stop.signal();
-        let event = OwnedHandle::event().unwrap();
+        let event = OwnedHandle::event(true).unwrap();
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event.raw();
         let mut buffer = [0u8; 1];
