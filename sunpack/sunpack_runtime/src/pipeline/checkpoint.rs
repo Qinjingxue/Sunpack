@@ -4,6 +4,7 @@
 use super::{ArchiveResult, DiscoverySource, Failure, FailureKind};
 use crate::io::archive_state::{AnalysisOrigin, ArchiveInput, OpenMode, VolumeCompleteness};
 use crate::io::reader::PhysicalFileGeneration;
+use crate::io::view::ReadView;
 use crate::path_keys::path_key;
 use crate::postprocess::FileBaseline;
 use serde::{Deserialize, Serialize};
@@ -99,6 +100,8 @@ pub(crate) struct StoredCarrier {
     volume: u64,
     container: Option<PathBuf>,
     ranges: Box<[StoredRange]>,
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    views: Box<[Arc<ReadView>]>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -113,6 +116,37 @@ struct StoredRange {
     files: u64,
     bytes: u64,
     encrypted: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<std::num::NonZeroU32>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+pub(super) enum CheckpointKey {
+    Logical(Arc<str>),
+    Segment(crate::io::archive_state::PhysicalRanges),
+}
+
+impl CheckpointKey {
+    pub(super) fn segment(input: &ArchiveInput, append: bool) -> Option<Self> {
+        // Directory alternatives can share a byte range but have distinct logical IDs.
+        if !append || input.analysis.zip_directory_id.is_some() { return None; }
+        Some(Self::Segment(input.closed_segment()?.physical_ranges()))
+    }
+}
+
+impl super::Request {
+    pub(super) fn completed_ranges(&self, path: &str, view: Option<&ReadView>) -> Option<crate::scan::embedded::CompletedRanges> {
+        let checkpoints = &self.checkpoints[self.delivered.get(path)?.clone()];
+        let mut segments: Vec<_> = checkpoints.iter().filter_map(|c| {
+            if c.input.analysis.origin != AnalysisOrigin::Embedded || c.sources.len() != 1 { return None; }
+            crate::scan::embedded::EmbeddedCandidate::delivered(&c.input, view)
+        }).collect();
+        if segments.is_empty() { return None; }
+        segments.sort_unstable_by_key(|item| item.offset);
+        let first = checkpoints.first()?;
+        let generation = first.sources.iter().find(|s| s.path == first.carrier)?.generation.clone();
+        Some(crate::scan::embedded::CompletedRanges { generation, segments })
+    }
 }
 
 impl StoredCheckpoints {
@@ -136,17 +170,30 @@ impl StoredCheckpoints {
                     None => c.output.is_absolute(),
                 })
         {
+            let mut views = Vec::new();
             let ranges = checkpoints.map(|c| {
                 let extent = c.input.physical_extents().next();
+                let start = extent.map_or(0, |e| e.start);
+                let end = extent.and_then(|e| e.end).unwrap_or(generation.len);
+                // Share a mapping only where the original coordinates need it.
+                let view = extent.and_then(|e| e.view.as_ref()).filter(|v| !v.unchanged(start, end)).and_then(|view| {
+                    let slot = match views.iter().position(|v| Arc::ptr_eq(v, view) || v == view) {
+                        Some(index) => index + 1,
+                        None => { views.push(view.clone()); views.len() }
+                    };
+                    std::num::NonZeroU32::new(slot.try_into().expect("view index fits in u32"))
+                });
                 StoredRange {
-                    start: extent.map_or(0, |e| e.start), end: extent.and_then(|e| e.end).unwrap_or(generation.len),
+                    start, end, view,
                     format: c.input.format_hint.as_str().into(), zip_eocd: c.input.analysis.zip_eocd_offset,
                     password_required: c.input.analysis.password_required,
                     output: c.container().and_then(|root| c.output.strip_prefix(root).ok()).unwrap_or(&c.output).into(),
                     output_id: c.output_id.clone().unwrap(), files: c.files, bytes: c.bytes, encrypted: c.encrypted,
                 }
             }).collect();
-            return Self::Ranges(Arc::new(StoredCarrier { volume, container: container.map(Path::to_owned), ranges }));
+            return Self::Ranges(Arc::new(StoredCarrier {
+                volume, container: container.map(Path::to_owned), ranges, views: views.into_boxed_slice(),
+            }));
         }
         Self::for_retry(rows)
     }
@@ -180,22 +227,26 @@ impl StoredCheckpoints {
             checkpoints.retain_mut(|c| c.rebase_append(Path::new(owner), baseline.size, generation));
             return Ok(checkpoints);
         };
-        let StoredCarrier { volume, container, ranges } = stored.as_ref();
+        let StoredCarrier { volume, container, ranges, views } = stored.as_ref();
         if generation.object_id() != (*volume, baseline.file_id.bytes) { return Ok(Vec::new()); }
         let name = crate::scan::directory::filesystem_logical_name(owner);
         let sources: Arc<[SourceGeneration]> = Arc::new([SourceGeneration { path: owner.into(), generation: generation.clone() }]);
-        Ok(ranges.iter().map(|r| {
-            let mut input = super::discovery::file_segment(owner, name.clone(), &r.format, None,
+        Ok(ranges.iter().filter_map(|r| {
+            let view = match r.view {
+                Some(id) => Some(views.get(id.get() as usize - 1)?),
+                None => None,
+            };
+            let mut input = super::discovery::file_segment(owner, name.clone(), &r.format, view,
                 r.start, Some(r.end), generation.len);
             super::discovery::set_embedded_facts(&mut input, true, r.zip_eocd, r.password_required);
             let container = container.as_ref().filter(|_| r.output.is_relative());
-            InputCheckpoint {
+            Some(InputCheckpoint {
                 schema_version: SCHEMA_VERSION, carrier: owner.into(), input: Arc::new(input), sources: Arc::clone(&sources),
                 report: None, planned_output: None, failure: None, output_id: Some(r.output_id.clone()),
                 output: container.map_or_else(|| r.output.to_path_buf(), |root| root.join(&r.output)),
                 container: container.cloned(),
                 files: r.files, bytes: r.bytes, encrypted: r.encrypted, discovery_source: DiscoverySource::Embedded,
-            }
+            })
         }).collect())
     }
 }
@@ -237,9 +288,9 @@ impl InputCheckpoint {
     pub(super) fn input(&self) -> &ArchiveInput { &self.input }
     pub(super) fn failure(&self) -> Option<&Failure> { self.failure.as_ref().map(|receipt| &receipt.failure) }
 
-    pub(super) fn key(&self) -> Arc<str> {
-        self.report.as_ref().map_or_else(|| checkpoint_input_id(&self.input).into(),
-            |report| Arc::clone(&report.input_id))
+    pub(super) fn key(&self) -> CheckpointKey {
+        CheckpointKey::Logical(self.report.as_ref().map_or_else(|| checkpoint_input_id(&self.input).into(),
+            |report| Arc::clone(&report.input_id)))
     }
 
     pub(super) fn create(
@@ -362,6 +413,23 @@ impl InputCheckpoint {
         }
     }
 
+    fn layout_matches(&self, input: &ArchiveInput) -> bool {
+        let saved = &self.input;
+        if saved.mode != input.mode
+            || !saved.analysis.compatible_directory(&input.analysis)
+            || saved.format_hint != input.format_hint
+        {
+            return false;
+        }
+        match &input.volume_attempts {
+            Some(plan) => saved.volume_attempts.is_none() && saved.volume_style == input.volume_style && plan.admits_parts(&saved.parts),
+            None => saved.parts == input.parts || self.output_id.is_some()
+                && saved.closed_segment().zip(input.closed_segment())
+                .is_some_and(|(old, new)| old.path == new.path
+                    && old.project_into(new.view.as_deref()) == new.end.map(|end| (new.start, end))),
+        }
+    }
+
     pub(super) fn valid_for(
         &self,
         input: &ArchiveInput,
@@ -382,7 +450,7 @@ impl InputCheckpoint {
                 self.input.entry_path == input.entry_path
                     && self.input.mode == input.mode && self.input.format_hint == input.format_hint
                     && self.input.parts == input.parts
-            } else { layout_matches(&self.input, input) })
+            } else { self.layout_matches(input) })
             && self.sources.iter().all(|source| {
                 generations
                     .get(&path_key(&source.path.to_string_lossy()))
@@ -421,8 +489,19 @@ impl InputCheckpoint {
     pub(super) fn continuable_output(&self) -> bool {
         self.has_output() && self.failure.as_ref().is_none_or(|receipt| receipt.complete_files > 0)
     }
-    pub(super) fn shared_input(&self) -> Arc<ArchiveInput> {
-        Arc::clone(&self.input)
+    pub(super) fn retained_input(&self, current: ArchiveInput) -> Arc<ArchiveInput> {
+        // A pure append may move a closed segment to another logical offset
+        // or view. Never publish the previous view as the current layout.
+        if current.mode == OpenMode::FileRange && self.output_id.is_some()
+            && current.parts != self.input.parts {
+            Arc::new(current)
+        } else {
+            Arc::clone(&self.input)
+        }
+    }
+
+    pub(super) fn retained(&self, input: Arc<ArchiveInput>) -> Self {
+        Self { input, ..self.clone() }
     }
 
     pub(super) fn relocate(&mut self, source: &Path, destination: &Path) -> bool {
@@ -521,7 +600,8 @@ impl InputCheckpoint {
         let Some(source) = self.sources.iter().find(|s| s.path == self.carrier) else { return; };
         let mut closed = self.input.mode == OpenMode::File;
         for extent in self.input.physical_extents().filter(|e| Path::new(&e.path) == self.carrier) {
-            if extent.view.is_some() || !extent.end.is_some_and(|end| extent.start < end && end <= source.generation.len) {
+            let len = extent.view.as_deref().map_or(source.generation.len, ReadView::len);
+            if !extent.end.is_some_and(|end| extent.start < end && end <= len) {
                 return;
             }
             closed = true;
@@ -555,23 +635,12 @@ impl InputCheckpoint {
             bounded.analysis = std::mem::take(&mut input.analysis);
             *input = bounded;
         }
+        // A moved segment must get its new logical report ID and position.
+        if self.input.mode == OpenMode::FileRange { self.report = None; }
         // Other volumes, current layout and destination still pass valid_for
         // and checkpoint_for. Never relax the source cleanup generation check.
         source.generation.clone_from(current);
         true
-    }
-
-    pub(super) fn completed_ranges(checkpoints: &[Self]) -> Option<crate::scan::embedded::CompletedRanges> {
-        let mut segments: Vec<_> = checkpoints.iter().filter_map(|c| {
-            if c.input.analysis.origin != AnalysisOrigin::Embedded || c.sources.len() != 1
-                || c.input.mode != OpenMode::FileRange || c.input.parts.len() != 1 { return None; }
-            crate::scan::embedded::EmbeddedCandidate::delivered(&c.input)
-        }).collect();
-        if segments.is_empty() { return None; }
-        segments.sort_unstable_by_key(|item| item.offset);
-        let first = checkpoints.first()?;
-        let generation = first.sources.iter().find(|s| s.path == first.carrier)?.generation.clone();
-        Some(crate::scan::embedded::CompletedRanges { generation, segments })
     }
 
     pub(super) fn set_password_signature(&mut self, signature: impl FnOnce(&str) -> String) {
@@ -586,13 +655,17 @@ impl InputCheckpoint {
     }
 
     pub(super) fn result(&self, depth: usize) -> ArchiveResult {
+        self.result_for(&self.input, depth)
+    }
+
+    pub(super) fn result_for(&self, input: &ArchiveInput, depth: usize) -> ArchiveResult {
         let failure = self.failure.as_ref().map(|receipt| receipt.failure.clone());
-        let extent = self.input.physical_extents().next();
+        let extent = input.physical_extents().next();
         ArchiveResult {
-            path: PathBuf::from(&self.input.entry_path),
-            format: self.input.format_hint.clone(),
+            path: PathBuf::from(&input.entry_path),
+            format: input.format_hint.clone(),
             output: self.has_output().then(|| self.output.clone()),
-            volume_completeness: self.input.mode.structured().then(|| {
+            volume_completeness: input.mode.structured().then(|| {
                 if failure
                     .as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::MissingVolume)
@@ -691,19 +764,6 @@ pub(super) fn checkpoint_input_id(input: &ArchiveInput) -> String {
         extent.filter(|_| input.analysis.distinguish_end).and_then(|e| e.end),
     )
 }
-
-fn layout_matches(saved: &ArchiveInput, input: &ArchiveInput) -> bool {
-        if saved.mode != input.mode
-            || !saved.analysis.compatible_directory(&input.analysis)
-            || saved.format_hint != input.format_hint
-        {
-            return false;
-        }
-        match &input.volume_attempts {
-            Some(plan) => saved.volume_attempts.is_none() && saved.volume_style == input.volume_style && plan.admits_parts(&saved.parts),
-            None => saved.parts == input.parts,
-        }
-    }
 
 struct RecoveryReport<'a, F> { recovery: &'a InputRecovery, failure: F }
 struct RecoveryInputs<'a, F> { recovery: &'a InputRecovery, failure: F }

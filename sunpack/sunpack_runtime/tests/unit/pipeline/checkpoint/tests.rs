@@ -22,7 +22,7 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     let state = InputCheckpoint::report_state(&input, &result, Some(&output), None, 4, 7);
     let shared_input = Arc::new(input.clone());
     let mut checkpoint = InputCheckpoint::create(&source, Arc::clone(&shared_input), &result, &generations, None).unwrap();
-    assert!(Arc::ptr_eq(&shared_input, &checkpoint.shared_input()));
+    assert!(Arc::ptr_eq(&shared_input, &checkpoint.retained_input(input.clone())));
     checkpoint.install_report(state.clone());
     let checkpoint: InputCheckpoint = serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
     let mut resumed = input.clone(); resumed.logical_name = "changed display".into();

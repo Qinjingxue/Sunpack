@@ -119,17 +119,17 @@ pub(crate) struct EmbeddedCandidate {
 impl EmbeddedCandidate {
     /// Only self-contained archive formats have stable framing across an
     /// append. Concatenated streams must still resolve their new end.
-    pub(crate) fn delivered(input: &crate::io::archive_state::ArchiveInput) -> Option<Self> {
+    pub(crate) fn delivered(input: &crate::io::archive_state::ArchiveInput, view: Option<&crate::io::view::ReadView>) -> Option<Self> {
         let format = match input.format_hint.as_str() {
             "zip" => "zip",
             "7z" => "7z",
             "rar" => "rar",
             _ => return None,
         };
-        let extent = &input.parts.first()?.extent;
-        let mut item = Self::bounded_archive(format, extent.start, extent.end?);
+        let (start, end) = input.closed_segment()?.project_into(view)?;
+        let mut item = Self::bounded_archive(format, start, end);
         if format == "zip" {
-            item.zip_eocd_offset = Some(extent.start.checked_add(input.analysis.zip_eocd_offset?)?);
+            item.zip_eocd_offset = Some(start.checked_add(input.analysis.zip_eocd_offset?)?);
         }
         if input.analysis.password_required { item.kind = CandidateKind::EncryptedRar; }
         Some(item)
@@ -386,10 +386,7 @@ fn delivered_end(ranges: &[EmbeddedCandidate], offset: u64) -> u64 {
 /// Pin both skipped ranges and view evidence to the file we actually opened.
 pub(super) fn scan_physical(path: &str, delivered: Option<CompletedRanges>) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
-    let generation = reader.physical_generation();
-    let segments = delivered.filter(|ranges| generation == Some(&ranges.generation))
-        .map(|ranges| ranges.segments).unwrap_or_default();
-    scan_embedded_chunks(&reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, None, segments)
+    scan_embedded_view(&reader, reader.physical_generation(), None, delivered)
 }
 
 /// Scope-local carrier evidence, usable only while this path names the scanned file.
@@ -435,7 +432,7 @@ fn scan_embedded_path_with_generation(
     if generation.is_some() && reader.physical_generation() != generation {
         return Err(io::Error::other("file changed before embedded scan"));
     }
-    scan_embedded_view(&reader, generation, None)
+    scan_embedded_view(&reader, generation, None, None)
 }
 
 pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Option<&mut VolumeAnchor>) -> io::Result<NativeScanResult> {
@@ -468,8 +465,11 @@ pub(crate) fn bounded_candidate(
 pub(crate) fn scan_embedded_view(
     reader: &ManagedReader,
     generation: Option<&PhysicalFileGeneration>, shared_empty: Option<&mut std::ops::Range<u64>>,
+    delivered: Option<CompletedRanges>,
 ) -> io::Result<NativeScanResult> {
-    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty, Vec::new())
+    let segments = delivered.filter(|ranges| reader.physical_generation() == Some(&ranges.generation))
+        .map(|ranges| ranges.segments).unwrap_or_default();
+    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty, segments)
 }
 
 fn embedded_matcher() -> &'static AhoCorasick {
@@ -534,7 +534,7 @@ fn scan_embedded_chunks(
     let leading_legacy_tar = AtomicBool::new(false);
     let path = reader.iocp_path();
     let physical_evidence = delivered.is_empty() && generation.is_some() && view.is_none() && path.is_some();
-    let share = shared_empty.is_some() && view.is_some();
+    let share = delivered.is_empty() && shared_empty.is_some() && view.is_some();
     let previous = shared_empty.as_deref().cloned().unwrap_or(0..0);
     let overlap = embedded_overlap();
     // A rejected signature may depend on the surrounding 512-byte TAR header.

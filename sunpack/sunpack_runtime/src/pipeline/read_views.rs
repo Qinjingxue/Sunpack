@@ -113,12 +113,14 @@ fn inspect(
         return Ok(());
     }
     // A full scan may supply better boundaries for the same leading anchor.
+    let mut scan_view = || scan_embedded_view(reader, None, shared_empty.as_deref_mut(),
+        request.completed_ranges(path, reader.read_view().map(Arc::as_ref)));
     let scan = if request.deep && embedded {
-        Some(scan_embedded_view(reader, None, shared_empty.as_deref_mut())?)
+        Some(scan_view()?)
     } else if selected || embedded || !root.format.is_empty() {
         match root_scan {
             Some(scan) if !embedded || route == RootRoute::Complete => Some(scan),
-            _ if embedded => Some(scan_embedded_view(reader, None, shared_empty.as_deref_mut())?),
+            _ if embedded => Some(scan_view()?),
             other => other,
         }
     } else {
@@ -1025,7 +1027,8 @@ pub(super) fn discover<'a>(
                             for view in views {
                                 let result = (|| {
                                     let reader = view.bind(session.reader())?;
-                                    let scan = scan_embedded_view(&reader, None, Some(&mut empty))?;
+                                    let scan = scan_embedded_view(&reader, None, Some(&mut empty),
+                                        request.completed_ranges(path, Some(&view)))?;
                                     record_scan(
                                         &session,
                                         &reader,

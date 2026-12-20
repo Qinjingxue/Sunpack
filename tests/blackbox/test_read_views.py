@@ -15,7 +15,7 @@ import pytest
 from tests.helpers.case_matrix import MatrixCase, select_cases
 from tests.helpers.native_fixture import apate_bytes as _apate
 from tests.helpers.real_archives import (
-    ArchiveFixtureFactory, create_encrypted_rar_archive, create_zip_multidisk_archive,
+    ArchiveFixtureFactory, create_encrypted_rar_archive, create_zip_multidisk_archive, zip_bytes,
 )
 from tests.helpers.split_carrier import PASSWORD, assert_split_carrier_outputs, make_split_carrier
 
@@ -760,6 +760,47 @@ def test_recursive_ratio_keeps_selected_disks_peers(package, tmp_path):
     output = tmp_path / "prefixed-out"
     package.json("extract", "-r", "2", "-p", PASSWORD, "-o", output, "-c", "k", outer)
     assert_split_carrier_outputs(output, case)
+
+
+@pytest.mark.requires_watch_broker
+def test_watch_append_reuses_ordered_bytes_across_views(package, tmp_path):
+    watched = tmp_path / "watch"
+    watched.mkdir()
+    output = tmp_path / "out"
+    package.configure(live=False, filesystem={"read_views": ["plain", "apate:1", "apate:2"]},
+                      watch={"deduplication": "none"},
+                      post_extract={"archive_cleanup_mode": "k", "flatten_single_directory": False})
+
+    def archive(name):
+        return zip_bytes({name + ".txt": name.encode()})
+
+    # Each new prefix occupies the old logical offset and moves the old ZIP
+    # further into the reversed run, including through the second layer.
+    mask = archive("plain") + bytes(1024)
+    single = watched / "one.bin"
+    single.write_bytes(_apate(archive("first"), mask))
+    double = watched / "two.bin"
+    double.write_bytes(_apate(_apate(archive("inner"), bytes(1024)), b"outer"))
+    package.json("watch", "add", watched, "-d", "-o", output)
+
+    def inventory():
+        return sorted((p.read_bytes(), p.stat().st_ino) for p in output.rglob("*.txt"))
+
+    with package.watch_session():
+        stamps = {p: package.await_watch_event("done", path=p.name)["ts"] for p in (single, double)}
+    original = inventory()
+    assert [data for data, _ in original] == [b"first", b"inner", b"plain"]
+    with single.open("ab") as stream:
+        stream.write(archive("later")[::-1] + len(mask).to_bytes(4, "little"))
+    with double.open("ab") as stream:
+        stream.write(archive("outer")[::-1] + (1024).to_bytes(4, "little")
+                     + bytes(5) + (5).to_bytes(4, "little"))
+    with package.watch_session():
+        for path, stamp in stamps.items():
+            package.await_watch_event("done", path=path.name, after=stamp)
+    final = inventory()
+    assert [data for data, _ in final] == [b"first", b"inner", b"later", b"outer", b"plain"]
+    assert all(row in final for row in original)
 
 
 @pytest.mark.requires_watch_broker

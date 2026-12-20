@@ -72,9 +72,52 @@ impl PhysicalRanges {
         }
         Self::Mapped(spans)
     }
+
+    /// Apate layers only reorder or discard physical bytes. The first
+    /// byte locates the sole possible start, even when the view moved.
+    fn project(&self, view: Option<&ReadView>, len: u64) -> Option<(u64, u64)> {
+        let Some(view) = view else {
+            return match *self {
+                Self::Forward(start, Some(end)) => Some((start, end)),
+                _ => None,
+            };
+        };
+        let first = match self {
+            Self::Forward(start, _) => *start,
+            Self::Reverse(_, end) => end - 1,
+            Self::Mapped(spans) => {
+                let span = spans.first()?;
+                if span.reverse { span.end - 1 } else { span.start }
+            }
+        };
+        let mut base = 0;
+        for span in &view.spans {
+            if (span.start..span.end).contains(&first) {
+                let start = base + if span.reverse { span.end - first - 1 } else { first - span.start };
+                let end = start.checked_add(len)?;
+                if end <= base + (span.end - span.start) {
+                    let same_order = match self {
+                        Self::Forward(..) => !span.reverse || len == 1,
+                        Self::Reverse(..) => span.reverse,
+                        Self::Mapped(_) => false,
+                    };
+                    return same_order.then_some((start, end));
+                }
+                // Only a boundary crossing requires comparing all clipped runs.
+                return (Self::new(Some(view), start, Some(end)) == *self).then_some((start, end));
+            }
+            base += span.end - span.start;
+        }
+        None
+    }
 }
 
 impl InputExtent {
+    pub(crate) fn project_into(&self, view: Option<&ReadView>) -> Option<(u64, u64)> {
+        let end = self.end?;
+        self.physical_ranges().project(view, end.checked_sub(self.start)?)
+    }
+
     pub(crate) fn physical_ranges(&self) -> PhysicalRanges {
         PhysicalRanges::new(self.view.as_deref(), self.start, self.end)
     }
@@ -210,6 +253,12 @@ impl ArchiveInput {
             volume_attempts: None,
             analysis: AnalysisFacts::default(),
         }
+    }
+
+    pub(crate) fn closed_segment(&self) -> Option<&InputExtent> {
+        let [part] = &*self.parts else { return None; };
+        (self.mode == OpenMode::FileRange && self.volume_attempts.is_none() && part.extent.end.is_some())
+            .then_some(&part.extent)
     }
 
     pub(crate) fn physical_extents(&self) -> impl Iterator<Item = &InputExtent> {

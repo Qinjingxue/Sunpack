@@ -1,5 +1,5 @@
 use super::results::RunOutcome as Outcome;
-use super::checkpoint::{checkpoint_input_id, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
+use super::checkpoint::{CheckpointKey, checkpoint_input_id, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
 use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
 use super::passwords::CandidateSet;
@@ -244,8 +244,17 @@ impl Engine {
                     .or_else(|| common_output_base(&request.inputs))
             });
         let mut checkpoints: RecoveryCheckpointIndex = HashMap::new();
-        for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-            checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
+        let mut position = 0;
+        for rows in request.checkpoints.chunk_by(|a, b| a.carrier() == b.carrier()) {
+            let carrier = rows[0].carrier().to_string_lossy();
+            let append = request.delivered.contains_key(carrier.as_ref());
+            let group = checkpoints.entry(Arc::from(path_key(&carrier))).or_default();
+            group.reserve(rows.len());
+            for checkpoint in rows {
+                let key = CheckpointKey::segment(checkpoint.input(), append).unwrap_or_else(|| checkpoint.key());
+                group.insert(key, position);
+                position += 1;
+            }
         }
         let generated_sources = request
             .generated_sources
@@ -444,7 +453,7 @@ impl<O> std::ops::Deref for ObserverRef<'_, O> {
     }
 }
 
-type RecoveryCheckpointIndex = HashMap<Arc<str>, HashMap<Arc<str>, usize>>;
+type RecoveryCheckpointIndex = HashMap<Arc<str>, HashMap<CheckpointKey, usize>>;
 type RecoveryAnchor = (String, u64, Option<Arc<crate::io::view::ReadView>>);
 type RecoveryAnchorIndex = HashMap<String, HashMap<RecoveryAnchor, Vec<(Arc<str>, usize)>>>;
 type SourceGenerations = HashMap<String, PhysicalFileGeneration>;
@@ -2473,7 +2482,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         let container = carrier.as_deref().filter(|root| result.output.as_deref()
                             .is_none_or(|output| output.starts_with(root)));
                         let mut receipt = match checkpoint.filter(|c| result.retained && c.bound_segment(&owner_path)) {
-                            Some(saved) => Some(saved.clone()),
+                            Some(saved) => Some(saved.retained(input)),
                             None => InputCheckpoint::create(&owner_path, input, &result, &generations, container),
                         };
                         if let Some(c) = &mut receipt {
@@ -3043,7 +3052,9 @@ impl<'run, O: Observer> Run<'run, O> {
     /// reached by its physical sources supplies that task's recovery scope.
     fn checkpoint_positions(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<usize>> {
         if self.checkpoints.is_empty() { return Vec::new(); }
-        let carrier = path_key(&carrier.to_string_lossy());
+        let carrier = carrier.to_string_lossy();
+        let append = self.request.delivered.contains_key(carrier.as_ref());
+        let carrier = path_key(&carrier);
         let group = self.checkpoints.get_key_value(carrier.as_str()).or_else(|| {
             let index = self.checkpoint_anchor_index();
             let mut owner = None;
@@ -3065,9 +3076,17 @@ impl<'run, O: Observer> Run<'run, O> {
         let Some((owner, group)) = group else { return vec![None; inputs.len()]; };
         // A fallback anchor can be shared by several views or directories.
         // Reserve exact identities first so input order cannot steal a receipt.
-        let mut exact: Vec<_> = inputs.iter().map(|logical|
-            group.get(checkpoint_input_id(&logical.input).as_str()).copied()).collect();
-        if exact.iter().all(Option::is_some) {
+        let mut needs_anchors = false;
+        let mut exact: Vec<_> = inputs.iter().map(|logical| {
+            if let Some(key) = CheckpointKey::segment(&logical.input, append) {
+                return group.get(&key).copied();
+            }
+            let key = CheckpointKey::Logical(checkpoint_input_id(&logical.input).into());
+            let position = group.get(&key).copied();
+            needs_anchors |= position.is_none();
+            position
+        }).collect();
+        if !needs_anchors {
             return exact;
         }
         let mut used: HashSet<_> = exact.iter().flatten().copied().collect();
@@ -3302,8 +3321,8 @@ impl<'run, O: Observer> Run<'run, O> {
         let before_worker = logical.failure.is_some();
         let attempted = self.attempted_paths(&logical.input, depth);
         let mut executed = if let Some(checkpoint) = slot.recovery.retained(&self.request) {
-            let input = checkpoint.shared_input();
-            let mut result = checkpoint.result(depth);
+            let input = checkpoint.retained_input(logical.input);
+            let mut result = checkpoint.result_for(&input, depth);
             if multi && checkpoint.container() != carrier && result.failure.is_some() {
                 // A purely failed old carrier is not a reusable output
                 // root. Carry its logical failure, not its output slot.

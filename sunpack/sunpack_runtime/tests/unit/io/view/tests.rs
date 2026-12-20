@@ -82,12 +82,30 @@ fn check_view_reads(seed: u32, cases: RangeInclusive<usize>) {
             spans,
             generation: None,
         });
+        // Physical bytes have unique values. Rotate the runs to move intact
+        // ranges while breaking the adjacency of some cross-run windows.
+        let mut rotated = (*view).clone();
+        let cut = (rotated.spans[0].end - rotated.spans[0].start) as usize;
+        rotated.spans.rotate_left(1);
+        let mut reordered = expected.clone();
+        reordered.rotate_left(cut);
         let reader = backing.clone().with_view(Some(&view)).unwrap();
         let chunk = 1 + fuzz_random(&mut state) as usize % 5;
         for (offset, length) in windows {
             let start = offset.min(expected.len() as u64) as usize;
             let oracle = &expected[start..(start + length).min(expected.len())];
             let context = || format!("seed={seed} case={case} offset={offset} length={length}");
+            if !oracle.is_empty() {
+                let extent = crate::io::archive_state::InputExtent {
+                    path: String::new(), view: Some(view.clone()), start: offset,
+                    end: Some(offset + oracle.len() as u64), unconfirmed_volume: false,
+                };
+                for (target, bytes) in [(Some(&rotated), &reordered), (None, &physical)] {
+                    let position = bytes.windows(oracle.len()).position(|data| data == oracle)
+                        .map(|at| (at as u64, (at + oracle.len()) as u64));
+                    assert_eq!(extent.project_into(target), position, "{}", context());
+                }
+            }
             assert_eq!(
                 reader.read_at(offset, length).unwrap(),
                 oracle,

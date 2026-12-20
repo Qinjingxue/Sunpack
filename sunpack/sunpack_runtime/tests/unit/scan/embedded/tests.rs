@@ -76,12 +76,12 @@ fn opaque_root_reuses_eocd_evidence_from_its_complete_view() {
     let mut opaque = root.clone();
     scan_view_root(&mapped, &[b'x'; 512], None).unwrap().apply_zip_eocd_evidence(&mut opaque);
     assert!(!opaque.has_any(ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED));
-    let scan = scan_embedded_view(&mapped, None, None).unwrap();
+    let scan = scan_embedded_view(&mapped, None, None, None).unwrap();
     scan.apply_zip_eocd_evidence(&mut opaque);
     assert_eq!(opaque.zip_eocd_search.as_ref().and_then(|search| search.unique_offset), Some(terminal as u64));
 
     let mut plain = VolumeAnchor { size, ..Default::default() };
-    scan_embedded_view(&physical, None, None).unwrap().apply_zip_eocd_evidence(&mut plain);
+    scan_embedded_view(&physical, None, None, None).unwrap().apply_zip_eocd_evidence(&mut plain);
     assert!(plain.has_any(ZIP_TAIL_CHECKED) && plain.has_any(ZIP_CARRIER_CHECKED));
     let _ = fs::remove_file(path);
 }
@@ -99,7 +99,7 @@ fn short_scan_does_not_prove_an_opaque_root_lacks_a_zip_terminal() {
     }
     let reader = ManagedReader::new(Arc::new(ShortRead));
     let mut root = VolumeAnchor { size: reader.len(), ..Default::default() };
-    scan_embedded_view(&reader, None, None).unwrap().apply_zip_eocd_evidence(&mut root);
+    scan_embedded_view(&reader, None, None, None).unwrap().apply_zip_eocd_evidence(&mut root);
     assert!(!root.has_any(ZIP_TAIL_CHECKED | ZIP_CARRIER_CHECKED));
 }
 

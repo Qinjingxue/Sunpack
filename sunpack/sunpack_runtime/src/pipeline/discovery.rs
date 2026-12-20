@@ -1132,10 +1132,7 @@ impl Discovered {
         let mut embedded_tasks = Vec::new();
         while scope.batch.len() > 0 {
             request.cancel.check_io()?;
-            let rows = scope.batch.scan_frontier(&mut table, |path| {
-                let range = request.delivered.get(path)?;
-                super::InputCheckpoint::completed_ranges(&request.checkpoints[range.clone()])
-            }, |table, row| Self::project_row(table, row, candidates, verified))?;
+            let rows = scope.batch.scan_frontier(&mut table, |path| request.completed_ranges(path, None), |table, row| Self::project_row(table, row, candidates, verified))?;
             for row in rows {
                 match row {
                     Some(ProjectedRow::Task(task)) => embedded_tasks.push(task),
