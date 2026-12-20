@@ -810,10 +810,7 @@ impl BlockLoad {
         }
     }
 
-    fn finish(self: Arc<Self>, result: &io::Result<Arc<Vec<u8>>>) {
-        // The claim has been removed from the shard, so no new waiter can
-        // join. Only a contended miss needs to publish a second reference.
-        if Arc::strong_count(&self) == 1 { return; }
+    fn finish(&self, result: &io::Result<Arc<Vec<u8>>>) {
         let mut state = self
             .state
             .lock()
@@ -831,7 +828,7 @@ impl BlockLoad {
 
 enum BlockLoadClaim {
     Cached(Arc<Vec<u8>>),
-    Owned(Arc<BlockLoad>),
+    Owned,
     Waiting(Arc<BlockLoad>),
 }
 
@@ -1056,7 +1053,8 @@ impl CacheQueue {
 
 struct CacheShard {
     entries: HashMap<BlockKey, CacheEntry>,
-    loads: HashMap<BlockKey, Arc<BlockLoad>>,
+    // A key reserves the read. Only concurrent readers need a rendezvous.
+    loads: HashMap<BlockKey, Option<Arc<BlockLoad>>>,
     by_source: HashMap<u64, CachedSource>,
     hot: CacheQueue,
     general: CacheQueue,
@@ -1100,22 +1098,23 @@ impl CacheShard {
             return BlockLoadClaim::Cached(Arc::clone(&entry.data));
         }
         match self.loads.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                BlockLoadClaim::Waiting(Arc::clone(entry.get()))
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let load = entry.get_mut().get_or_insert_with(|| Arc::new(BlockLoad::new()));
+                BlockLoadClaim::Waiting(Arc::clone(load))
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let load = Arc::new(BlockLoad::new());
-                entry.insert(Arc::clone(&load));
-                BlockLoadClaim::Owned(load)
+                entry.insert(None);
+                BlockLoadClaim::Owned
             }
         }
     }
 
-    fn retire_block_load(&mut self, key: &BlockKey) {
-        self.loads.remove(key);
+    fn retire_block_load(&mut self, key: &BlockKey) -> Option<Arc<BlockLoad>> {
+        let waiters = self.loads.remove(key).flatten();
         if self.loads.capacity() > 256 {
             crate::collections::trim_map(&mut self.loads);
         }
+        waiters
     }
 
     fn insert(
@@ -1125,9 +1124,8 @@ impl CacheShard {
         data: Arc<Vec<u8>>,
         tier: CacheTier,
     ) -> Arc<Vec<u8>> {
-        if let Some(existing) = self.entries.get(&key) {
-            return Arc::clone(&existing.data);
-        }
+        // The outstanding claim excludes other inserts for this key.
+        debug_assert!(!self.entries.contains_key(&key));
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.by_source
@@ -1318,7 +1316,8 @@ impl ReaderManager {
                     source.ensure_open()?;
                     if let Some(block) = block { return Ok(block); }
                 }
-                BlockLoadClaim::Owned(load) => {
+                BlockLoadClaim::Owned => {
+                    let mut waiters = None;
                     let offset = index * BLOCK_SIZE as u64;
                     let len = BLOCK_SIZE.min(source.len().saturating_sub(offset) as usize);
                     let result = source.with_file(|file| {
@@ -1335,15 +1334,15 @@ impl ReaderManager {
                             Arc::new(data),
                             cache_tier(source, index),
                         );
-                        cache.retire_block_load(&key);
+                        waiters = cache.retire_block_load(&key);
                         Ok(block)
                     });
                     if result.is_err() {
-                        if let Ok(mut cache) = shard.lock() {
-                            cache.retire_block_load(&key);
-                        }
+                        waiters = shard.lock().unwrap_or_else(|e| e.into_inner()).retire_block_load(&key);
                     }
-                    load.finish(&result);
+                    if let Some(load) = waiters {
+                        load.finish(&result);
+                    }
                     return result;
                 }
             }

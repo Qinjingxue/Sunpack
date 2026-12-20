@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use super::catalog::{catalog_stem, CatalogInput, CatalogRow, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
+use super::catalog::{catalog_stem, CatalogInput, CatalogRow, FileBaseline, NativeWatchObservation, ScopeCatalog};
 use super::path_filter::{FilterPath, PathRule, PathRuleScratch};
 use super::scope::NativeDiscoveryScope;
 use crate::core::config::NumericBounds;
@@ -531,7 +531,7 @@ impl NativeDirectoryScanOptions {
                                     && !filters.parent_rejected(path, root);
                                 cells.push(CatalogProbe {
                                     key: Arc::clone(key),
-                                    id: row.observation.as_ref().and_then(|seen| seen.physical_id()),
+                                    id: row.observation.as_ref().and_then(|seen| seen.baseline.physical_id()),
                                     cell: (self.probe_plain && record.relation_member_eligible).then(|| {
                                         Arc::clone(row.cheap_anchor.get_or_insert_with(Default::default))
                                     }),
@@ -1645,10 +1645,10 @@ impl NativeWatchCatalog {
         paths
     }
 
-    pub(crate) fn generated_observation(&self, path: &str) -> Option<NativeWatchObservation> {
+    pub(crate) fn generated_observation(&self, path: &str) -> Option<FileBaseline> {
         let key = crate::path_keys::path_key(path);
         self.catalogs.lock().unwrap().scopes.values()
-            .find_map(|table| table.generated.get(key.as_str()).map(GeneratedBaseline::observation))
+            .find_map(|table| table.generated.get(key.as_str()).cloned())
     }
     pub(crate) fn dependency_contains(&self, scope: &crate::scan::scope::NativeDiscoveryScope, path: &str) -> bool {
         let key = crate::path_keys::path_key(path);
@@ -1707,7 +1707,7 @@ impl NativeWatchCatalog {
         };
         let mut stale = Vec::new();
         for (key, path, before) in baselines {
-            let invalid = match crate::postprocess::watch_candidate_for_path(Path::new(&path), Some(before.usn)) {
+            let invalid = match crate::postprocess::watch_candidate_for_path(Path::new(&path), Some(before.change_usn)) {
                 Ok(Some(current)) => before.source_changed(&current),
                 Ok(None) => true,
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => true,
@@ -1785,10 +1785,7 @@ impl NativeWatchCatalog {
     pub(crate) fn remember_observation(
         &self,
         path: &str,
-        size: u64,
-        mtime: f64,
-        file_id: &str,
-        change_usn: i64,
+        baseline: FileBaseline,
         phase_boundary: bool,
     ) {
         let key = crate::path_keys::path_key(path);
@@ -1802,7 +1799,7 @@ impl NativeWatchCatalog {
             None => tables.scopes.entry(String::new()).or_default(),
         };
         if let Some(row) = table.rows.get_mut(key.as_str()) {
-            if row.remember_observation(size, mtime, file_id, change_usn, phase_boundary) {
+            if row.remember_observation(baseline, phase_boundary) {
                 tables.mark_changed();
             }
             return;
@@ -1812,15 +1809,15 @@ impl NativeWatchCatalog {
             DirectoryEntryRecord {
                 path: path.to_owned(),
                 is_dir: false,
-                size: Some(size),
-                mtime_ns: Some((mtime * 1e9) as u64),
+                size: Some(baseline.size),
+                mtime_ns: Some((baseline.mtime * 1e9) as u64),
                 relation_member_eligible: false,
                 relation_anchor: None,
             },
             CatalogInput::Transient,
         );
         table.rows.get_mut(key.as_str()).unwrap()
-            .remember_observation(size, mtime, file_id, change_usn, phase_boundary);
+            .remember_observation(baseline, phase_boundary);
         tables.mark_changed();
     }
 
@@ -2289,10 +2286,12 @@ fn apply_catalog_scan(
         mutated = true;
         if baseline { catalog.admit_member(key, true, None); }
         if let Some((size, mtime, observed)) = observation {
-            if baseline { catalog.set_generated(key, GeneratedBaseline::new(size, mtime, &observed.file_id, observed.change_usn)); }
+            let observed = FileBaseline::new(size, mtime, &observed.file_id, observed.change_usn);
             if scope.contains_key(key) {
-                catalog.rows.get_mut(key).unwrap()
-                    .remember_observation(size, mtime, &observed.file_id, observed.change_usn, true);
+                if baseline { catalog.set_generated(key, observed.clone()); }
+                catalog.rows.get_mut(key).unwrap().remember_observation(observed, true);
+            } else if baseline {
+                catalog.set_generated(key, observed);
             }
         }
     }

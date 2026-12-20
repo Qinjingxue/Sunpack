@@ -541,10 +541,11 @@ fn read_block_shares_an_existing_load() {
     let shard = &manager().cache_shards[cache_shard_index(&key)];
 
     for os_error in [None, Some(5)] {
-        let load = match shard.lock().unwrap().claim_block_load(key) {
-            BlockLoadClaim::Owned(load) => load,
-            _ => panic!("test block should be newly claimed"),
-        };
+        {
+            let mut cache = shard.lock().unwrap();
+            assert!(matches!(cache.claim_block_load(key), BlockLoadClaim::Owned));
+            assert!(cache.loads[&key].is_none());
+        }
 
         let worker_source = Arc::clone(&source);
         let handle = std::thread::spawn(move || {
@@ -555,7 +556,7 @@ fn read_block_shares_an_existing_load() {
         });
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while Arc::strong_count(&load) < 3 {
+        while shard.lock().unwrap().loads[&key].is_none() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "reader did not join the existing block load"
@@ -565,7 +566,7 @@ fn read_block_shares_an_existing_load() {
 
         // A waiter can consume a completed load even after cache eviction.
         let expected = os_error.map_or_else(|| Ok(Arc::new(data.clone())), |code| Err(io::Error::from_raw_os_error(code)));
-        shard.lock().unwrap().retire_block_load(&key);
+        let load = shard.lock().unwrap().retire_block_load(&key).unwrap();
         load.finish(&expected);
 
         let (result, worker_reads) = handle.join().unwrap();
@@ -593,17 +594,6 @@ fn failed_read_releases_claimed_block() {
     let shard = manager().cache_shards[cache_shard_index(&key)].lock().unwrap();
     assert!(!shard.loads.contains_key(&key));
 
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn changed_file_gets_a_new_identity() {
-    let path = temp_file("managed_reader_identity", b"old");
-    let first = ManagedReader::open(&path).unwrap();
-    assert_eq!(first.read_all().unwrap(), b"old");
-    std::fs::write(&path, b"new-data").unwrap();
-    let second = ManagedReader::open(&path).unwrap();
-    assert_eq!(second.read_all().unwrap(), b"new-data");
     let _ = std::fs::remove_file(path);
 }
 
@@ -795,5 +785,9 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     drop(third);
     assert!(!manager().cached_block(&old_key).unwrap().is_some());
     assert_eq!(current.read_at(0, 4).unwrap(), b"last");
+    std::fs::write(&path, b"new-data").unwrap();
+    let grown = ManagedReader::open(&path).unwrap();
+    assert_ne!(current.identity, grown.file_identity().unwrap());
+    assert_eq!(grown.read_all().unwrap(), b"new-data");
     std::fs::remove_file(path).unwrap();
 }

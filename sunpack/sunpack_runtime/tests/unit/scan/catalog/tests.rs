@@ -31,13 +31,21 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     let updated = table.buckets["beta"].ready_revision;
     assert!(updated > ready);
     assert!(!table.admit_member(middle, true, None));
-    table.remove(middle);
+    let baseline = FileBaseline::new(42, 10.0, "file", 7);
+    table.set_generated(middle, baseline.clone());
+    table.rows.get_mut(middle).unwrap().remember_observation(baseline, true);
+    table.insert_row(middle.into(), DirectoryEntryRecord { is_dir: true, ..file(middle) }, CatalogInput::Scan);
     assert!(table.buckets["beta"].ready_revision > updated);
+    assert!(table.rows[middle].observation.is_none());
+    assert!(!table.generated.contains_key(middle));
+    table.remove(head);
+    assert!(table.buckets.is_empty());
 }
 
 #[test]
 fn unchanged_close_still_ends_saved_phase_without_relearning_cadence() {
-    let mut observation = NativeWatchObservation::new(42, 10.0, FileId::new("file"), 7);
+    let baseline = FileBaseline::new(42, 10.0, "file", 7);
+    let mut observation = NativeWatchObservation { baseline: baseline.clone(), quiet: QuietSummary::default() };
     observation.quiet.seconds = 2.0;
     observation.quiet.cadence = 1.0;
     observation.quiet.tentative = 4.0;
@@ -49,7 +57,7 @@ fn unchanged_close_still_ends_saved_phase_without_relearning_cadence() {
     };
     // Main skips activity learning for unchanged forced retries, but its
     // ordinary observation publication still honors an explicit CLOSE.
-    row.remember_observation(42, 10.0, "file", 7, true);
+    assert!(!row.remember_observation(baseline, true));
     let saved = row.observation.as_ref().unwrap();
     assert_eq!((saved.quiet.seconds, saved.quiet.cadence), (2.0, 1.0));
     assert_eq!(saved.quiet.last, None);

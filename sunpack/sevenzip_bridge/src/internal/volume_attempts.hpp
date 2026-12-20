@@ -331,6 +331,11 @@ struct VolumeAttemptCursor {
                 ++digits[depth];
             }
             searching = true;
+            // Consecutive slots often draw from one pool of unnamed parts.
+            // While descending, skip only the leading choices known to be
+            // used. A choice rejected for size or feasibility can be valid
+            // deeper in the search and must remain available.
+            std::size_t used_prefix = 0;
             for (;;) {
                 if (cancel && cancel->load(std::memory_order_relaxed)) return false;
                 const auto domain = plan.domain_for(layout, slot_count, depth);
@@ -340,11 +345,13 @@ struct VolumeAttemptCursor {
                     if (depth == 0) break;
                     --depth;
                     unselect(plan, depth);
+                    used_prefix = 0;
                     ++digits[depth];
                     continue;
                 }
                 const auto source = choices[digits[depth]];
                 if (sources[source].used) {
+                    if (digits[depth] == used_prefix) ++used_prefix;
                     ++digits[depth]; continue;
                 }
                 if (plan.minimum_size) {
@@ -361,7 +368,12 @@ struct VolumeAttemptCursor {
                 if (sources[source].references > 1 && !shared_domains_fit(plan, depth + 1, domain)) {
                     unselect(plan, depth); ++digits[depth]; continue;
                 }
-                if (++depth != slot_count) { digits[depth] = 0; continue; }
+                if (++depth != slot_count) {
+                    if (plan.domain_for(layout, slot_count, depth) != domain) used_prefix = 0;
+                    else if (digits[depth - 1] == used_prefix) ++used_prefix;
+                    digits[depth] = used_prefix;
+                    continue;
+                }
                 // Overlapping evidence tiers can denote the same composition.
                 // Membership in an earlier layout avoids an ever-growing seen set.
                 if (!layout || !duplicate(plan)) { ++attempts; searching = needs_next = false; return true; }

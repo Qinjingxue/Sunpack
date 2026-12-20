@@ -167,8 +167,7 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
     scheduler.options.as_ref().unwrap().catalog_update(&scheduler.catalog, &scope, None).unwrap();
     let stable = watch_candidate_for_path(&unchanged, None).unwrap().unwrap();
     for before in replaced.iter().map(|(before, _)| before).chain([&stable]) {
-        scheduler.catalog.remember_observation(&before.path, before.size, before.mtime,
-            &before.observation.file_id, before.observation.change_usn, true);
+        scheduler.catalog.remember_observation(&before.path, before.into(), true);
     }
     // An invalid journal forces the full recovery path without relying on a
     // Broker or timing a journal rollover. Ordinary USN replay is black-box tested.
@@ -1121,8 +1120,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         let (_, scope) = &scheduler.roots[&root_id];
         scheduler.scan_options(false).unwrap()
             .catalog_update(&scheduler.catalog, scope, None).unwrap();
-        scheduler.catalog.remember_observation(path, candidate.size, candidate.mtime,
-            &candidate.observation.file_id, candidate.observation.change_usn, false);
+        scheduler.catalog.remember_observation(path, (&candidate).into(), false);
         let summary = crate::scan::catalog::QuietSummary {
             seconds: 10.0, last: Some(2.0), cadence: 1.0, tentative: 0.0,
         };
@@ -1197,7 +1195,7 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
             password_signature: Arc::default(), inputs: tests::admitted_inputs([first.clone()]),
             dirty: HashMap::from([(key(&tail), false)]), claimed: Arc::new(Mutex::new(claimed)),
             groups: HashMap::from([(key(&head), group.clone()), (key(&tail), group.clone())]),
-            toast: None, task: None,
+            toast: None,
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.contains_key(&key(&tail)), later_write);
     }
@@ -1251,7 +1249,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         max_depth: 1, deep: false, root: key(&directory), recovery: None, password_scope: directory.clone(),
         password_signature: Arc::default(), inputs: tests::admitted_inputs([last]), dirty: HashMap::new(),
         groups: HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
-        claimed: Arc::default(), toast: None, task: None,
+        claimed: Arc::default(), toast: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
     assert!(scheduler.hub.claims.lock().unwrap()[&key(&head)].iter().map(AsRef::as_ref).eq(["head-request"]));
@@ -1289,7 +1287,7 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
         max_depth: 1, deep: false, root: key(&directory), recovery: None,
         password_scope: directory, password_signature: Arc::from(signature.as_str()),
         inputs: tests::admitted_inputs([watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()]), dirty: HashMap::new(), groups: HashMap::new(),
-        claimed: Arc::default(), toast: None, task: None,
+        claimed: Arc::default(), toast: None,
     };
     scheduler.user_password_signature = user_password_signature(&["added after admission".into()]);
     let mut outcome = Outcome::default();
@@ -1683,7 +1681,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
         max_depth: usize::MAX, deep: false, root: root.clone(), recovery: None,
         password_scope: watched, password_signature: Arc::default(),
         inputs: tests::admitted_inputs([watch_candidate_for_path(&head, None).unwrap().unwrap()]), dirty: HashMap::new(), claimed: Arc::default(),
-        groups: HashMap::new(), toast: None, task: None,
+        groups: HashMap::new(), toast: None,
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert_eq!(scheduler.pending.len(), 1);
     assert!(scheduler.prepare_ready_blocking(scheduler.pending[&key(&peer)].due, 8).unwrap().is_empty());
@@ -1708,7 +1706,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
         max_depth: usize::MAX, deep: false, root, recovery: None,
         password_scope: base.join("input"), password_signature: Arc::default(),
         inputs, dirty: HashMap::from([(key(&peer), false)]), claimed: Arc::default(),
-        groups: HashMap::new(), toast: None, task: None,
+        groups: HashMap::new(), toast: None,
     }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();

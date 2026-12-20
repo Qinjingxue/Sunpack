@@ -932,6 +932,7 @@ fn test_run<'a, O: Observer>(
         output_base: None,
         checkpoints: HashMap::new(),
         checkpoint_anchors: OnceLock::new(),
+        watch_input_positions: OnceLock::new(),
         generated_sources: HashMap::new(),
         cleanup_boundaries: cleanup_boundaries(request),
         scan_errors: Mutex::new(DirectoryReadErrors::report()),
@@ -2354,7 +2355,11 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let TaskAdmission::Changed(changed) = admit() else { panic!("same-sized peer was replaced"); };
     assert_eq!(changed, [last.clone()]);
     let mut outcome = Outcome::default();
-    run.rediscover_task(proposal, 1, changed, &mut outcome);
+    let selected = Request {
+        inputs: vec![last.clone(), previous.clone(), first.clone(), last.clone()], ..request.clone()
+    };
+    test_run(&engine, &selected, &observer).rediscover_task(proposal, 1, changed, &mut outcome);
+    assert!(outcome.errors.iter().map(|error| &error.path).eq([&last, &first, &last]));
     let InputErrorKind::WatchInputChanged(preflight) = &outcome.errors.iter().next().unwrap().kind else {
         panic!("the member and its entry must survive preflight");
     };

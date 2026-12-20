@@ -811,15 +811,11 @@ namespace sunpack::sevenzip
             if (!hard_links_.empty()) finalize_hard_links();
             decltype(hard_links_){}.swap(hard_links_);
             restore_directory_metadata();
-            if (!async_job_->cancelled())
+            const HRESULT directory_error = async_job_->cancelled() ? S_OK : sync_output_directories();
+            if (directory_error != S_OK)
             {
-                const auto hr = sync_output_directories();
-                if (hr != S_OK)
-                {
-                    for (auto &item : output_trace_.items) item.done = false;
-                    output_error_ = true;
-                    mark_current_item_failure(hr);
-                }
+                output_error_ = true;
+                mark_current_item_failure(directory_error);
             }
             // The namespace fence was the last consumer of these paths.
             // Release them before allocating any output receipts for replay.
@@ -833,14 +829,16 @@ namespace sunpack::sevenzip
             // A user cancellation ends the job. Only a retryable attempt
             // needs a new inventory of the output already written.
             if (replay_ && (std::uncaught_exceptions() ||
-                is_memory_hresult(writer_error) || (memory && (memory->revoked.load() || memory->denied.load())))) {
+                is_memory_hresult(writer_error) || is_memory_hresult(output_trace_.last_hresult) ||
+                (memory && (memory->revoked.load() || memory->denied.load())))) {
                 replay_->initialized = true;
                 output_paths_->preserve_replay();
                 try {
-                    for (const auto &state : async_files_)
+                    for (auto &state : async_files_)
                     {
                         const auto index = output_trace_.items[state->trace_index].index;
                         AsyncFileWriter::save_file_receipt(*state, replay_->files[index]);
+                        state.reset();
                     }
                     for (const auto &item : output_trace_.items)
                         if (!item.is_dir && item.done && !item.output_path.empty()) {
@@ -860,6 +858,11 @@ namespace sunpack::sevenzip
                     replay_->receipt_allocation_failed = true;
                 }
             }
+            // Earlier snapshot sweeps left only the trace for settled files.
+            // Preserve those receipts for replay before withholding completion
+            // from the caller when the directory flush failed.
+            if (directory_error != S_OK)
+                for (auto &item : output_trace_.items) item.done = false;
             decltype(async_files_){}.swap(async_files_);
             output_paths_.reset();
         }

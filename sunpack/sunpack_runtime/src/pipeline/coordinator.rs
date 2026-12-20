@@ -267,6 +267,7 @@ impl Engine {
             output_base,
             checkpoints,
             checkpoint_anchors: OnceLock::new(),
+            watch_input_positions: OnceLock::new(),
             generated_sources,
             cleanup_boundaries,
             scan_errors: Mutex::new(DirectoryReadErrors::report()),
@@ -471,6 +472,7 @@ struct Run<'a, O> {
     output_base: Option<PathBuf>,
     checkpoints: RecoveryCheckpointIndex,
     checkpoint_anchors: OnceLock<RecoveryAnchorIndex>,
+    watch_input_positions: OnceLock<HashMap<String, SmallOrderedSet<usize>>>,
     generated_sources: HashMap<String, usize>,
     cleanup_boundaries: HashSet<String>,
     scan_errors: Mutex<DirectoryReadErrors>,
@@ -1810,9 +1812,6 @@ impl<'run, O: Observer> Run<'run, O> {
 
     async fn finish_root(&self, id: TaskId, path: &Path, result: io::Result<Outcome>) -> io::Result<Outcome> {
         let compact = self.request.mode == Mode::Extract;
-        if !compact && !O::PUBLISHES_ROOTS {
-            return result;
-        }
         let mut outcome = result?;
         if !outcome.settled() { return Ok(outcome); }
         stage("report", &Cancellation::default()).await?;
@@ -3241,11 +3240,24 @@ impl<'run, O: Observer> Run<'run, O> {
             entry: PathBuf::from(&task.entry().entry_path),
             members: changed,
         });
-        let members: HashSet<_> = task.owned_paths.iter().map(|path| path_key(path)).collect();
-        for path in &self.request.inputs {
-            if members.contains(&path_key(&path.to_string_lossy())) {
-                outcome.errors.push(watch_change_error(path.clone(), Arc::clone(&change)));
+        // A burst of replaced volumes can invalidate many tasks in one batch.
+        // Index the original spellings once, only if a task needs rediscovery.
+        let positions = self.watch_input_positions.get_or_init(|| {
+            let mut positions = HashMap::with_capacity(self.request.inputs.len());
+            for (index, path) in self.request.inputs.iter().enumerate() {
+                positions.entry(path_key(&path.to_string_lossy()))
+                    .and_modify(|rows: &mut SmallOrderedSet<_>| rows.insert(index))
+                    .or_insert(SmallOrderedSet::One(index));
             }
+            positions
+        });
+        let mut selected: Vec<_> = task.owned_paths.iter()
+            .filter_map(|path| positions.get(&path_key(path)))
+            .flat_map(SmallOrderedSet::iter).copied().collect();
+        selected.sort_unstable();
+        selected.dedup();
+        for index in selected {
+            outcome.errors.push(watch_change_error(self.request.inputs[index].clone(), Arc::clone(&change)));
         }
     }
 

@@ -81,9 +81,10 @@ impl Activity {
     }
 
     pub(super) fn saved(value: &NativeWatchObservation) -> Self {
+        let saved = &value.baseline;
         Self::from_state(ActivityState {
             quiet: Quiet { summary: value.quiet, samples: None },
-            baseline: Some((value.size, value.mtime, value.file_id(), value.change_usn)),
+            baseline: Some((saved.size, saved.mtime, saved.file_id(&mut [0; 32]).to_owned(), saved.change_usn)),
             ..Default::default()
         })
     }

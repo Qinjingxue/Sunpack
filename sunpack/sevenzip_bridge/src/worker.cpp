@@ -1235,9 +1235,13 @@ std::vector<PreparedAttempt> probe_volume_wave(const WorkerRequest& request,
 // the ordinary plan before exposing it to scan callers.
 void append_volume_selection(std::string& fields, std::size_t layout,
     const std::vector<std::size_t>& sources, std::size_t count = SIZE_MAX) {
-    fields += wire::object() + wire::key("layout") + wire::number(layout) + wire::key("sources") + wire::array();
+    fields.push_back(wire::kObject);
+    wire::append_text(fields, "layout");
+    wire::append_number(fields, layout);
+    wire::append_text(fields, "sources");
+    fields.push_back(wire::kArray);
     for (std::size_t i = 0; i < (std::min)(count, sources.size()); ++i) wire::append_number(fields, sources[i]);
-    fields += wire::end() + wire::end();
+    fields.append(2, wire::kEnd);
 }
 
 bool same_volume_prefix(const std::vector<std::size_t>& left, const std::vector<std::size_t>& right, std::size_t size) {
@@ -1256,6 +1260,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
     bool verified = request.verified_password.has_value();
     bool ok = true;
     std::string fields;
+    std::string discarded_paths, discarded_prefixes, discarded_layouts;
     if (input.missing_volume_number) {
         ok = false;
         fields += wire::key("missing_volume") + wire::boolean(true) +
@@ -1272,9 +1277,6 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
             bool rejected_prefix = false;
             bool password_rejected = false;
             bool frontier_found = false;
-            std::string discarded_paths;
-            std::string discarded_prefixes;
-            std::string discarded_layouts;
             VolumeProbeCache proof_cache(plan);
             std::optional<std::size_t> skipped_layout;
             while (!tested) {
@@ -1342,12 +1344,6 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                 }
                 if (cancelled()) break;
             }
-            if (!discarded_paths.empty())
-                fields += wire::key("discarded_volume_paths") + wire::array() + discarded_paths + wire::end();
-            if (!discarded_prefixes.empty())
-                fields += wire::key("discarded_volume_prefixes") + wire::array() + discarded_prefixes + wire::end();
-            if (!discarded_layouts.empty())
-                fields += wire::key("discarded_volume_layouts") + wire::array() + discarded_layouts + wire::end();
             // Unavailable evidence leaves the corresponding scan input pending.
             if (!tested && !frontier_found && rejected_prefix) {
                 ok = false;
@@ -1392,11 +1388,31 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
         fields += wire::key("resolution_scan_qpc") + wire::number(resolution_qpc());
 #endif
     NativeMemoryScope response_memory(nullptr);
-    return {ok ? 0 : 1, wire::object() + wire::key("type") + wire::text("result") +
+    auto response = wire::object() + wire::key("type") + wire::text("result") +
         wire::key("job_id") + wire::text(request.job_id) + wire::key("status") + wire::text(ok ? "ok" : "failed") +
         wire::key("password_verified") + wire::boolean(verified) +
-        wire::key("archive_type") + wire::text(wide_to_utf8(probe.archive_type.empty() ? input.format_hint : probe.archive_type)) +
-        fields + wire::end()};
+        wire::key("archive_type") + wire::text(wide_to_utf8(probe.archive_type.empty() ? input.format_hint : probe.archive_type));
+    // A scan can exclude many compositions. Copy each array directly to
+    // the IPC frame, after the cursor and proof cache have retired.
+    const std::pair<std::string_view, std::string_view> discarded[] = {
+        {"discarded_volume_paths", discarded_paths},
+        {"discarded_volume_prefixes", discarded_prefixes},
+        {"discarded_volume_layouts", discarded_layouts},
+    };
+    auto bytes = response.size() + fields.size() + 1;
+    for (const auto& [key, rows] : discarded)
+        if (!rows.empty()) bytes += 5 + key.size() + 2 + rows.size(); // text header and array delimiters
+    response.reserve(bytes);
+    response += fields;
+    for (const auto& [key, rows] : discarded) {
+        if (rows.empty()) continue;
+        wire::append_text(response, key);
+        response.push_back(wire::kArray);
+        response += rows;
+        response.push_back(wire::kEnd);
+    }
+    response.push_back(wire::kEnd);
+    return {ok ? 0 : 1, std::move(response)};
 }
 
 bool uncertain_volume_password(const sunpack::sevenzip::ExtractArchiveResult& result,

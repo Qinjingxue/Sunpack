@@ -109,10 +109,10 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
                 concurrent.to_string_lossy().into_owned(),
             ]).unwrap();
             assert!(!catalog.is_owned(member.to_str().unwrap()));
-            let before = catalog.observation(member.to_str().unwrap()).unwrap();
+            let before = catalog.observation(member.to_str().unwrap()).unwrap().baseline;
             let current = watch_candidate_for_path(&member, Some(before.change_usn)).unwrap().unwrap();
             assert!(catalog.generated_observation(member.to_str().unwrap()).is_some());
-            assert!(!quiet::content_changed(before.size, before.mtime, &before.file_id(), before.change_usn, &current));
+            assert!(!before.content_changed(&current));
             assert!(watch.external.reservations.lock().unwrap().is_empty());
         }
         *watch.external.current.write().unwrap() = None;
@@ -528,13 +528,13 @@ fn candidate_wait_history_survives_pending_retirement_and_expires_with_a_bound()
     }
     assert_eq!(history.len(), 2048);
     assert_eq!(history.paths.len(), 2048);
-    assert!(!history.paths.contains_key("path"));
+    assert!(!history.paths.contains_key("observe"));
     let survivor_at = at + std::time::Duration::from_secs(1);
     assert!(history.admit(survivor_at, "survivor", 0));
     history.clear_expired(at + std::time::Duration::from_secs(30));
     assert_eq!(history.len(), 1);
     assert!(history.paths.capacity() <= 256);
-    assert!(history.readiness.capacity() <= 256);
+    assert_eq!(history.queues[0].len(), 1);
     assert!(!history.admit(at + std::time::Duration::from_secs(30), "survivor", 0));
     history.clear_expired(survivor_at + std::time::Duration::from_secs(30));
     assert!(history.paths.is_empty());
@@ -1860,7 +1860,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     }
     let root = || RootCompleted {
         request: 1,
-        reply: Arc::default(), batch: "first".into(), id: 1, root_key: key(head),
+        reply: Arc::default(), batch: "first".into(), root_key: key(head),
         groups: group.members.iter().map(|member| (watch_path_key(member), Arc::clone(&group))).collect(),
         completed: Completed { cancelled: false, result: Ok(Outcome::default()),
              outputs: BTreeMap::new() },
@@ -1911,7 +1911,7 @@ fn root_completion_wakes_watch_and_drain_before_batch_exit() {
     // A batch completion test cannot detect a root-only wake being ignored
     // while another native task is still running.
     fn root() -> RootCompleted {
-        RootCompleted { request: 1, reply: Arc::default(), batch: "batch".into(), id: 1, root_key: watch_path_key("a.zip"), groups: HashMap::new(),
+        RootCompleted { request: 1, reply: Arc::default(), batch: "batch".into(), root_key: watch_path_key("a.zip"), groups: HashMap::new(),
             completed: Completed { cancelled: false, result: Ok(Outcome::default()),
                  outputs: BTreeMap::new() } }
     }
@@ -1990,9 +1990,9 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     };
     // The shared tail is absent from logical projection, but final
     // retirement must release its claim and rearm any parked generation.
-    assert_eq!(completion_claims(None, &aliases, &claimed).count(), 3);
-    assert!(completion_claims(None, &aliases, &claimed).any(|path| path == &key(tail)));
-    assert!(!completion_claims(Some(1), &aliases, &claimed).any(|path| path == &key(tail)));
+    assert_eq!(completion_claims(&aliases, Some(&claimed)).count(), 3);
+    assert!(completion_claims(&aliases, Some(&claimed)).any(|path| path == &key(tail)));
+    assert!(!completion_claims(&aliases, None).any(|path| path == &key(tail)));
 }
 
 #[test]

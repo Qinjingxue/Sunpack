@@ -1098,7 +1098,7 @@ impl<K: Eq + std::hash::Hash, V> ReceiptOrder<K, V> {
 
 }
 
-fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResult]) {
+fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResult]) -> Vec<PathBuf> {
     let unsuccessful = |archive: &ArchiveResult| !archive.partial && archive.failure.is_some();
     if !failed.is_empty() {
         for archive in current.iter().filter(|archive| !unsuccessful(archive)) {
@@ -1110,8 +1110,20 @@ fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResul
     }
     // A carrier can have both successful and failed segments in one round.
     // Clear old failures first so any current failure wins regardless of order.
-    failed.extend(current.iter().filter(|archive| unsuccessful(archive)).map(|archive| path_key(&archive.path)));
+    let mut retry = ReceiptOrder::new();
+    for archive in current {
+        let Some(failure) = archive.failure.as_ref() else { continue; };
+        let blocked = failures::recovery(failure).map_or_else(
+            || failure.is_password_retry() && failure.kind != FailureKind::MissingVolume,
+            crate::pipeline::InputRecovery::has_password_blocker,
+        );
+        if !blocked && archive.partial { continue; }
+        let key = path_key(&archive.path);
+        if blocked { retry.insert(key.clone(), &archive.path); }
+        if !archive.partial { failed.insert(key); }
+    }
     crate::collections::trim_set(failed);
+    retry.values.into_iter().filter(|path| path.exists()).cloned().collect()
 }
 
 fn path_key(path: &Path) -> String {
@@ -1123,21 +1135,6 @@ fn password_failure(archive: &ArchiveResult) -> bool {
         .failure
         .as_ref()
         .is_some_and(|failure| failure.is_password_retry())
-}
-
-fn password_retry_paths(archives: &[ArchiveResult]) -> Vec<PathBuf> {
-    let mut retry = ReceiptOrder::new();
-    for archive in archives {
-        let Some(failure) = archive.failure.as_ref() else { continue; };
-        let blocked = failures::recovery(failure).map_or_else(
-            || failure.is_password_retry() && failure.kind != FailureKind::MissingVolume,
-            crate::pipeline::InputRecovery::has_password_blocker,
-        );
-        if blocked {
-            retry.insert(path_key(&archive.path), &archive.path);
-        }
-    }
-    retry.values.into_iter().filter(|path| path.exists()).cloned().collect()
 }
 
 use super::failure::message as failure_message;
@@ -1755,7 +1752,7 @@ async fn archives(
         request.cancel = cancel.clone();
         request.checkpoints = std::mem::take(&mut checkpoints);
         request.generated_sources = std::mem::take(&mut generated_sources);
-        let _report_close = reporting::CloseOnDrop(&progress.reporting);
+        let report_close = progress.visible.then(|| reporting::CloseOnDrop(&progress.reporting));
         let reporting = if progress.visible {
             let progress = Arc::clone(&progress);
             Some(engine.spawn_control(crate::pipeline::Origin::Foreground, &Cancellation::default(), async move {
@@ -1763,7 +1760,7 @@ async fn archives(
             })?)
         } else { None };
         let current = settle_unwind(engine.run_reserved_async(request, Arc::clone(&progress), Arc::clone(&reservation))).await;
-        progress.reporting.close();
+        drop(report_close);
         if let Some(reporting) = reporting { reporting.wait().await; }
         let current = match current {
             Ok(current) => current,
@@ -1826,13 +1823,11 @@ async fn archives(
         generated_sources = current.generated_sources;
         // Retry inputs are physical paths. Replace every segment for a path
         // together even when a formerly nested carrier is now a root.
-        candidate_paths = password_retry_paths(&current.archives);
-        record_archive_failures(&mut failed_archives, &current.archives);
+        candidate_paths = record_archive_failures(&mut failed_archives, &current.archives);
         had_input_error |= !current.errors.is_empty();
         drop(current.archives);
         drop(current.errors);
         drop(current.cleanup_results);
-        drop(_report_close);
         drop(progress);
         if candidate_paths.is_empty() {
             break;

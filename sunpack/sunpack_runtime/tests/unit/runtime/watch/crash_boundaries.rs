@@ -351,7 +351,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             max_depth: usize::MAX,
             deep: false,
             root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
-            inputs: tests::admitted_inputs([old, same]), dirty, claimed: captured, groups, toast: None, task: None,
+            inputs: tests::admitted_inputs([old, same]), dirty, claimed: captured, groups, toast: None,
         }, Completed { cancelled: true, result: Err(io::Error::other("cancelled owner")),
              outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.len(), 1);
@@ -389,7 +389,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 max_depth: usize::MAX, deep: false, root: key(&watched), recovery: None,
                 password_scope: watched.clone(), password_signature: Arc::default(),
                 inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(),
-                claimed: Arc::new(Mutex::new(claimed)), toast: None, task: None,
+                claimed: Arc::new(Mutex::new(claimed)), toast: None,
                 groups: group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect(),
             }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&head.to_string_lossy()).is_none());
@@ -400,7 +400,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 let heads = scheduler.pending[&key(&tail)].quiet.admit(now, now).unwrap().unwrap();
                 assert_eq!(heads.as_slice(), [head]);
             }
-            assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().size, 13);
+            assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().baseline.size, 13);
         }
 
         // The old request is already released and awaiting its root report.
@@ -433,7 +433,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             max_depth: usize::MAX,
                 deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
                 inputs: tests::admitted_inputs([candidate.clone()]), dirty: HashMap::new(),
-                claimed: Arc::default(), groups: HashMap::new(), toast: None, task: None,
+                claimed: Arc::default(), groups: HashMap::new(), toast: None,
             }, Completed { cancelled: false, result: Ok(outcome),
                  outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&candidate.path).is_none());

@@ -17,6 +17,7 @@ use crate::pipeline::{
     GeneratedSource, Request, InputFailure,
 };
 use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
+use crate::scan::catalog::FileBaseline;
 use crate::scan::directory::{NativeDirectoryScanOptions, NativeWatchCatalog};
 use crate::scan::scope::NativeDiscoveryScope;
 use crate::watch_store::{is_path_under, recorded_file_is_absent, watch_path_key, OutputAction, SOURCE_DELETE_PREFIX};
@@ -2184,104 +2185,80 @@ struct Pending {
 // (300s), matching main's event/path diagnostic ownership and expiry.
 #[derive(Default)]
 struct CandidateDiagnostics {
-    paths: HashMap<Arc<str>, u8>,
-    readiness: VecDeque<DiagnosticExpiry>,
-    observations: VecDeque<DiagnosticExpiry>,
+    // Each path links directly to its four possible events. Retirement of one
+    // arriving/departing file must not walk every other file's diagnostics.
+    paths: HashMap<Arc<str>, [u64; 4]>,
+    queues: [BTreeMap<u64, DiagnosticExpiry>; 2],
     sequence: u64,
 }
 
 struct DiagnosticExpiry {
     expires: Instant,
-    sequence: u64,
     path: Arc<str>,
-    flag: u8,
+    event: usize,
 }
 
 impl CandidateDiagnostics {
-    fn retire_first(&mut self) {
-        let queue = match (self.readiness.front(), self.observations.front()) {
-            (Some(wait), Some(observation)) if wait.sequence > observation.sequence => &mut self.observations,
-            (Some(_), _) => &mut self.readiness,
-            (None, _) => &mut self.observations,
-        };
-        Self::remove_event(&mut self.paths, queue.pop_front().unwrap());
-        if queue.is_empty() { *queue = VecDeque::new(); }
-    }
-
-    fn remove_event(paths: &mut HashMap<Arc<str>, u8>, entry: DiagnosticExpiry) {
+    fn remove_first(paths: &mut HashMap<Arc<str>, [u64; 4]>, queue: &mut BTreeMap<u64, DiagnosticExpiry>) {
+        let (_, entry) = queue.pop_first().unwrap();
         let events = paths.get_mut(&entry.path).unwrap();
-        *events &= !entry.flag;
-        if *events == 0 { paths.remove(&entry.path); }
+        events[entry.event] = 0;
+        if *events == [0; 4] { paths.remove(&entry.path); }
     }
 
     fn clear_expired(&mut self, now: Instant) {
-        let mut expired = false;
-        for queue in [&mut self.readiness, &mut self.observations] {
-            if !queue.front().is_some_and(|entry| entry.expires <= now) { continue; }
-            while queue.front().is_some_and(|entry| entry.expires <= now) {
-                Self::remove_event(&mut self.paths, queue.pop_front().unwrap());
+        let before = self.len();
+        for queue in &mut self.queues {
+            while queue.first_key_value().is_some_and(|(_, entry)| entry.expires <= now) {
+                Self::remove_first(&mut self.paths, queue);
             }
-            crate::collections::trim_deque(queue);
-            expired = true;
         }
-        if expired { crate::collections::trim_map(&mut self.paths); }
+        if self.len() != before { crate::collections::trim_map(&mut self.paths); }
     }
 
     fn retire_path(&mut self, path: &str, recursive: bool) {
-        let retired = |candidate: &str| candidate == path || recursive && is_path_under(candidate, path);
+        let queues = &mut self.queues;
+        let mut unlink = |events: [u64; 4]| {
+            for (event, sequence) in events.into_iter().enumerate() {
+                if sequence != 0 { queues[event / 2].remove(&sequence); }
+            }
+        };
         if recursive {
-            let before = self.paths.len();
-            self.paths.retain(|candidate, _| !retired(candidate));
-            if self.paths.len() == before { return; }
-        } else if self.paths.remove(path).is_none() {
+            for (_, events) in self.paths.extract_if(|candidate, _| candidate.as_ref() == path || is_path_under(candidate, path)) {
+                unlink(events);
+            }
+        } else if let Some(events) = self.paths.remove(path) {
+            unlink(events);
+        } else {
             return;
-        }
-        self.prune_retired();
-    }
-
-    fn retire_admitted<'a>(&mut self, paths: impl Iterator<Item = &'a str>) {
-        if self.paths.is_empty() { return; }
-        let before = self.paths.len();
-        for path in paths { self.paths.remove(path); }
-        if self.paths.len() != before { self.prune_retired(); }
-    }
-
-    fn prune_retired(&mut self) {
-        for queue in [&mut self.readiness, &mut self.observations] {
-            queue.retain(|entry| self.paths.contains_key(&entry.path));
-            crate::collections::trim_deque(queue);
         }
         crate::collections::trim_map(&mut self.paths);
     }
 
     fn deadline(&self) -> Option<Instant> {
-        self.readiness.front().into_iter().chain(self.observations.front())
-            .map(|entry| entry.expires).min()
+        self.queues.iter().filter_map(|queue| queue.first_key_value().map(|(_, entry)| entry.expires)).min()
     }
 
-    fn len(&self) -> usize { self.readiness.len() + self.observations.len() }
+    fn len(&self) -> usize { self.queues[0].len() + self.queues[1].len() }
 
     fn admit(&mut self, now: Instant, id: &str, event: usize) -> bool {
         self.clear_expired(now);
-        let flag = 1 << event;
-        if self.paths.get(id).is_some_and(|events| events & flag != 0) { return false; }
-        if self.len() == 2048 { self.retire_first(); }
+        if self.paths.get(id).is_some_and(|events| events[event] != 0) { return false; }
+        if self.len() == 2048 {
+            let oldest = self.queues.iter_mut().filter(|queue| !queue.is_empty())
+                .min_by_key(|queue| *queue.first_key_value().unwrap().0).unwrap();
+            Self::remove_first(&mut self.paths, oldest);
+        }
         let id = self.paths.get_key_value(id).map(|(id, _)| Arc::clone(id))
             .unwrap_or_else(|| Arc::from(id));
-        *self.paths.entry(Arc::clone(&id)).or_default() |= flag;
-        // Each queue has a fixed lifetime, so timestamps from the scheduler
-        // keep its expirations ordered even when the two classes interleave.
-        let (queue, seconds) = if event < 2 {
-            (&mut self.readiness, 30)
-        } else {
-            (&mut self.observations, 300)
-        };
+        // A fixed lifetime per queue keeps creation and expiry in the same order.
         self.sequence += 1;
-        queue.push_back(DiagnosticExpiry {
+        self.paths.entry(Arc::clone(&id)).or_default()[event] = self.sequence;
+        let seconds = if event < 2 { 30 } else { 300 };
+        self.queues[event / 2].insert(self.sequence, DiagnosticExpiry {
             expires: now + std::time::Duration::from_secs(seconds),
-            sequence: self.sequence,
             path: id,
-            flag,
+            event,
         });
         true
     }
@@ -2519,12 +2496,11 @@ impl ClaimedSources {
 // Final request retirement owns every captured physical claim, including
 // ambiguous shared aliases intentionally absent from result projection.
 fn completion_claims<'a>(
-    task: Option<crate::pipeline::TaskId>,
     groups: &'a HashMap<String, Arc<SourceGroup>>,
-    claimed: &'a ClaimedSources,
+    final_claims: Option<&'a ClaimedSources>,
 ) -> impl Iterator<Item = &'a String> {
-    groups.keys().chain(task.is_none().then_some(&claimed.candidates).into_iter()
-        .flat_map(HashMap::keys).filter(move |path| !groups.contains_key(*path)))
+    groups.keys().chain(final_claims.into_iter()
+        .flat_map(|claimed| claimed.candidates.keys()).filter(move |path| !groups.contains_key(*path)))
 }
 
 struct AdmittedInput {
@@ -2573,7 +2549,6 @@ struct RootCompleted {
     request: u64,
     reply: Arc<super::cli::reporting::Reply<Outcome>>,
     batch: String,
-    id: crate::pipeline::TaskId,
     root_key: String,
     groups: HashMap<String, Arc<SourceGroup>>,
     completed: Completed,
@@ -2591,7 +2566,6 @@ struct CompletionContext {
     claimed: Arc<Mutex<ClaimedSources>>,
     groups: HashMap<String, Arc<SourceGroup>>,
     toast: Option<super::toast::Activity>,
-    task: Option<crate::pipeline::TaskId>,
 }
 
 struct Completed {
@@ -4213,13 +4187,12 @@ impl Scheduler {
         let Some((_, (root, scope))) = containing_root(&self.roots, &from) else { return Ok(()); };
         if !scope.contains_key(&to) || self.catalog.is_owned(&to) { return Ok(()); }
         let Some(previous) = self.catalog.observation_by_key(&from) else { return Ok(()); };
-        let Ok(Some(current)) = watch_candidate_for_path(new, Some(previous.change_usn)) else { return Ok(()); };
-        if quiet::content_changed(previous.size, previous.mtime, &previous.file_id(), previous.change_usn, &current) {
+        let Ok(Some(current)) = watch_candidate_for_path(new, Some(previous.baseline.change_usn)) else { return Ok(()); };
+        if previous.baseline.content_changed(&current) {
             return Ok(());
         }
         self.scan_options(root.deep)?.catalog_update(&self.catalog, scope, Some(&current.path))?;
-        self.catalog.remember_observation(&current.path, current.size, current.mtime, &current.observation.file_id,
-            current.observation.change_usn, quiet::is_boundary(&current));
+        self.catalog.remember_observation(&current.path, (&current).into(), quiet::is_boundary(&current));
         self.hub.completed_families.rename(&from, &to);
         let state = self.journal.state();
         let mut entries = state.volume_entries(&from, false);
@@ -4934,7 +4907,7 @@ impl Scheduler {
             .map(|entry| entry.change_usn)
             .or_else(|| self.pending.get(&id).map(|entry| entry.candidate.observation.change_usn))
             .or_else(|| captured.map(|value| value.observation.change_usn))
-            .or_else(|| previous.as_ref().map(|value| value.change_usn))
+            .or_else(|| previous.as_ref().map(|value| value.baseline.change_usn))
             .or_else(|| blocked.as_ref().map(|value| value.change_usn));
         let activity = self.hub.activities.bind(&id, || {
             self.pending.get(&id).map(|pending| pending.quiet.clone())
@@ -4982,13 +4955,7 @@ impl Scheduler {
         } else if let Some(before) = captured {
             !quiet::changed(before, &candidate)
         } else if let Some(before) = &previous {
-            !quiet::content_changed(
-                before.size,
-                before.mtime,
-                &before.file_id(),
-                before.change_usn,
-                &candidate,
-            )
+            !before.baseline.content_changed(&candidate)
         } else {
             blocked_unchanged
         };
@@ -5010,19 +4977,13 @@ impl Scheduler {
                 })?;
             }
             if recovery.is_none()
-                && previous.as_ref().map_or(captured.is_some(), |before| {
+                && previous.as_ref().map_or(captured.is_some(), |previous| {
+                    let before = &previous.baseline;
                     before.size != candidate.size || before.mtime != candidate.mtime
                         || before.change_usn != candidate.observation.change_usn
                 })
             {
-                self.catalog.remember_observation(
-                    &candidate.path,
-                    candidate.size,
-                    candidate.mtime,
-                    &candidate.observation.file_id,
-                    candidate.observation.change_usn,
-                    boundary,
-                );
+                self.catalog.remember_observation(&candidate.path, (&candidate).into(), boundary);
             }
             if let Some(pending) = self.pending.get_mut(&id) {
                 let now = admission_now();
@@ -5077,7 +5038,7 @@ impl Scheduler {
             || {
                 previous.as_ref().map_or_else(
                     || captured.is_some_and(|old| old.observation.file_id != candidate.observation.file_id || old.size > candidate.size),
-                    |old| old.file_id() != candidate.observation.file_id || old.size > candidate.size,
+                    |old| old.baseline.size > candidate.size || old.baseline.file_id(&mut [0; 32]) != candidate.observation.file_id,
                 )
             },
             |(_, old)| {
@@ -5112,14 +5073,7 @@ impl Scheduler {
             &candidate, observed_now, observed_at, new_identity, retry_unchanged, forced_content_change,
         );
         if recovery.is_none() {
-            self.catalog.remember_observation(
-                &candidate.path,
-                candidate.size,
-                candidate.mtime,
-                &candidate.observation.file_id,
-                candidate.observation.change_usn,
-                boundary,
-            );
+            self.catalog.remember_observation(&candidate.path, (&candidate).into(), boundary);
         }
         if became_active {
             self.journal.log(json!({
@@ -5608,8 +5562,8 @@ impl Scheduler {
             // journal event after restart can then be compared with the original input.
             if !verified.is_empty() && !missing_output && !pending.internal_recovery
                 && !revisit.contains_key(&id) && source.is_file() {
-                self.catalog.remember_observation(&pending.path, pending.size.max(0) as u64,
-                    pending.mtime, &pending.file_id, pending.change_usn, false);
+                let baseline = FileBaseline::new(pending.size.max(0) as u64, pending.mtime, &pending.file_id, pending.change_usn);
+                self.catalog.remember_observation(&pending.path, baseline, false);
             }
             let owner = id;
             let mut rebase = !revisit.contains_key(&owner);
@@ -5911,14 +5865,7 @@ impl Scheduler {
                 let boundary = quiet::is_boundary(&current);
                 pending.quiet.boundary_observation(&current, observed_now, observed_at,
                     self.settings.watch.boundary_confirmation_seconds);
-                self.catalog.remember_observation(
-                    &current.path,
-                    current.size,
-                    current.mtime,
-                    &current.observation.file_id,
-                    current.observation.change_usn,
-                    boundary,
-                );
+                self.catalog.remember_observation(&current.path, (&current).into(), boundary);
                 pending.candidate = current;
                 self.unpublished.insert(id.clone());
                 self.delay(id, pending, now);
@@ -5931,14 +5878,7 @@ impl Scheduler {
                 && (current.mtime != pending.candidate.mtime
                     || current.observation.change_usn != previous_usn)
             {
-                self.catalog.remember_observation(
-                    &current.path,
-                    current.size,
-                    current.mtime,
-                    &current.observation.file_id,
-                    current.observation.change_usn,
-                    quiet::is_boundary(&current),
-                );
+                self.catalog.remember_observation(&current.path, (&current).into(), quiet::is_boundary(&current));
             }
             if quiet::observation_changed(&pending.candidate, &current) {
                 self.unpublished.insert(id.clone());
@@ -5987,8 +5927,9 @@ impl Scheduler {
             prepared.push((id, pending));
         }
         // A successful admission ends this generation's readiness diagnostics.
-        // Prune both expiry queues once for the entire batch.
-        self.candidate_diagnostics.retire_admitted(prepared.iter().map(|(id, _)| id.as_str()));
+        if !self.candidate_diagnostics.paths.is_empty() {
+            for (id, _) in &prepared { self.candidate_diagnostics.retire_path(id, false); }
+        }
         Ok(prepared)
     }
 
@@ -6457,7 +6398,7 @@ impl Scheduler {
             deep: active.deep,
             root: active.root.clone(), recovery: active.recovery.clone(), password_scope: active.password_scope.clone(),
             password_signature: Arc::clone(&active.password_signature),
-            inputs, dirty, claimed: Arc::clone(&active.claimed), groups: root.groups, toast: active.toast.clone(), task: Some(root.id),
+            inputs, dirty, claimed: Arc::clone(&active.claimed), groups: root.groups, toast: None,
         };
         let result = self.apply_completion(&root.batch, context, root.completed);
         if let Some(group) = group {
@@ -6465,6 +6406,9 @@ impl Scheduler {
         }
         let (outcome, _) = result?;
         let active = &self.active[&root.batch];
+        // Only the root's Toast callback reads this reply. Release all other
+        // receipts before batching WAL waits with unrelated completions.
+        let outcome = if active.toast.is_some() { outcome } else { Outcome::default() };
         let mut claimed = active.claimed.lock().unwrap();
         let mut groups = active.groups.lock().unwrap();
         let mut retired = members;
@@ -6534,7 +6478,7 @@ impl Scheduler {
                     deep: active.deep,
                     root: active.root, recovery: active.recovery, password_scope: active.password_scope,
                     password_signature: active.password_signature,
-                    inputs: active.inputs, dirty: active.dirty, claimed: active.claimed, groups, toast: active.toast, task: None,
+                    inputs: active.inputs, dirty: active.dirty, claimed: active.claimed, groups, toast: active.toast,
                 }, completed).map(|(_, finish)| finish)
             });
         self.release_request_display_claims(batch);
@@ -6566,8 +6510,7 @@ impl Scheduler {
             &active.claimed, &mut active.inputs,
             |id, current| {
                 if active.dirty.get(id) == Some(&false) { active.dirty.remove(id); }
-                self.catalog.remember_observation(&current.path, current.size, current.mtime,
-                    &current.observation.file_id, current.observation.change_usn, quiet::is_boundary(current));
+                self.catalog.remember_observation(&current.path, current.into(), quiet::is_boundary(current));
             },
         );
         let mut dirty = std::mem::take(&mut active.dirty);
@@ -6620,7 +6563,7 @@ impl Scheduler {
             }
         }
         let groups = &active.groups;
-        let finish = active.toast.as_ref().filter(|_| active.task.is_none()).and_then(|toast| {
+        let finish = active.toast.as_ref().and_then(|toast| {
             toast.prepare_finish(
                 &completed.result,
                 completed.cancelled && coalesced_from.is_none(),
@@ -6629,8 +6572,10 @@ impl Scheduler {
             )
         });
         {
-            let claimed = active.claimed.lock().unwrap();
+            // A root finishes while the batch is still active. Only the final
+            // request (removed before joining) owns the remaining claims.
             let remaining = self.active.get(batch).map(|active| active.groups.lock().unwrap());
+            let claimed = remaining.is_none().then(|| active.claimed.lock().unwrap());
             let mut claims = self.hub.claims.lock().unwrap();
             let mut release = |path: &str| {
                 if remaining.as_ref().is_some_and(|groups| groups.members.contains_key(path)) { return; }
@@ -6638,15 +6583,13 @@ impl Scheduler {
                     claims.remove(path);
                 }
             };
-            for path in completion_claims(active.task, groups, &claimed) { release(path); }
+            for path in completion_claims(groups, claimed.as_deref()) { release(path); }
             for id in active.inputs.keys() { release(id); }
             crate::collections::trim_map(&mut claims);
-        }
-        // Changes observed during ownership are the next generation, not
-        // members of the completed request. Restore only their admission keys.
-        {
-            let claimed = active.claimed.lock().unwrap();
-            for path in completion_claims(active.task, groups, &claimed) {
+            drop(claims);
+            drop(remaining);
+            // Changes observed during ownership belong to the next generation.
+            for path in completion_claims(groups, claimed.as_deref()) {
                 if let Some(pending) = self.pending.get(path) {
                     if let Some(group) = groups.get(path).filter(|_| !completed.cancelled) {
                         pending.quiet.retry_head(path, &group.path);
@@ -8095,7 +8038,7 @@ impl Observer for WatchObserver {
         let reply = Arc::new(super::cli::reporting::Reply::default());
         self.hub.root_completed(RootCompleted {
             request,
-            reply: Arc::clone(&reply), batch: self.batch.to_string(), id, root_key: root, groups,
+            reply: Arc::clone(&reply), batch: self.batch.to_string(), root_key: root, groups,
             completed: Completed { cancelled: false, result: Ok(outcome), outputs },
         });
         let outcome = reply.wait().await?;
@@ -8126,7 +8069,7 @@ impl Observer for WatchObserver {
         // admission validates this generation before using it.
         let path = Path::new(path);
         let (current, generation) = crate::postprocess::watch_candidate_with_generation(path, Some(before.change_usn)).ok()??;
-        (!crate::postprocess::watch_source_changed(before.size, before.mtime, &before.file_id(), before.change_usn, &current))
+        (!before.source_changed(&current))
             .then(|| GeneratedSource::from_generation(path, &generation))
     }
 

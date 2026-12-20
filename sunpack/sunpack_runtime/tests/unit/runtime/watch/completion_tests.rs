@@ -87,7 +87,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         inputs: tests::admitted_inputs([head, tail, &shared, other].into_iter().map(|path|
             watch_candidate_for_path(path, None).unwrap().unwrap())),
         dirty: HashMap::new(), claimed: Arc::default(),
-        groups, toast: None, task: None,
+        groups, toast: None,
     };
     scheduler.apply_completion("one-batch", context, Completed {
         cancelled: false, result: Ok(outcome),  outputs,

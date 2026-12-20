@@ -22,13 +22,16 @@ using namespace sunpack::sevenzip;
 
 #ifdef SUP7Z_DEBUG
 namespace {
-thread_local bool reject_allocations = false;
+thread_local std::size_t reject_allocations = 0;
 }
 
 void* operator new(std::size_t size)
 {
-    if (!reject_allocations)
-        if (auto* memory = std::malloc(size ? size : 1)) return memory;
+    if (reject_allocations) {
+        --reject_allocations;
+        throw std::bad_alloc();
+    }
+    if (auto* memory = std::malloc(size ? size : 1)) return memory;
     throw std::bad_alloc();
 }
 void operator delete(void* memory) noexcept { std::free(memory); }
@@ -234,6 +237,8 @@ void check_completed_outputs_release_past_decoder_failure()
     {
         AsyncWriterConfig config;
         config.threads_per_volume = 1;
+        ExtractionReplay replay;
+        ExtractionReplayScope scope(&replay);
         auto writer = std::make_shared<AsyncFileWriter>(config);
         CMyComPtr<IInArchive> archive(new EntryArchive(L"entry", false));
         ExtractOutputTrace trace;
@@ -262,10 +267,16 @@ void check_completed_outputs_release_past_decoder_failure()
 #ifdef SUP7Z_DEBUG
         check(raw->directory_keys_built_for_test() == 1,
             "consecutive output files in the same directory share the directory check and key");
+        // Fail the parent-path allocation during directory sync, after the
+        // sweep has released 63 files. Receipt allocation can then succeed.
+        reject_allocations = 1;
 #endif
         raw->finalize_output();
         check(raw->files_written() == 64 && trace.items.front().failed &&
               trace.items.front().operation_result == kOpDataError, "finalization retains the failed receipt");
+        check(trace.last_hresult == E_OUTOFMEMORY && !trace.items[1].done &&
+              replay.initialized && replay.files.size() == 65 && replay.files.at(1).complete &&
+              !replay.files.at(0).complete, "directory sync retry preserves swept and pending file receipts");
     }
     std::filesystem::remove_all(root);
 }
@@ -912,9 +923,9 @@ void check_output_allocation_failures()
         CMyComPtr<IArchiveExtractCallback> callback(new ExtractToDiskCallback(
             archive, L"", win32_extended_path(root.wstring()), {}, trace, 1, std::make_shared<AsyncFileWriter>()));
         CMyComPtr<ISequentialOutStream> stream;
-        reject_allocations = true;
+        reject_allocations = 1;
         const auto hr = callback->GetStream(0, &stream, kExtractMode);
-        reject_allocations = false;
+        reject_allocations = 0;
         check(hr == E_OUTOFMEMORY && !stream && trace.last_hresult == E_OUTOFMEMORY,
               "member name allocation failure reaches memory recovery through COM");
     }
@@ -932,9 +943,9 @@ void check_output_allocation_failures()
     stream.Release();
     check(accepted && callback->SetOperationResult(kOpOk) == S_OK, "receipt fixture wrote a file");
     job.revoked.store(true);
-    reject_allocations = true;
+    reject_allocations = SIZE_MAX;
     raw->finalize_output();
-    reject_allocations = false;
+    reject_allocations = 0;
     {
         std::ifstream file(root / L"entry", std::ios::binary);
         check(file.get() == 'x' && replay.receipt_allocation_failed,

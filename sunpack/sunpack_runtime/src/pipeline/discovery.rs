@@ -427,13 +427,11 @@ pub(super) fn discover_ready(
             })
             .collect();
         let mut covered = covered.into_iter();
-        scopes.retain(|scope| {
-            let covered = covered.next().unwrap();
-            if covered && retain_task_context {
-                logical_scopes.insert(scope.key().to_owned(), scope.clone());
+        for scope in scopes.extract_if(.., |_| covered.next().unwrap()) {
+            if retain_task_context {
+                logical_scopes.insert(scope.key().to_owned(), scope);
             }
-            !covered
-        });
+        }
     }
     let roots: HashMap<_, _> = if files.is_empty() {
         HashMap::new()
@@ -529,6 +527,7 @@ pub(super) fn discover_ready(
         if index == groups.len() { groups.push(Vec::new()); }
         groups[index].push((position, scope, targets));
     }
+    drop(owners);
     let build_group = |group| build_scope_group(group, &shared_roots, options, request, candidates, retain_task_context);
     let completed = if groups.len() <= 1 {
         build_group(groups.pop().unwrap_or_default())?
@@ -538,6 +537,7 @@ pub(super) fn discover_ready(
         completed.sort_unstable_by_key(|row| row.0);
         completed
     };
+    drop(shared_roots);
     // Main resolves one combined table. Consume each scope as it merges;
     // Watch buckets keep their separate read boundaries.
     let combine_tables = request.watch_catalog.is_none();
@@ -555,20 +555,30 @@ pub(super) fn discover_ready(
     if !logical_scopes.is_empty() {
         retain_logical_retry_scopes(logical_scopes.into_values(), &mut retry_scopes);
     }
-    let first = if let (Some(emit), [table]) = (ready, tables.as_mut_slice()) {
-        if prepared_tasks.is_empty() && table.read_scopes.is_empty() {
-            let mut scope = Discovered::prepare(table, &verified, request, false)?;
-            let mut tasks = scope.take_settled(table);
+    let overlapping_views = tables.len() > 1 && request.config.filesystem.read_views.has_mapped_views();
+    if tables.len() == 1 {
+        let mut table = tables.pop().unwrap();
+        let prepared = if let Some(emit) = ready.filter(|_| prepared_tasks.is_empty() && table.read_scopes.is_empty()) {
+            let mut scope = Discovered::prepare(&mut table, &verified, request, false)?;
+            let mut tasks = scope.take_settled(&table);
             if !tasks.is_empty() {
                 assign_retry_scopes(&mut tasks, &retry_scopes);
                 emit(tasks);
             }
             Some(scope)
-        } else { None }
-    } else { None };
-    Discovered::project_into(&mut tables, candidates, &verified, request, false, first, |scoped| result.absorb(scoped))?;
+        } else { None };
+        result.absorb(Discovered::project(table, candidates, &verified, request, false, prepared)?);
+    } else if !tables.is_empty() {
+        // Only a single table can have streamed early tasks. Independent
+        // tables share the scan budget and return in discovery order.
+        let rows = crate::scan::dispatch::scan(tables, NativeCandidateTable::scan_bytes, &request.cancel,
+            |table| Some(Discovered::project(table, candidates, &verified, request, false, None)));
+        request.cancel.check_io()?;
+        for (_, scoped) in rows { result.absorb(scoped?); }
+    }
+    drop(verified);
     assign_retry_scopes(&mut result.tasks, &retry_scopes);
-    let overlapping_views = tables.len()>1 && request.config.filesystem.read_views.has_mapped_views();
+    drop(retry_scopes);
     let has_prepared = !prepared_tasks.is_empty();
     if has_prepared {
         suppress_prepared_continuations(&prepared_tasks, &mut result.tasks);
@@ -708,10 +718,10 @@ impl OutputDiscovery {
     pub(super) fn discover(self, candidates: &CandidateSet, request: &Request) -> io::Result<Discovered> {
         let Self { root, raw, filtered } = self;
         let mut passwords = VerifiedPasswords::new();
-        let mut table = directory_table(&root, &filtered, &raw, None, candidates, &mut passwords, request)?;
+        let table = directory_table(&root, &filtered, &raw, None, candidates, &mut passwords, request)?;
         drop(filtered);
-        let mut result = Discovered::default();
-        result.project(std::slice::from_mut(&mut table), candidates, &passwords, request, true)?;
+        let mut result = Discovered::project(table, candidates, &passwords, request, true, None)?;
+        drop(passwords);
         Self::authorize(root, raw, request, &mut result);
         Ok(result)
     }
@@ -837,7 +847,7 @@ pub(super) fn retry_volume(
         seed.into_owned(),
         filesystem_logical_name(&original.entry_path),
     )]);
-    let mut table = directory_table(&context.scope.root, &filtered, &raw, Some(targets), candidates, &mut verified, request)?;
+    let table = directory_table(&context.scope.root, &filtered, &raw, Some(targets), candidates, &mut verified, request)?;
     let has_views = !table.read_scopes.is_empty();
     let original_key = path_key(&original.entry_path);
     let head_identity = |head: Option<&InputExtent>| {
@@ -876,8 +886,7 @@ pub(super) fn retry_volume(
         })
     };
     if has_views {
-        let mut discovered = Discovered::default();
-        discovered.project(std::slice::from_mut(&mut table), candidates, &verified, request, false)?;
+        let discovered = Discovered::project(table, candidates, &verified, request, false, None)?;
         for mut task in discovered.tasks {
             if let Some(index) = task.inputs.iter().position(&matches) {
                 if task.inputs.len() > 1 {
@@ -919,12 +928,13 @@ pub(super) fn find_watch_volume(
     };
     let mut verified = HashMap::new();
     let targets = FileTargets::new(vec![(path.to_string(), filesystem_logical_name(&path))]);
-    let mut table = directory_table(&scope.root, &filtered, &raw, Some(targets), candidates, &mut verified, request)?;
-    let mut discovered = Discovered::default();
+    let table = directory_table(&scope.root, &filtered, &raw, Some(targets), candidates, &mut verified, request)?;
+    drop(filtered);
     // Reuse the complete projection, including embedded members and carriers.
     // This is a dependency lookup for an already admitted source; it neither
     // discovers unrelated arrivals nor traverses any output recursively.
-    discovered.project(std::slice::from_mut(&mut table), candidates, &verified, request, false)?;
+    let mut discovered = Discovered::project(table, candidates, &verified, request, false, None)?;
+    drop(verified);
     if let Some(error) = discovered.errors.first() { return Err(io::Error::other(error.message.clone())); }
     if discovered.tasks.is_empty() || (!retry_incomplete && !discovered.tasks.iter().flat_map(|task| &task.inputs).any(|logical|
         logical.failure.is_none() && (logical.input.mode.structured()
@@ -950,7 +960,7 @@ pub(super) fn find_watch_volume(
             }
         }
     }
-    let plan = PreparedVolumePlan { path: path_key(&path), generations, tasks: discovered.tasks };
+    let plan = PreparedVolumePlan { path: seed_key, generations, tasks: discovered.tasks };
     Ok(Some(Arc::new(super::PreparedVolume(std::sync::Mutex::new(Some(plan))))))
 }
 
@@ -1072,7 +1082,6 @@ enum ProjectedRow { Task(Task), Error(InputError, HashSet<String>) }
 struct PreparedScope {
     discovered: Discovered,
     batch: NativeEmbeddedBatch,
-    embedded_tasks: Vec<Task>,
     admission: EmbeddedAdmission,
     inventories: Vec<read_views::RecursiveViews>,
 }
@@ -1101,84 +1110,59 @@ impl PreparedScope {
 
 impl Discovered {
     fn absorb(&mut self, scoped: Self) {
-        self.tasks.extend(scoped.tasks);
-        self.blocked_paths.extend(scoped.blocked_paths);
+        if self.tasks.is_empty() { self.tasks = scoped.tasks; }
+        else { self.tasks.extend(scoped.tasks); }
+        if self.blocked_paths.is_empty() { self.blocked_paths = scoped.blocked_paths; }
+        else { self.blocked_paths.extend(scoped.blocked_paths); }
         self.errors.extend(scoped.errors);
     }
 
     fn project(
-        &mut self,
-        tables: &mut [NativeCandidateTable],
-        candidates: &CandidateSet,
-        verified: &VerifiedPasswords,
-        request: &Request,
-        recursive: bool,
-    ) -> io::Result<()> {
-        Self::project_into(tables, candidates, verified, request, recursive, None, |scoped| self.absorb(scoped))
-    }
-
-    fn project_into(
-        tables: &mut [NativeCandidateTable],
+        mut table: NativeCandidateTable,
         candidates: &CandidateSet,
         verified: &VerifiedPasswords,
         request: &Request,
         recursive: bool,
         prepared: Option<PreparedScope>,
-        mut emit: impl FnMut(Self),
-    ) -> io::Result<()> {
-        let project = |mut table: NativeCandidateTable, prepared: Option<PreparedScope>| -> io::Result<Self> {
-            let mut scope = match prepared {
-                Some(prepared) => prepared,
-                None => Self::prepare(&mut table, verified, request, recursive)?,
-            };
-            while scope.batch.len() > 0 {
-                request.cancel.check_io()?;
-                let rows = scope.batch.scan_frontier(&mut table, |table, row| {
-                    Self::project_row(table, row, candidates, verified)
-                })?;
-                for row in rows {
-                    match row {
-                        Some(ProjectedRow::Task(task)) => scope.embedded_tasks.push(task),
-                        Some(ProjectedRow::Error(error, paths)) => {
-                            scope.discovered.errors.push(error);
-                            scope.discovered.blocked_paths.extend(paths);
-                        }
-                        None => {}
-                    }
-                }
-            }
-            let PreparedScope { discovered: mut scoped, batch, mut embedded_tasks, admission, inventories } = scope;
-            let mut needs_merge = scoped.finish(&mut table, batch, &mut embedded_tasks, candidates, verified)?;
-            if !table.read_scopes.is_empty() {
-                let mut masks = HashMap::new();
-                let mut inventories = inventories.into_iter();
-                let scopes = table.take_read_scopes();
-                for scope in &scopes {
-                    needs_merge |= read_views::discover(scope, &table, candidates,
-                        verified, request, admission, inventories.next(), &mut scoped, &mut masks)?;
-                }
-                read_views::refine_stream_masks(&mut scoped.tasks, request.deep, &masks)?;
-            }
-            drop(table);
-            if needs_merge && scoped.tasks.len() > 1 {
-                merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
-            }
-            Ok(scoped)
+    ) -> io::Result<Self> {
+        let mut scope = match prepared {
+            Some(prepared) => prepared,
+            None => Self::prepare(&mut table, verified, request, recursive)?,
         };
-        if tables.len() == 1 {
-            emit(project(std::mem::take(&mut tables[0]), prepared)?);
-        } else if !tables.is_empty() {
-            // Independent roots use the same physical-core budget as files.
-            // No thread waits on another root to scan or resolve its own peers.
-            let mut first = prepared;
-            let work = tables.iter_mut().map(|table| (std::mem::take(table), first.take()));
-            let rows = crate::scan::dispatch::scan(work, |(table, _)| table.scan_bytes(),
-                &request.cancel, |(table, scope)| Some(project(table, scope)));
+        let mut embedded_tasks = Vec::new();
+        while scope.batch.len() > 0 {
             request.cancel.check_io()?;
-            // Recursive authorization and reporting consume original table order.
-            for (_, result) in rows { emit(result?); }
+            let rows = scope.batch.scan_frontier(&mut table, |table, row| {
+                Self::project_row(table, row, candidates, verified)
+            })?;
+            for row in rows {
+                match row {
+                    Some(ProjectedRow::Task(task)) => embedded_tasks.push(task),
+                    Some(ProjectedRow::Error(error, paths)) => {
+                        scope.discovered.errors.push(error);
+                        scope.discovered.blocked_paths.extend(paths);
+                    }
+                    None => {}
+                }
+            }
         }
-        Ok(())
+        let PreparedScope { discovered: mut scoped, batch, admission, inventories } = scope;
+        let mut needs_merge = scoped.finish(&mut table, batch, embedded_tasks, candidates, verified)?;
+        if !table.read_scopes.is_empty() {
+            let mut masks = HashMap::new();
+            let mut inventories = inventories.into_iter();
+            let scopes = table.take_read_scopes();
+            for scope in &scopes {
+                needs_merge |= read_views::discover(scope, &table, candidates,
+                    verified, request, admission, inventories.next(), &mut scoped, &mut masks)?;
+            }
+            read_views::refine_stream_masks(&mut scoped.tasks, request.deep, &masks)?;
+        }
+        drop(table);
+        if needs_merge && scoped.tasks.len() > 1 {
+            merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
+        }
+        Ok(scoped)
     }
 
     fn prepare(
@@ -1230,7 +1214,7 @@ impl Discovered {
         };
         Ok(PreparedScope {
             discovered, batch: table.prepare_embedded(&mut routes, admission, request.deep),
-            embedded_tasks: Vec::new(), admission, inventories,
+            admission, inventories,
         })
     }
 
@@ -1264,7 +1248,7 @@ impl Discovered {
         &mut self,
         table: &mut NativeCandidateTable,
         batch: NativeEmbeddedBatch,
-        embedded_tasks: &mut Vec<Task>,
+        mut embedded_tasks: Vec<Task>,
         candidates: &CandidateSet,
         verified: &VerifiedPasswords,
     ) -> io::Result<bool> {
@@ -1330,7 +1314,8 @@ impl Discovered {
                     !task.owned_paths.iter().any(|path| is_replaced(path))
                 }
             });
-            self.tasks.append(embedded_tasks);
+            if self.tasks.is_empty() { self.tasks = embedded_tasks; }
+            else { self.tasks.append(&mut embedded_tasks); }
         }
         Ok(shared_inputs)
     }

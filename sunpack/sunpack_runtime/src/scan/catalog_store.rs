@@ -1,5 +1,5 @@
 //! Disposable filename cache. Reuses the Watch journal writer on a separate stream.
-use super::catalog::{CatalogInput, CatalogRowView, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
+use super::catalog::{CatalogInput, CatalogRowView, FileBaseline, NativeWatchObservation, ScopeCatalog};
 use super::directory::DirectoryEntryRecord;
 use crate::io::scratch::Spool;
 use crate::path_keys::path_key;
@@ -34,7 +34,7 @@ struct StoredRow {
     size: Option<u64>,
     mtime_ns: Option<u64>,
     observed: Option<Box<NativeWatchObservation>>,
-    generated: Option<Box<GeneratedBaseline>>,
+    generated: Option<Box<FileBaseline>>,
 }
 impl StoredRow {
     fn insert(self, catalog: &mut ScopeCatalog) {
@@ -338,7 +338,7 @@ struct CatalogRows<'a>(&'a HashMap<String, ScopeCatalog>);
 impl Serialize for CatalogRows<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map =
-            serializer.serialize_map(Some(self.0.keys().filter(|key| !key.is_empty()).count()))?;
+            serializer.serialize_map(Some(self.0.len() - usize::from(self.0.contains_key(""))))?;
         for (scope, table) in self.0.iter().filter(|(key, _)| !key.is_empty()) {
             map.serialize_entry(scope, &ScopeRows(table))?;
         }

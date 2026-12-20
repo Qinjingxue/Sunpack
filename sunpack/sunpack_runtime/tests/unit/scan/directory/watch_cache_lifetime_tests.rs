@@ -164,8 +164,7 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     catalog.set_cursor(&scope, "root-id".into(), "volume".into(), 42, 99);
     let file_path = file.to_str().unwrap();
     let observation = catalog.observation(file_path).unwrap();
-    catalog.remember_observation(file_path, observation.size, observation.mtime,
-        &observation.file_id(), observation.change_usn, true);
+    catalog.remember_observation(file_path, observation.baseline, true);
     assert!(!catalog.commit_pending());
 
     catalog.close();
@@ -204,14 +203,13 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     let catalog = NativeWatchCatalog::new(&state, None);
     let options = NativeDirectoryScanOptions::default();
     options.catalog_baseline(&catalog, &scope, None).unwrap();
-    let original = catalog.observation(file.to_str().unwrap()).unwrap();
+    let original = catalog.observation(file.to_str().unwrap()).unwrap().baseline;
     fs::write(&file, b"changed while explicitly paused").unwrap();
     options.catalog_baseline(&catalog, &scope, file.to_str()).unwrap();
-    let adopted = catalog.observation(file.to_str().unwrap()).unwrap();
+    let adopted = catalog.observation(file.to_str().unwrap()).unwrap().baseline;
     assert_ne!(adopted.size, original.size);
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();
-    assert!(!crate::postprocess::watch_content_changed(adopted.size, adopted.mtime,
-        &adopted.file_id(), adopted.change_usn, &current));
+    assert!(!adopted.content_changed(&current));
     assert!(!catalog.is_owned(file.to_str().unwrap()));
     assert!(catalog.generated_observation(file.to_str().unwrap()).is_none());
     fs::write(&file, b"a later active edit remains eligible").unwrap();
@@ -219,8 +217,7 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     assert!(errors.is_empty());
     assert_eq!(arrivals, vec![file.to_str().unwrap().to_owned()]);
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();
-    assert!(crate::postprocess::watch_content_changed(adopted.size, adopted.mtime,
-        &adopted.file_id(), adopted.change_usn, &current));
+    assert!(adopted.content_changed(&current));
     // A deletion between enumeration and identity capture must retire the
     // earlier observation, even if the enumerated size and mtime match.
     let departing = file.clone();

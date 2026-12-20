@@ -104,20 +104,35 @@ impl QuietSummary {
 
 /// Accepted-event metadata, independent of a newer directory scan.
 #[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub(crate) struct NativeWatchObservation {
-    // Accepted-event metadata must survive a newer scan until admission. It is
-    // a different version from the directory view, not a second directory row.
-    pub size: u64,
-    pub mtime: f64,
-    file_id: FileId,
-    pub change_usn: i64,
+    pub baseline: FileBaseline,
     #[serde(skip)]
     pub quiet: QuietSummary,
 }
 
-impl NativeWatchObservation {
-    pub(crate) fn file_id(&self) -> String {
-        self.file_id.text(&mut [0; 32]).to_owned()
+// Generated outputs keep the original baseline even as Watch admits newer observations.
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
+pub(crate) struct FileBaseline {
+    pub size: u64,
+    pub mtime: f64,
+    file_id: FileId,
+    pub change_usn: i64,
+}
+
+impl From<&crate::postprocess::WatchCandidateRow> for FileBaseline {
+    fn from(row: &crate::postprocess::WatchCandidateRow) -> Self {
+        Self::new(row.size, row.mtime, &row.observation.file_id, row.observation.change_usn)
+    }
+}
+
+impl FileBaseline {
+    pub(crate) fn new(size: u64, mtime: f64, id: &str, change_usn: i64) -> Self {
+        Self { size, mtime, file_id: FileId::new(id), change_usn }
+    }
+
+    pub(crate) fn file_id<'a>(&'a self, buffer: &'a mut [u8; 32]) -> &'a str {
+        self.file_id.text(buffer)
     }
 
     pub(super) fn physical_id(&self) -> Option<[u8; 16]> {
@@ -127,43 +142,15 @@ impl NativeWatchObservation {
         Some(bytes)
     }
 
-    fn new(size: u64, mtime: f64, file_id: FileId, change_usn: i64) -> Self {
-        Self {
-            size,
-            mtime,
-            file_id,
-            change_usn,
-            quiet: QuietSummary::default(),
-        }
-    }
-    fn update(&mut self, size: u64, mtime: f64, file_id: FileId, change_usn: i64) {
-        self.size = size;
-        self.mtime = mtime;
-        self.file_id = file_id;
-        self.change_usn = change_usn;
-    }
-}
-
-#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(super) struct GeneratedBaseline {
-    size: u64,
-    mtime: f64,
-    file_id: FileId,
-    pub(super) usn: i64,
-}
-
-impl GeneratedBaseline {
-    pub(super) fn new(size: u64, mtime: f64, id: &str, usn: i64) -> Self {
-        Self { size, mtime, file_id: FileId::new(id), usn }
+    pub(crate) fn content_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
+        crate::postprocess::watch_content_changed(
+            self.size, self.mtime, self.file_id(&mut [0; 32]), self.change_usn, current,
+        )
     }
 
-    pub(super) fn observation(&self) -> NativeWatchObservation {
-        NativeWatchObservation::new(self.size, self.mtime, self.file_id.clone(), self.usn)
-    }
-
-    pub(super) fn source_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
+    pub(crate) fn source_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
         crate::postprocess::watch_source_changed(
-            self.size, self.mtime, self.file_id.text(&mut [0; 32]), self.usn, current,
+            self.size, self.mtime, self.file_id(&mut [0; 32]), self.change_usn, current,
         )
     }
 }
@@ -181,38 +168,25 @@ pub(super) struct CatalogRow {
 impl CatalogRow {
     pub fn name(&self) -> &str { &self.name }
 
-    pub fn remember_observation(
-        &mut self,
-        size: u64,
-        mtime: f64,
-        file_id: &str,
-        change_usn: i64,
-        phase_boundary: bool,
-    ) -> bool {
-        let file_id = FileId::new(file_id);
-        let unchanged = self.observation.as_ref().is_some_and(|old| {
-            old.size == size
-                && old.mtime == mtime
-                && old.change_usn == change_usn
-                && old.file_id == file_id
-        });
-        if !unchanged {
+    pub fn remember_observation(&mut self, baseline: FileBaseline, phase_boundary: bool) -> bool {
+        let changed = self.observation.as_ref().is_none_or(|old| old.baseline != baseline);
+        if changed {
             self.cheap_anchor = None;
             crate::io::reader::invalidate_reader_path(|| self.path());
         }
         let observation = match self.observation.as_mut() {
             Some(observation) => {
-                observation.update(size, mtime, file_id, change_usn);
+                if changed { observation.baseline = baseline; }
                 observation
             }
-            None => self.observation.insert(Box::new(NativeWatchObservation::new(
-                size, mtime, file_id, change_usn,
-            ))),
+            None => self.observation.insert(Box::new(NativeWatchObservation {
+                baseline, quiet: QuietSummary::default(),
+            })),
         };
         if phase_boundary {
             observation.quiet.end_phase();
         }
-        !unchanged
+        changed
     }
     pub fn path(&self) -> String {
         let mut path = String::with_capacity(self.parent.len() + self.name.len());
@@ -273,7 +247,7 @@ impl CatalogRow {
     }
 }
 
-pub(super) struct CatalogRowView<'a>(pub &'a CatalogRow, pub Option<&'a GeneratedBaseline>);
+pub(super) struct CatalogRowView<'a>(pub &'a CatalogRow, pub Option<&'a FileBaseline>);
 
 impl Serialize for CatalogRowView<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -352,7 +326,7 @@ impl CatalogBucket {
 #[derive(Default)]
 pub(super) struct ScopeCatalog {
     pub rows: BTreeMap<Arc<str>, CatalogRow>,
-    pub generated: BTreeMap<Arc<str>, GeneratedBaseline>,
+    pub generated: BTreeMap<Arc<str>, FileBaseline>,
     pub buckets: HashMap<Box<str>, CatalogBucket>,
     parents: HashSet<Arc<str>>,
     pub persistent_len: usize,
@@ -411,7 +385,7 @@ impl ScopeCatalog {
         any
     }
 
-    pub fn set_generated(&mut self, key: &str, baseline: GeneratedBaseline) {
+    pub fn set_generated(&mut self, key: &str, baseline: FileBaseline) {
         let (stored_key, _) = self.rows.get_key_value(key).expect("generated catalog row");
         self.generated.insert(Arc::clone(stored_key), baseline);
     }
@@ -486,7 +460,13 @@ impl ScopeCatalog {
                     return;
                 }
                 let (key, mut old) = slot.remove_entry();
-                observation = old.observation.take();
+                // A directory replacing a file cannot inherit its accepted
+                // identity or remain a generated archive dependency.
+                if old.is_dir() != record.is_dir {
+                    self.generated.remove(key.as_ref());
+                } else {
+                    observation = old.observation.take();
+                }
                 if reuse_indexes {
                     ready = old.flags & READY_MEMBER;
                     self.release_parent(&old);
