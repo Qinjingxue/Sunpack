@@ -401,11 +401,9 @@ WorkerArchiveInput read_archive_input(wire::RequestReader& reader) {
 }
 
 struct WorkerRequest {
-    std::string worker_command;
     std::string job_id;
     bool from_watch = false;
     std::string output_volume_key;
-    std::string process_mode = "normal";
     std::wstring output_dir;
     std::optional<std::wstring> verified_password;
     std::wstring codepage;
@@ -426,19 +424,31 @@ struct WorkerRequest {
     }
 };
 
-WorkerRequest parse_worker_request(wire::RequestReader& reader) {
+// Control fields belong to the command loop, never to queued or parked jobs.
+struct WorkerMessage {
     WorkerRequest request;
+    std::string command;
+    std::string_view mode = "normal";
+};
+
+constexpr std::string_view process_mode(std::string_view mode) noexcept {
+    return mode == "background" ? "background" : mode == "high" ? "high" : "normal";
+}
+
+WorkerMessage read_message(wire::RequestReader& reader) {
+    WorkerMessage message;
+    auto& request = message.request;
     bool has_archive_input = false;
     std::vector<std::size_t> layout_password_domains;
     auto read_indices = [&](std::vector<std::size_t>& indices) {
         read_array(reader, [&] { indices.push_back(static_cast<std::size_t>(reader.number())); });
     };
     read_object(reader, [&](auto key) {
-        if (key == "worker_command") request.worker_command = reader.text();
+        if (key == "worker_command") message.command = reader.text();
         else if (key == "job_id") request.job_id = reader.text();
         else if (key == "origin") request.from_watch = reader.text() == "watch";
         else if (key == "output_volume_key") request.output_volume_key = reader.text();
-        else if (key == "mode") request.process_mode = reader.text();
+        else if (key == "mode") message.mode = process_mode(reader.text());
         else if (key == "output_dir") request.output_dir = utf8_to_wide(reader.text());
         else if (key == "password") request.verified_password = utf8_to_wide(reader.text());
         else if (key == "codepage") request.codepage = utf8_to_wide(reader.text());
@@ -471,9 +481,9 @@ WorkerRequest parse_worker_request(wire::RequestReader& reader) {
         if (!valid) request.archive_input.validation_error = "invalid layout password domain";
         plan.layout_password_domains = std::move(layout_password_domains);
     }
-    if (!has_archive_input && request.worker_command.empty())
+    if (!has_archive_input && message.command.empty())
         request.archive_input.validation_error = "archive_input descriptor is required";
-    return request;
+    return message;
 }
 
 constexpr std::size_t kManifestChunkBytes = 512 * 1024;
@@ -2092,13 +2102,7 @@ std::size_t native_worker_capacity() {
     return native_logical_processor_count();
 }
 
-std::string requested_native_process_mode() {
-    const char* configured = std::getenv("SUNPACK_NATIVE_PROCESS_MODE");
-    const std::string mode = configured ? std::string(configured) : "normal";
-    return mode == "background" || mode == "high" ? mode : "normal";
-}
-
-bool apply_native_process_mode(const std::string& mode) noexcept {
+bool apply_native_process_mode(std::string_view mode) noexcept {
 #ifdef _WIN32
     HANDLE process = GetCurrentProcess();
     if (mode == "background") {
@@ -2165,7 +2169,7 @@ public:
     NativeJobExecutor(const NativeJobExecutor&) = delete;
     NativeJobExecutor& operator=(const NativeJobExecutor&) = delete;
 
-    void submit(WorkerRequest request) {
+    void submit(WorkerRequest&& request) {
         const std::string job_id = request.job_id;
         bool rejected_for_capacity = false;
         {
@@ -2945,29 +2949,6 @@ private:
     bool stopping_ = false;
 };
 
-void run_message(
-    WorkerRequest request,
-    NativeJobExecutor& executor
-) {
-    const std::string& command = request.worker_command;
-    if (command == "cancel") {
-        executor.cancel(request.job_id);
-        return;
-    }
-    if (command == "set_process_mode") {
-        std::string mode = request.process_mode;
-        if (mode != "background" && mode != "high") {
-            mode = "normal";
-        }
-        const bool applied = apply_native_process_mode(mode);
-        print_frame((wire::object() + wire::key("type") + wire::text("process_mode_ack") + wire::key("mode")) + wire::text(mode) +
-            wire::key("applied") + wire::boolean(applied) + wire::end());
-        return;
-    }
-    // Native owns queued work and completion is reported through native events/results.
-    executor.submit(std::move(request));
-}
-
 int main() {
     // Return the SDK's temporary BSTR allocations to the heap on SysFreeString.
     SetOaNoCache();
@@ -2976,7 +2957,8 @@ int main() {
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::cerr.tie(nullptr);
-    const std::string requested_process_mode = requested_native_process_mode();
+    const char* configured = std::getenv("SUNPACK_NATIVE_PROCESS_MODE");
+    const auto requested_process_mode = process_mode(configured ? configured : "normal");
     const bool process_mode_applied = apply_native_process_mode(requested_process_mode);
     const auto worker_count = native_worker_capacity();
     const auto memory_reserve_bytes = sunpack::sevenzip::NativeMemoryManager::default_reserve_bytes(worker_count);
@@ -3008,19 +2990,25 @@ int main() {
         for (;;) {
             g_output.check();
             if (!reader.start()) break;
-            WorkerRequest request;
             try {
-                request = parse_worker_request(reader);
+                auto message = read_message(reader);
+                g_output.check();
+                if (message.command == "shutdown") {
+                    shutdown = true;
+                    break;
+                }
+                if (message.command == "cancel") {
+                    executor.cancel(message.request.job_id);
+                } else if (message.command == "set_process_mode") {
+                    const bool applied = apply_native_process_mode(message.mode);
+                    print_frame(wire::object() + wire::key("type") + wire::text("process_mode_ack") +
+                        wire::key("mode") + wire::text(message.mode) + wire::key("applied") + wire::boolean(applied) + wire::end());
+                } else {
+                    executor.submit(std::move(message.request));
+                }
             } catch (const wire::AbandonedRequest&) {
                 reader.retire_request();
-                continue;
             }
-            g_output.check();
-            if (request.worker_command == "shutdown") {
-                shutdown = true;
-                break;
-            }
-            run_message(std::move(request), executor);
         }
         executor.stop(/*cancel_pending_jobs=*/false);
         g_output.check();

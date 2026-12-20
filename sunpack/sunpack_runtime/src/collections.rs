@@ -24,6 +24,12 @@ pub(crate) fn trim_deque<T>(queue: &mut VecDeque<T>) {
     }
 }
 
+pub(crate) fn trim_vec<T>(values: &mut Vec<T>) {
+    if trim_target(values.len(), values.capacity()).is_some() {
+        values.shrink_to_fit();
+    }
+}
+
 // Reverse-index keys usually belong to one entry. Allocate an ordered set
 // only when the key is shared.
 pub(crate) enum SmallOrderedSet<T> {

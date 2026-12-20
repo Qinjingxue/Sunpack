@@ -5579,19 +5579,12 @@ impl Scheduler {
             let mut recoveries = HashMap::with_capacity(verified.len());
             for output in &verified {
                 let output_scope = NativeDiscoveryScope::new((*output).clone(), None, Vec::new());
-                let Ok(paths) = recovery_scan_paths(
-                    &self.journal, &pending.path, output,
-                    crate::scan::directory::scope_file_paths(&output_scope),
-                ) else {
-                    continue 'pending;
-                };
-                for path in paths {
-                    let path = path.to_string_lossy().into_owned();
-                    if !pending.completed_sources.contains(&path)
-                        && fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0)
-                    {
+                if recovery_scan_paths(&self.journal, &pending.path, &output_scope, |path| {
+                    if !pending.completed_sources.contains(&path) {
                         revisit.insert(watch_path_key(&path), path);
                     }
+                }).is_err() {
+                    continue 'pending;
                 }
                 recoveries.insert(watch_path_key(output).trim_end_matches('\\').to_owned(), Arc::new(Recovery {
                     max_depth: None,
@@ -8651,16 +8644,17 @@ fn recover_flattens(
 fn recovery_scan_paths(
     journal: &journal::Journal,
     owner: &str,
-    root: &str,
-    result: io::Result<(Vec<PathBuf>, Vec<crate::io::directory_errors::DirectoryReadError>)>,
-) -> io::Result<Vec<PathBuf>> {
-    match result {
-        Ok((paths, errors)) => {
+    scope: &NativeDiscoveryScope,
+    visit: impl FnMut(String) + Send,
+) -> io::Result<()> {
+    let root = &scope.root;
+    match crate::scan::directory::scan_recovery_files(scope, visit) {
+        Ok(errors) => {
             for (operation, path, error) in errors {
                 journal.log(json!({"event":"crash_resume_scan_failed", "owner_path":owner,
                     "root":root, "operation":operation, "path":path, "error":error}));
             }
-            Ok(paths)
+            Ok(())
         }
         Err(error) => {
             journal.log(json!({"event":"crash_resume_scan_failed", "owner_path":owner,

@@ -95,10 +95,17 @@ impl<I: Send, T: Send> Page<'_, I, T> {
                         self.drive(scope, run);
                     });
                 }
+                // The last file can outlive all its siblings. Its input
+                // has moved out, so the work allocation can go now.
+                if queue.work.len() == 0 { queue.work = Default::default(); }
                 drop(queue);
                 if let Some(outcome) = run(item) { completed.push((position, outcome)); }
             }
-            if !completed.is_empty() { self.results.lock().unwrap().append(&mut completed); }
+            if !completed.is_empty() {
+                let mut results = self.results.lock().unwrap();
+                if results.is_empty() { *results = completed; }
+                else { results.append(&mut completed); }
+            }
         });
     }
 }

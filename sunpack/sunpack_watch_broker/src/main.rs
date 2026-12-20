@@ -598,14 +598,15 @@ fn handle_request(
                 response.reasons_without_close = reasons.without_close;
             }
             Opcode::ReadDirectoriesChanges => {
-                let query = query.as_ref().expect("validated directory query");
+                let query = query.expect("validated directory query");
                 let page = reader.read_directories_changes(
                     query.journal,
                     &query.parents,
                     request.previous_usn,
                     request.current_usn,
                 )?;
-                response.journal_id = page.journal_id;
+                // The reader rejects a changed journal before scanning.
+                response.journal_id = query.journal;
                 response.next_usn = page.next_usn;
                 response.reasons_all = page.payload.len() as u32;
                 response.reasons_without_close = page.count;

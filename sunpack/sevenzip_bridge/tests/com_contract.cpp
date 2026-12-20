@@ -876,6 +876,8 @@ void check_output_path_reservations()
     OutputPathAllocator resumed(root, &interrupted);
     check(resumed.allocate(L"LOGS/a.txt", true) == std::filesystem::path(L"logs(1)\\a(1).txt"),
         "resumed allocation keeps the directory and protects an existing file receipt");
+    check(resumed.allocate(L"logs(1)/b.txt", true) == L"logs(1)(1)\\b.txt",
+        "a replay rename cannot become the parent of an unrelated original directory");
     check(resumed.allocate(L"logs/New/child/b.txt", true) == L"logs(1)\\New\\child\\b.txt" &&
           resumed.allocate(L"LOGS/new/CHILD/c.txt", true) == L"logs(1)\\New\\child\\c.txt" &&
           interrupted.directories->count(L"logs\\new\\child") == 1,

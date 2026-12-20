@@ -374,23 +374,31 @@ fn completed_families_live_until_their_own_sources_depart() {
 }
 
 #[test]
-fn recovery_scan_preserves_readable_files_with_local_errors() {
+fn recovery_scan_streams_nonempty_files_and_reports_local_errors_and_cancellation() {
     let marker = crate::test_support::temp_file("recovery_scan_errors", b"archive");
     let directory = marker.with_extension("state");
     let journal = journal::Journal::open(&directory, 7).unwrap();
-    let paths = recovery_scan_paths(&journal, "owner.zip", "output",
-        Ok((vec![marker.clone()], vec![("read_dir".into(), "output/locked".into(),
-            "access denied".into())]))).unwrap();
-    assert_eq!(paths, [marker.clone()]);
-    let failure = recovery_scan_paths(&journal, "owner.zip", "output",
-        Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
-    assert_eq!(failure.kind(), io::ErrorKind::PermissionDenied);
+    let output = marker.with_extension("output");
+    let scope = NativeDiscoveryScope::new(output.to_str().unwrap().into(), None, Vec::new());
+    let mut paths = Vec::new();
+    recovery_scan_paths(&journal, "owner.zip", &scope, |path| paths.push(path)).unwrap();
+    fs::create_dir_all(output.join("sub")).unwrap();
+    let nested = output.join("sub").join("nested.bin");
+    fs::write(&nested, b"nested").unwrap();
+    fs::write(output.join("empty"), b"").unwrap();
+    recovery_scan_paths(&journal, "owner.zip", &scope, |path| paths.push(path)).unwrap();
+    assert_eq!(paths, [nested.to_str().unwrap()]);
+    let cancel = Cancellation::new();
+    cancel.cancel();
+    let failure = cancel.run(|| recovery_scan_paths(&journal, "owner.zip", &scope, |_| unreachable!())).unwrap_err();
+    assert!(crate::io::cancellation::is_cancellation(&failure));
     journal.flush().unwrap();
     let manifest: crate::io::display_store::Manifest = serde_json::from_slice(
         &fs::read(directory.join("events.json")).unwrap(),
     ).unwrap();
     assert_eq!(manifest.runs.iter().map(|run| run.count - run.head).sum::<u64>(), 2);
     drop(journal);
+    fs::remove_dir_all(output).unwrap();
     fs::remove_dir_all(directory).unwrap();
     fs::remove_file(marker).unwrap();
 }

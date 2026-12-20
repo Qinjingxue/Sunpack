@@ -330,7 +330,16 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
             spawner.consumers.store(2, Ordering::Release);
             let gate = Arc::new(Mutex::new((false, None::<Waker>)));
             let children = spawner.clone();
-            let results = spawner.bounded_map(0..8, move |item| {
+            let inventory = Arc::new(());
+            let released = Arc::downgrade(&inventory);
+            let items = (0..8).map(move |item| {
+                let _held = &inventory;
+                item
+            });
+            let results = spawner.bounded_map(items, move |item| {
+                if item == 7 {
+                    assert!(released.upgrade().is_none(), "drained batch retained its inventory");
+                }
                 let gate = Arc::clone(&gate);
                 let children = children.clone();
                 Box::pin(async move {

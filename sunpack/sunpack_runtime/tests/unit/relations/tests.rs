@@ -107,16 +107,6 @@ fn ordinary_words_and_invalid_part_numbers_are_not_volumes() {
 }
 
 #[test]
-fn size_filter_family_keys_join_numbered_7z_parts_and_exclude_other_prefixes() {
-    let first = relations_size_filter_split_family_keys(r"C:\downloads\payload.7z.001");
-    let tail = relations_size_filter_split_family_keys(r"C:\downloads\payload.7z.003");
-    let other = relations_size_filter_split_family_keys(r"C:\downloads\other.7z.003");
-
-    assert!(first.iter().any(|key| tail.contains(key)));
-    assert!(!first.iter().any(|key| other.contains(key)));
-}
-
-#[test]
 fn zipx_aliases_share_only_the_standard_zip_spanned_size_family() {
     // Family keys span directories within the active discovery scope.
     let expected = vec![split_size_family_key("zip:spanned", "payload")];

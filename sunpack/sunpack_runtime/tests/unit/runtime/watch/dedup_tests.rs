@@ -42,18 +42,17 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
 
     let dir = Sandbox::new();
     let mut index = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
-    let padding = Delta::Journals(vec![("scope".into(), "test-volume".repeat(384), 1)]);
+    let padding = Delta::Journals(Cow::Owned(vec![("scope".into(), "test-volume".repeat(384), 1)]));
     for _ in 0..1024 {
         index.append(&padding).unwrap();
     }
     index.reconcile_journals(&[("scope".into(), "test-volume".into(), 1)]).unwrap();
-    index.finish_rebuild().unwrap();
     assert!(fs::metadata(&index.path).unwrap().len() >= 4 * 1024 * 1024);
     let blocker = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(&index.path).unwrap();
     let (send, receive) = mpsc::channel();
     let worker = std::thread::spawn(move || {
-        let result = index.compact().and_then(|_| {
+        let result = index.finish_rebuild().and_then(|_| {
             assert!(index.reconcile_journals(&[("scope".into(), "test-volume".into(), 2)])?);
             index.finish_rebuild()
         });
@@ -70,14 +69,11 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
     let mut index = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
     assert!(!index.needs_rebuild());
     assert_eq!(index.journals["scope"], ("test-volume".into(), 2));
-    let stamp = Delta::Journals(vec![("scope".into(), "test-volume".into(), 2)]);
-    for _ in 0..1024 {
-        index.append(&stamp).unwrap();
-    }
-    index.compact().unwrap();
-    assert!(fs::metadata(&index.path).unwrap().len() < 4096);
+    // The first rebuild after reopening must retry the deferred compaction
+    // even when this process hasn't accumulated another 1024 edits.
     assert!(index.reconcile_journals(&[("scope".into(), "test-volume".into(), 3)]).unwrap());
     index.finish_rebuild().unwrap();
+    assert!(fs::metadata(&index.path).unwrap().len() < 4096);
     drop(index);
     let reopened = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
     assert!(!reopened.needs_rebuild());

@@ -912,10 +912,13 @@ impl<'a> Spawner<'a> {
         Box::pin(async move {
             let len = items.len();
             if len == 0 || spawner.cancel.cancelled() { return Vec::new(); }
-            let count = if len == 1 { 0 } else {
-                spawner.consumers.try_update(Ordering::AcqRel, Ordering::Acquire,
-                    |available| Some(available.saturating_sub(len))).unwrap().min(len)
-            };
+            if len == 1 {
+                let future = operation(items.into_iter().next().unwrap());
+                drop((operation, spawner));
+                return vec![future.await];
+            }
+            let count = spawner.consumers.try_update(Ordering::AcqRel, Ordering::Acquire,
+                |available| Some(available.saturating_sub(len))).unwrap().min(len);
             let mut reservation = ConsumerReservation {
                 available: Arc::clone(&spawner.consumers),
                 count,
@@ -933,7 +936,7 @@ impl<'a> Spawner<'a> {
             let results = Arc::new(Mutex::new(
                 std::iter::repeat_with(|| None).take(len).collect::<Vec<Option<T>>>(),
             ));
-            let remaining = Arc::new(Mutex::new(items.enumerate()));
+            let remaining = Arc::new(Mutex::new(Some(items.enumerate())));
             let operation = Arc::new(operation);
             let mut consumers = Vec::with_capacity(count);
             for _ in 0..count {
@@ -951,9 +954,19 @@ impl<'a> Spawner<'a> {
                         // Cancellation stops claiming the tail, but already
                         // started operations still run to their cleanup barrier.
                         if cancel.cancelled() { break; }
-                        // Never hold the iterator mutex across an await.
-                        let next = remaining.lock().unwrap().next();
-                        let Some((index, item)) = next else { break };
+                        // Release the source Vec and any parallel iterators as
+                        // soon as the last item is claimed. A slow descendant
+                        // can keep the consumers alive for the whole subtree.
+                        let (index, item) = {
+                            let mut queue = remaining.lock().unwrap();
+                            let Some(next) = queue.as_mut().and_then(Iterator::next) else { break };
+                            if next.0 + 1 == len {
+                                let drained = queue.take();
+                                drop(queue);
+                                drop(drained);
+                            }
+                            next
+                        };
                         let result = operation(item).await;
                         results.lock().unwrap()[index] = Some(result);
                     }

@@ -270,7 +270,6 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
     let mut pages = 0;
     while cursor < end_usn {
         let page = scan_directories_page(
-            42,
             &parents,
             cursor,
             end_usn,
@@ -290,7 +289,6 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
             },
         )
         .unwrap();
-        assert_eq!(page.journal_id, 42);
         assert!(page.next_usn > cursor && page.next_usn <= end_usn);
         assert!(page.payload.len() <= MAX_DIRECTORY_RESPONSE_BYTES);
         let mut distinct = HashSet::new();
@@ -327,7 +325,7 @@ fn directory_page_keeps_distinct_names_with_the_same_hash() {
             assert!(page.try_append(0, change));
         }
     }
-    assert_eq!(page.finish(1, 2).count, 3);
+    assert_eq!(page.finish(2).count, 3);
 }
 
 #[test]

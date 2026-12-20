@@ -79,6 +79,16 @@ impl Task {
         self.primary.as_deref().unwrap_or(&self.inputs[0].input)
     }
 
+    pub(super) fn visit_inputs<T>(&self, visit: impl FnOnce(&Path, &[&ArchiveInput]) -> T) -> T {
+        let path = Path::new(&self.entry().entry_path);
+        if let [logical] = self.inputs.as_slice() {
+            visit(path, &[&logical.input])
+        } else {
+            let inputs: Vec<_> = self.inputs.iter().map(|logical| &logical.input).collect();
+            visit(path, &inputs)
+        }
+    }
+
     pub(super) fn ordinary_volume_plan(&self) -> bool {
         self.source == DiscoverySource::Relations && self.inputs.len() == 1
             && self.entry().volume_attempts.is_some()
@@ -402,11 +412,8 @@ pub(super) fn discover_ready(
     drop(seen_roots);
     // Enumeration may be covered by an ancestor target; main still retains
     // every explicitly selected boundary for missing-volume replacement.
-    let mut logical_scopes = retain_task_context.then(|| {
-        scopes.iter()
-            .map(|scope| (scope.key().to_owned(), scope.clone()))
-            .collect::<BTreeMap<_, _>>()
-    });
+    // Only covered targets lack a RetryScope of their own after enumeration.
+    let mut logical_scopes = BTreeMap::new();
     if request.recursive && scopes.len() > 1 {
         let roots: HashMap<_, _> = scopes.iter().map(|scope| (scope.key(), scope)).collect();
         let covered: Vec<_> = scopes
@@ -420,7 +427,13 @@ pub(super) fn discover_ready(
             })
             .collect();
         let mut covered = covered.into_iter();
-        scopes.retain(|_| !covered.next().unwrap());
+        scopes.retain(|scope| {
+            let covered = covered.next().unwrap();
+            if covered && retain_task_context {
+                logical_scopes.insert(scope.key().to_owned(), scope.clone());
+            }
+            !covered
+        });
     }
     let roots: HashMap<_, _> = if files.is_empty() {
         HashMap::new()
@@ -438,13 +451,6 @@ pub(super) fn discover_ready(
     let mut retry_scopes = Vec::new();
     let mut by_parent = BTreeMap::<_, (_, Vec<_>)>::new();
     let requested_scope = request.discovery_scope.as_ref();
-    if let (Some(logical_scopes), Some(scope)) =
-        (&mut logical_scopes, requested_scope.filter(|_| !files.is_empty()))
-    {
-        logical_scopes
-            .entry(scope.key().to_owned())
-            .or_insert_with(|| scope.clone());
-    }
     for path in files {
         let (key, root) = if let Some(scope) = requested_scope {
             (scope.key().to_owned(), std::borrow::Cow::Borrowed(scope.root.as_str()))
@@ -453,15 +459,13 @@ pub(super) fn discover_ready(
             let parent = path.parent().unwrap_or(path).to_string_lossy();
             let mut key = path_key(&parent);
             key.truncate(key.trim_end_matches('\\').len());
-            if let Some(logical_scopes) = &mut logical_scopes {
-                if !logical_scopes.contains_key(&key) {
-                    let scope = NativeDiscoveryScope::new(parent.as_ref().to_owned(), max_depth, Vec::new());
-                    logical_scopes.insert(key.clone(), scope);
-                }
-            }
             (key, parent)
         };
         if !roots.is_empty() && covering_root(&path_key(&path)) {
+            if retain_task_context && !roots.contains_key(key.as_str()) {
+                logical_scopes.entry(key).or_insert_with(|| requested_scope.cloned().unwrap_or_else(||
+                    NativeDiscoveryScope::new(root.into_owned(), max_depth, Vec::new())));
+            }
             continue;
         }
         let bucket = if request.watch_catalog.is_some() {
@@ -480,7 +484,7 @@ pub(super) fn discover_ready(
     // Share physical enumeration, never the logical relation boundary. Each
     // selected file keeps its original parent scope, including replacement retry.
     let mut shared_roots = HashMap::new();
-    if request.recursive
+    if request.recursive && !by_parent.is_empty() && scopes.len() + by_parent.len() > 1
         && options.can_share_recursive_context()
         && request.discovery_scope.is_none()
         && request.watch_catalog.is_none()
@@ -548,7 +552,7 @@ pub(super) fn discover_ready(
             _ => tables.push(table),
         }
     }
-    if let Some(logical_scopes) = logical_scopes {
+    if !logical_scopes.is_empty() {
         retain_logical_retry_scopes(logical_scopes.into_values(), &mut retry_scopes);
     }
     let first = if let (Some(emit), [table]) = (ready, tables.as_mut_slice()) {

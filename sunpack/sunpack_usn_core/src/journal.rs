@@ -29,7 +29,6 @@ pub struct DirectoryChangesPage {
     pub payload: Vec<u8>,
     pub count: u32,
     pub next_usn: i64,
-    pub journal_id: u64,
 }
 
 #[derive(Default)]
@@ -245,7 +244,7 @@ impl JournalReader {
                     "recovery end USN is beyond journal head",
                 ));
             }
-            scan_directories_page(journal_id, parents, start_usn, end_usn, |cursor, output| {
+            scan_directories_page(parents, start_usn, end_usn, |cursor, output| {
                 read_journal_page(volume, journal_id, cursor, output)
             })
         })
@@ -555,12 +554,11 @@ impl DirectoryPageBuilder {
         (self.offsets.len() + self.collisions.len()) as u32
     }
 
-    fn finish(self, journal_id: u64, next_usn: i64) -> DirectoryChangesPage {
+    fn finish(self, next_usn: i64) -> DirectoryChangesPage {
         DirectoryChangesPage {
             count: self.count(),
             payload: self.payload,
             next_usn,
-            journal_id,
         }
     }
 }
@@ -568,7 +566,6 @@ impl DirectoryPageBuilder {
 // Resume at the USN of an entire unconsumed record, never at the next buffer.
 // A record may yield both a directory change and a child name; keep it atomic.
 fn scan_directories_page(
-    journal_id: u64,
     parents: &DirectoryParents,
     start_usn: i64,
     end_usn: i64,
@@ -606,15 +603,13 @@ fn scan_directories_page(
                     ));
                 }
                 // Discard the index and undo any prefix of this record.
-                let mut result = page.finish(journal_id, record.usn);
-                result.payload.truncate(start);
-                result.count = count;
-                return Ok(result);
+                page.payload.truncate(start);
+                return Ok(DirectoryChangesPage { payload: page.payload, count, next_usn: record.usn });
             }
         }
         cursor = returned_next;
     }
-    Ok(page.finish(journal_id, end_usn))
+    Ok(page.finish(end_usn))
 }
 
 type DirectoryChange<'a> = (u32, &'a str);

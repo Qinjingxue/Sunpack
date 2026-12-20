@@ -489,13 +489,17 @@ namespace sunpack::sevenzip
         {
             requested.make_preferred();
             if (is_directory) { return directory(std::move(requested), initially_empty); }
-            if (auto parent = requested.parent_path(); !parent.empty())
+            const auto &path = requested.native();
+            const auto separator = path.rfind(L'\\');
+            // Only cache an exact, unchanged mapping. A numbered directory
+            // may also occur as a distinct original name in the same archive.
+            if (separator != std::wstring::npos &&
+                (!unchanged_parent_ || path.compare(0, separator, unchanged_parent_->native()) != 0))
             {
-                const auto &resolved = directory(std::move(parent), initially_empty);
-                // Most parents keep their spelling. Rebuild only after a
-                // collision, a case change or a remapped replay directory.
-                const auto &path = requested.native();
-                if (path.compare(0, path.rfind(L'\\'), resolved.native()) != 0)
+                const auto &resolved = directory(requested.parent_path(), initially_empty);
+                if (path.compare(0, separator, resolved.native()) == 0)
+                    unchanged_parent_ = &resolved;
+                else
                     requested = resolved / requested.filename();
             }
             return allocate_name(std::move(requested), initially_empty, false);
@@ -582,6 +586,7 @@ namespace sunpack::sevenzip
         std::optional<ReservedNames> names_{std::in_place};
         std::unique_ptr<DirectoryReservations> local_directories_;
         decltype(local_directories_) &directories_;
+        const std::filesystem::path *unchanged_parent_ = nullptr; // stable map entry, no path copy
         const std::filesystem::path &root_;
         ExtractionReplay *replay_;
     };

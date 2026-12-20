@@ -154,10 +154,11 @@ void check_chunked_request(const std::filesystem::path& archive) {
     wire::RequestReader reader(input);
     require(reader.start(), "missing cancelled request");
     bool abandoned = false;
-    try { parse_worker_request(reader); } catch (const wire::AbandonedRequest&) { abandoned = true; }
+    try { read_message(reader); } catch (const wire::AbandonedRequest&) { abandoned = true; }
     require(abandoned, "partial request was admitted");
     require(reader.start(), "cancelled request consumed the following transaction");
-    const auto request = parse_worker_request(reader);
+    const auto message = read_message(reader);
+    const auto& request = message.request;
     const auto& plan = request.archive_input.volume_attempts;
     require(request.job_id == "chunked" && request.archive_input.validation_error.empty() &&
             request.archive_input.mode == ArchiveOpenMode::NamedVolumes &&
@@ -173,7 +174,7 @@ void check_chunked_request(const std::filesystem::path& archive) {
             archive_input.ranges[0].path == archive.wstring() && archive_input.ranges[0].start == 0 &&
             archive_input.ranges[1].start == 40 && archive_input.canonical_names == std::vector<std::wstring>{L"one", L"two"},
             "the first sliced volume displaced an earlier whole-file part");
-    require(reader.start() && parse_worker_request(reader).worker_command == "shutdown" && !reader.start(),
+    require(reader.start() && read_message(reader).command == "shutdown" && !reader.start(),
         "chunked request consumed the following control frame");
 }
 }

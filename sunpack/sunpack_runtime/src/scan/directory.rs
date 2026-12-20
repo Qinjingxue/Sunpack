@@ -84,7 +84,12 @@ pub(crate) struct NativeDirectorySnapshot {
 }
 
 impl NativeDirectorySnapshot {
-    pub(crate) fn view(&self, rows: Vec<usize>) -> Self {
+    pub(crate) fn view(&self, mut rows: Vec<usize>) -> Self {
+        debug_assert!(rows.windows(2).all(|pair| pair[0] < pair[1]));
+        if rows.len() == self.table.paths.len() && self.selected_rows.is_none() {
+            return self.clone();
+        }
+        crate::collections::trim_vec(&mut rows);
         Self {
             table: Arc::clone(&self.table),
             watch_peers: self.watch_peers.clone(),
@@ -147,19 +152,8 @@ impl NativeDirectorySnapshot {
         }
         table.relation_anchor_cells = cells;
         table.scan_errors = errors.into_messages();
-        let table = Arc::new(table);
-        (
-            Self {
-                table: Arc::clone(&table),
-                watch_peers: None,
-                selected_rows: Some(Arc::new(filtered_rows)),
-            },
-            Self {
-                table,
-                watch_peers: None,
-                selected_rows: None,
-            },
-        )
+        let raw = Self { table: Arc::new(table), watch_peers: None, selected_rows: None };
+        (raw.view(filtered_rows), raw)
     }
 
     pub(crate) fn build_table(
@@ -314,9 +308,7 @@ impl NativeWorkerManifest {
             }
             false
         });
-        if collect_rows && files.capacity() > 256.max(files.len().saturating_mul(4)) {
-            files.shrink_to_fit();
-        }
+        if collect_rows { crate::collections::trim_vec(&mut files); }
         let inventory = (collect_rows && !files.is_empty()).then(|| NativeOutputInventory {
             root: root.to_owned(), files: OutputInventoryFiles::Manifest(files),
         });
@@ -443,6 +435,22 @@ impl NativeDirectoryScanOptions {
         self.size_range.is_none_or(|range| size.is_some_and(|value| range.contains(value)))
     }
 
+    // Index only eligible anchors. Test short parts in table order, without
+    // holding their family strings until the end of a directory scan.
+    fn size_filter(&self, rows: &[DirectoryEntryRecord]) -> impl Fn(&DirectoryEntryRecord) -> bool + '_ {
+        use crate::relations::relations_size_filter_split_family_keys as family_keys;
+        let mut accepted = HashSet::new();
+        if self.size_range.is_some() {
+            for row in rows {
+                if row.relation_member_eligible && self.accepts_size(row.size) {
+                    accepted.extend(family_keys(&row.path));
+                }
+            }
+        }
+        move |row| self.accepts_size(row.size)
+            || (!accepted.is_empty() && family_keys(&row.path).iter().any(|key| accepted.contains(key)))
+    }
+
     fn accepts_mtime(&self, mtime: Option<u64>) -> bool {
         self.mtime_range.is_none_or(|range| mtime.is_some_and(|value| range.contains(value)))
     }
@@ -558,27 +566,11 @@ impl NativeDirectoryScanOptions {
                 }
                 probe.cell
             }).collect();
-            let mut accepted = HashSet::new();
-            if self.size_range.is_some() {
-                for row in &raw {
-                    if row.relation_member_eligible && self.accepts_size(row.size) {
-                        accepted.extend(crate::relations::relations_size_filter_split_family_keys(
-                            &row.path,
-                        ));
-                    }
-                }
-            }
+            let accepts = self.size_filter(&raw);
             let filtered = raw
                 .iter()
                 .enumerate()
-                .filter(|(_, r)| {
-                    r.relation_member_eligible
-                        && (self.accepts_size(r.size)
-                            || (!accepted.is_empty()
-                                && crate::relations::relations_size_filter_split_family_keys(&r.path)
-                                    .iter()
-                                    .any(|k| accepted.contains(k))))
-                })
+                .filter(|(_, r)| r.relation_member_eligible && accepts(r))
                 .map(|(index, _)| index)
                 .collect();
             NativeDirectorySnapshot::from_views(filtered, raw, DirectoryReadErrors::report(), cells)
@@ -603,7 +595,7 @@ impl NativeDirectoryScanOptions {
         if let Some(state) = state {
             return self.catalog_snapshot(state, scope, &stem, is_target);
         }
-        let mut records = scan_directory_impl(scope, self, Some(&stem), None, None)?;
+        let mut records = scan_directory_impl(scope, self, ScanTarget::Relation(&stem))?;
         if watch {
             records.exclude_unready_watch_peers(&is_target);
         }
@@ -627,8 +619,8 @@ impl NativeDirectoryScanOptions {
         watch_target: Option<WatchTarget<'_>>,
         full_directory: bool,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
-        let records = scan_directory_impl(scope, self, None, None,
-            self.probes(full_directory, watch_target))?;
+        let records = scan_directory_impl(scope, self,
+            ScanTarget::Discovery(self.probes(full_directory, watch_target)))?;
         Ok(NativeDirectorySnapshot::from_views(
             records.filtered,
             records.raw,
@@ -769,38 +761,29 @@ fn build_inventory_snapshot_views(
     deduplicate_paths: bool,
 ) -> (Vec<DirectoryEntryRecord>, Vec<usize>) {
     let mut pre_mtime_accepted = vec![false; raw_files.len()];
-    let mut size_accepted_split_families = HashSet::new();
-    let mut size_deferred = Vec::new();
-    let mut filters = PathFilterScratch::new(options, false);
-
-    for (index, record) in raw_files.iter_mut().enumerate() {
-        let path = Path::new(&record.path);
-        if filters.rejects(path, root, false) || filters.parent_rejected(path, root) {
-            record.relation_member_eligible = false;
-            continue;
-        }
-        let family_keys = if options.size_range.is_none() {
-            Vec::new()
-        } else {
-            crate::relations::relations_size_filter_split_family_keys(&record.path)
-        };
-        if options.accepts_size(record.size) {
-            pre_mtime_accepted[index] = true;
-            size_accepted_split_families.extend(family_keys);
-        } else if !family_keys.is_empty() {
-            size_deferred.push((index, family_keys));
+    // A repeated manifest path describes one final file. Discard stale
+    // evidence before filtering, so it cannot admit a rejected replacement.
+    if deduplicate_paths {
+        let mut seen = HashSet::with_capacity(raw_files.len());
+        for record in raw_files.iter_mut().rev() {
+            if !seen.insert(record.path.as_str()) {
+                record.relation_member_eligible = false;
+            }
         }
     }
-    for (index, family_keys) in size_deferred {
-        pre_mtime_accepted[index] = family_keys
-            .iter()
-            .any(|key| size_accepted_split_families.contains(key));
+    if !options.blacklist_rules.is_empty() || !options.whitelist_rules.is_empty() {
+        let mut filters = PathFilterScratch::new(options, false);
+        for record in raw_files.iter_mut().filter(|row| row.relation_member_eligible) {
+            let path = Path::new(&record.path);
+            if filters.rejects(path, root, false) || filters.parent_rejected(path, root) {
+                record.relation_member_eligible = false;
+            }
+        }
     }
-
+    let accepts = options.size_filter(raw_files);
     for (index, record) in raw_files.iter_mut().enumerate() {
-        if pre_mtime_accepted[index]
-            && !options.accepts_mtime(record.mtime_ns)
-        {
+        pre_mtime_accepted[index] = record.relation_member_eligible && accepts(record);
+        if pre_mtime_accepted[index] && !options.accepts_mtime(record.mtime_ns) {
             record.relation_member_eligible = false;
         }
         if record.relation_member_eligible && record.size == Some(0) {
@@ -808,6 +791,7 @@ fn build_inventory_snapshot_views(
         }
     }
 
+    drop(accepts);
     if let Some(prefixes) = manifest_prefixes {
         for (record, prefix) in raw_files.iter_mut().zip(prefixes) {
             if !record.relation_member_eligible || record.relation_anchor.is_some() { continue; }
@@ -840,18 +824,7 @@ fn build_inventory_snapshot_views(
         .iter()
         .enumerate()
         .filter(|(index, record)| pre_mtime_accepted[*index] && record.relation_member_eligible);
-    if !deduplicate_paths {
-        filtered.extend(accepted.map(|(index, _)| file_start + index));
-    } else {
-        // Manifest entries and lossy filesystem paths can collide.
-        // Preserve the last-record projection for these aliases.
-        let file_rows: HashMap<_, _> = raw_files
-            .iter()
-            .enumerate()
-            .map(|(index, record)| (record.path.as_str(), file_start + index))
-            .collect();
-        filtered.extend(accepted.map(|(_, record)| file_rows[record.path.as_str()]));
-    }
+    filtered.extend(accepted.map(|(index, _)| file_start + index));
     (directories, filtered)
 }
 
@@ -1217,23 +1190,30 @@ impl DirectoryProbes<'_> {
     }
 }
 
+enum ScanTarget<'a> {
+    Discovery(Option<DirectoryProbes<'a>>),
+    Relation(&'a str),
+    Catalog(&'a str, &'a fs::Metadata),
+    Recovery(&'a mut (dyn FnMut(String) + Send)),
+}
+
 fn scan_directory_impl(
     scope: &NativeDiscoveryScope,
     options: &NativeDirectoryScanOptions,
-    relation_stem: Option<&str>,
-    catalog_target: Option<(&str, &fs::Metadata)>,
-    probes: Option<DirectoryProbes<'_>>,
+    mut target: ScanTarget<'_>,
 ) -> std::io::Result<DirectoryScanRecords> {
     // Catalog updates have already checked containment and read metadata.
     // They collect raw rows only, deferring file filters to bucket discovery.
-    let collect_filtered = catalog_target.is_none();
-    let root_path = catalog_target.map_or(scope.root.as_str(), |(path, _)| path);
+    let collect_filtered = matches!(target, ScanTarget::Discovery(_) | ScanTarget::Relation(_));
+    let probes = if let ScanTarget::Discovery(probes) = target { probes } else { None };
+    let relation_stem = if let ScanTarget::Relation(stem) = target { Some(stem) } else { None };
+    let root_path = if let ScanTarget::Catalog(path, _) = target { path } else { scope.root.as_str() };
     let root = Path::new(root_path);
     let max_depth = scope.max_depth;
     let filter_root = Path::new(&scope.root);
     let mut errors = DirectoryReadErrors::default();
     let observed;
-    let metadata = if let Some((_, metadata)) = catalog_target {
+    let metadata = if let ScanTarget::Catalog(_, metadata) = target {
         metadata
     } else {
         observed = match fs::metadata(root) {
@@ -1261,6 +1241,10 @@ fn scan_directory_impl(
     }
     if metadata.is_file() {
         let size = metadata.len();
+        if let ScanTarget::Recovery(visit) = target {
+            if size != 0 { visit(root_path.to_owned()); }
+            return Ok(DirectoryScanRecords { filtered: Vec::new(), raw: Vec::new(), errors });
+        }
         let mtime_ns = metadata_mtime_ns(metadata);
         let eligible = collect_filtered
             && !filters.rejects(root, filter_root, false)
@@ -1286,10 +1270,8 @@ fn scan_directory_impl(
     }
 
     let mut records = Vec::new();
-    let mut size_accepted_split_families = HashSet::new();
-    let mut size_deferred_split_records = Vec::new();
     let exclusion_scope = scope.has_exclusions().then_some(scope);
-    let start_depth = if catalog_target.is_some() { scope.directory_depth(root_path).unwrap_or(0) } else { 0 };
+    let start_depth = if matches!(target, ScanTarget::Catalog(..)) { scope.directory_depth(root_path).unwrap_or(0) } else { 0 };
     if max_depth.is_some_and(|limit| start_depth > limit) {
         return Ok(DirectoryScanRecords {
             filtered: Vec::new(),
@@ -1317,7 +1299,8 @@ fn scan_directory_impl(
         }
         let (dir, depth, entries) = current.as_mut().unwrap();
         let Some(item) = entries.next() else {
-            child_dirs.sort();
+            // Recovery collects into a BTreeMap, independent of walk order.
+            if !matches!(target, ScanTarget::Recovery(_)) { child_dirs.sort(); }
             let next_depth = *depth + 1;
             stack.extend(child_dirs.drain(..).rev().map(|child| (child, next_depth)));
             current = None;
@@ -1364,6 +1347,10 @@ fn scan_directory_impl(
         if metadata.is_dir() {
             let rejected = max_depth.is_some_and(|limit| *depth >= limit)
                 || filters.rejects(&path, filter_root, true);
+            if matches!(target, ScanTarget::Recovery(_)) {
+                if !rejected { child_dirs.push(path); }
+                continue;
+            }
             let record = DirectoryEntryRecord {
                 path: path_to_string(&path),
                 is_dir: true,
@@ -1382,6 +1369,12 @@ fn scan_directory_impl(
         }
 
         let size = metadata.len();
+        // Queue from enumeration metadata. Admission still opens the file
+        // to verify its current generation before processing.
+        if let ScanTarget::Recovery(visit) = &mut target {
+            if metadata.is_file() && size != 0 { visit(path_to_string(&path)); }
+            continue;
+        }
         let mtime_ns = metadata_mtime_ns(&metadata);
         let hard_rejected = !collect_filtered || !metadata.is_file()
             || filters.rejects(&path, filter_root, false)
@@ -1394,21 +1387,8 @@ fn scan_directory_impl(
             relation_member_eligible: !hard_rejected,
             relation_anchor: None,
         };
-        if hard_rejected {
-            return Some(record);
-        }
-        let split_family_keys = if options.size_range.is_none() {
-            Vec::new()
-        } else {
-            crate::relations::relations_size_filter_split_family_keys(
-                &record.path,
-            )
-        };
-        if options.accepts_size(Some(size)) {
-            size_accepted_split_families.extend(split_family_keys);
+        if !hard_rejected {
             records.push(row);
-        } else if !split_family_keys.is_empty() {
-            size_deferred_split_records.push((row, split_family_keys));
         }
         return Some(record);
     });
@@ -1417,16 +1397,12 @@ fn scan_directory_impl(
         None => rows.collect(),
     };
     cancellation.check_io()?;
-    for (record, family_keys) in size_deferred_split_records {
-        if family_keys
-            .iter()
-            .any(|key| size_accepted_split_families.contains(key))
-        {
-            records.push(record);
-        }
-    }
-    if probes.is_some_and(|probes| probes.target.is_some()) {
-        records.retain(|&row| raw_records[row].relation_member_eligible || raw_records[row].is_dir);
+    if !records.is_empty() && (options.size_range.is_some() || probes.is_some_and(|probes| probes.target.is_some())) {
+        let accepts = options.size_filter(&raw_records);
+        records.retain(|&index| {
+            let row = &raw_records[index];
+            row.is_dir || (row.relation_member_eligible && accepts(row))
+        });
     }
     Ok(DirectoryScanRecords {
         filtered: records,
@@ -1505,19 +1481,12 @@ fn metadata_mtime_ns(metadata: &fs::Metadata) -> Option<u64> {
     u64::try_from(duration.as_nanos()).ok()
 }
 
-pub(crate) fn scope_file_paths(
+pub(crate) fn scan_recovery_files(
     scope: &crate::scan::scope::NativeDiscoveryScope,
-) -> std::io::Result<(Vec<PathBuf>, Vec<DirectoryReadError>)> {
-    let records = scan_directory_impl(scope, &NativeDirectoryScanOptions::default(), None, None, None)?;
-    Ok((
-        records
-            .raw
-            .into_iter()
-            .filter(|r| !r.is_dir)
-            .map(|r| PathBuf::from(r.path))
-            .collect(),
-        records.errors.into_messages(),
-    ))
+    mut visit: impl FnMut(String) + Send,
+) -> std::io::Result<Vec<DirectoryReadError>> {
+    let records = scan_directory_impl(scope, &NativeDirectoryScanOptions::default(), ScanTarget::Recovery(&mut visit))?;
+    Ok(records.errors.into_messages())
 }
 
 /// One native path table with derived filename buckets and a disposable cache WAL.
@@ -1878,24 +1847,18 @@ impl NativeWatchCatalog {
     pub(crate) fn forget_missing_observation(&self, path: &str, recursive: bool) {
         let mut key = crate::path_keys::path_key(path);
         key.truncate(key.trim_end_matches('\\').len());
-        let prefix = recursive.then(|| format!("{key}\\"));
         let mut observed: Vec<_> = {
             let tables = self.catalogs.lock().unwrap();
             tables.scopes.iter().filter_map(|(scope, table)| {
-                let children = prefix.iter().flat_map(|prefix| {
-                    table.rows.range::<str, _>((
-                        std::ops::Bound::Included(prefix.as_str()),
-                        std::ops::Bound::Unbounded,
-                    ))
-                    .take_while(move |(child, _)| child.starts_with(prefix))
-                });
-                let rows: Vec<_> = table.rows.get_key_value(key.as_str()).into_iter()
-                    .chain(children)
-                    .filter_map(|(key, row)| {
-                        let before = row.observation.as_deref()?;
-                        Some((Arc::clone(key), row.path(), before.clone()))
-                    })
-                    .collect();
+                let observed = |(key, row): (&Arc<str>, &CatalogRow)| {
+                    let before = row.observation.as_deref()?;
+                    Some((Arc::clone(key), row.path(), before.clone()))
+                };
+                let rows: Vec<_> = if recursive {
+                    table.rows_at_or_under(&key).filter_map(observed).collect()
+                } else {
+                    table.rows.get_key_value(key.as_str()).and_then(observed).into_iter().collect()
+                };
                 (!rows.is_empty()).then(|| (scope.clone(), rows))
             }).collect()
         };
@@ -2211,7 +2174,7 @@ fn scan_catalog<'a>(
             Ok(metadata) => {
                 // Catalog rows use raw metadata. Discovery applies file rules
                 // later when it builds the filtered view for a relation bucket.
-                scan_directory_impl(&effective, options, None, Some((target, metadata)), None)?
+                scan_directory_impl(&effective, options, ScanTarget::Catalog(target, metadata))?
             }
             Err(error) => {
                 let mut errors = DirectoryReadErrors::default();

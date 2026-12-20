@@ -315,13 +315,7 @@ impl Engine {
                         let visit = Arc::clone(&visit);
                         Box::pin(async move {
                             stage("watch_dedup", &cancel).await?;
-                            let path = Path::new(&task.entry().entry_path);
-                            if let [logical] = task.inputs.as_slice() {
-                                visit(path, &[&logical.input])
-                            } else {
-                                let inputs: Vec<_> = task.inputs.iter().map(|input| &input.input).collect();
-                                visit(path, &inputs)
-                            }
+                            task.visit_inputs(&*visit)
                         })
                     }).await;
                     cancel.check_io()?;
@@ -1998,7 +1992,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         return Ok(ExecutedTask::Complete(outcome));
                     }
                 };
-                let (discovery_scope, retry) = task.take_context(this.request.mode == Mode::Extract);
+                let (discovery_scope, mut retry) = task.take_context(this.request.mode == Mode::Extract);
                 if this.request.config.filesystem.read_views.has_mapped_views()
                     && admit_changed_views(&mut task, &generations)
                 {
@@ -2007,9 +2001,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 if watch_root && this.observer.input_admission_enabled() && !task.inputs.is_empty()
                     && task.inputs.iter().all(|input| input.failure.is_none())
                 {
-                    let inputs: Vec<_> = task.inputs.iter().map(|input| &input.input).collect();
-                    if !this.observer.admit_inputs(Path::new(&task.entry().entry_path),
-                        &inputs, &task.owned_paths, depth)?
+                    if !task.visit_inputs(|path, inputs|
+                        this.observer.admit_inputs(path, inputs, &task.owned_paths, depth))?
                     {
                         this.notify(|| Event::Skipped { id: task_id });
                         return Ok(ExecutedTask::Complete(outcome));
@@ -2210,7 +2203,6 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut report_states = Vec::new();
                 let mut replacement_retained = None;
                 let mut replacement_rows = None;
-                let mut retry = retry.filter(|_| !multi);
                 let mut volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&task);
                 let mut physical_sources = task.owned_paths;
                 drop(task.primary);

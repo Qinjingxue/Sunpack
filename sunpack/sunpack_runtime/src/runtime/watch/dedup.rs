@@ -180,7 +180,7 @@ enum Delta<'a> {
     Begin(u8, u8, ConfiguredViews),
     Put(Cow<'a, Record>),
     Remove(Vec<u64>),
-    Journals(Vec<(String, String, u64)>),
+    Journals(Cow<'a, [(String, String, u64)]>),
     Ready,
     Pending,
 }
@@ -223,7 +223,8 @@ pub(super) fn consider(
     let Some(prepared) = locked.prepare(epoch, record, baseline) else {
         return Ok(false);
     };
-    let mut admission = locked.advance(prepared)?;
+    // prepare just validated the epoch and owner under this same guard.
+    let mut admission = locked.decide(prepared)?;
     drop(locked);
     loop {
         let prepared = match admission {
@@ -323,7 +324,7 @@ pub(super) struct Index {
     epoch: u64, generation: u64, next_id: u64, ready: bool, edits: usize,
     domains: HashMap<Arc<str>, u64>,
     next_domain: u64,
-    journals: HashMap<String, (String, u64)>,
+    journals: HashMap<Arc<str>, (String, u64)>,
     records: HashMap<u64, Record>,
     // A Put replaces the previous layout of this owner during admission and replay.
     owners: HashMap<Arc<str>, u64>,
@@ -362,6 +363,9 @@ impl Index {
         })();
         if loaded.is_err() { index.erase()?; index.start()?; }
         else {
+            // A compact ready stream has Begin, Journals, one Put per record
+            // and Ready. Keep excess frames across short Watch lifetimes.
+            index.edits = (index.seq as usize).saturating_sub(index.records.len() + 3);
             // A successful replay can end with few live records even when
             // historical puts grew the in-memory indexes substantially.
             index.trim_record_indices();
@@ -398,6 +402,8 @@ impl Index {
             if self.journals.values().any(|stamp| stamp.0.is_empty()) { return Err(io::Error::other("deduplication journal continuity unavailable")); }
             self.append(&Delta::Ready)?; self.ready = true;
             if let Some(file) = &self.file { file.sync_data()?; }
+            // Rebuilds can change only journal stamps without a Put or Remove.
+            self.compact()?;
         }
         Ok(())
     }
@@ -501,6 +507,9 @@ impl Index {
         });
         self.publish_representative(&mut prepared)?;
         if own { return Ok(Admission::Finished(false)); }
+        self.decide(prepared)
+    }
+    fn decide(&mut self, mut prepared: Prepared) -> io::Result<Admission> {
         loop {
             let record = &mut prepared.record;
             let signature = self.signature(record);
@@ -581,14 +590,14 @@ impl Index {
     pub(super) fn reconcile_journals(&mut self, stamps: &[(String, String, u64)]) -> io::Result<bool> {
         if self.mode == WatchDeduplication::None { return Ok(false); }
         let changed = self.apply_journals(stamps);
-        if changed { self.append(&Delta::Journals(stamps.to_vec()))?; }
+        if changed { self.append(&Delta::Journals(Cow::Borrowed(stamps)))?; }
         Ok(changed)
     }
     fn apply_journals(&mut self, stamps: &[(String, String, u64)]) -> bool {
         // Every previously reconciled scope on a volume already shares its
         // journal ID. A normal checkpoint therefore needs only exact lookups.
         let mut changed: HashSet<&str> = stamps.iter()
-            .filter(|(scope, volume, journal)| self.journals.get(scope).is_none_or(|old| old.0 != *volume || old.1 != *journal))
+            .filter(|(scope, volume, journal)| self.journals.get(scope.as_str()).is_none_or(|old| old.0 != *volume || old.1 != *journal))
             .map(|(scope, _, _)| scope.as_str()).collect();
         if changed.is_empty() { return false; }
         let volumes: HashMap<_, _> = stamps.iter().filter(|(_, volume, _)| !volume.is_empty()).map(|(_, volume, journal)| (volume.as_str(), *journal)).collect();
@@ -597,14 +606,17 @@ impl Index {
         // volume before Global comparisons can observe another root's record.
         for (scope, (volume, old_journal)) in &mut self.journals {
             if let Some(&journal) = volumes.get(volume.as_str()) {
-                if *old_journal != journal { changed.insert(scope.as_str()); *old_journal = journal; }
+                if *old_journal != journal { changed.insert(scope.as_ref()); *old_journal = journal; }
             }
         }
         let ids: Vec<_> = self.records.values().filter(|r| changed.contains(r.scope.as_ref())).map(|r| r.id).collect();
         drop(changed);
         for id in ids { self.remove(id); }
         self.trim_record_indices();
-        for (scope, volume, journal) in stamps { self.domain(scope); self.journals.insert(scope.clone(), (volume.clone(), *journal)); }
+        for (scope, volume, journal) in stamps {
+            let scope = self.domain(scope);
+            self.journals.insert(scope, (volume.clone(), *journal));
+        }
         self.ready = false; self.epoch += 1; self.generation += 1;
         true
     }
@@ -618,7 +630,7 @@ impl Index {
             }
             return Ok(());
         }
-        self.journals.retain(|key, _| scopes.contains_key(key.as_str()));
+        self.journals.retain(|key, _| scopes.contains_key(key.as_ref()));
         trim_map(&mut self.journals);
         let mut removed = Vec::new();
         let mut rebound = Vec::new();
@@ -749,7 +761,7 @@ impl Index {
         let mut seq = 0;
         let mut write = |d: &Delta<'_>| -> io::Result<()> { seq += 1; wal::append_frame(&mut file, &mut self.buffer, seq, |out| rmp_serde::encode::write(out, d).map_err(wal::invalid)) };
         write(&begin)?;
-        write(&Delta::Journals(self.journals.iter().map(|(scope, (volume, id))| (scope.clone(), volume.clone(), *id)).collect()))?;
+        write(&Delta::Journals(Cow::Owned(self.journals.iter().map(|(scope, (volume, id))| (scope.to_string(), volume.clone(), *id)).collect())))?;
         for r in self.records.values() { write(&Delta::Put(Cow::Borrowed(r)))?; }
         if self.ready { write(&Delta::Ready)?; }
         file.sync_all()?;

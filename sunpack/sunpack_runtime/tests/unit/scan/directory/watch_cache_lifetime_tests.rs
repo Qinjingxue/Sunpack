@@ -241,11 +241,19 @@ fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() 
     fs::create_dir(&directory).unwrap();
     let mut expected = HashSet::new();
     let empty_zip = [b"PK\x05\x06".as_slice(), &[0; 18]].concat();
+    // The short part belongs to the first subtree. Keep it searchable by
+    // row number without admitting the same suffix on a different stem.
+    let tail = directory.join("a/payload.7z.003");
     for branch in ["a", "b", "c"] {
         let child = directory.join(branch);
         fs::create_dir(&child).unwrap();
         for index in 0..23 {
-            let path = child.join(format!("{index}.opaque"));
+            let path = match (branch, index) {
+                ("a", 0) => child.join("payload.7z.001"),
+                ("a", 1) => tail.clone(),
+                ("a", 3) => child.join("other.7z.003"),
+                _ => child.join(format!("{index}.opaque")),
+            };
             if index % 2 == 0 {
                 fs::write(&path, &empty_zip).unwrap();
                 expected.insert(path);
@@ -254,6 +262,7 @@ fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() 
             }
         }
     }
+    expected.insert(tail.clone());
     let scope = NativeDiscoveryScope::new(directory.to_string_lossy().into_owned(), None, Vec::new());
     let size = empty_zip.len() as u64;
     let config = crate::core::config::Config::parse(&serde_json::json!({
@@ -266,12 +275,30 @@ fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() 
     let options = crate::pipeline::scan_options(&config, false).unwrap();
     let (filtered, raw) = options.scan_scope(&scope, None, true).unwrap();
     assert_eq!(raw.rows().len(), 72);
+    assert!(filtered.rows().is_sorted());
     for row in filtered.rows().filter(|&row| !filtered.table.is_dir(row)) {
         let path = Path::new(&filtered.table.paths[row]);
         assert!(expected.remove(path), "{path:?}");
+        assert!(filtered.contains_row(row));
+        if path == tail { continue; }
         assert!(filtered.table.relation_anchors[row].as_ref().and_then(CheapAnchor::anchor)
             .is_some_and(|anchor| anchor.format == "zip"), "{path:?}");
     }
     assert!(expected.is_empty());
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn recursive_manifest_filters_only_the_final_version_of_each_path() {
+    use super::*;
+    let files = [("old", 10), ("kept", 10), ("old", 1), ("kept", 10)]
+        .map(|(name, size)| OutputFileRecord {
+            path: name.into(), size, status: 1, mtime_ns: None, magic: Box::default(),
+        });
+    let inventory = NativeWorkerManifest::from_parts(files.into(), true, 31)
+        .into_output_stats(r"C:\output", true).unwrap().inventory.unwrap();
+    let (filtered, _) = inventory.build_directory_snapshots(&NativeDirectoryScanOptions {
+        probe_plain: false, size_range: Some(NumericBounds { min: 10, max: 10 }), ..Default::default()
+    }).unwrap();
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [3]);
 }
