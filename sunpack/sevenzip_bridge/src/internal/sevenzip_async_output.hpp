@@ -1623,7 +1623,7 @@ namespace sunpack::sevenzip
                     const auto fits = [](DWORD bytes) { return bytes && kDirectAlignment % bytes == 0; };
                     direct_output_supported_ = GetVolumeInformationByHandleW(handle,
                         nullptr, 0, nullptr, nullptr, nullptr, filesystem, static_cast<DWORD>(std::size(filesystem))) &&
-                        std::wcscmp(filesystem, L"NTFS") == 0 &&
+                        (std::wcscmp(filesystem, L"NTFS") == 0 || std::wcscmp(filesystem, L"ReFS") == 0) &&
                         GetFileInformationByHandleEx(handle, FileStorageInfo, &storage, sizeof(storage)) &&
                         fits(storage.LogicalBytesPerSector) && fits(storage.PhysicalBytesPerSectorForAtomicity) &&
                         fits(storage.PhysicalBytesPerSectorForPerformance) &&
