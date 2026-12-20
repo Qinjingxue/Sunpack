@@ -586,6 +586,12 @@ struct WatchStatus {
     shutdown: AtomicBool,
 }
 impl WatchStatus {
+    fn request_shutdown(&self) {
+        if !self.shutdown.swap(true, Ordering::AcqRel) {
+            self.notify();
+        }
+    }
+
     fn notify(&self) {
         self.revision.fetch_add(1, Ordering::AcqRel);
         self.waiters.wake_all();
@@ -594,7 +600,7 @@ impl WatchStatus {
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub(super) struct WatchActivity {
-    running: bool,
+    pub(super) running: bool,
     enabled: bool,
     phase: &'static str,
 }
@@ -667,6 +673,7 @@ impl Watch {
     }
 
     pub(super) fn status_revision(&self) -> u64 { self.status.revision.load(Ordering::Acquire) }
+    pub(super) fn request_shutdown(&self) { self.status.request_shutdown(); }
     pub(super) fn shutdown_requested(&self) -> bool { self.status.shutdown.load(Ordering::Acquire) }
     pub(super) async fn wait_status_change(&self, revision: u64, cancel: &Cancellation) -> io::Result<()> {
         let guard = self.status.waiters.register();
@@ -743,6 +750,7 @@ impl Watch {
 
     async fn start_with_intent(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<Value> {
         let lifecycle = self.lifecycle.lock().await;
+        if self.shutdown_requested() { return Err(io::ErrorKind::Interrupted.into()); }
         let previous = {
             let mut slot = self.running.lock().unwrap();
             if slot.as_ref().is_some_and(Running::active) {
@@ -1667,8 +1675,7 @@ impl Hub {
                 self.update(|signals| signals.monitor_commands.push((enabled, reply)));
             }
             super::tray::Action::Stop => {
-                self.status.shutdown.store(true, Ordering::Release);
-                self.publish_status();
+                self.status.request_shutdown();
                 if let Some(wake) = &self.wake_host { wake(); }
             }
         }

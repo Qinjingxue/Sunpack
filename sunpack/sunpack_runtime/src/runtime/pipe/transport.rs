@@ -68,7 +68,8 @@ impl Reactor {
         let cancel = Cancellation::new();
         let stop = cancel.clone();
         let subscription = shutdown.subscribe(move || stop.cancel());
-        Ok(Peer { pipe: Arc::new(pipe), state: Arc::clone(&self.state), cancel, _shutdown: subscription })
+        Ok(Peer { pipe: Arc::new(pipe), state: Arc::clone(&self.state), cancel,
+            shutdown: subscription, drain: Cancellation::default() })
     }
 }
 impl Drop for Reactor {
@@ -108,13 +109,21 @@ pub(super) struct Peer {
     pipe: Arc<OwnedHandle>,
     state: Arc<State>,
     cancel: Cancellation,
-    _shutdown: Option<Subscription>,
+    shutdown: Option<Subscription>,
+    drain: Cancellation,
 }
 impl Drop for Peer {
     fn drop(&mut self) { self.close(); }
 }
 impl Peer {
     pub(super) fn close(&self) { self.cancel.cancel(); }
+
+    // A status subscriber needs its control reader until the final snapshot
+    // and exit frame are written. Only a blocked write may delay shutdown.
+    pub(super) fn drain_on_shutdown(&mut self, shutdown: &Cancellation) {
+        self.shutdown = None;
+        self.drain = shutdown.clone();
+    }
 
     async fn transfer(&self, buffer: Vec<u8>, offset: usize, read: bool) -> io::Result<(Vec<u8>, usize)> {
         if self.cancel.cancelled() { return Err(closed()); }
@@ -133,7 +142,7 @@ impl Peer {
         let guard = TransferGuard(Arc::clone(&operation));
         let stop = Arc::clone(&operation);
         let _subscription = self.cancel.subscribe(move || stop.cancel());
-        let immediate_error = {
+        let error = {
             let mut status = operation.status.lock().unwrap();
             if status.cancelled { Some(closed()) }
             else {
@@ -147,23 +156,31 @@ impl Peer {
                     if read { ReadFile(self.pipe.as_raw_handle(), data.as_mut_ptr(), length, null_mut(), &mut storage.overlapped) }
                     else { WriteFile(self.pipe.as_raw_handle(), data.as_ptr(), length, null_mut(), &mut storage.overlapped) }
                 };
-                if ok != 0 { None } else {
-                    let error = io::Error::last_os_error();
-                    (error.raw_os_error() != Some(ERROR_IO_PENDING as i32)).then_some(error)
-                }
+                (ok == 0).then(io::Error::last_os_error)
             }
         };
-        if let Some(error) = immediate_error {
-            let finished = {
-                let mut pending = self.state.pending.lock().unwrap();
-                pending.remove(key);
-                pending.finished()
-            };
-            operation.finish(0, Some(error));
-            // A rejected submission generates no kernel packet; wake shutdown
-            // if this was the final registered operation.
-            if finished { self.state.wake(); }
-        }
+        let _drain = match error {
+            None => None,
+            Some(error) if error.raw_os_error() == Some(ERROR_IO_PENDING as i32) => {
+                // The final frames can still be buffered during shutdown,
+                // but a full pipe cannot pin the host.
+                if read || self.shutdown.is_some() { None } else {
+                    let stop = Arc::clone(&operation);
+                    self.drain.subscribe(move || stop.cancel())
+                }
+            }
+            Some(error) => {
+                let finished = {
+                    let mut pending = self.state.pending.lock().unwrap();
+                    pending.remove(key);
+                    pending.finished()
+                };
+                operation.finish(0, Some(error));
+                // A rejected submission generates no kernel packet.
+                if finished { self.state.wake(); }
+                None
+            }
+        };
         let result = operation.reply.wait().await;
         drop(guard);
         result

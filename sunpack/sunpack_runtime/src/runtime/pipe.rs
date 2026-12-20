@@ -502,6 +502,13 @@ impl Connection {
         }
     }
 
+    async fn exit_status(&self, code: i32) -> io::Result<()> {
+        // The launcher closes as soon as it reads this frame. Its control
+        // EOF can arrive before the completed write is observed.
+        self.finishing.store(true, Ordering::Release);
+        self.frame(0, &code.to_be_bytes()).await
+    }
+
     async fn finish_request(
         &self,
         request: impl Future<Output = io::Result<()>>,
@@ -650,7 +657,6 @@ struct Activity {
     notify_watch_cache_use: bool,
     active: usize,
     observers: usize,
-    shutting_down: bool,
 }
 
 impl Activity {
@@ -740,9 +746,12 @@ impl Server {
     }
 
     async fn request(self: &Arc<Self>, pipe: OwnedHandle, spawner: crate::pipeline::scheduling::Spawner<'static>, cancel: Cancellation, connected: Instant) -> io::Result<()> {
-        let peer = self.io.bind(pipe, &self.shutdown)?;
+        let mut peer = self.io.bind(pipe, &self.shutdown)?;
         let mut reader = PipeReader::default();
         let header = Header::read(&mut reader, &peer, &self.build_id, &self.token).await?;
+        let shutdown = header.flags & SHUTDOWN != 0;
+        let follow = !shutdown && header.argv.as_slice() == ["--watch-status-follow"];
+        if follow { peer.drain_on_shutdown(&self.shutdown); }
         let connection = Arc::new(Connection {
             peer, output: output::Output::default(), prompt: Mutex::default(), input: Mutex::default(),
             cancel: cancel.clone(), finishing: AtomicBool::new(false), language: Default::default(),
@@ -753,7 +762,6 @@ impl Server {
             let connection = Arc::clone(&connection);
             spawner.spawn(Box::pin(async move { connection.pump_output().await }))
         };
-        let shutdown = header.flags & SHUTDOWN != 0;
         let control = if !shutdown {
             let connection = Arc::clone(&connection);
             Some(spawner.spawn(Box::pin(async move {
@@ -768,23 +776,22 @@ impl Server {
         let mut served_cli = false;
         let result = connection.finish_request(async {
             connection.output.enqueue([b"SPS2".as_slice(), &self.build_id].concat()).await?;
-            if shutdown {
-                connection.finishing.store(true, Ordering::Release);
-                return connection.frame(0, &0_i32.to_be_bytes()).await;
-            }
-            if header.argv.as_slice() == ["--watch-status-follow"] {
+            if shutdown { return connection.exit_status(0).await; }
+            if follow {
                 let _observer = StatusObserver::new(self);
                 let mut previous = None;
                 loop {
                     cancel.check_io()?;
                     let revision = self.host.watch.status_revision();
+                    let stopping = self.host.watch.shutdown_requested();
                     let activity = self.host.watch.activity(&header.cwd)?;
                     if previous != Some(activity) {
                         let mut line = serde_json::to_vec(&activity).map_err(io::Error::other)?;
                         line.push(b'\n');
-                        connection.awrite(Stream::Out, &line).await?;
+                        connection.frame(Stream::Out as u8, &line).await?;
                         previous = Some(activity);
                     }
+                    if stopping && !activity.running { return connection.exit_status(0).await; }
                     self.host.watch.wait_status_change(revision, &cancel).await?;
                 }
             }
@@ -810,14 +817,10 @@ impl Server {
                 }
             };
             if let Some(started) = started { super::diagnostics::event("foreground_request_finished", || serde_json::json!({"origin":"foreground","exit_code":code,"duration_ms":started.elapsed().as_secs_f64()*1000.0})); }
-            // The launcher closes as soon as it reads the status frame. Its
-            // control EOF can arrive before the completed write is observed.
-            connection.finishing.store(true, Ordering::Release);
-            connection.frame(0, &code.to_be_bytes()).await
+            connection.exit_status(code).await
         }, control, output).await;
         if shutdown && result.is_ok() {
-            self.activity.lock().unwrap().shutting_down = true;
-            self.shutdown.cancel();
+            self.host.watch.request_shutdown();
             self.wake.signal();
         }
         if served_cli {
@@ -893,11 +896,11 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
         if unsafe { SetEvent(ready.as_raw_handle()) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        loop {
-            let (exit_wait, cache_wait, shutting_down) = {
+        while !server.host.watch.shutdown_requested() {
+            let (exit_wait, cache_wait) = {
                 let state = server.activity.lock().unwrap();
                 // A live Watch schedules the same engine cache cleanup.
-                let (exit, caches) = if state.active == state.observers && !server.host.watch.is_running() {
+                if state.active == state.observers && !server.host.watch.is_running() {
                     let policy = server.host.idle_policy();
                     (
                         state.last_completed.zip(policy.exit)
@@ -907,12 +910,8 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
                     )
                 } else {
                     (INFINITE, INFINITE)
-                };
-                (exit, caches, state.shutting_down || server.host.watch.shutdown_requested())
+                }
             };
-            if shutting_down {
-                break;
-            }
             let handles = [accept.event.raw(), server.wake.raw()];
             match unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, exit_wait.min(cache_wait)) } {
                 WAIT_OBJECT_0 => {
@@ -943,16 +942,17 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
     }
     let exit_reason = if result.is_err() {
         "error"
-    } else if server.activity.lock().unwrap().shutting_down || server.host.watch.shutdown_requested() {
+    } else if server.host.watch.shutdown_requested() {
         "cli_shutdown"
     } else {
         "idle_timeout"
     };
     super::diagnostics::event("host_stopping", || serde_json::json!({"foreground_requests":server.activity.lock().unwrap().active,"exit_reason":exit_reason}));
+    server.host.watch.request_shutdown();
     server.shutdown.cancel();
-    if server.host.watch.is_running() {
-        let _ = server.host.watch.stop();
-    }
+    // Serialize with a start already inside the lifecycle gate, even if its
+    // run has not yet been published. No new start can enter after shutdown.
+    let _ = server.host.watch.stop();
     let _drained = server
         .drained
         .wait_while(server.activity.lock().unwrap(), |state| state.active != 0)

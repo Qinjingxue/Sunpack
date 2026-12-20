@@ -22,6 +22,25 @@ def test_daemon_stop_waits_and_absent_controls_do_not_start(package):
     assert not list(package.data.glob('runtime-*.state'))
 
 
+def test_status_follow_finishes_with_stopped_snapshot_on_shutdown(package):
+    package.json("daemon", "start", "-nt")
+    package.json("watch", "disable")
+    with subprocess.Popen([str(package.launcher), "--watch-status-follow"],
+                          cwd=package.data, env=package.env,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as follow:
+        try:
+            # Establish the subscription before stopping. A later reconnect
+            # could hide a failed stream behind a correct stopped snapshot.
+            assert json.loads(follow.stdout.readline())["phase"] == "disabled"
+            package.json("daemon", "stop")
+            output, error = follow.communicate(timeout=15)
+        finally:
+            if follow.poll() is None:
+                follow.kill()
+    assert follow.returncode == 0 and not error, error
+    assert json.loads(output.splitlines()[-1]) == {"running": False, "enabled": False, "phase": "stopped"}
+
+
 def test_daemon_stop_waits_for_retiring_owner_lock(package):
     # The listener can disappear before the runtime releases its persistent
     # state lock. Holding that exact range makes the teardown boundary explicit.

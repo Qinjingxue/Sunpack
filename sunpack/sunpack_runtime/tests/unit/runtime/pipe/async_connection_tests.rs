@@ -102,7 +102,7 @@ fn shutdown_flushes_its_status_before_stopping_the_server() {
     client.read_exact(&mut response).unwrap();
     assert_eq!(response, [0, 0, 0, 0, 4, 0, 0, 0, 0]);
     request.join().unwrap().unwrap();
-    assert!(server.shutdown.cancelled());
+    assert!(server.host.watch.shutdown_requested());
 }
 
 #[test]
@@ -192,7 +192,7 @@ fn incomplete_and_invalid_connections_do_not_block_a_live_cli_or_stop_service() 
     let (mut invalid, rejected) = connect(&server);
     invalid.write_all(&[0; 64]).unwrap();
     assert_eq!(rejected.join().unwrap().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-    assert!(!server.activity.lock().unwrap().shutting_down);
+    assert!(!server.host.watch.shutdown_requested());
     assert!(server.activity.lock().unwrap().last_completed.is_none());
     let (mut client, healthy) = connect(&server);
     client.write_all(&help_request(&server)).unwrap();
@@ -221,8 +221,8 @@ fn incomplete_and_invalid_connections_do_not_block_a_live_cli_or_stop_service() 
     assert!(server.activity.lock().unwrap().last_completed.is_some());
     server.shutdown.cancel();
     for (_client, request) in held { assert!(request.join().unwrap().is_err()); }
-    let activity = server.drained.wait_while(server.activity.lock().unwrap(), |state| state.active != 0).unwrap();
-    assert!(!activity.shutting_down);
+    let _drained = server.drained.wait_while(server.activity.lock().unwrap(), |state| state.active != 0).unwrap();
+    assert!(!server.host.watch.shutdown_requested());
 }
 
 #[test]

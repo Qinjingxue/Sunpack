@@ -942,7 +942,9 @@ int wmain(int argc, wchar_t** argv) {
         if (!resolved_language) resolved_language = cli_language_from_config(context);
         return *resolved_language;
     };
-    RequestOutcome outcome = request(context, request_arguments, shutdown, code, invocation_cwd, nullptr, daemon_stop);
+    // Both commands finish on server shutdown. Forward the final snapshot
+    // immediately, but let the GUI reconnect only after ownership is released.
+    RequestOutcome outcome = request(context, request_arguments, shutdown, code, invocation_cwd, nullptr, daemon_stop || status_follow);
     if (outcome == RequestOutcome::NotDelivered && !shutdown && !status_follow) {
         RuntimeStartup startup(context);
         if (startup.held) {

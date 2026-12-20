@@ -39,6 +39,15 @@ fn completion_port_handles_full_duplex_backpressure_dropped_waits_and_shutdown()
     assert!(reactor.state.pending.lock().unwrap().operations.is_empty());
     assert!(crate::pipeline::block_on(peer.read_some(vec![0; 1])).is_err());
 
+    // A slow status subscriber must not keep the runtime alive at shutdown.
+    let (mut observer, _unread) = pair(&reactor);
+    let shutdown = Cancellation::new();
+    observer.drain_on_shutdown(&shutdown);
+    let mut blocked = Box::pin(observer.write_all(vec![0; 64 * 1024]));
+    assert!(blocked.as_mut().poll(&mut cx).is_pending());
+    shutdown.cancel();
+    assert!(crate::pipeline::block_on(blocked).is_err());
+
     let (broken, client) = pair(&reactor);
     drop(client);
     assert!(crate::pipeline::block_on(broken.read_some(vec![0; 1])).is_err());
