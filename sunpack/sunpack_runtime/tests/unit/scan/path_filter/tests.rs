@@ -37,6 +37,13 @@ fn reused_path_scratch_follows_ancestors_in_arbitrary_order() {
     let root = Path::new("C:/input");
     let relatives = [
         "a/keep/deep",
+        "a",
+        "a/keep",
+        "a/keeper",
+        "a/keep/child",
+        "a/keep/deeper",
+        "中文/你",
+        "中文/他",
         "ab/keep",
         "a/keeper",
         "中文/keep",
@@ -76,7 +83,6 @@ fn reused_path_scratch_follows_ancestors_in_arbitrary_order() {
                     for base in [root, path.parent().unwrap()] {
                         let candidate = FilterPath::new(path, base);
                         let mut single = PathRuleScratch::default();
-                        single.paths.one_shot = true;
                         assert_eq!(
                             rule.rejects(&candidate, is_dir, whitelist, &mut scratch),
                             rule.rejects(&candidate, is_dir, whitelist, &mut single),

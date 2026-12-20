@@ -1202,21 +1202,21 @@ impl Activity {
         owner: impl Fn(&Path) -> Option<String>,
     ) -> Option<Finish> {
         let (visible, started, settled) = {
-            let state = self.publisher.shared.state.lock().unwrap();
+            let mut state = self.publisher.shared.state.lock().unwrap();
             if state.stopping {
                 return None;
             }
-            let Some(request) = state.group.as_ref().and_then(|group| group.requests.get(&self.request))
-            else {
-                return None;
-            };
-            (request.visible, if cancelled { request.roots.values().filter_map(|root| root.path.clone()).collect::<HashSet<_>>() }
-                else { request.roots.values().filter_map(|root| root.started.as_ref())
-                    .flat_map(SmallOrderedSet::iter).cloned().collect() }, request.settled.clone())
+            let request = state.group.as_mut()?.requests.get_mut(&self.request)?;
+            // The request has joined and its report has been written. Keep
+            // progress visible until WAL acknowledgement, but move the paths
+            // out for ownership projection without copying nested trees.
+            let started = request.roots.values_mut().filter_map(|root| {
+                if cancelled { root.path.take().map(SmallOrderedSet::One) }
+                else { root.started.take() }
+            }).collect::<Vec<_>>();
+            (request.visible, started, std::mem::take(&mut request.settled))
         };
-        // Receipt projection can be large. It must not hold the presentation
-        // gate or prevent disable from cancelling an active report writer.
-        let started = started.iter().map(|path| result_owner(path, &owner))
+        let started = started.iter().flat_map(SmallOrderedSet::iter).map(|path| result_owner(path, &owner))
             .filter(|root| !settled.contains(root)).collect();
         let summary = Summary::for_result(result, cancelled, output_cleanup_failed, visible,
             &owner, Some(&started));
@@ -1236,9 +1236,15 @@ impl Activity {
         ignore_request_error: bool,
         owner: impl Fn(&Path) -> Option<String>,
     ) {
+        // Successful and partial-only inputs never produce a failure report.
+        // Skip copying every visible root and resolving its output owner.
+        if ignore_request_error || result.as_ref().is_ok_and(|outcome| {
+            !outcome.archives.iter().any(|archive| archive.failure.is_some() && !archive.partial)
+                && !outcome.errors.iter().any(is_terminal_input_error)
+        }) { return; }
         let (id, language, report, started, settled) = {
             let state = self.publisher.shared.state.lock().unwrap();
-            if state.stopping || ignore_request_error {
+            if state.stopping {
                 return;
             }
             let Some(group) = state.group.as_ref() else { return; };

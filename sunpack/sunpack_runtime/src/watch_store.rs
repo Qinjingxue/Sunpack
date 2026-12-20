@@ -1489,8 +1489,22 @@ impl NativeWatchState {
         self.lock().missing_volume_count != 0
     }
 
-    pub(crate) fn retained_selections(&self) -> Vec<Arc<crate::runtime::CompletedFamily>> {
-        self.lock().entries.values().flat_map(|entry| entry.selections.iter().cloned()).collect()
+    // Snapshot and WAL decoding create separate copies of a winning layout
+    // for each blocker. Re-share them on startup before checking files, even
+    // when a stale layout will not be admitted to the live index.
+    pub(crate) fn restore_selections(&self) -> std::collections::BTreeSet<Arc<crate::runtime::CompletedFamily>> {
+        let mut unique = std::collections::BTreeSet::new();
+        for entry in self.lock().entries.values_mut() {
+            if entry.selections.is_empty() { continue; }
+            for family in &mut Arc::make_mut(entry).selections {
+                if let Some(shared) = unique.get(family) {
+                    *family = Arc::clone(shared);
+                } else {
+                    unique.insert(Arc::clone(family));
+                }
+            }
+        }
+        unique
     }
 
     pub(crate) fn has_volume_waiters(&self) -> bool {

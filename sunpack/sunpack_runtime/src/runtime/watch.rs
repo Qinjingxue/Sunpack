@@ -1505,8 +1505,11 @@ impl CompletedFamilies {
         let index = self.0.lock().unwrap();
         let mut selections = HashMap::new();
         for family in entry.selections.iter() {
-            if index.owners(&family.members[0].path).any(|live| Arc::ptr_eq(live, family)) {
-                selections.insert(Arc::as_ptr(family), Arc::clone(family));
+            // Snapshot decoding allocates one copy per blocker. Rebind to
+            // the shared index record even when this copy wasn't inserted.
+            let Some(first) = family.members.first() else { continue; };
+            if let Some(live) = index.owners(&first.path).find(|live| *live == family) {
+                selections.insert(Arc::as_ptr(live), Arc::clone(live));
             }
         }
         entry.resolve_volume_candidates(|path| {
@@ -1523,7 +1526,7 @@ impl CompletedFamilies {
     fn restore(&self, state: &crate::watch_store::NativeWatchState) {
         // While offline there were no invalidation callbacks. Validate each
         // source object and its change time before admitting an old order.
-        for family in state.retained_selections() {
+        for family in state.restore_selections() {
             let [head] = &*family.heads else { continue; };
             let CompletedEntry::Volumes(disks) = &head.entry else { continue; };
             if disks.is_empty() || disks.len() != family.members.len() || disks.iter().any(|&i| i >= disks.len()) { continue; }
@@ -2639,23 +2642,32 @@ impl From<&str> for SourceOwner {
 }
 
 impl SourceGroups {
-    fn plan(&mut self, root: String, members: Vec<String>) {
-        self.release_plan(&root);
-        for member in &members { *self.members.entry(member.clone()).or_default() += 1; }
-        self.planned.insert(root, members);
+    fn replace_plan(&mut self, root: &str, members: &[String]) {
+        if let Some(planned) = self.planned.remove(root) {
+            // The common plan -> claim handoff already owns these counts.
+            if planned == members { return; }
+            for member in planned { self.release_member(&member); }
+        }
+        for member in members {
+            let count = self.members.entry(member.clone()).or_default();
+            *count += 1;
+            // A retry can add a shared disk that wasn't in the initial plan.
+            // Its aggregate outlives the first consumer to release the disk.
+            if *count == 2 {
+                if let Some(owner) = self.owners.get_mut(member) { owner.shared = true; }
+            }
+        }
     }
 
-    fn release_plan(&mut self, root: &str) {
-        if let Some(members) = self.planned.remove(root) {
-            for member in members { self.release_member(&member); }
-        }
+    fn plan(&mut self, root: String, members: Vec<String>) {
+        self.replace_plan(&root, &members);
+        self.planned.insert(root, members);
     }
 
     fn insert_claim(&mut self, group: Arc<SourceGroup>, keys: &[String]) {
         let root = key(&group.path);
-        self.release_plan(&root);
         if let Some(previous) = self.roots.remove(&root) { self.release(&previous); }
-        for member in keys { *self.members.entry(member.clone()).or_default() += 1; }
+        self.replace_plan(&root, keys);
         self.roots.insert(root, group);
     }
 
@@ -2707,7 +2719,7 @@ impl SourceGroups {
     }
 
     fn take(&mut self, root: &str) -> HashMap<String, Arc<SourceGroup>> {
-        self.release_plan(root);
+        self.replace_plan(root, &[]);
         let Some(group) = self.roots.remove(root) else { return HashMap::new(); };
         let aliases = group.members.iter().filter_map(|member| {
             let member = watch_path_key(member);
@@ -8082,12 +8094,6 @@ impl Observer for WatchObserver {
         let mut groups = self.groups.lock().unwrap();
         for (path, members) in roots {
             groups.plan(watch_path_key(path), members.iter().map(|path| watch_path_key(path)).collect());
-        }
-        let groups = &mut *groups;
-        for (path, &count) in &groups.members {
-            if count > 1 {
-                if let Some(owner) = groups.owners.get_mut(path) { owner.shared = true; }
-            }
         }
     }
 

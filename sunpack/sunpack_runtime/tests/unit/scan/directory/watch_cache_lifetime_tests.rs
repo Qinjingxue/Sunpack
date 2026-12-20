@@ -14,7 +14,7 @@ fn dedup_baseline_cutover_excludes_a_late_hard_link() {
     let scope = NativeDiscoveryScope::new(root.to_str().unwrap().to_owned(), None, Vec::new());
     let state = crate::watch_store::NativeWatchState::new();
     let catalog = NativeWatchCatalog::new(&state, None);
-    let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     assert!(options.catalog_refresh(&catalog, &scope, None).unwrap().0.is_empty());
     let frozen = catalog.dedup_baseline_paths(std::iter::once(&scope));
 
@@ -125,7 +125,7 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     let cache = root.with_extension("catalog");
     let cache_path = cache.to_str().unwrap();
     let catalog = Arc::new(NativeWatchCatalog::new(&state, Some(cache_path.to_owned())));
-    let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     let during = Arc::clone(&catalog);
     // Publication and refresh must address the same catalog with either spelling.
     let publish_scope = NativeDiscoveryScope::new(format!("{}\\", scope.root), None, Vec::new());
@@ -193,7 +193,7 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     let scope = NativeDiscoveryScope::new(root.to_str().unwrap().to_owned(), None, Vec::new());
     let state = crate::watch_store::NativeWatchState::new();
     let catalog = NativeWatchCatalog::new(&state, None);
-    let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     options.catalog_baseline(&catalog, &scope, None).unwrap();
     let original = catalog.observation(file.to_str().unwrap()).unwrap();
     fs::write(&file, b"changed while explicitly paused").unwrap();
@@ -246,8 +246,15 @@ fn concurrent_directory_probes_keep_filtered_rows_with_their_archive_evidence() 
         }
     }
     let scope = NativeDiscoveryScope::new(directory.to_string_lossy().into_owned(), None, Vec::new());
-    let options = NativeDirectoryScanOptions::new(Vec::new(),
-        vec![(None, None, None, None, Some(empty_zip.len() as u64))], Vec::new(), Vec::new()).unwrap();
+    let size = empty_zip.len() as u64;
+    let config = crate::core::config::Config::parse(&serde_json::json!({
+        "filesystem": {"scan_filters_enabled": true, "scan_filters": [
+            {"name":"size_range", "enabled":true, "min_bytes":size},
+            {"name":"size_range", "enabled":true, "max_bytes":size},
+            {"name":"mtime_range", "enabled":true, "start_utc":"1969-12-31T23:59Z", "end_utc":"9999-12-31T23:59Z"}
+        ]}
+    })).unwrap();
+    let options = crate::pipeline::scan_options(&config, false).unwrap();
     let (filtered, raw) = options.scan_scope(&scope, None, true).unwrap();
     assert_eq!(raw.rows().len(), 72);
     for row in filtered.rows().filter(|&row| !filtered.table.is_dir(row)) {

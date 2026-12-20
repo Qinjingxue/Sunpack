@@ -54,7 +54,7 @@ private:
 };
 
 struct ReplayFile {
-    std::wstring path;
+    std::filesystem::path path;
     WrittenRanges written;
     bool created = false, complete = false, has_mtime = false;
     std::uint64_t mtime = 0;

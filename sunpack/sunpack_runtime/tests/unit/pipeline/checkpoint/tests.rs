@@ -228,7 +228,7 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
     let container = output.with_extension("carrier");
     let slot = container.join("segment");
     failed.container = Some(container.clone());
-    failed.set_planned_output(Some(&slot));
+    failed.set_planned_output(Some(slot.clone()));
     let mut failed: InputCheckpoint = serde_json::from_slice(
         &serde_json::to_vec(&failed).unwrap(),
     ).unwrap();

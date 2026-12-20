@@ -375,39 +375,41 @@ impl Panel {
             return Ok(rows);
         }
         let mut prefix = String::new();
+        let settled = writer.is_some();
+        let mut emit = |id, text: std::fmt::Arguments<'_>| -> io::Result<bool> {
+            if let Some(writer) = &mut writer {
+                writeln!(writer, "{text}")?;
+            } else if rows.len() == height {
+                // Only replace the last visible row when another row exists.
+                rows[height - 1] = Row { id: None, text: clipped(ellipsis(unicode).into(), width, unicode) };
+                return Ok(false);
+            } else {
+                rows.push(Row { id: Some(id), text: clipped(text.to_string(), width, unicode) });
+            }
+            Ok(true)
+        };
         use std::ops::Bound::{Included, Unbounded};
         let bounds = scope.map_or((Unbounded, Unbounded), |id| (Included(id), Included(id)));
         let mut stack = vec![(self.roots.range(bounds).peekable(), 0, true)];
-        while let Some((siblings, prefix_len, is_root)) = stack.last_mut() {
+        'tree: while let Some((siblings, prefix_len, is_root)) = stack.last_mut() {
             let Some(&id) = siblings.next() else {
                 stack.pop();
                 continue;
             };
             let task = &self.tasks[&id];
-            if rows.len() == height {
-                rows.pop();
-                emit_row(&mut rows, &mut writer, None, width, unicode, format_args!("{}", ellipsis(unicode)))?;
-                break;
-            }
             prefix.truncate(*prefix_len);
             let (edge, continuation) = if *is_root {
                 ("", "")
             } else {
                 tree_edge(unicode, siblings.peek().is_none())
             };
-            let label = if writer.is_some() { super::single_line(&task.label) }
+            let label = if settled { super::single_line(&task.label) }
                 else { std::borrow::Cow::Borrowed(task.label.as_str()) };
-            emit_row(&mut rows, &mut writer, Some(id), width, unicode, format_args!("{prefix}{edge}{label}"))?;
-            let detail_prefix = format!("{prefix}{continuation}  ");
+            if !emit(id, format_args!("{prefix}{edge}{label}"))? { break; }
+            prefix.push_str(continuation);
             if !task.carrier || matches!(&task.phase, Phase::Finished(result) if result.status == TaskStatus::Failed) {
-                if rows.len() == height {
-                    rows.pop();
-                    emit_row(&mut rows, &mut writer, None, width, unicode, format_args!("{}", ellipsis(unicode)))?;
-                    return Ok(rows);
-                }
-                emit_row(&mut rows, &mut writer, Some(id), width, unicode, format_args!("{detail_prefix}{}", row_status(
-                    task, width.saturating_sub(display_width(&detail_prefix)), language,
-                )))?;
+                let available = if settled { width } else { width.saturating_sub(display_width(&prefix) + 2) };
+                if !emit(id, format_args!("{prefix}  {}", row_status(task, available, language)))? { break; }
                 if let Phase::Finished(result) = &task.phase {
                     let detail = super::task_detail(result.status, result.failure.as_ref(), task.segment, self.verbose, language);
                     let output = result.output.as_ref().filter(|_| self.verbose).map(|output| language.translate(
@@ -415,43 +417,20 @@ impl Panel {
                     ));
                     for (text, normalize) in detail.as_deref().map(|text| (text, true)).into_iter()
                         .chain(output.as_deref().map(|text| (text, false))) {
-                        if rows.len() == height {
-                            rows.pop();
-                            emit_row(&mut rows, &mut writer, None, width, unicode, format_args!("{}", ellipsis(unicode)))?;
-                            return Ok(rows);
-                        }
-                        let text = if normalize && writer.is_some() { super::single_line(text) }
+                        let text = if normalize && settled { super::single_line(text) }
                             else { std::borrow::Cow::Borrowed(text) };
-                        emit_row(&mut rows, &mut writer, Some(id), width, unicode, format_args!("{detail_prefix}{text}"))?;
+                        if !emit(id, format_args!("{prefix}  {text}"))? { break 'tree; }
                     }
                 } else if let Some(detail) = &task.detail {
-                    if rows.len() == height {
-                        rows.pop();
-                        emit_row(&mut rows, &mut writer, None, width, unicode, format_args!("{}", ellipsis(unicode)))?;
-                        return Ok(rows);
-                    }
-                    emit_row(&mut rows, &mut writer, Some(id), width, unicode, format_args!("{detail_prefix}{detail}"))?;
+                    if !emit(id, format_args!("{prefix}  {detail}"))? { break; }
                 }
             }
             if !task.children.is_empty() {
-                prefix.push_str(continuation);
                 stack.push((task.children.range(..).peekable(), prefix.len(), false));
             }
         }
-        if writer.is_none() && rows.len() == height {
-            rows.pop();
-            emit_row(&mut rows, &mut writer, None, width, unicode, format_args!("{}", ellipsis(unicode)))?;
-        }
         Ok(rows)
     }
-}
-
-fn emit_row(
-    rows: &mut Vec<Row>, writer: &mut Option<&mut dyn io::Write>, id: Option<TaskId>,
-    width: usize, unicode: bool, text: std::fmt::Arguments<'_>,
-) -> io::Result<()> {
-    if let Some(writer) = writer { writeln!(writer, "{text}") }
-    else { rows.push(Row { id, text: clipped(text.to_string(), width, unicode) }); Ok(()) }
 }
 
 pub(super) fn wait_status(state: ResourceWait, language: Language) -> (&'static str, String) {

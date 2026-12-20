@@ -4,12 +4,10 @@ use regex_automata::{
     Input,
 };
 use regex_syntax::hir::{literal::Extractor, Hir, HirKind, Look};
-use serde::Deserialize;
 use std::io;
-use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::Path, sync::Arc};
+use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::Path};
 
-#[derive(Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct RuleEntry {
     pub(crate) value: String,
     pub(crate) regex: bool,
@@ -127,11 +125,10 @@ struct PathScratch {
     names: TextScratch,
     rooted: TextScratch,
     patterns: TextScratch,
-    // Only the last directory's ancestor chain is retained. This is batch-local
-    // scratch, so neither file count nor a long-running Watch grows the cache.
+    // Stop at the first matching ancestor. Every earlier component failed,
+    // so a cached path and its final result suffice even when changing branches.
     relative: String,
-    prefixes: Vec<(usize, bool)>,
-    one_shot: bool,
+    matched: Option<bool>,
 }
 
 fn start_anchored(hir: &Hir) -> bool {
@@ -214,57 +211,33 @@ impl PathMatcher {
         self.names.is_empty() && self.rooted.is_empty() && self.patterns.is_empty()
     }
     fn matches(&self, relative: &str, scratch: &mut PathScratch) -> bool {
-        let (start, mut matched) = if scratch.one_shot {
-            (0, false)
-        } else {
-            if scratch.relative == relative {
-                if let Some((_, matched)) = scratch.prefixes.last() {
-                    return *matched;
-                }
-            }
-            let common = scratch
-                .relative
-                .bytes()
-                .zip(relative.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while scratch.prefixes.last().is_some_and(|&(end, _)| {
-                end > common || (end < relative.len() && relative.as_bytes()[end] != b'/')
-            }) {
-                scratch.prefixes.pop();
-            }
-            scratch
-                .prefixes
-                .last()
-                .map_or((0, false), |&(end, matched)| (end + 1, matched))
-        };
-        if start <= relative.len() {
-            let mut end = start;
-            for component in relative[start..].split('/') {
-                end += component.len();
-                // Inherit a match at any directory prefix, including expressions
-                // ending in \z. Flat inventories may change branches or order;
-                // only complete common components can reuse their result.
-                matched = matched
-                    || self.names.matches(component, &mut scratch.names)
-                    || self.rooted.matches(&relative[..end], &mut scratch.rooted)
-                    || self
-                        .patterns
-                        .matches(&relative[..end], &mut scratch.patterns);
-                if scratch.one_shot {
-                    if matched {
-                        return true;
-                    }
-                } else {
-                    scratch.prefixes.push((end, matched));
-                }
-                end += 1;
+        let mut start = 0;
+        if let Some(matched) = scratch.matched {
+            let previous = scratch.relative.as_str();
+            if previous == relative { return matched; }
+            let common = previous.bytes().zip(relative.bytes()).take_while(|(a, b)| a == b).count();
+            if common == previous.len() && relative.as_bytes().get(common) == Some(&b'/') {
+                if matched { return true; }
+                start = common + 1;
+            } else if common == relative.len() && previous.as_bytes().get(common) == Some(&b'/') {
+                return false;
+            } else if let Some(slash) = memchr::memrchr(b'/', &relative.as_bytes()[..common]) {
+                start = slash + 1;
             }
         }
-        if !scratch.one_shot {
-            scratch.relative.clear();
-            scratch.relative.push_str(relative);
+        let mut end = start;
+        let mut matched = false;
+        for component in relative[start..].split('/') {
+            end += component.len();
+            matched = self.names.matches(component, &mut scratch.names)
+                || self.rooted.matches(&relative[..end], &mut scratch.rooted)
+                || self.patterns.matches(&relative[..end], &mut scratch.patterns);
+            if matched || end == relative.len() { break; }
+            end += 1;
         }
+        scratch.relative.clear();
+        scratch.relative.push_str(&relative[..end]);
+        scratch.matched = Some(matched);
         matched
     }
     fn allows_directory(&self, relative: &str, scratch: &mut PathScratch) -> bool {
@@ -286,7 +259,7 @@ enum FilePart {
     Full,
 }
 
-pub(super) struct PathRule {
+pub(crate) struct PathRule {
     paths: PathMatcher,
     files: [(FilePart, TextMatcher); 3],
 }
@@ -348,7 +321,7 @@ impl PathRule {
         !self.paths.is_empty()
     }
 
-    fn compile(
+    pub(crate) fn compile(
         paths: Vec<RuleEntry>,
         files: Vec<RuleEntry>,
         extensions: Vec<RuleEntry>,
@@ -414,37 +387,6 @@ impl PathRule {
 
 fn invalid_rule(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
-}
-
-#[derive(Clone)]
-pub(crate) struct NativePathRule {
-    pub(super) rule: Arc<PathRule>,
-}
-
-impl NativePathRule {
-    pub(crate) fn compile(
-        paths: Vec<RuleEntry>,
-        files: Vec<RuleEntry>,
-        extensions: Vec<RuleEntry>,
-        full_names: Vec<RuleEntry>,
-    ) -> io::Result<Self> {
-        for (field, entries) in [
-            ("paths", &paths),
-            ("files", &files),
-            ("extensions", &extensions),
-            ("full_names", &full_names),
-        ] {
-            if let Some(index) = entries.iter().position(|entry| entry.value.is_empty()) {
-                return Err(invalid_rule(format!(
-                    "{field}[{index}].value must not be empty"
-                )));
-            }
-        }
-        Ok(Self {
-            rule: Arc::new(PathRule::compile(paths, files, extensions, full_names)?),
-        })
-    }
-
 }
 
 #[cfg(test)]

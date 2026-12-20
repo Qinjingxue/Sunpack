@@ -110,7 +110,7 @@ void check_extract_to_disk_callback()
     ExtractOutputTrace trace;
     auto *raw = new ExtractToDiskCallback(
         nullptr, L"", win32_extended_path(std::filesystem::temp_directory_path().wstring()),
-        ExtractProgressCallback{}, trace, 0, std::make_shared<AsyncFileWriter>());
+        [](const ExtractProgressEvent &) { throw std::bad_alloc(); }, trace, 0, std::make_shared<AsyncFileWriter>());
     CMyComPtr<IArchiveExtractCallback> callback(raw);
     auto *probe = raw;
 
@@ -119,6 +119,11 @@ void check_extract_to_disk_callback()
     check(queries_as(as_unknown(probe), IID_IArchiveExtractCallback), "QI(IArchiveExtractCallback) == S_OK");
     check(queries_as(as_unknown(probe), IID_ICryptoGetTextPassword), "QI(ICryptoGetTextPassword) == S_OK");
     check(rejects(as_unknown(probe), IID_IInStream), "QI(foreign IID) == E_NOINTERFACE");
+    const UInt64 completed = 1;
+    check(callback->SetTotal(2) == E_OUTOFMEMORY &&
+          callback->SetCompleted(&completed) == E_OUTOFMEMORY &&
+          callback->SetOperationResult(kOpOk) == E_OUTOFMEMORY,
+          "a progress allocation failure returns through COM without terminating the worker");
 }
 
 // Supply raw item properties so handler name rewriting cannot mask callback

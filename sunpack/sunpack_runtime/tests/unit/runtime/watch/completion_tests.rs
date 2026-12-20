@@ -44,7 +44,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
         options: None,
-        deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+        deep_options: NativeDirectoryScanOptions::default(),
         passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
         root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),

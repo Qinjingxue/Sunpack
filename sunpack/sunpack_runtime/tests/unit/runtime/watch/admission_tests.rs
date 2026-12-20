@@ -36,8 +36,8 @@ pub(super) fn audit_scheduler(base: &Path, worker: PathBuf) -> Scheduler {
         user_password_signature: user_password_signature(&settings.user_passwords),
         settings: Arc::new(settings), engine: Arc::new(Engine::new(worker)),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-        options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-        deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+        options: Some(NativeDirectoryScanOptions::default()),
+        deep_options: NativeDirectoryScanOptions::default(),
         passwords: BuiltinStore::shared(base).unwrap(), hub: Arc::new(Hub::new()),
         root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
@@ -548,8 +548,8 @@ fn checkpoint_submits_the_first_ready_generation() {
                 user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-                deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                options: Some(NativeDirectoryScanOptions::default()),
+                deep_options: NativeDirectoryScanOptions::default(),
                 passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
                 root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
@@ -723,7 +723,7 @@ fn watch_discovery_read_failure_retries_only_its_archive() {
         &payload, "payload.txt".into()), Some(fs::File::open(&payload).unwrap())).unwrap();
     archive.finish().unwrap();
 
-    let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     let root = key(&watched);
     let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
     let mut settings = Config::default();
@@ -756,7 +756,7 @@ fn watch_discovery_read_failure_retries_only_its_archive() {
         tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
     };
-    scheduler.options = Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap());
+    scheduler.options = Some(NativeDirectoryScanOptions::default());
     for path in [&good, &bad] {
         scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
     }
@@ -821,8 +821,8 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
                 user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-                deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                options: Some(NativeDirectoryScanOptions::default()),
+                deep_options: NativeDirectoryScanOptions::default(),
                 passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
                 root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
@@ -920,8 +920,8 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
                 user_password_signature: user_password_signature(&settings.user_passwords),
                 settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
                 catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-                deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+                options: Some(NativeDirectoryScanOptions::default()),
+                deep_options: NativeDirectoryScanOptions::default(),
                 passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
                 root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
                 parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
@@ -1050,8 +1050,8 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
             user_password_signature: user_password_signature(&settings.user_passwords),
             settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-            options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-            deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            options: Some(NativeDirectoryScanOptions::default()),
+            deep_options: NativeDirectoryScanOptions::default(),
             passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
             root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
             parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
@@ -1357,8 +1357,8 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             user_password_signature: user_password_signature(&settings.user_passwords),
             settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-            options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-            deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+            options: Some(NativeDirectoryScanOptions::default()),
+            deep_options: NativeDirectoryScanOptions::default(),
             passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
             root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
             parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),

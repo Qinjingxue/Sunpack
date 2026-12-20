@@ -77,7 +77,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
     let work = root.join("flatten-work");
     crate::pipeline::block_on(watch.prepare_external_flatten(&output, &work, &leaf, &output)).unwrap();
     let scope = NativeDiscoveryScope::new(root.to_string_lossy().into_owned(), None, Vec::new());
-    let options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     for generation in 0..2 {
         let journal = Arc::new(journal::Journal::open_with_outputs(&state_dir, 7,
             Arc::clone(&watch.external.reservations)).unwrap());
@@ -247,13 +247,27 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     assert_eq!(state.entry(&row.path).unwrap().failure_payload, entry.failure_payload);
     assert!(state.volume_entries(&key(&tail), false).is_empty());
     assert_eq!(state.volume_entries(&key(&other), false).len(), 1);
+    let mut sibling = entry.clone();
+    sibling.path = head.with_extension("sibling").to_string_lossy().into_owned();
+    let mut operations = NativeWatchOperations::empty();
+    operations.put_entry(Arc::new(sibling.clone()));
+    state.apply(&operations);
     let snapshot = head.with_extension("snapshot");
     state.capture(1).write(&snapshot).unwrap();
     let reopened = crate::watch_store::NativeWatchState::new();
     reopened.load_snapshot(&snapshot).unwrap();
     let restored = CompletedFamilies::default();
     restored.restore(&reopened);
+    let first = reopened.entry(&entry.path).unwrap();
+    let second = reopened.entry(&sibling.path).unwrap();
+    assert!(Arc::ptr_eq(&first.selections[0], &second.selections[0]));
     assert!(restored.volume(&generations, false, &input).is_some());
+    // A second blocker can carry an independently decoded copy of the same
+    // selection while it still has more candidates to resolve.
+    entry.failure_payload.insert("volume_candidates".into(), json!({"slots":1,"members":[other]}));
+    assert!(!restored.live(&entry.selections[0]));
+    restored.resolve(&mut entry, false);
+    assert!(restored.live(&entry.selections[0]));
     fs::remove_file(snapshot).unwrap();
     fs::remove_file(peer).unwrap();
     input.format_hint = "zip".into();
@@ -1758,8 +1772,8 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         user_password_signature: user_password_signature(&settings.user_passwords), settings,
         engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-        options: Some(NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap()),
-        deep_options: NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap(),
+        options: Some(NativeDirectoryScanOptions::default()),
+        deep_options: NativeDirectoryScanOptions::default(),
         passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
         root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
         parent_observers: HashMap::new(),
@@ -1934,12 +1948,20 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     assert!(groups.members.is_empty());
     // An unadmitted physical sibling is transferred only by the final
     // consumer; it is never projected through the other head's group.
-    groups.release_plan(&key(tail));
+    assert!(groups.take(&key(tail)).is_empty());
     groups.insert(group(a)); groups.insert(group(b));
     assert!(!groups.take(&key(a)).contains_key(&key(tail)));
     assert_eq!(groups.take(&key(b))[&key(tail)].path, b);
     assert!(groups.roots.is_empty());
     assert!(groups.members.is_empty());
+    // Discovery planned B alone. Its retry picked up A's admitted tail.
+    // After A settles, B must still defer that owner's aggregate to the batch.
+    groups.owners.insert(key(tail), tail.to_str().unwrap().into());
+    groups.plan(key(b), vec![key(b)]);
+    groups.insert(group(a));
+    groups.insert(group(b));
+    groups.take(&key(a));
+    assert!(!groups.can_finish_root(&key(b)));
     groups.insert(group(a)); groups.insert(group(b));
     let aliases = groups.into_aliases();
     assert!(!aliases.contains_key(&key(tail)));

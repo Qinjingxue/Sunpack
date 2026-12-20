@@ -1,6 +1,6 @@
 use super::{i18n::Language, resources};
 use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
-use crate::scan::path_filter::{NativePathRule, RuleEntry};
+use crate::scan::path_filter::{PathRule as CompiledPathRule, RuleEntry};
 use serde_json::{Map, Value};
 use std::{
     borrow::Cow,
@@ -151,7 +151,22 @@ pub struct FilesystemConfig {
     pub scan_filters: Arc<[ScanFilter]>,
 }
 
-pub type NumericBounds = [Option<u64>; 5];
+/// Inclusive over the representable metadata domain. An inverted range matches nothing.
+#[derive(Clone, Copy, PartialEq)]
+pub struct NumericBounds {
+    pub min: u64,
+    pub max: u64,
+}
+
+impl NumericBounds {
+    pub(crate) fn intersect(self, other: Self) -> Self {
+        Self { min: self.min.max(other.min), max: self.max.min(other.max) }
+    }
+
+    pub(crate) fn contains(self, value: u64) -> bool {
+        self.min <= value && value <= self.max
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub struct ScanFilter {
@@ -175,7 +190,7 @@ pub struct PathRule {
 
 struct PathRuleInner {
     entries: [Vec<RuleEntry>; 4],
-    compiled: OnceLock<io::Result<NativePathRule>>,
+    compiled: OnceLock<io::Result<Arc<CompiledPathRule>>>,
 }
 
 impl PartialEq for PathRule {
@@ -1196,10 +1211,10 @@ impl PathRule {
         })
     }
 
-    pub(crate) fn compile(&self) -> io::Result<NativePathRule> {
+    pub(crate) fn compile(&self) -> io::Result<Arc<CompiledPathRule>> {
         self.inner.compiled.get_or_init(|| {
             let [paths, files, extensions, full_names] = self.inner.entries.clone();
-            NativePathRule::compile(paths, files, extensions, full_names)
+            CompiledPathRule::compile(paths, files, extensions, full_names).map(Arc::new)
         }).as_ref().cloned().map_err(|error| io::Error::new(error.kind(), error.to_string()))
     }
 }
@@ -1252,7 +1267,10 @@ impl ScanFilter {
                 if min.zip(max).is_some_and(|(min, max)| min > max) {
                     return Err(invalid("min_bytes must not exceed max_bytes"));
                 }
-                ScanFilterKind::SizeRange([None, min, None, max, None])
+                ScanFilterKind::SizeRange(NumericBounds {
+                    min: min.unwrap_or(0),
+                    max: max.unwrap_or(u64::MAX),
+                })
             }
             "mtime_range" => {
                 check_keys(
@@ -1275,16 +1293,15 @@ impl ScanFilter {
                 if start.zip(end).is_some_and(|(start, end)| start >= end) {
                     return Err(invalid("start_utc must precede end_utc"));
                 }
-                let bounds =
-                    if start.is_some_and(|t| t > u64::MAX as i128) || end.is_some_and(|t| t <= 0) {
-                        [Some(0), None, Some(0), None, None]
-                    } else {
-                        let upper = end.and_then(|t| u64::try_from(t).ok());
-                        let lower = start
-                            .map(|t| t.max(0) as u64)
-                            .or_else(|| end.filter(|_| upper.is_none()).map(|_| 0));
-                        [None, lower, upper, None, None]
-                    };
+                // Time filters use [start, end). Convert before narrowing so
+                // pre-epoch and post-u64 intervals cannot wrap into the domain.
+                let min = start.unwrap_or(0).max(0);
+                let max = end.map_or(u64::MAX as i128, |t| (t - 1).min(u64::MAX as i128));
+                let bounds = if min > max {
+                    NumericBounds { min: 1, max: 0 }
+                } else {
+                    NumericBounds { min: min as u64, max: max as u64 }
+                };
                 ScanFilterKind::MtimeRange(bounds)
             }
             _ => ScanFilterKind::Unknown(name.into()),

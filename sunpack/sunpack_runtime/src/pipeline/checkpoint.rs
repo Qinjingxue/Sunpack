@@ -204,15 +204,12 @@ impl InputCheckpoint {
         })
     }
 
-    pub(super) fn settle_result(&mut self, result: &ArchiveResult) {
-        self.output = result.output.clone().unwrap_or_default();
-        match (&mut self.failure, &result.failure) {
-            (Some(receipt), Some(failure)) => Arc::make_mut(receipt).failure = failure.clone(),
-            (slot @ None, Some(failure)) => *slot = Some(Arc::new(FailureReceipt {
-                partial: result.partial, password_signature: None, failure: failure.clone(),
-                complete_files: result.recovered_complete_files,
-            })),
-            (_, None) => self.failure = None,
+    // Extraction facts are final at creation. Descendants can consume an
+    // output directory or flatten it to a different path.
+    pub(super) fn settle_output(&mut self, output: Option<&Path>) {
+        let output = output.unwrap_or(Path::new(""));
+        if self.output.as_os_str() != output.as_os_str() {
+            self.output = output.to_owned();
         }
     }
 
@@ -282,8 +279,8 @@ impl InputCheckpoint {
         if self.has_output() { Some(self.output()) } else { self.planned_output.as_deref() }
     }
 
-    pub(super) fn set_planned_output(&mut self, path: Option<&Path>) {
-        self.planned_output = if self.has_output() { None } else { path.map(Path::to_path_buf) };
+    pub(super) fn set_planned_output(&mut self, path: Option<PathBuf>) {
+        self.planned_output = if self.has_output() { None } else { path };
     }
 
     pub(super) fn output_slot_for(&self, input: &ArchiveInput, container: &Path) -> bool {

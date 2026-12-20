@@ -23,6 +23,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <filesystem>
 #include <forward_list>
 #include <iterator>
 #include <limits>
@@ -247,7 +248,7 @@ namespace sunpack::sevenzip
         {
             FileState(
                 JobStatePtr state,
-                std::wstring file_path,
+                std::filesystem::path file_path,
                 UInt32 archive_index,
                 std::size_t trace,
                 const ArchiveItemMetadata &file_metadata)
@@ -293,7 +294,7 @@ namespace sunpack::sevenzip
             }
 
             JobStatePtr job;
-            std::wstring path;
+            std::filesystem::path path;
             const ArchiveItemMetadata metadata;
             UInt64 next_write_offset = 0;
             std::size_t staging_limit = kBufferSize;
@@ -450,7 +451,7 @@ namespace sunpack::sevenzip
 
         FileStatePtr make_file(
             const JobStatePtr &job,
-            std::wstring path,
+            std::filesystem::path path,
             UInt32 item_index,
             std::size_t trace_index,
             const ArchiveItemMetadata &metadata = {},
@@ -1417,7 +1418,7 @@ namespace sunpack::sevenzip
         {
             const auto file = buffer->file;
             const bool held_probe = buffer->probe_lease.valid();
-            settle_space_attempt(buffer->probe_lease, result, file->path);
+            settle_space_attempt(buffer->probe_lease, result, file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure && state_->space_gate)
             {
                 defer_space_work(WorkItem::data(buffer), held_probe ? 0 : result.win32_error);
@@ -1474,7 +1475,7 @@ namespace sunpack::sevenzip
         {
             const auto file = item.kind == WorkItem::Kind::Data ? item.buffer->file : item.file;
             if (retry_error)
-                report_retry_space_failure(state_->space_gate.get(), retry_error, file->path);
+                report_retry_space_failure(state_->space_gate.get(), retry_error, file->path.native());
             bool wake = false;
             try
             {
@@ -1633,7 +1634,7 @@ namespace sunpack::sevenzip
             // 整个 FileState 生命周期内 CreateFileW 只应被调用一次。
             if (open_probe_)
             {
-                open_probe_(file->path);
+                open_probe_(file->path.native());
             }
 #endif
 
@@ -1641,9 +1642,9 @@ namespace sunpack::sevenzip
             // output root. Avoid copying it on the writer thread.
             std::wstring normalized_path;
             const wchar_t *path = file->path.c_str();
-            if (file->path.rfind(LR"(\\?\)", 0) != 0)
+            if (file->path.native().rfind(LR"(\\?\)", 0) != 0)
             {
-                try { normalized_path = win32_extended_path(file->path); }
+                try { normalized_path = win32_extended_path(file->path.native()); }
                 catch (const std::bad_alloc &)
                 {
                     record_failure(file, E_OUTOFMEMORY);
@@ -1981,7 +1982,7 @@ namespace sunpack::sevenzip
             const bool held_probe = lease.valid();
             // A terminal job cannot prove recovery even if its cleanup flush succeeds.
             if (current_error(job) != S_OK) result = {AttemptResult::Kind::Terminal, 0};
-            settle_space_attempt(lease, result, file->path);
+            settle_space_attempt(lease, result, file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure && state_->space_gate)
             {
                 defer_space_work(WorkItem::close(file), held_probe ? 0 : result.win32_error);

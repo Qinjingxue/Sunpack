@@ -486,13 +486,13 @@ struct Run<'a, O> {
 // duration of an individual worker lease. A failed owner vetoes shared deletion.
 #[derive(Default)]
 struct CleanupRefs {
-    paths: HashMap<String, (usize, bool, bool)>,
+    paths: HashMap<Arc<str>, (usize, bool, bool)>,
     publication: Option<Arc<Leases>>,
 }
 
 struct CleanupOwner {
     registry: Arc<Mutex<CleanupRefs>>,
-    paths: HashSet<String>,
+    paths: HashSet<Arc<str>>,
 }
 
 impl CleanupOwner {
@@ -504,7 +504,7 @@ impl CleanupOwner {
 
     fn refresh(&mut self, paths: &[String]) {
         if paths.is_empty() && self.paths.is_empty() { return; }
-        let paths: HashSet<_> = paths.iter().map(|path| namespace_key(Path::new(path))).collect();
+        let paths: HashSet<Arc<str>> = paths.iter().map(|path| Arc::from(namespace_key(Path::new(path)))).collect();
         let mut refs = self.registry.lock().unwrap();
         for key in self.paths.difference(&paths) {
             let entry = refs.paths.get_mut(key).expect("registered cleanup owner");
@@ -512,7 +512,7 @@ impl CleanupOwner {
             if entry.0 == 0 { refs.paths.remove(key); }
         }
         for key in paths.difference(&self.paths) {
-            let entry = refs.paths.entry(key.clone()).or_default();
+            let entry = refs.paths.entry(Arc::clone(key)).or_default();
             entry.0 += 1;
             entry.2 |= entry.0 > 1;
         }
@@ -540,7 +540,7 @@ impl CleanupOwner {
         let (registry, keys) = {
             let mut refs = self.registry.lock().unwrap();
             let keys: HashSet<Arc<str>> = self.paths.iter()
-                .filter(|key| refs.paths[*key].2).map(|key| Arc::from(key.as_str())).collect();
+                .filter(|key| refs.paths[*key].2).cloned().collect();
             if keys.is_empty() { return Ok(None); }
             (Arc::clone(refs.publication.get_or_insert_with(Arc::default)), keys)
         };
@@ -557,7 +557,7 @@ impl CleanupOwner {
         self.paths.iter().filter(|&key| {
             let (count, veto, _) = refs.paths[key];
             count == 1 && !veto
-        }).map(String::as_str).collect()
+        }).map(AsRef::as_ref).collect()
     }
 }
 
@@ -1395,6 +1395,8 @@ struct SegmentOutput {
 }
 
 struct Executed {
+    // Only a slot with no retained payload needs a separate path. Otherwise
+    // the result already owns the path used by a volume retry.
     planned_output: Option<PathBuf>,
     result: ArchiveResult,
     inventory: Option<NativeOutputInventory>,
@@ -1542,7 +1544,7 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     fn cleanup_owners(&self, tasks: &[Task]) -> Option<Vec<CleanupOwner>> {
-        (self.request.mode == Mode::Extract).then(|| tasks.iter()
+        tracks_source_cleanup(&self.request).then(|| tasks.iter()
             .map(|task| CleanupOwner::new(&self.cleanup_refs, &task.owned_paths)).collect())
     }
 
@@ -1887,9 +1889,17 @@ impl<'run, O: Observer> Run<'run, O> {
         id
     }
 
+    // Segment IDs are display rows. Worker jobs have independent IDs and
+    // cleanup receipts always belong to the physical task.
+    fn needs_segment_ids(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if resolution_trace_enabled() { return true; }
+        self.observer.worker_updates() == super::WorkerUpdates::All
+    }
+
     fn queue_inputs(&self, task: &Task, task_id: TaskId, recovery: &[SegmentRecovery]) -> Vec<TaskId> {
         let count = task.inputs.len();
-        if count == 1 { return Vec::new(); }
+        if count == 1 || !self.needs_segment_ids() { return Vec::new(); }
         let position = |index: usize| recovery.get(index).and_then(|slot| slot.previous(&self.request))
             .and_then(InputCheckpoint::report_position).unwrap_or(index + 1);
         let register = |index: usize| {
@@ -1915,6 +1925,7 @@ impl<'run, O: Observer> Run<'run, O> {
 
     fn replan_input(&self, task_id: TaskId, input: &ArchiveInput,
         previous: Option<&InputCheckpoint>) -> (TaskId, Option<TaskId>) {
+        if !self.needs_segment_ids() { return (task_id, None); }
         self.notify(|| Event::Replanned {
             id: task_id, path: PathBuf::from(&input.entry_path),
         });
@@ -1946,13 +1957,8 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     #[cfg(test)]
-    fn cleanup_owner(&self, task: &Task) -> Option<CleanupOwner> {
-        (self.request.mode == Mode::Extract).then(|| CleanupOwner::new(&self.cleanup_refs, &task.owned_paths))
-    }
-
-    #[cfg(test)]
     fn register_task(&self, task: Task) -> (Task, Option<CleanupOwner>, Option<HashSet<Arc<str>>>, Option<WatchTaskGenerations>) {
-        let sources = self.cleanup_owner(&task);
+        let sources = self.cleanup_owners(std::slice::from_ref(&task)).and_then(|mut owners| owners.pop());
         (task, sources, None, None)
     }
 
@@ -2301,7 +2307,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             // Main replaces the whole single-input extraction only
                             // after resolving a usable physical family. Until then,
                             // its damaged payload remains available for recovery.
-                            let retry_output = executed.planned_output.clone();
+                            let retry_output = executed.result.output.as_deref().or(executed.planned_output.as_deref());
                             // checkpoint_inputs runs before the replacement callback
                             // in main. Capture the first attempt with its own lease
                             // generation, not the generation of the replacement.
@@ -2309,20 +2315,20 @@ impl<'run, O: Observer> Run<'run, O> {
                                 InputCheckpoint::create(&owner_path, Arc::clone(&executed.input), &executed.result, &generations, carrier.as_deref())
                                     .and_then(|mut checkpoint| {
                                         let state = InputCheckpoint::report_state(&executed.input,
-                                            &executed.result, retry_output.as_deref(),
+                                            &executed.result, retry_output,
                                             previous, index + 1, report_count)?;
                                         checkpoint.install_report(Some(state));
                                         Some(checkpoint)
                                     })
                             } else { None };
-                            let cleaned = match retry_output.as_deref() {
+                            let cleaned = match retry_output {
                                 Some(output) => this.discard_failed_output(&executed.result, output, &mut outcome)?,
                                 None => true,
                             };
                             if cleaned {
                                 replacement_checkpoint = first_checkpoint;
                                 had_checkpoints |= replacement_checkpoint.is_some();
-                                executed.result.output = None;
+                                let retry_output = executed.result.output.take().or(executed.planned_output.take());
                                 this.observer.after_outputs(std::iter::once(&executed.result), None).await?;
                                 if let Some(sources) = &mut sources { sources.refresh(&replacement.owned_paths); }
                                 drop(lease);
@@ -2471,7 +2477,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(&input),
                                 result, &generations, carrier.as_deref())?;
                             checkpoint.install_report(report_states.get_mut(index).and_then(Option::take));
-                            checkpoint.set_planned_output(segment_outputs.get(index).and_then(|(slot, _)| slot.as_deref()));
+                            checkpoint.set_planned_output(segment_outputs.get_mut(index).and_then(|(slot, _)| slot.take()));
                             checkpoint.set_password_signature(|| candidates.signature(&input.entry_path));
                             Some(checkpoint)
                         }).collect()
@@ -2621,7 +2627,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         carrier_children_complete &= children_complete;
                         let mut checkpoint = parent_checkpoints.get_mut(index).and_then(Option::take);
                         if let Some(checkpoint) = &mut checkpoint {
-                            checkpoint.settle_result(&result);
+                            checkpoint.settle_output(result.output.as_deref());
                             if watch_root && multi && !physical_complete { checkpoint.bind_segment_output(); }
                         }
                         // A cancelled newly created root remains uncommitted until
@@ -3257,9 +3263,8 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     fn attempted_paths(&self, input: &ArchiveInput, depth: usize) -> Vec<String> {
-        // A root scan without generated inputs has neither source cleanup nor
-        // generated-source receipts to narrow to the selected volumes.
-        if input.volume_attempts.is_none() || (self.request.mode == Mode::Scan
+        // No cleanup or generated-source receipts to narrow to selected volumes.
+        if input.volume_attempts.is_none() || (!tracks_source_cleanup(&self.request)
             && depth == self.request.start_depth && self.generated_sources.is_empty())
         {
             return Vec::new();
@@ -3298,7 +3303,7 @@ impl<'run, O: Observer> Run<'run, O> {
             // Main never rediscovers retained outputs on a sibling retry.
             // The previous attempt already owned their recursive work.
             Executed {
-                planned_output: result.output.clone(),
+                planned_output: None,
                 input,
                 result,
                 inventory: None,
@@ -3450,7 +3455,7 @@ impl<'run, O: Observer> Run<'run, O> {
             stage("preflight", &self.request.cancel).await?;
         }
         self.notify(|| Event::Extracting { id });
-        let output = if self.request.mode == Mode::Extract {
+        let mut output = if self.request.mode == Mode::Extract {
             let reserved = match retry_output {
                 Some(RetryOutput::Recreate(path)) => self.recreate_reserved_output(path, &result).await?,
                 Some(RetryOutput::Existing(path)) => {
@@ -3498,30 +3503,21 @@ impl<'run, O: Observer> Run<'run, O> {
         } else {
             None
         };
-        let mut plan = match candidates.plan(&mut input, password, &self.request.cancel, self.request.mode) {
-            Ok(Ok(plan)) => plan,
-            Ok(Err(failure)) => {
-                result.failure = Some(failure.with_context(super::FailureContext::PasswordResolution));
-                if let Some(path) = output.as_deref() {
-                    if !self.discard_failed_output(&result, path, outcome)? { result.output = Some(path.to_owned()); }
+        let plan = candidates.plan(&mut input, password, &self.request.cancel, self.request.mode)
+            .map_err(|error| {
+                if input.mode.structured() && error.kind() == io::ErrorKind::NotFound {
+                    Failure::new(FailureKind::MissingVolume, error.to_string())
+                } else {
+                    self.process_or_file_failure(error, false)
                 }
-                return Ok(Executed {
-                    planned_output: output,
-                    result,
-                    inventory: None,
-                    input: Arc::new(input),
-                });
-            }
-            Err(error) => {
-                result.failure = Some(
-                    if input.mode.structured() && error.kind() == io::ErrorKind::NotFound {
-                        Failure::new(FailureKind::MissingVolume, error.to_string())
-                    } else {
-                        self.process_or_file_failure(error, false)
-                    },
-                );
+            })
+            .and_then(|plan| plan.map_err(|failure| failure.with_context(super::FailureContext::PasswordResolution)));
+        let mut plan = match plan {
+            Ok(plan) => plan,
+            Err(failure) => {
+                result.failure = Some(failure);
                 if let Some(path) = output.as_deref() {
-                    if !self.discard_failed_output(&result, path, outcome)? { result.output = Some(path.to_owned()); }
+                    if !self.discard_failed_output(&result, path, outcome)? { result.output = output.take(); }
                 }
                 return Ok(Executed {
                     planned_output: output,
@@ -3752,14 +3748,14 @@ impl<'run, O: Observer> Run<'run, O> {
                         confirmed.analysis.volume_completeness = Some(VolumeCompleteness::Complete);
                         result.volume_completeness = Some(VolumeCompleteness::Complete);
                     }
-                    if let Some(output) = &output {
+                    if output.is_some() {
                         let collect_rows = depth <= self.request.max_depth;
                         let stats = manifest
                             .and_then(|manifest| manifest.into_output_stats(&output_string, collect_rows))
                             .unwrap_or_else(|| scan_output_stats(&output_string, collect_rows));
                         result.files = stats.file_count;
                         result.bytes = stats.total_size;
-                        result.output = Some(output.clone());
+                        result.output = output.take();
                         inventory = stats.inventory;
                     }
                     // A recovery-enabled decoder may report only the members it
@@ -3781,7 +3777,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     if proven_on_scan || (failure.kind == FailureKind::Damaged && worker::number(value, "password_crc_proven_items") != 0) {
                         result.password = plan.resolved_password(matched_index);
                     }
-                    if let Some((output, verified_files)) = output.as_ref().zip(
+                    if let Some((_, verified_files)) = output.as_ref().zip(
                         (failure.kind != FailureKind::PasswordInconclusive)
                             .then(|| recoverable_file_count(&frame)).flatten(),
                     ) {
@@ -3805,7 +3801,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             result.partial = partial;
                             result.files = stats.file_count;
                             result.bytes = stats.total_size;
-                            result.output = Some(output.clone());
+                            result.output = output.take();
                         }
                     }
                     failure.evidence = worker_evidence(value, plan.evidence);
@@ -4911,14 +4907,17 @@ fn source_lease_keys(task: &Task, resolved: &HashMap<String, Arc<str>>) -> HashS
     }).collect()
 }
 
+// Nested inputs and generated Watch sources can still be deleted in Keep mode.
+// Otherwise foreground Keep needs read leases only, including on volume retry.
+fn tracks_source_cleanup(request: &Request) -> bool {
+    request.mode == Mode::Extract && (request.origin == Origin::Watch
+        || request.max_depth >= request.start_depth
+        || !request.generated_sources.is_empty()
+        || request.config.post_extract.archive_cleanup_mode != CleanupMode::Keep)
+}
+
 fn cleanup_boundaries(request: &Request) -> HashSet<String> {
-    // Nested inputs and generated Watch sources can still be deleted in Keep mode.
-    if request.mode == Mode::Scan
-        || (request.origin == Origin::Foreground
-            && request.max_depth == 0
-            && request.generated_sources.is_empty()
-            && request.config.post_extract.archive_cleanup_mode == CleanupMode::Keep)
-    {
+    if !tracks_source_cleanup(request) {
         return HashSet::new();
     }
     request.cleanup_boundaries.iter().chain(request.inputs.iter().filter(|path| path.is_dir()))

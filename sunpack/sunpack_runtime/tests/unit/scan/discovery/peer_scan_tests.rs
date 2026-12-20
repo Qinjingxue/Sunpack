@@ -106,7 +106,7 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
         rows: vec![Candidate::File(Arc::clone(&source), 0)],
         relation_sources: vec![snapshot, other], ..Default::default()
     };
-    let mut batch = NativeEmbeddedBatch::default();
+    let mut batch = NativeEmbeddedBatch { primary_len: table.rows.len(), ..Default::default() };
     let anchor = Arc::new(anchor);
     batch.pending_volumes.push(PendingEmbeddedVolume { index: 0, anchor: anchor.clone(), scan: None });
     batch.relation_cache.anchors.insert(path_key(&paths[3]), anchor.clone());
@@ -116,8 +116,7 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
         scans.extend(source.paths.iter().cloned().map(|path| (path, 0)));
         scans.insert(other_path.clone(), 0);
     }
-    batch.enqueue_volume_peers(&mut table);
-    assert_eq!(batch.supplemental.len(), 257);
+    batch.enqueue_volume_peers(&mut table, 0);
     assert_eq!(batch.len(), 257);
     // Only the unselected same-stem source remains indexed; 10,000 other
     // stems never allocate persistent buckets, and this scope cannot scan it.
@@ -144,12 +143,9 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
     }
     // A directory pass has already scanned all these physical rows.
     table.rows = (0..source.paths.len()).map(|row| Candidate::File(Arc::clone(&source), row)).collect();
-    batch.supplemental.clear();
-    batch.nominated = 0;
-    batch.peer_rows = None;
-    batch.seen_paths.clear();
-    batch.scan_frontier(&mut table, |_, _| Ok(())).unwrap();
-    assert!(batch.supplemental.is_empty());
+    batch.primary_len = table.rows.len();
+    batch.enqueue_volume_peers(&mut table, 0);
+    assert_eq!(batch.len(), 0);
     {
         let mut scans = SCANS.lock().unwrap();
         assert_eq!(scans.get(&paths[1]), Some(&1));

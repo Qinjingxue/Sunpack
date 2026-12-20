@@ -86,10 +86,8 @@ fn disabled_rules_validate_shape_without_compiling_expressions() {
         "name": "blacklist", "enabled": false,
         "full_names": [{"value": "[", "regex": true}]
     }]);
-    assert!(Config::parse(&raw).is_ok());
     assert!(!Config::parse(&raw).unwrap().validate_scan_filters().is_empty());
     raw["filesystem"]["scan_filters"][0]["name"] = Value::String(" blacklist ".into());
-    assert!(Config::parse(&raw).is_ok());
     assert!(!Config::parse(&raw).unwrap().validate_scan_filters().is_empty());
     raw["filesystem"]["scan_filters"][0]["full_names"][0]["value"] = Value::String(String::new());
     assert!(Config::parse(&raw).is_err());
@@ -107,9 +105,32 @@ fn disabled_rules_validate_shape_without_compiling_expressions() {
     assert!(crate::pipeline::scan_options(&Config::parse(&raw).unwrap(), false).is_ok());
     raw["filesystem"]["scan_filters"][0]["full_names"][0]["regex"] = Value::String("bad".into());
     assert!(Config::parse(&raw).is_err());
-    let a = PathRule::parse(&serde_json::json!({"name":"blacklist"})).unwrap();
-    let b = PathRule::parse(&serde_json::json!({"name":"whitelist", "paths":[]})).unwrap();
-    assert!(a == b);
+}
+
+#[test]
+fn scan_filter_intersections_preserve_inclusive_sizes_and_exclusive_utc_end() {
+    let options = |start, end| {
+        let config = Config::parse(&serde_json::json!({"filesystem":{
+            "scan_filters_enabled":true, "scan_filters":[
+                {"name":"size_range", "enabled":true, "min_bytes":10, "max_bytes":20},
+                {"name":"size_range", "enabled":true, "min_bytes":15, "max_bytes":30},
+                {"name":"mtime_range", "enabled":true, "start_utc":start, "end_utc":end}
+            ]
+        }})).unwrap();
+        crate::pipeline::scan_options(&config, false).unwrap()
+    };
+    let scan = options("1970-01-01T00:01Z", "1970-01-01T00:02Z");
+    let size = scan.size_range.unwrap();
+    assert_eq!((size.min, size.max), (15, 20));
+    let time = scan.mtime_range.unwrap();
+    assert_eq!((time.min, time.max), (60_000_000_000, 119_999_999_999));
+    for (start, end) in [
+        ("1969-12-31T00:00Z", "1970-01-01T00:00Z"),
+        ("3000-01-01T00:00Z", "3001-01-01T00:00Z"),
+    ] {
+        let time = options(start, end).mtime_range.unwrap();
+        assert!(time.min > time.max);
+    }
 }
 
 #[test]

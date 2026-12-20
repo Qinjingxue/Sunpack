@@ -45,7 +45,7 @@ fn shared_cleanup_waits_for_every_owner_and_preserves_failed_sources() {
     let mut first = CleanupOwner::new(&registry, &paths(&["a.001", "old.002"]));
     let mut second = CleanupOwner::new(&registry, &paths(&["b.001", "new.002"]));
     first.refresh(&paths(&["a.001", "new.002"]));
-    assert!(!registry.lock().unwrap().paths.contains_key(&key("old.002")));
+    assert!(!registry.lock().unwrap().paths.contains_key(key("old.002").as_str()));
     assert_eq!(second.allowed(), HashSet::from(["b.001"]));
     second.release(true);
     assert_eq!(first.allowed(), HashSet::from(["a.001", "new.002"]));
@@ -1927,7 +1927,7 @@ fn recursive_prompt_uses_filtered_outputs_before_candidate_authorization() {
             config.filesystem.scan_filters_enabled = true;
             config.filesystem.scan_filters = Arc::from([ScanFilter {
                 enabled: true,
-                kind: ScanFilterKind::MtimeRange([Some(1), None, None, None, None]),
+                kind: ScanFilterKind::MtimeRange(crate::core::config::NumericBounds { min: 2, max: u64::MAX }),
             }]);
         }
         let files: Vec<(&str, &[u8])> = match case {

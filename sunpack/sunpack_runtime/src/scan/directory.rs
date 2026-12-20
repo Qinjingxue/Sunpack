@@ -7,7 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use super::catalog::{catalog_stem, CatalogRow, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
-use super::path_filter::{FilterPath, NativePathRule, PathRule, PathRuleScratch};
+use super::path_filter::{FilterPath, PathRule, PathRuleScratch};
+use super::scope::NativeDiscoveryScope;
+use crate::core::config::NumericBounds;
+use std::borrow::Cow;
 use crate::analysis_native::volume_anchor::{
     cheap_fast_probe_pool, probe_volume_anchor_from_head, probe_volume_anchor_path_cheap,
     probe_volume_anchor_record_cheap, CheapAnchor, CheapAnchorCell, ZIP_LOCAL_HEADER,
@@ -385,7 +388,7 @@ impl NativeOutputInventory {
             &mut files,
             directory_ends,
             manifest_prefixes,
-            &options.options,
+            options,
             deduplicate_paths,
         );
         if let Some(probes) = options.probes(true, None) {
@@ -409,125 +412,48 @@ impl NativeDirectorySnapshot {
 }
 
 #[derive(Clone)]
-struct DirectoryScanOptions {
-    scope: Option<crate::scan::scope::NativeDiscoveryScope>,
-    relation_stem: Option<String>,
-    blacklist_rules: Vec<Arc<PathRule>>,
-    whitelist_rules: Vec<Arc<PathRule>>,
-    size_ranges: Vec<NativeNumericRange>,
-    mtime_ranges: Vec<NativeNumericRange>,
-}
-
-#[derive(Clone, Copy)]
-struct NativeNumericRange {
-    gt: Option<u64>,
-    gte: Option<u64>,
-    lt: Option<u64>,
-    lte: Option<u64>,
-    eq: Option<u64>,
-}
-
-pub(crate) type NumericRangeTuple = (
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-);
-
-impl NativeNumericRange {
-    fn from_tuple(value: NumericRangeTuple) -> Self {
-        Self {
-            gt: value.0,
-            gte: value.1,
-            lt: value.2,
-            lte: value.3,
-            eq: value.4,
-        }
-    }
-
-    fn allows(&self, value: Option<u64>) -> bool {
-        let Some(value) = value else {
-            return false;
-        };
-        self.eq.is_none_or(|expected| value == expected)
-            && self.gt.is_none_or(|minimum| value > minimum)
-            && self.gte.is_none_or(|minimum| value >= minimum)
-            && self.lt.is_none_or(|maximum| value < maximum)
-            && self.lte.is_none_or(|maximum| value <= maximum)
-    }
-}
-
-impl DirectoryScanOptions {
-    fn has_directory_rules(&self) -> bool {
-        self.blacklist_rules
-            .iter()
-            .chain(&self.whitelist_rules)
-            .any(|rule| rule.has_directory_rules())
-    }
-
-    fn new(
-        blacklist_rules: Vec<NativePathRule>,
-        size_ranges: Vec<NumericRangeTuple>,
-        mtime_ranges: Vec<NumericRangeTuple>,
-        whitelist_rules: Vec<NativePathRule>,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            scope: None,
-            relation_stem: None,
-            blacklist_rules: blacklist_rules
-                .iter()
-                .map(|rule| Arc::clone(&rule.rule))
-                .collect(),
-            whitelist_rules: whitelist_rules
-                .iter()
-                .map(|rule| Arc::clone(&rule.rule))
-                .collect(),
-            size_ranges: size_ranges
-                .into_iter()
-                .map(NativeNumericRange::from_tuple)
-                .collect(),
-            mtime_ranges: mtime_ranges
-                .into_iter()
-                .map(NativeNumericRange::from_tuple)
-                .collect(),
-        })
-    }
-}
-
-#[derive(Clone)]
 pub(crate) struct NativeDirectoryScanOptions {
     pub(crate) probe_plain: bool,
     pub(crate) probe_views: crate::io::view::ViewProbes,
-    options: DirectoryScanOptions,
+    pub(crate) blacklist_rules: Vec<Arc<PathRule>>,
+    pub(crate) whitelist_rules: Vec<Arc<PathRule>>,
+    pub(crate) size_range: Option<NumericBounds>,
+    pub(crate) mtime_range: Option<NumericBounds>,
+}
+
+impl Default for NativeDirectoryScanOptions {
+    fn default() -> Self {
+        Self {
+            probe_plain: true,
+            probe_views: Default::default(),
+            blacklist_rules: Vec::new(),
+            whitelist_rules: Vec::new(),
+            size_range: None,
+            mtime_range: None,
+        }
+    }
 }
 
 impl NativeDirectoryScanOptions {
+    fn has_directory_rules(&self) -> bool {
+        self.blacklist_rules.iter().chain(&self.whitelist_rules).any(|rule| rule.has_directory_rules())
+    }
+
+    fn accepts_size(&self, size: Option<u64>) -> bool {
+        self.size_range.is_none_or(|range| size.is_some_and(|value| range.contains(value)))
+    }
+
+    fn accepts_mtime(&self, mtime: Option<u64>) -> bool {
+        self.mtime_range.is_none_or(|range| mtime.is_some_and(|value| range.contains(value)))
+    }
+
     fn probes<'a>(&self, full_directory: bool, target: Option<WatchTarget<'a>>) -> Option<DirectoryProbes<'a>> {
         let views = self.probe_plain.then(|| if full_directory { self.probe_views } else { Default::default() });
         (views.is_some() || target.is_some()).then_some(DirectoryProbes { views, target })
     }
 
     pub(crate) fn can_share_recursive_context(&self) -> bool {
-        self.options.size_ranges.is_empty() && !self.options.has_directory_rules()
-    }
-
-    pub(crate) fn new(
-        blacklist_rules: Vec<NativePathRule>,
-        size_ranges: Vec<NumericRangeTuple>,
-        mtime_ranges: Vec<NumericRangeTuple>,
-        whitelist_rules: Vec<NativePathRule>,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            probe_plain: true,
-            probe_views: Default::default(),
-            options: DirectoryScanOptions::new(
-                blacklist_rules,
-                size_ranges,
-                mtime_ranges,
-                whitelist_rules,
-            )?,
-        })
+        self.size_range.is_none() && !self.has_directory_rules()
     }
 
     pub(crate) fn catalog_update(
@@ -574,8 +500,7 @@ impl NativeDirectoryScanOptions {
         let mut peers = HashMap::new();
         let (filtered, mut raw) = (|| {
             let root = Path::new(&scope.root);
-            let mut filter_scratch = PathFilterScratch::new(&self.options);
-            let mut directory_cache = HashMap::new();
+            let mut filters = PathFilterScratch::new(self, false);
             let (mut raw, mut cells): (Vec<_>, Vec<_>) = {
                 let mut data = state.catalogs.lock().unwrap_or_else(|e| e.into_inner());
                 let mut records = Vec::new();
@@ -589,23 +514,11 @@ impl NativeDirectoryScanOptions {
                             let mut record = row.record();
                             let in_scope = scope.contains_key(key);
                             if (in_scope || catalog.generated.contains_key(key)) && !state.is_owned(&record.path) {
-                                let generated_root = Path::new(&record.path).parent().unwrap_or(root);
-                                let root = if in_scope { root } else { generated_root };
-                                record.relation_member_eligible = !file_under_rejected_directory(
-                                    Path::new(&record.path),
-                                    root,
-                                    &self.options,
-                                    &mut filter_scratch,
-                                    &mut directory_cache,
-                                ) && !file_rejected_by_path(
-                                    Path::new(&record.path),
-                                    root,
-                                    &self.options,
-                                    &mut filter_scratch,
-                                ) && numeric_ranges_allow(
-                                    &self.options.mtime_ranges,
-                                    record.mtime_ns,
-                                );
+                                let path = Path::new(&record.path);
+                                let root = if in_scope { root } else { path.parent().unwrap_or(root) };
+                                record.relation_member_eligible = self.accepts_mtime(record.mtime_ns)
+                                    && !filters.rejects(path, root, false)
+                                    && !filters.parent_rejected(path, root);
                                 cells.push(CatalogProbe {
                                     key: Arc::clone(key),
                                     id: row.observation.as_ref().and_then(|seen| seen.physical_id()),
@@ -644,10 +557,9 @@ impl NativeDirectoryScanOptions {
                 probe.cell
             }).collect();
             let mut accepted = HashSet::new();
-            let size_ranges = &self.options.size_ranges;
-            if !size_ranges.is_empty() {
+            if self.size_range.is_some() {
                 for row in &raw {
-                    if row.relation_member_eligible && numeric_ranges_allow(size_ranges, row.size) {
+                    if row.relation_member_eligible && self.accepts_size(row.size) {
                         accepted.extend(crate::relations::relations_size_filter_split_family_keys(
                             &row.path,
                         ));
@@ -659,7 +571,7 @@ impl NativeDirectoryScanOptions {
                 .enumerate()
                 .filter(|(_, r)| {
                     r.relation_member_eligible
-                        && (numeric_ranges_allow(size_ranges, r.size)
+                        && (self.accepts_size(r.size)
                             || (!accepted.is_empty()
                                 && crate::relations::relations_size_filter_split_family_keys(&r.path)
                                     .iter()
@@ -689,10 +601,7 @@ impl NativeDirectoryScanOptions {
         if let Some(state) = state {
             return self.catalog_snapshot(state, scope, &stem, is_target);
         }
-        let mut options = self.options.clone();
-        options.scope = Some(scope.clone());
-        options.relation_stem = Some(stem);
-        let mut records = scan_directory_views(&scope.root, scope.max_depth, &options)?;
+        let mut records = scan_directory_impl(scope, self, Some(&stem), None, None)?;
         if watch {
             records.exclude_unready_watch_peers(&is_target);
         }
@@ -716,9 +625,7 @@ impl NativeDirectoryScanOptions {
         watch_target: Option<WatchTarget<'_>>,
         full_directory: bool,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
-        let mut options = self.options.clone();
-        options.scope = Some(scope.clone());
-        let records = scan_directory_impl(&scope.root, scope.max_depth, &options, None, true,
+        let records = scan_directory_impl(scope, self, None, None,
             self.probes(full_directory, watch_target))?;
         Ok(NativeDirectorySnapshot::from_views(
             records.filtered,
@@ -856,37 +763,26 @@ fn build_inventory_snapshot_views(
     raw_files: &mut [DirectoryEntryRecord],
     directory_ends: Option<Vec<usize>>,
     manifest_prefixes: Option<Vec<Box<[u8]>>>,
-    options: &DirectoryScanOptions,
+    options: &NativeDirectoryScanOptions,
     deduplicate_paths: bool,
 ) -> (Vec<DirectoryEntryRecord>, Vec<usize>) {
     let mut pre_mtime_accepted = vec![false; raw_files.len()];
     let mut size_accepted_split_families = HashSet::new();
     let mut size_deferred = Vec::new();
-    let mut filter_scratch = PathFilterScratch::new(&options);
-    let mut directory_rejections = HashMap::new();
-    let check_directories = options.has_directory_rules();
+    let mut filters = PathFilterScratch::new(options, false);
 
     for (index, record) in raw_files.iter_mut().enumerate() {
         let path = Path::new(&record.path);
-        if file_rejected_by_path(path, root, options, &mut filter_scratch)
-            || (check_directories
-                && file_under_rejected_directory(
-                    path,
-                    root,
-                    options,
-                    &mut filter_scratch,
-                    &mut directory_rejections,
-                ))
-        {
+        if filters.rejects(path, root, false) || filters.parent_rejected(path, root) {
             record.relation_member_eligible = false;
             continue;
         }
-        let family_keys = if options.size_ranges.is_empty() {
+        let family_keys = if options.size_range.is_none() {
             Vec::new()
         } else {
             crate::relations::relations_size_filter_split_family_keys(&record.path)
         };
-        if numeric_ranges_allow(&options.size_ranges, record.size) {
+        if options.accepts_size(record.size) {
             pre_mtime_accepted[index] = true;
             size_accepted_split_families.extend(family_keys);
         } else if !family_keys.is_empty() {
@@ -901,7 +797,7 @@ fn build_inventory_snapshot_views(
 
     for (index, record) in raw_files.iter_mut().enumerate() {
         if pre_mtime_accepted[index]
-            && !numeric_ranges_allow(&options.mtime_ranges, record.mtime_ns)
+            && !options.accepts_mtime(record.mtime_ns)
         {
             record.relation_member_eligible = false;
         }
@@ -1319,100 +1215,66 @@ impl DirectoryProbes<'_> {
     }
 }
 
-fn scan_directory_views(
-    root_path: &str,
-    max_depth: Option<usize>,
-    options: &DirectoryScanOptions,
-) -> std::io::Result<DirectoryScanRecords> {
-    scan_directory_impl(root_path, max_depth, options, None, true, None)
-}
-
 fn scan_directory_impl(
-    root_path: &str,
-    max_depth: Option<usize>,
-    options: &DirectoryScanOptions,
-    known_metadata: Option<fs::Metadata>,
-    collect_filtered: bool,
+    scope: &NativeDiscoveryScope,
+    options: &NativeDirectoryScanOptions,
+    relation_stem: Option<&str>,
+    catalog_target: Option<(&str, &fs::Metadata)>,
     probes: Option<DirectoryProbes<'_>>,
 ) -> std::io::Result<DirectoryScanRecords> {
-    let root = PathBuf::from(root_path);
-    let filter_root = options
-        .scope
-        .as_ref()
-        .map(|s| Path::new(&s.root))
-        .unwrap_or(&root);
+    // Catalog updates have already checked containment and read metadata.
+    // They collect raw rows only, deferring file filters to bucket discovery.
+    let collect_filtered = catalog_target.is_none();
+    let root_path = catalog_target.map_or(scope.root.as_str(), |(path, _)| path);
+    let root = Path::new(root_path);
+    let max_depth = scope.max_depth;
+    let filter_root = Path::new(&scope.root);
     let mut errors = DirectoryReadErrors::default();
-    let metadata = match known_metadata
-        .map(Ok)
-        .unwrap_or_else(|| fs::metadata(&root))
-    {
-        Ok(metadata) => Some(metadata),
-        Err(error) => {
-            errors.push(&root, "metadata", error);
-            None
-        }
-    };
-    if metadata.is_none() {
-        return Ok(DirectoryScanRecords {
-            filtered: Vec::new(),
-            raw: Vec::new(),
-            errors,
-        });
-    }
-    if options
-        .scope
-        .as_ref()
-        .is_some_and(|scope| !scope.contains(root_path))
-    {
-        return Ok(DirectoryScanRecords {
-            filtered: Vec::new(),
-            raw: Vec::new(),
-            errors,
-        });
-    }
-    let mut filter_scratch = PathFilterScratch::new(options);
-    let mut directory_cache = HashMap::new();
-    if root != filter_root
-        && (metadata.as_ref().is_some_and(|metadata| metadata.is_dir())
-            && dir_rejected(&root, filter_root, options, &mut filter_scratch)
-            || file_under_rejected_directory(
-                &root,
-                filter_root,
-                options,
-                &mut filter_scratch,
-                &mut directory_cache,
-            ))
-    {
-        return Ok(DirectoryScanRecords {
-            filtered: Vec::new(),
-            raw: Vec::new(),
-            errors,
-        });
-    }
-    if metadata.as_ref().is_some_and(|metadata| metadata.is_file()) {
-        let metadata = metadata.as_ref().unwrap();
-        let match_root = if options.scope.is_some() {
-            filter_root
-        } else {
-            root.parent().unwrap_or_else(|| Path::new(""))
+    let observed;
+    let metadata = if let Some((_, metadata)) = catalog_target {
+        metadata
+    } else {
+        observed = match fs::metadata(root) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                errors.push(root, "metadata", error);
+                return Ok(DirectoryScanRecords { filtered: Vec::new(), raw: Vec::new(), errors });
+            }
         };
+        if !scope.contains(root_path) {
+            return Ok(DirectoryScanRecords { filtered: Vec::new(), raw: Vec::new(), errors });
+        }
+        &observed
+    };
+    let mut filters = PathFilterScratch::new(options, !collect_filtered);
+    if root != filter_root
+        && ((metadata.is_dir() && filters.rejects(root, filter_root, true))
+            || filters.parent_rejected(root, filter_root))
+    {
+        return Ok(DirectoryScanRecords {
+            filtered: Vec::new(),
+            raw: Vec::new(),
+            errors,
+        });
+    }
+    if metadata.is_file() {
         let size = metadata.len();
         let mtime_ns = metadata_mtime_ns(metadata);
         let eligible = collect_filtered
-            && !file_rejected_by_path(&root, match_root, options, &mut filter_scratch)
-            && numeric_ranges_allow(&options.mtime_ranges, mtime_ns);
+            && !filters.rejects(root, filter_root, false)
+            && options.accepts_mtime(mtime_ns);
         // Raw and filtered views describe the same observation. File events
         // already supplied metadata; repeated queries can also split the views
         // across two different writes during a download.
         let record = DirectoryEntryRecord {
-            path: path_to_string(&root),
+            path: root_path.to_owned(),
             is_dir: false,
             size: Some(size),
             mtime_ns,
             relation_member_eligible: eligible,
             relation_anchor: None,
         };
-        let accepted = eligible && numeric_ranges_allow(&options.size_ranges, Some(size));
+        let accepted = eligible && options.accepts_size(Some(size));
         let mut raw = vec![record];
         if let Some(probes) = probes {
             probes.populate(&mut raw, &mut [], root_path);
@@ -1424,15 +1286,8 @@ fn scan_directory_impl(
     let mut records = Vec::new();
     let mut size_accepted_split_families = HashSet::new();
     let mut size_deferred_split_records = Vec::new();
-    let exclusion_scope = options
-        .scope
-        .as_ref()
-        .filter(|scope| scope.has_exclusions());
-    let start_depth = options
-        .scope
-        .as_ref()
-        .and_then(|scope| scope.directory_depth(root_path))
-        .unwrap_or(0);
+    let exclusion_scope = scope.has_exclusions().then_some(scope);
+    let start_depth = if catalog_target.is_some() { scope.directory_depth(root_path).unwrap_or(0) } else { 0 };
     if max_depth.is_some_and(|limit| start_depth > limit) {
         return Ok(DirectoryScanRecords {
             filtered: Vec::new(),
@@ -1440,7 +1295,7 @@ fn scan_directory_impl(
             errors,
         });
     }
-    let mut stack = vec![(root.clone(), start_depth)];
+    let mut stack = vec![(root.to_owned(), start_depth)];
     let mut entry_stem = String::new();
     let mut current: Option<(PathBuf, usize, fs::ReadDir)> = None;
     let mut child_dirs = Vec::new();
@@ -1477,13 +1332,10 @@ fn scan_directory_impl(
         if exclusion_scope.is_some_and(|scope| scope.excludes(&path.to_string_lossy())) {
             continue;
         }
-        let outside_relation = options
-            .relation_stem
-            .as_ref()
-            .is_some_and(|stem| {
-                super::catalog::catalog_stem_into(&path.to_string_lossy(), &mut entry_stem);
-                entry_stem != *stem
-            });
+        let outside_relation = relation_stem.is_some_and(|stem| {
+            super::catalog::catalog_stem_into(&path.to_string_lossy(), &mut entry_stem);
+            entry_stem != stem
+        });
         // Windows caches file_type in the directory entry. Skip unrelated
         // files before building full metadata, but keep directories and
         // unknown types on the existing traversal/reparse-point path.
@@ -1509,7 +1361,7 @@ fn scan_directory_impl(
         next_row += 1;
         if metadata.is_dir() {
             let rejected = max_depth.is_some_and(|limit| *depth >= limit)
-                || dir_rejected(&path, filter_root, options, &mut filter_scratch);
+                || filters.rejects(&path, filter_root, true);
             let record = DirectoryEntryRecord {
                 path: path_to_string(&path),
                 is_dir: true,
@@ -1530,8 +1382,8 @@ fn scan_directory_impl(
         let size = metadata.len();
         let mtime_ns = metadata_mtime_ns(&metadata);
         let hard_rejected = !collect_filtered || !metadata.is_file()
-            || file_rejected_by_path(&path, filter_root, options, &mut filter_scratch)
-            || !numeric_ranges_allow(&options.mtime_ranges, mtime_ns);
+            || filters.rejects(&path, filter_root, false)
+            || !options.accepts_mtime(mtime_ns);
         let record = DirectoryEntryRecord {
             path: path_to_string(&path),
             is_dir: false,
@@ -1543,14 +1395,14 @@ fn scan_directory_impl(
         if hard_rejected {
             return Some(record);
         }
-        let split_family_keys = if options.size_ranges.is_empty() {
+        let split_family_keys = if options.size_range.is_none() {
             Vec::new()
         } else {
             crate::relations::relations_size_filter_split_family_keys(
                 &record.path,
             )
         };
-        if numeric_ranges_allow(&options.size_ranges, Some(size)) {
+        if options.accepts_size(Some(size)) {
             size_accepted_split_families.extend(split_family_keys);
             records.push(row);
         } else if !split_family_keys.is_empty() {
@@ -1581,104 +1433,64 @@ fn scan_directory_impl(
     })
 }
 
-struct PathFilterScratch {
-    blacklist: Vec<PathRuleScratch>,
-    whitelist: Vec<PathRuleScratch>,
-}
-impl PathFilterScratch {
-    fn new(options: &DirectoryScanOptions) -> Self {
-        Self {
-            blacklist: options
-                .blacklist_rules
-                .iter()
-                .map(|_| PathRuleScratch::default())
-                .collect(),
-            whitelist: options
-                .whitelist_rules
-                .iter()
-                .map(|_| PathRuleScratch::default())
-                .collect(),
-        }
-    }
-}
-fn dir_rejected(
-    path: &Path,
-    root: &Path,
-    options: &DirectoryScanOptions,
-    scratch: &mut PathFilterScratch,
-) -> bool {
-    path_rules_reject(path, root, true, options, scratch)
-}
-fn file_rejected_by_path(
-    path: &Path,
-    root: &Path,
-    options: &DirectoryScanOptions,
-    scratch: &mut PathFilterScratch,
-) -> bool {
-    path_rules_reject(path, root, false, options, scratch)
-}
-fn path_rules_reject(
-    path: &Path,
-    root: &Path,
-    is_dir: bool,
-    options: &DirectoryScanOptions,
-    scratch: &mut PathFilterScratch,
-) -> bool {
-    if options.blacklist_rules.is_empty() && options.whitelist_rules.is_empty() {
-        return false;
-    }
-    let candidate = FilterPath::new(path, root);
-    options
-        .blacklist_rules
-        .iter()
-        .zip(&mut scratch.blacklist)
-        .any(|(rule, cache)| rule.rejects(&candidate, is_dir, false, cache))
-        || options
-            .whitelist_rules
-            .iter()
-            .zip(&mut scratch.whitelist)
-            .any(|(rule, cache)| rule.rejects(&candidate, is_dir, true, cache))
-}
-fn file_under_rejected_directory(
-    path: &Path,
-    root: &Path,
-    options: &DirectoryScanOptions,
-    scratch: &mut PathFilterScratch,
-    cache: &mut HashMap<PathBuf, bool>,
-) -> bool {
-    path.parent().is_some_and(|directory| {
-        directory_rejected_cached(directory, root, options, scratch, cache)
-    })
-}
-fn directory_rejected_cached(
-    directory: &Path,
-    root: &Path,
-    options: &DirectoryScanOptions,
-    scratch: &mut PathFilterScratch,
-    cache: &mut HashMap<PathBuf, bool>,
-) -> bool {
-    if let Some(rejected) = cache.get(directory) {
-        return *rejected;
-    }
-    if directory == root
-        || crate::path_keys::path_key(&directory.to_string_lossy())
-            == crate::path_keys::path_key(&root.to_string_lossy())
-    {
-        return false;
-    }
-    if !path_is_within_root(directory, root) {
-        return true;
-    }
-    let rejected = directory
-        .parent()
-        .is_some_and(|parent| directory_rejected_cached(parent, root, options, scratch, cache))
-        || dir_rejected(directory, root, options, scratch);
-    cache.insert(directory.to_path_buf(), rejected);
-    rejected
+struct PathFilterScratch<'a> {
+    rules: Vec<(&'a PathRule, bool, PathRuleScratch)>,
+    check_directories: bool,
+    directories: HashMap<PathBuf, bool>,
 }
 
-fn numeric_ranges_allow(ranges: &[NativeNumericRange], value: Option<u64>) -> bool {
-    ranges.iter().all(|range| range.allows(value))
+impl<'a> PathFilterScratch<'a> {
+    fn new(options: &'a NativeDirectoryScanOptions, directories_only: bool) -> Self {
+        let count = options.blacklist_rules.len() + options.whitelist_rules.len();
+        let capacity = if directories_only {
+            options.blacklist_rules.iter().chain(&options.whitelist_rules)
+                .filter(|rule| rule.has_directory_rules()).count()
+        } else { count };
+        let mut rules = Vec::with_capacity(capacity);
+        let mut check_directories = false;
+        for (list, whitelist) in [(&options.blacklist_rules, false), (&options.whitelist_rules, true)] {
+            for rule in list {
+                let directory_rule = rule.has_directory_rules();
+                check_directories |= directory_rule;
+                if directory_rule || !directories_only {
+                    rules.push((rule.as_ref(), whitelist, PathRuleScratch::default()));
+                }
+            }
+        }
+        Self { rules, check_directories, directories: HashMap::new() }
+    }
+
+    fn rejects(&mut self, path: &Path, root: &Path, is_dir: bool) -> bool {
+        if self.rules.is_empty() || (is_dir && !self.check_directories) {
+            return false;
+        }
+        let candidate = FilterPath::new(path, root);
+        self.rules.iter_mut().any(|(rule, whitelist, scratch)| {
+            rule.rejects(&candidate, is_dir, *whitelist, scratch)
+        })
+    }
+
+    fn parent_rejected(&mut self, path: &Path, root: &Path) -> bool {
+        if !self.check_directories { return false; }
+        let Some(directory) = path.parent() else { return false; };
+        // A generated file can use its own parent as root in the same bucket.
+        // A rejection relative to the watched root does not apply there.
+        if directory == root { return false; }
+        if let Some(rejected) = self.directories.get(directory) {
+            return *rejected;
+        }
+        if crate::path_keys::path_key(&directory.to_string_lossy())
+            == crate::path_keys::path_key(&root.to_string_lossy())
+        {
+            return false;
+        }
+        if !path_is_within_root(directory, root) {
+            return true;
+        }
+        let rejected = self.parent_rejected(directory, root) || self.rejects(directory, root, true);
+        self.directories.insert(directory.to_owned(), rejected);
+        rejected
+    }
 }
 
 fn path_to_string(path: &Path) -> String {
@@ -1694,9 +1506,7 @@ fn metadata_mtime_ns(metadata: &fs::Metadata) -> Option<u64> {
 pub(crate) fn scope_file_paths(
     scope: &crate::scan::scope::NativeDiscoveryScope,
 ) -> std::io::Result<(Vec<PathBuf>, Vec<DirectoryReadError>)> {
-    let mut options = DirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())?;
-    options.scope = Some(scope.clone());
-    let records = scan_directory_views(&scope.root, scope.max_depth, &options)?;
+    let records = scan_directory_impl(scope, &NativeDirectoryScanOptions::default(), None, None, None)?;
     Ok((
         records
             .raw
@@ -2365,23 +2175,23 @@ fn update_catalog(
     apply_catalog_scan(state, scope, changed, report_changes, false, adopt_observations, prepared, tables.edit())
 }
 
-struct CatalogScan {
+struct CatalogScan<'a> {
     target_key: String,
-    effective: crate::scan::scope::NativeDiscoveryScope,
+    effective: Cow<'a, NativeDiscoveryScope>,
     raw: Vec<DirectoryEntryRecord>,
     errors: Vec<DirectoryReadError>,
 }
 
-fn scan_catalog(
+fn scan_catalog<'a>(
     options: &NativeDirectoryScanOptions,
     state: &NativeWatchCatalog,
-    scope: &crate::scan::scope::NativeDiscoveryScope,
+    scope: &'a NativeDiscoveryScope,
     target: &str,
     baseline: bool,
-) -> std::io::Result<Option<CatalogScan>> {
+) -> std::io::Result<Option<CatalogScan<'a>>> {
     let mut effective = if baseline {
-        crate::scan::scope::NativeDiscoveryScope::new(target.to_owned(), None, Vec::new())
-    } else { scope.clone() };
+        Cow::Owned(NativeDiscoveryScope::new(target.to_owned(), None, Vec::new()))
+    } else { Cow::Borrowed(scope) };
     let metadata = fs::metadata(target);
     let target_owned = !baseline && state.is_owned(target);
     let target_key = crate::path_keys::path_key(target);
@@ -2392,12 +2202,10 @@ fn scan_catalog(
     {
         let excluded = state.output_roots(target);
         if !excluded.is_empty() {
-            effective.exclude_roots(excluded.into_iter());
+            effective.to_mut().exclude_roots(excluded.into_iter());
             contained = effective.contains_key(&target_key);
         }
     }
-    let mut options = options.options.clone();
-    options.scope = Some(effective.clone());
     let mut records = if !contained || target_owned {
         DirectoryScanRecords {
             filtered: Vec::new(),
@@ -2409,7 +2217,7 @@ fn scan_catalog(
             Ok(metadata) => {
                 // Catalog rows use raw metadata. Discovery applies file rules
                 // later when it builds the filtered view for a relation bucket.
-                scan_directory_impl(target, effective.max_depth, &options, Some(metadata.clone()), false, None)?
+                scan_directory_impl(&effective, options, None, Some((target, metadata)), None)?
             }
             Err(error) => {
                 let mut errors = DirectoryReadErrors::default();
@@ -2466,7 +2274,7 @@ fn apply_catalog_scan(
     report_changes: bool,
     baseline: bool,
     adopt_observations: bool,
-    prepared: Option<CatalogScan>,
+    prepared: Option<CatalogScan<'_>>,
     catalogs: &mut HashMap<String, ScopeCatalog>,
 ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
     let Some(CatalogScan { mut target_key, effective, raw, errors }) = prepared else {

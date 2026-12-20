@@ -282,12 +282,12 @@ fn build_scope(
 }
 
 pub(crate) fn scan_options(config: &Config, deep: bool) -> io::Result<NativeDirectoryScanOptions> {
-    let mut blacklist = Vec::new();
-    let mut whitelist = Vec::new();
-    let mut sizes = Vec::new();
-    let mut mtimes = Vec::new();
+    let mut options = NativeDirectoryScanOptions {
+        probe_plain: config.filesystem.read_views.plain,
+        probe_views: config.filesystem.read_views.probes(),
+        ..Default::default()
+    };
     if !deep && config.filesystem.scan_filters_enabled {
-        let bounds = |v: &[Option<u64>; 5]| (v[0], v[1], v[2], v[3], v[4]);
         for filter in config
             .filesystem
             .scan_filters
@@ -295,10 +295,14 @@ pub(crate) fn scan_options(config: &Config, deep: bool) -> io::Result<NativeDire
             .filter(|filter| filter.enabled)
         {
             match &filter.kind {
-                ScanFilterKind::Blacklist(rule) => blacklist.push(rule.compile()?),
-                ScanFilterKind::Whitelist(rule) => whitelist.push(rule.compile()?),
-                ScanFilterKind::SizeRange(range) => sizes.push(bounds(range)),
-                ScanFilterKind::MtimeRange(range) => mtimes.push(bounds(range)),
+                ScanFilterKind::Blacklist(rule) => options.blacklist_rules.push(rule.compile()?),
+                ScanFilterKind::Whitelist(rule) => options.whitelist_rules.push(rule.compile()?),
+                ScanFilterKind::SizeRange(range) => {
+                    options.size_range = Some(options.size_range.map_or(*range, |old| old.intersect(*range)));
+                }
+                ScanFilterKind::MtimeRange(range) => {
+                    options.mtime_range = Some(options.mtime_range.map_or(*range, |old| old.intersect(*range)));
+                }
                 ScanFilterKind::Unknown(name) => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -308,9 +312,6 @@ pub(crate) fn scan_options(config: &Config, deep: bool) -> io::Result<NativeDire
             }
         }
     }
-    let mut options = NativeDirectoryScanOptions::new(blacklist, sizes, mtimes, whitelist)?;
-    options.probe_plain = config.filesystem.read_views.plain;
-    options.probe_views = config.filesystem.read_views.probes();
     Ok(options)
 }
 
@@ -1142,18 +1143,19 @@ impl Discovered {
                     }
                 }
             }
-            let PreparedScope { discovered: mut scoped, mut batch, mut embedded_tasks, admission, inventories } = scope;
-            let mut needs_merge = scoped.finish(&mut table, &mut batch, &mut embedded_tasks, candidates, verified)?;
+            let PreparedScope { discovered: mut scoped, batch, mut embedded_tasks, admission, inventories } = scope;
+            let mut needs_merge = scoped.finish(&mut table, batch, &mut embedded_tasks, candidates, verified)?;
             if !table.read_scopes.is_empty() {
                 let mut masks = HashMap::new();
                 let mut inventories = inventories.into_iter();
-                let scopes = std::mem::take(&mut table.read_scopes);
+                let scopes = table.take_read_scopes();
                 for scope in &scopes {
                     needs_merge |= read_views::discover(scope, &table, candidates,
                         verified, request, admission, inventories.next(), &mut scoped, &mut masks)?;
                 }
                 read_views::refine_stream_masks(&mut scoped.tasks, request.deep, &masks)?;
             }
+            drop(table);
             if needs_merge && scoped.tasks.len() > 1 {
                 merge_shared_inputs(&mut scoped.tasks, &mut scoped.blocked_paths);
             }
@@ -1257,7 +1259,7 @@ impl Discovered {
     fn finish(
         &mut self,
         table: &mut NativeCandidateTable,
-        batch: &mut NativeEmbeddedBatch,
+        batch: NativeEmbeddedBatch,
         embedded_tasks: &mut Vec<Task>,
         candidates: &CandidateSet,
         verified: &VerifiedPasswords,
@@ -1522,7 +1524,8 @@ fn merge_duplicate(previous: &mut LogicalInput, next: &mut LogicalInput) {
 }
 
 fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
-    if !inputs.iter().any(|logical| logical.input.physical_extents().any(|e| e.view.is_some())) {
+    let mapped = inputs.iter().any(|logical| logical.input.physical_extents().any(|e| e.view.is_some()));
+    if !mapped {
         inputs.dedup_by(|next, previous| {
             let left = &next.input;
             let right = &previous.input;
@@ -1532,7 +1535,15 @@ fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
             if same { merge_duplicate(previous, next); }
             same
         });
-        return;
+        // Sorting groups equal paths and starts, but distinct ends or volume
+        // layouts can separate two identical inputs within a tie. A remaining
+        // duplicate needs at least three entries in that group.
+        let start = |logical: &LogicalInput| logical.input.parts.first().map_or(0, |part| part.extent.start);
+        if !inputs.windows(3).any(|rows| {
+            let left = &rows[0].input.entry_path;
+            let right = &rows[2].input.entry_path;
+            start(&rows[0]) == start(&rows[2]) && (left == right || path_key(left) == path_key(right))
+        }) { return; }
     }
     // Different depths can expose the same subarchive via a reversed range,
     // even at different logical offsets. Compare mappings without reading payloads.
@@ -1542,6 +1553,7 @@ fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
         let input = &logical.input;
         let parts: Vec<_> = input.parts.iter().map(|p| (
             p.extent.path.as_str(), p.extent.physical_ranges(), p.role, p.volume_number, p.canonical_name.as_str(),
+            !mapped && p.extent.unconfirmed_volume,
         )).collect();
         let first = *seen.entry((path_key(&input.entry_path), input.format_hint.as_str(),
             input.mode, parts, &input.volume_attempts)).or_insert(index);

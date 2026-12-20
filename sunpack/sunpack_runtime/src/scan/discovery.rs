@@ -18,7 +18,7 @@ use crate::scan::embedded::{
 };
 use crate::scan::pe_overlay::{inspect_pe_image_native, PeProbe, PeState};
 use rayon::prelude::*;
-use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
 
@@ -377,13 +377,14 @@ enum EmbeddedOutcome {
 #[derive(Default)]
 pub(crate) struct NativeEmbeddedBatch {
     relation_cache: RelationCache,
-    ids: VecDeque<usize>,
-    nominated: usize,
+    ids: Vec<usize>,
+    // Both peer passes append to the table. Until volume resolution finishes,
+    // every row after this prefix is supplemental, including later frontiers.
+    primary_len: usize,
     peer_rows: Option<HashMap<usize, HashMap<String, Vec<usize>>>>,
     seen_paths: HashSet<String>,
     force_scan: bool,
     pending_volumes: Vec<PendingEmbeddedVolume>,
-    supplemental: HashSet<usize>,
     excluded: HashSet<String>,
     claimed_ranges: HashMap<String, Vec<(u64, u64)>>,
 }
@@ -423,7 +424,7 @@ impl NativeEmbeddedBatch {
     fn record_outcome(&self, table: &NativeCandidateTable, position: usize, index: usize,
         outcome: EmbeddedOutcome, updates: &std::sync::Mutex<FrontierUpdates>,
     ) -> Option<EmbeddedPageRow> {
-        let supplemental = self.supplemental.contains(&index);
+        let supplemental = index >= self.primary_len;
         let result = match outcome {
             EmbeddedOutcome::Residual => return None,
             EmbeddedOutcome::Failed(error) => Err(error),
@@ -505,7 +506,7 @@ fn scan_embedded_jobs<R: Send>(
         let (path, pe) = table.rows[index].embedded_source();
         let retention = match table.read_scopes.first() {
             None => ScanRetention::Archives,
-            Some(_) if batch.supplemental.contains(&index) => ScanRetention::Peer,
+            Some(_) if index >= batch.primary_len => ScanRetention::Peer,
             Some(scope) => match &table.rows[index] {
                 Candidate::File(facts, row) if !facts.could_derive_view(*row, scope.probes) => ScanRetention::Archives,
                 _ => ScanRetention::ViewEvidence,
@@ -552,10 +553,9 @@ impl NativeEmbeddedBatch {
         &mut self, table: &mut NativeCandidateTable,
         project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
     ) -> io::Result<Vec<R>> {
-        self.enqueue_volume_peers(table);
         let updates = std::sync::Mutex::new(FrontierUpdates::default());
         let results = scan_embedded_jobs(table, self, project, &updates)?;
-        self.ids.clear();
+        self.ids = Vec::new();
         let mut updates = updates.into_inner().unwrap();
         table.empty_middles.extend(updates.empty_middles);
         table.seven_zip_view_evidence.extend(updates.view_evidence);
@@ -563,9 +563,9 @@ impl NativeEmbeddedBatch {
         self.excluded.extend(updates.excluded);
         // Preserve the order of multiple anchors from the same carrier.
         updates.volumes.sort_by_key(|(position, _)| *position);
+        let first_new = self.pending_volumes.len();
         self.pending_volumes.extend(updates.volumes.into_iter().map(|(_, volume)| volume));
-        self.enqueue_volume_peers(table);
-        crate::collections::trim_deque(&mut self.ids);
+        self.enqueue_volume_peers(table, first_new);
         if self.ids.is_empty() {
             self.peer_rows = None;
             self.seen_paths = HashSet::new();
@@ -576,27 +576,47 @@ impl NativeEmbeddedBatch {
 
     // Volume evidence extends the same physical discovery frontier. Index raw
     // row references only when needed, then consume each source/stem once.
-    fn enqueue_volume_peers(&mut self, table: &mut NativeCandidateTable) {
-        if self.peer_rows.as_ref().is_some_and(HashMap::is_empty) {
-            self.nominated = self.pending_volumes.len();
+    fn enqueue_volume_peers(&mut self, table: &mut NativeCandidateTable, first_new: usize) {
+        let pending = &self.pending_volumes[first_new..];
+        if pending.is_empty() || table.relation_sources.is_empty()
+            || self.peer_rows.as_ref().is_some_and(HashMap::is_empty) {
             return;
         }
         let mut selected = HashSet::new();
         let mut relations = HashMap::new();
         let mut path = String::new();
-        for item in &self.pending_volumes[self.nominated..] {
+        // A merged request can have many independent directory tables. Look up
+        // only views of this file's table, preserving overlapping selections.
+        let sources = &table.relation_sources;
+        let mut by_table = None;
+        for item in pending {
             if !item.anchor.multivolume && !item.anchor.needs_password {
                 continue;
             }
             let stem = catalog_stem(&item.anchor.path);
             match &table.rows[item.index] {
                 Candidate::File(facts, row) => {
-                    for (source, snapshot) in table.relation_sources.iter().enumerate() {
-                        // Only raw snapshots are kept in relation_sources.
-                        // Their scope views preserve the original row order.
-                        if Arc::ptr_eq(facts, &snapshot.table) && snapshot.contains_row(*row)
-                        {
-                            selected.insert((source, stem.clone()));
+                    if let [snapshot] = sources.as_slice() {
+                        if Arc::ptr_eq(facts, &snapshot.table) && snapshot.contains_row(*row) {
+                            selected.insert((0, stem));
+                        }
+                        continue;
+                    }
+                    let views = by_table.get_or_insert_with(|| {
+                        use crate::collections::SmallOrderedSet;
+                        let mut views = HashMap::new();
+                        for (source, snapshot) in sources.iter().enumerate() {
+                            views.entry(Arc::as_ptr(&snapshot.table))
+                                .and_modify(|ids: &mut SmallOrderedSet<_>| ids.insert(source))
+                                .or_insert(SmallOrderedSet::One(source));
+                        }
+                        views
+                    });
+                    if let Some(ids) = views.get(&Arc::as_ptr(facts)) {
+                        for &source in ids.iter() {
+                            if sources[source].contains_row(*row) {
+                                selected.insert((source, stem.clone()));
+                            }
                         }
                     }
                 }
@@ -624,7 +644,6 @@ impl NativeEmbeddedBatch {
                 }
             }
         }
-        self.nominated = self.pending_volumes.len();
         if selected.is_empty() { return; }
         let index = self.peer_rows.get_or_insert_with(|| {
             let existing: HashSet<_> = table.rows.iter().map(|row| path_key(row.path())).collect();
@@ -674,8 +693,7 @@ impl NativeEmbeddedBatch {
                 self.seen_paths.insert(path.clone());
                 let row_index = table.rows.len();
                 table.rows.push(Candidate::File(Arc::clone(&snapshot.table), row));
-                self.supplemental.insert(row_index);
-                self.ids.push_back(row_index);
+                self.ids.push(row_index);
             }
         }
         if index.is_empty() {
@@ -741,22 +759,21 @@ impl NativeEmbeddedBatch {
     /// One directed Relations call per source scope, using native scan facts.
     /// Standalone and sibling scan facts return to Embedded.
     pub(crate) fn resolve_volumes(
-        &mut self,
+        mut self,
         table: &mut NativeCandidateTable,
         mut passwords: impl FnMut(&str) -> Arc<[Arc<str>]>,
     ) -> io::Result<Vec<EmbeddedVolumeOutcome>> {
         use crate::analysis_native::volume_anchor::resolve_encrypted_relation_anchor;
-        let mut batch = std::mem::take(self);
-        if batch.pending_volumes.is_empty() {
+        if self.pending_volumes.is_empty() {
             return Ok(Vec::new());
         }
-        let candidates: HashMap<_, _> = batch.encrypted_volume_paths(table)
+        let candidates: HashMap<_, _> = self.encrypted_volume_paths(table)
             .into_iter()
             .map(|path| (path_key(path), passwords(path)))
             .collect();
         drop(passwords);
-        let mut cache = std::mem::take(&mut batch.relation_cache);
-        let mut pending = std::mem::take(&mut batch.pending_volumes);
+        let mut cache = std::mem::take(&mut self.relation_cache);
+        let mut pending = std::mem::take(&mut self.pending_volumes);
         let mut path_counts = HashMap::new();
         for item in &pending {
             *path_counts.entry(path_key(&item.anchor.path)).or_insert(0usize) += 1;
@@ -835,27 +852,33 @@ impl NativeEmbeddedBatch {
         // carrier. Project its hits/candidates only after every head is resolved.
         let mut fallback_scans = BTreeMap::new();
         let mut anchors = Vec::new();
-        let mut projected = HashSet::new();
+        // Frontier updates were sorted by job position. All anchors from
+        // one scan are adjacent, including on carriers with many signatures.
+        let mut last_projected = None;
         for item in pending {
             let key = path_key(&item.anchor.path);
             let mut anchor = item.anchor;
-            let match_key = (key.clone(), anchor.structure_offset.unwrap_or(0));
             if anchor.standalone || (!anchor.multivolume && anchor.needs_password) {
                 if !anchor.standalone && anchor.rar5_encryption.is_some() {
                     // Relations decides whether these public header facts have
                     // peers. Keep the ordinary fallback until that decision.
                     anchors.push(anchor.clone());
                 }
+                let offset = anchor.structure_offset.unwrap_or(0);
+                let password = if matched.is_empty() || item.scan.is_none() {
+                    None
+                } else {
+                    matched.get(&(key.clone(), offset)).cloned()
+                };
                 if path_counts[&key] == 1 {
-                    batch.excluded.insert(key);
+                    self.excluded.insert(key);
                 }
                 if let Some(scan) = item.scan {
                     let (_, resolutions) = fallback_scans
                         .entry(item.index)
                         .or_insert_with(|| (scan, HashMap::new()));
                     resolutions.insert(
-                        anchor.structure_offset.unwrap_or(0),
-                        RarInputResolution::from_anchor(&anchor, matched.get(&match_key).cloned()),
+                        offset, RarInputResolution::from_anchor(&anchor, password),
                     );
                 }
                 continue;
@@ -863,7 +886,7 @@ impl NativeEmbeddedBatch {
             // Encrypted RAR exposes its split role only after password
             // resolution. Apply the same ownership evidence at that point.
             if !anchor.multivolume
-                || !batch.claims_offset(&key, anchor.structure_offset.unwrap_or(0))
+                || !self.claims_offset(&key, anchor.structure_offset.unwrap_or(0))
             {
                 Arc::make_mut(&mut anchor).flags |= EMBEDDED_VOLUME;
                 anchors.push(anchor);
@@ -872,13 +895,14 @@ impl NativeEmbeddedBatch {
             // sharing this carrier under the existing multi-segment task.
             if let Some(scan) = item
                 .scan
-                .filter(|scan| projected.insert(item.index) && scan.has_independent_archive())
+                .filter(|scan| last_projected.replace(item.index) != Some(item.index) && scan.has_independent_archive())
             {
                 fallback_scans
                     .entry(item.index)
                     .or_insert_with(|| (scan, HashMap::new()));
             }
         }
+        drop(path_counts);
         let mut fallback: Vec<_> = fallback_scans
             .into_iter()
             .map(|(index, (scan, resolutions))| EmbeddedVolumeOutcome::Embedded {
@@ -887,7 +911,7 @@ impl NativeEmbeddedBatch {
             })
             .collect();
         if anchors.is_empty() {
-            fallback.retain(|row| !batch.supplemental.contains(&row.index()));
+            fallback.retain(|row| row.index() < self.primary_len);
             return Ok(fallback);
         }
         if !table.read_scopes.is_empty() {
@@ -899,18 +923,17 @@ impl NativeEmbeddedBatch {
         // Only these newly discovered slices may re-enter a claimed carrier.
         // Other files retain the existing whole-file ownership exclusion.
         let anchor_paths: HashSet<_> = anchors.iter().map(|a| path_key(&a.path)).collect();
-        batch.excluded.retain(|key| !anchor_paths.contains(key));
-        let excluded = &batch.excluded;
+        self.excluded.retain(|key| !anchor_paths.contains(key));
+        let excluded = &self.excluded;
         let mut groups = resolve_embedded_volumes(sources, anchors, excluded, cache);
-        if !batch.supplemental.is_empty() {
+        if self.primary_len < table.rows.len() {
             // Ownership is physical: a related carrier may also hold a second
             // split head. Keep its connected groups before cleanup can own the
             // carrier, without promoting unrelated same-stem archives.
-            let requested: HashSet<_> = table.rows.iter().enumerate()
-                .filter(|(index, _)| !batch.supplemental.contains(index))
-                .map(|(_, row)| path_key(row.path())).collect();
+            let requested: HashSet<_> = table.rows[..self.primary_len].iter()
+                .map(|row| path_key(row.path())).collect();
             let owned: HashSet<_> = crate::relations::retain_connected_groups(&mut groups, &requested).collect();
-            fallback.retain(|row| !batch.supplemental.contains(&row.index())
+            fallback.retain(|row| row.index() < self.primary_len
                 || owned.contains(&path_key(table.rows[row.index()].path())));
         }
         let mut grouped_ranges = HashMap::new();
@@ -936,6 +959,7 @@ impl NativeEmbeddedBatch {
             // LogicalArchiveInput's existing proof instead of deriving it again.
             let password = group
                 .entry_anchor()
+                .filter(|_| !matched.is_empty())
                 .and_then(|anchor| {
                     matched.get(&(path_key(&anchor.path), anchor.structure_offset.unwrap_or(0)))
                 })
@@ -952,6 +976,15 @@ impl NativeEmbeddedBatch {
 }
 
 impl NativeCandidateTable {
+    // Physical projection is complete. Read scopes own the snapshots they
+    // still need and share only the sparse evidence maps with later views.
+    pub(crate) fn take_read_scopes(&mut self) -> Vec<ReadScope> {
+        self.rows = Vec::new();
+        self.relation_sources = Vec::new();
+        self.prepared_zip_scan = None;
+        std::mem::take(&mut self.read_scopes)
+    }
+
     pub(crate) fn extend(&mut self, other: Self) {
         self.rows.extend(other.rows);
         self.read_scopes.extend(other.read_scopes);
@@ -1363,8 +1396,7 @@ impl NativeCandidateTable {
                 if seen.insert(path_key(&facts.paths[row])) {
                     let index = self.rows.len();
                     self.rows.push(Candidate::File(facts, row));
-                    batch.supplemental.insert(index);
-                    batch.ids.push_back(index);
+                    batch.ids.push(index);
                 }
             }
         }
@@ -1382,7 +1414,7 @@ impl NativeCandidateTable {
             EmbeddedAdmission::Disabled => ids.clear(),
             EmbeddedAdmission::MinimumBytes(_) => ids.retain(|&i| admission.accepts(self.embedded_size(i))),
             EmbeddedAdmission::All if deep => {
-                let mut batch = NativeEmbeddedBatch { ids: ids.into(), force_scan: true, ..Default::default() };
+                let mut batch = NativeEmbeddedBatch { ids, primary_len: self.rows.len(), force_scan: true, ..Default::default() };
                 self.append_entry_peers(&mut batch);
                 return batch;
             }
@@ -1480,16 +1512,14 @@ impl NativeCandidateTable {
             pending_volumes,
             excluded,
             claimed_ranges,
-            supplemental: HashSet::new(),
-            ids: ids.into(),
-            nominated: 0,
-            peer_rows: None,
-            seen_paths: HashSet::new(),
+            ids,
+            primary_len: self.rows.len(),
             force_scan: deep,
+            ..Default::default()
         };
         if !matches!(admission, EmbeddedAdmission::Disabled) {
             self.append_entry_peers(&mut batch);
-            batch.enqueue_volume_peers(self);
+            batch.enqueue_volume_peers(self, 0);
         }
         batch
     }

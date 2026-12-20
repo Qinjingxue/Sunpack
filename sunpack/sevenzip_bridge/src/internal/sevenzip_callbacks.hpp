@@ -461,7 +461,7 @@ namespace sunpack::sevenzip
             if (replay_) {
                 for (const auto &item : replay_->files)
                     if (!item.second.path.empty())
-                        names_->used.insert(normalized_output_path_key(std::filesystem::path(item.second.path).lexically_relative(root_)));
+                        names_->used.insert(normalized_output_path_key(item.second.path.lexically_relative(root_)));
                 if (directories_)
                     for (const auto &directory : *directories_)
                         names_->used.insert(normalized_output_path_key(directory.second));
@@ -643,18 +643,9 @@ namespace sunpack::sevenzip
         }
     }
 
-    inline std::optional<std::filesystem::path> safe_relative_item_path(const std::wstring &raw_name)
+    inline std::optional<std::filesystem::path> safe_relative_item_path(std::filesystem::path candidate)
     {
-
-        if (raw_name.empty())
-        {
-
-            return std::nullopt;
-        }
-
-        std::filesystem::path candidate(raw_name);
-
-        if (candidate.is_absolute() || candidate.has_root_name() || candidate.has_root_directory())
+        if (candidate.empty() || candidate.has_root_path())
         {
 
             return std::nullopt;
@@ -865,7 +856,8 @@ namespace sunpack::sevenzip
                             auto [entry, inserted] = replay_->files.try_emplace(item.index);
                             if (!inserted) continue;
                             auto &receipt = entry->second;
-                            receipt.path = (output_root_ / item.output_path).make_preferred().native();
+                            receipt.path = output_root_ / item.output_path;
+                            receipt.path.make_preferred();
                             receipt.created = receipt.complete = true;
                             receipt.written.add(0, item.bytes_written);
                             receipt.has_mtime = item.has_mtime_ns;
@@ -894,9 +886,7 @@ namespace sunpack::sevenzip
 
             total_bytes_ = total;
 
-            emit("total");
-
-            return S_OK;
+            return emit("total");
         }
 
         HRESULT STDMETHODCALLTYPE SetCompleted(const UInt64 *completeValue) SUP7Z_NOEXCEPT override
@@ -910,8 +900,7 @@ namespace sunpack::sevenzip
             }
 
             completed_bytes_ = *completeValue;
-            emit("progress");
-            return S_OK;
+            return emit("progress");
         }
 
         HRESULT STDMETHODCALLTYPE GetStream(UInt32 index, ISequentialOutStream **outStream, Int32 askExtractMode) SUP7Z_NOEXCEPT override
@@ -1084,11 +1073,12 @@ namespace sunpack::sevenzip
             // Like 7z's normal x mode, ignore entries denoting the output root.
             if (is_dir && (member_name == L"." || member_name == L"./" || member_name == L".\\"))
             {
-                emit("item_start");
-                return S_OK;
+                return emit("item_start");
             }
 
-            auto safe_path = safe_relative_item_path(member_name);
+            // Only hard-link capable handlers still need the original name.
+            auto safe_path = safe_relative_item_path(track_name ? std::filesystem::path(member_name)
+                                                               : std::filesystem::path(std::move(name)));
 
             if (!safe_path.has_value())
             {
@@ -1100,7 +1090,8 @@ namespace sunpack::sevenzip
                 return E_INVALIDARG;
             }
 
-            emit("item_start");
+            const auto progress_result = emit("item_start");
+            if (FAILED(progress_result)) return progress_result;
 
             std::filesystem::path target;
             ReplayFile *receipt = nullptr;
@@ -1123,7 +1114,7 @@ namespace sunpack::sevenzip
                 {
                     relative = output_paths_->allocate(std::move(*safe_path), output_root_initially_empty_, is_dir);
                     target = output_root_ / relative;
-                    if (receipt) receipt->path = target.native();
+                    if (receipt) receipt->path = target;
                 }
 
                 if (is_dir)
@@ -1176,7 +1167,7 @@ namespace sunpack::sevenzip
             if (async_files_.size() == async_files_.capacity())
                 async_files_.reserve((std::min)(next_snapshot_sweep_, 2 * (async_files_.size() + 1)));
             auto file = async_writer_->make_file(
-                async_job_, target.native(), index, current_trace_index_, metadata, receipt, expected_size);
+                async_job_, std::move(target), index, current_trace_index_, metadata, receipt, expected_size);
             async_files_.push_back(file);
             CMyComPtr<ISequentialOutStream> stream_owner(new AsyncFileOutStream(async_writer_, std::move(file)));
             *outStream = stream_owner.Detach();
@@ -1231,7 +1222,7 @@ namespace sunpack::sevenzip
             }
             if (opRes != kOpOk) failed_item_had_data_ = had_data;
 
-            emit(opRes == kOpOk ? "item_done" : "item_failed");
+            const auto progress_result = emit(opRes == kOpOk ? "item_done" : "item_failed");
 
             const HRESULT writer_error = async_writer_->current_error(async_job_);
             if (writer_error != S_OK)
@@ -1243,7 +1234,7 @@ namespace sunpack::sevenzip
             // A composition trial is transactional. Preserve the first receipt
             // and unwind immediately instead of decoding unrelated later items.
             if (opRes != kOpOk && replay_ && replay_->volumes.started) return E_ABORT;
-            return S_OK;
+            return progress_result;
         }
 
         HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) SUP7Z_NOEXCEPT override
@@ -1390,6 +1381,9 @@ namespace sunpack::sevenzip
                 std::unordered_map<std::size_t, std::size_t> links;
                 for (std::size_t i = 0; i < hard_links_.size(); ++i)
                 {
+                    // Resolution consumed the archive name. Link creation can
+                    // wait for disk space and only needs the source index.
+                    std::wstring{}.swap(hard_links_[i].target);
                     links.emplace(hard_links_[i].trace, i);
                     items[hard_links_[i].trace].done = false;
                 }
@@ -1729,10 +1723,15 @@ namespace sunpack::sevenzip
             if (current_trace_index_ != kNoTrace) output_trace_.items[current_trace_index_].failed = true;
         }
 
-        // The callback methods already hold state_mutex_.
-        void emit(std::string_view event)
+        // The callback methods hold state_mutex_. Building or queuing an IPC
+        // frame may allocate, but exceptions cannot cross the COM boundary.
+        HRESULT emit(std::string_view event) noexcept
         {
-            if (progress_) progress_({event, completed_bytes_, total_bytes_, current_index_});
+            if (!progress_) return S_OK;
+            try { progress_({event, completed_bytes_, total_bytes_, current_index_}); }
+            catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
+            catch (...) { return E_FAIL; }
+            return S_OK;
         }
 
 

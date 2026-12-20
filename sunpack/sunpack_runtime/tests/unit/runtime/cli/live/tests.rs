@@ -195,7 +195,7 @@ fn flatten_relocates_visible_and_buffered_descendant_outputs() {
 
 #[test]
 fn event_batch_renders_once_without_rebuilding_intermediate_viewports() {
-    let terminal = Terminal { size: (140, 40), output: Mutex::default() };
+    let terminal = Terminal { size: (140, 11), output: Mutex::default() };
     let mut panel = Panel::new(false);
     panel.begin_batch();
     for id in 1..=5 {
@@ -206,7 +206,10 @@ fn event_batch_renders_once_without_rebuilding_intermediate_viewports() {
     assert!(panel.frame.is_none());
     panel.end_batch(&terminal, Language::En, true);
     assert!(!terminal.output.lock().unwrap().is_empty());
-    assert_eq!(panel.frame.as_ref().unwrap().rows.len(), 10);
+    let rows = &panel.frame.as_ref().unwrap().rows;
+    assert_eq!(rows.len(), 10);
+    assert_eq!(rows[9].id, Some(5));
+    assert_eq!(panel.rows((140, 10), true, Language::En)[8].id, None);
 }
 
 #[test]

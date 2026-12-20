@@ -1544,12 +1544,6 @@ RequestExecution execute_request(
             volume_replay->failed_member_read_unconfirmed.reset();
             volume_replay->failed_member_passed_verifier = false;
             volume_replay->member_read_unconfirmed.store(false, std::memory_order_relaxed);
-            // PKZIP uses named, disk-relative streams. Each stream takes its
-            // own membership flag directly from the selected range.
-            const auto& parts = archive_input.ranges;
-            volume_replay->has_unconfirmed_volumes = format_hint == L"zip" &&
-                named_volumes && parts.size() > 1 &&
-                std::any_of(parts.begin() + 1, parts.end(), [](const auto& part) { return part.unconfirmed_volume; });
         }
         // The callback is synchronous and its emit() serializes calls. Each
         // password/composition keeps its own progress counters on this stack.
@@ -1669,6 +1663,8 @@ RequestExecution execute_request(
             result = password_candidate_failure(*selected_probe);
             break;
         }
+        // Only rejection and suffix skipping need this copy of the read set.
+        if (selected_probe) selected_probe->observed_volume_slots.reset();
 #ifdef SUP7Z_DEBUG
         unsigned long long probe_qpc = 0;
         int probe_index = -1;
@@ -1716,6 +1712,14 @@ RequestExecution execute_request(
                 variable_offset |= variation.variable_length || variation.length != length;
                 offset += length;
             }
+        }
+        if (volume_replay) {
+            // PKZIP disk membership belongs to this selection, and is the
+            // same for every password tried against it.
+            const auto& parts = archive_input.ranges;
+            volume_replay->has_unconfirmed_volumes = !archive_input.missing_volume_number &&
+                format_hint == L"zip" && named_volumes && parts.size() > 1 &&
+                std::any_of(parts.begin() + 1, parts.end(), [](const auto& part) { return part.unconfirmed_volume; });
         }
         const auto* domain = volume_trials ? request.passwords_for_layout(volume_replay->volumes.layout) : nullptr;
         if (archive_input.missing_volume_number > 0) {
@@ -1803,7 +1807,6 @@ RequestExecution execute_request(
                     if (selected_probe && selected_probe->status == PasswordTestStatus::Ok &&
                         selected_probe->matched_index > static_cast<int>(index)) {
                         index = static_cast<std::size_t>(selected_probe->matched_index);
-                        if (replay) replay->candidate_index = index;
                     }
                     // Confirmation uses the real extraction and its CRC receipts.
                     if (replay) replay->candidate_index = index;

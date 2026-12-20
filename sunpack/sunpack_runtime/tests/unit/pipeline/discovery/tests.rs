@@ -97,7 +97,7 @@ fn settled_input_can_be_consumed_while_carrier_discovery_continues() {
     std::fs::write(&bare, STORED_ZIP).unwrap();
     std::fs::write(&carrier, [b"prefix".as_slice(), STORED_ZIP].concat()).unwrap();
     let request = Request::new(vec![root.clone()], super::super::Mode::Extract);
-    let options = NativeDirectoryScanOptions::new(vec![], vec![], vec![], vec![]).unwrap();
+    let options = NativeDirectoryScanOptions::default();
     let candidates = CandidateSet::new(Arc::from([]), None, None);
     let mut delivered = false;
     let rest = discover_ready(&request, &options, &candidates, true, Some(&mut |tasks| {
@@ -186,7 +186,7 @@ fn zip_retry_reuses_negative_tail_only_for_the_same_physical_generation() {
     let scope = NativeDiscoveryScope::new(root.to_string_lossy().into_owned(), Some(0), Vec::new());
     let peer = root.join("item.blob");
     std::fs::write(&peer, b"bad footer").unwrap();
-    let mut options = NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new()).unwrap();
+    let mut options = NativeDirectoryScanOptions::default();
     options.probe_views = crate::io::view::ConfiguredViews::parse([Some("apate:1")].into_iter()).unwrap().probes();
     let (filtered, raw) = options.scan_scope(&scope, None, true).unwrap();
     let rejects_peer = |snapshot: &NativeDirectorySnapshot| {
@@ -251,8 +251,7 @@ fn recursive_outputs_keep_their_retry_scope_and_empty_output() {
         inputs.push(directory);
     }
     let options =
-        NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            .unwrap();
+        NativeDirectoryScanOptions::default();
     let candidates = CandidateSet::new(
         Arc::from([]),
         None,
@@ -303,8 +302,7 @@ fn covered_explicit_targets_keep_their_retry_boundary() {
     // A complete stored ZIP, so discovery needs no worker or passwords.
     std::fs::write(&archive, STORED_ZIP).unwrap();
     let options =
-        NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            .unwrap();
+        NativeDirectoryScanOptions::default();
     let candidates = CandidateSet::new(
         Arc::from([]),
         None,
@@ -369,8 +367,7 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
         (inner.key().to_owned(), outer.root.clone()),
     ]);
     let options =
-        NativeDirectoryScanOptions::new(Vec::new(), Vec::new(), Vec::new(), Vec::new())
-            .unwrap();
+        NativeDirectoryScanOptions::default();
     let request = Request::new(vec![root.clone(), child.clone()], super::super::Mode::Scan);
     let candidates = CandidateSet::new(Arc::from([]), None, None);
     let completed = build_scope_group(vec![(0, outer.clone(), None), (1, inner.clone(), None)],
@@ -485,6 +482,19 @@ fn shared_logical_order_does_not_replace_relation_primary() {
     assert_eq!(independent.entry().entry_path, "independent");
     assert_eq!(merged.entry().entry_path, "first");
     assert_eq!(merged.inputs.len(), 3);
+
+    // A prepared range can recur after a distinct end at the same start.
+    // Keep the first execution position and the usable password evidence.
+    let mut tasks: Vec<_> = [40, 60, 40].into_iter().map(|end| Task::single(
+        file_segment("carrier", "sample".into(), "zip", None, 10, Some(end), 100),
+        vec!["carrier".into()], DiscoverySource::Embedded, None,
+    )).collect();
+    tasks[2].inputs[0].password = Some(Arc::from("known"));
+    merge_shared_inputs(&mut tasks, &mut HashSet::new());
+    let [first, second] = tasks[0].inputs.as_slice() else { panic!("expected two distinct ends") };
+    assert_eq!(first.input.parts[0].extent.end, Some(40));
+    assert_eq!(first.password.as_deref(), Some("known"));
+    assert_eq!(second.input.parts[0].extent.end, Some(60));
 }
 
 #[test]
