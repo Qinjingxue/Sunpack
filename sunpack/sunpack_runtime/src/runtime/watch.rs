@@ -2389,10 +2389,11 @@ fn consume_claimed_pending<'a>(
             if queued.recovery.is_none() { verified(path, &current); }
             queued.candidate = before;
         }
-        if let Some(queued) = pending.remove(path) {
-            due.remove(&(queued.due, path.clone()));
+        if let Some((id, queued)) = pending.remove_entry(path) {
+            let deadline = (queued.due, id);
+            due.remove(&deadline);
             unpublished.remove(path);
-            quiet.insert(path.clone(), queued.quiet);
+            quiet.insert(deadline.1, queued.quiet);
             inputs.push(queued.candidate);
         }
     }
@@ -4130,8 +4131,8 @@ impl Scheduler {
             let entry = self.journal.state().entry_by_key(&id);
             if !self.pending.contains_key(&id) && entry.is_none()
                 && self.journal.state().pending_by_key(&id).is_none() { continue; }
-            if let Some(pending) = self.pending.remove(&id) { self.due.remove(&(pending.due, id.clone())); }
             self.unpublished.remove(&id);
+            if let Some(pending) = self.pending.remove(&id) { self.due.remove(&(pending.due, id)); }
             operations.finish_pending(&path, None);
             retired.push(path);
         }
@@ -5066,7 +5067,7 @@ impl Scheduler {
                 })
             })?;
         }
-        let prior = self.pending.remove(&id);
+        let prior = self.pending.remove_entry(&id);
         let became_active = prior.is_none();
         let new_identity = returned || prior.as_ref().map_or_else(
             || {
@@ -5075,13 +5076,13 @@ impl Scheduler {
                     |old| old.file_id() != candidate.observation.file_id || old.size > candidate.size,
                 )
             },
-            |old| {
+            |(_, old)| {
                 old.candidate.observation.file_id != candidate.observation.file_id
                     || old.candidate.size > candidate.size
             },
         );
-        let busy_retry = prior.map_or_else(BusyRetry::default, |old| {
-            self.due.remove(&(old.due, id.clone()));
+        let busy_retry = prior.map_or_else(BusyRetry::default, |(old_id, old)| {
+            self.due.remove(&(old.due, old_id));
             if new_identity { BusyRetry::default() } else { old.busy_retry }
         });
         let quiet = activity;
@@ -6382,8 +6383,8 @@ impl Scheduler {
                 continue;
             }
             interrupted.put_entry(Arc::new(observed_entry(input, "interrupted")));
-            if let Some(pending) = self.pending.remove(id) {
-                self.due.remove(&(pending.due, id.clone()));
+            if let Some((queued, pending)) = self.pending.remove_entry(id) {
+                self.due.remove(&(pending.due, queued));
                 self.unpublished.remove(id);
             }
         }
@@ -6467,6 +6468,7 @@ impl Scheduler {
             }
         }
         crate::collections::trim_map(&mut active.inputs);
+        if active.dirty.capacity() > 256 { crate::collections::trim_map(&mut active.dirty); }
         let group = root.groups.values().next().cloned();
         let context = CompletionContext {
             max_depth: active.max_depth,
@@ -6495,14 +6497,8 @@ impl Scheduler {
         }
         crate::collections::trim_map(&mut claimed.candidates);
         crate::collections::trim_map(&mut groups.owners);
-        if claimed.finished.capacity() > 256.max(claimed.finished.len().saturating_mul(4)) {
-            let remaining = claimed.finished.len();
-            claimed.finished.shrink_to(remaining.saturating_mul(2));
-        }
-        if claimed.deduplicated.capacity() > 256.max(claimed.deduplicated.len().saturating_mul(4)) {
-            let remaining = claimed.deduplicated.len();
-            claimed.deduplicated.shrink_to(remaining.saturating_mul(2));
-        }
+        if claimed.finished.capacity() > 256 { crate::collections::trim_set(&mut claimed.finished); }
+        if claimed.deduplicated.capacity() > 256 { crate::collections::trim_set(&mut claimed.deduplicated); }
         Ok((outcome, retired))
     }
 
@@ -6872,8 +6868,8 @@ impl Scheduler {
                     continue;
                 }
                 if !regroup {
-                    let pending = self.pending.remove(&id).unwrap();
-                    self.due.remove(&(pending.due, id.clone()));
+                    let (queued, pending) = self.pending.remove_entry(&id).unwrap();
+                    self.due.remove(&(pending.due, queued));
                     self.unpublished.remove(&id);
                     self.journal.state().forget_volume_checks(&id, false);
                 }
@@ -7391,9 +7387,7 @@ impl Scheduler {
         if self.pending.capacity() > 256 {
             crate::collections::trim_map(&mut self.pending);
         }
-        if self.unpublished.capacity() > 256.max(self.unpublished.len().saturating_mul(4)) {
-            self.unpublished.shrink_to(self.unpublished.len().saturating_mul(2));
-        }
+        if self.unpublished.capacity() > 256 { crate::collections::trim_set(&mut self.unpublished); }
         if self.active.capacity() > 256 {
             crate::collections::trim_map(&mut self.active);
         }

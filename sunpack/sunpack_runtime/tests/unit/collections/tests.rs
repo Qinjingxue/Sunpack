@@ -21,23 +21,18 @@ fn cache_order_reuses_slots_and_matches_lru_on_hits_and_replacements() {
                 expected.push_back((key, step));
                 if expected.len() > limit { expected.pop_front(); }
             }
-            let mut actual = Vec::new();
-            let mut position = cache.oldest;
-            let mut previous = None;
-            while let Some(index) = position {
-                assert!(actual.len() < limit, "cyclic LRU links");
-                let entry = &cache.slots[index];
-                assert_eq!(entry.previous, previous);
-                assert_eq!(cache.entries.get(&entry.key), Some(&index));
-                actual.push((entry.key, entry.value));
-                previous = position;
-                position = entry.next;
-            }
-            assert_eq!(cache.newest, previous);
-            assert_eq!(actual, expected.iter().copied().collect::<Vec<_>>());
-            assert!(cache.keys().copied().eq(expected.iter().map(|&(key, _)| key)));
             assert_eq!(cache.entries.len(), expected.len());
             assert_eq!(cache.slots.len(), expected.len());
+            assert!(cache.keys().copied().eq(expected.iter().map(|&(key, _)| key)));
+            let mut index = cache.oldest;
+            for &(key, value) in &expected {
+                let entry = &cache.slots[index];
+                assert_eq!(cache.entries.get(&key), Some(&index));
+                assert_eq!(entry.value, value);
+                assert_eq!(cache.slots[entry.next].previous, index);
+                index = entry.next;
+            }
+            assert_eq!(index, cache.oldest);
         }
     }
 }

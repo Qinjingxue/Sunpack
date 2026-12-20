@@ -1,20 +1,26 @@
 use std::borrow::Borrow;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
-pub(crate) fn trim_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
-    if map.is_empty() {
-        map.shrink_to_fit();
-    } else if map.capacity() > 256.max(map.len().saturating_mul(4)) {
-        map.shrink_to(map.len().saturating_mul(2));
+fn trim_target(len: usize, capacity: usize) -> Option<usize> {
+    (len == 0 || capacity > 256.max(len.saturating_mul(4))).then(|| len * 2)
+}
+
+pub(crate) fn trim_map<K: Eq + Hash, V>(map: &mut HashMap<K, V>) {
+    if let Some(target) = trim_target(map.len(), map.capacity()) {
+        map.shrink_to(target);
+    }
+}
+
+pub(crate) fn trim_set<K: Eq + Hash>(set: &mut HashSet<K>) {
+    if let Some(target) = trim_target(set.len(), set.capacity()) {
+        set.shrink_to(target);
     }
 }
 
 pub(crate) fn trim_deque<T>(queue: &mut VecDeque<T>) {
-    if queue.is_empty() {
-        *queue = VecDeque::new();
-    } else if queue.capacity() > 256.max(queue.len().saturating_mul(4)) {
-        queue.shrink_to(queue.len().saturating_mul(2));
+    if let Some(target) = trim_target(queue.len(), queue.capacity()) {
+        queue.shrink_to(target);
     }
 }
 
@@ -62,56 +68,47 @@ impl<T: Ord + Clone> SmallOrderedSet<T> {
     }
 }
 
-// Slots form an intrusive oldest-to-newest list. A hit changes only links,
+// Slots form a ring. The predecessor of the oldest slot is the newest.
+// Eviction just rotates the ring. A hit changes only links,
 // with no key clone, allocation, ordered-tree operation, or growing timestamp.
 // Each cache has a fixed positive budget; eviction reuses the oldest slot.
 pub(crate) struct CacheOrder<K, V> {
     entries: HashMap<K, usize>,
     slots: Vec<CacheEntry<K, V>>,
-    oldest: Option<usize>,
-    newest: Option<usize>,
+    oldest: usize,
 }
 
 struct CacheEntry<K, V> {
     key: K,
     value: V,
-    previous: Option<usize>,
-    next: Option<usize>,
+    previous: usize,
+    next: usize,
 }
 
 impl<K, V> Default for CacheOrder<K, V> {
     fn default() -> Self {
-        Self { entries: HashMap::new(), slots: Vec::new(), oldest: None, newest: None }
+        Self { entries: HashMap::new(), slots: Vec::new(), oldest: 0 }
     }
 }
 
 impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
-    fn unlink(&mut self, index: usize) {
-        let previous = self.slots[index].previous;
-        let next = self.slots[index].next;
-        if let Some(previous) = previous {
-            self.slots[previous].next = next;
-        } else {
-            self.oldest = next;
-        }
-        if let Some(next) = next {
-            self.slots[next].previous = previous;
-        } else {
-            self.newest = previous;
-        }
-    }
-
     fn touch(&mut self, index: usize) {
-        if self.newest == Some(index) {
+        let next = self.slots[index].next;
+        if index == self.oldest {
+            self.oldest = next;
             return;
         }
-        self.unlink(index);
-        if let Some(newest) = self.newest {
-            self.slots[newest].next = Some(index);
+        if next == self.oldest {
+            return;
         }
-        self.slots[index].previous = self.newest;
-        self.slots[index].next = None;
-        self.newest = Some(index);
+        let previous = self.slots[index].previous;
+        self.slots[previous].next = next;
+        self.slots[next].previous = previous;
+        let newest = self.slots[self.oldest].previous;
+        self.slots[newest].next = index;
+        self.slots[index].previous = newest;
+        self.slots[index].next = self.oldest;
+        self.slots[self.oldest].previous = index;
     }
 
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
@@ -154,8 +151,12 @@ impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
     }
 
     pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
-        std::iter::successors(self.oldest, |&index| self.slots[index].next)
-            .map(|index| &self.slots[index].key)
+        let mut index = self.oldest;
+        (0..self.slots.len()).map(move |_| {
+            let entry = &self.slots[index];
+            index = entry.next;
+            &entry.key
+        })
     }
 
     pub(crate) fn insert(&mut self, key: K, value: V, limit: usize) -> Option<(K, V)> {
@@ -165,22 +166,18 @@ impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
             return None;
         }
         let (index, evicted) = if self.slots.len() == limit {
-            let index = self.oldest.unwrap();
+            let index = self.oldest;
+            self.oldest = self.slots[index].next;
             self.entries.remove(&self.slots[index].key);
             let old_key = std::mem::replace(&mut self.slots[index].key, key.clone());
             let old_value = std::mem::replace(&mut self.slots[index].value, value);
-            self.touch(index);
             (index, Some((old_key, old_value)))
         } else {
             let index = self.slots.len();
-            self.slots.push(CacheEntry { key: key.clone(), value,
-                previous: self.newest, next: None });
-            if let Some(newest) = self.newest {
-                self.slots[newest].next = Some(index);
-            } else {
-                self.oldest = Some(index);
-            }
-            self.newest = Some(index);
+            let newest = self.slots.get(self.oldest).map_or(index, |slot| slot.previous);
+            self.slots.push(CacheEntry { key: key.clone(), value, previous: newest, next: self.oldest });
+            self.slots[newest].next = index;
+            self.slots[self.oldest].previous = index;
             (index, None)
         };
         self.entries.insert(key, index);

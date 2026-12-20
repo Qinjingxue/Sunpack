@@ -320,7 +320,7 @@ struct DirectoryQuery {
 
 fn read_directory_query(
     mut read: impl FnMut(&mut [u8]) -> io::Result<IoResult>,
-    remaining_message_bytes: impl FnOnce() -> io::Result<usize>,
+    mut remaining_message_bytes: impl FnMut() -> io::Result<usize>,
 ) -> io::Result<Option<DirectoryQuery>> {
     let mut header = [0u8; DIRECTORY_QUERY_HEADER_BYTES];
     if !matches!(
@@ -338,65 +338,25 @@ fn read_directory_query(
     // message mode MORE_DATA fills the buffer and leaves the same message
     // pending. No large heap allocation is needed while waiting for its body.
     let mut buffer = [0u8; DIRECTORY_QUERY_CHUNK_BYTES];
-    let first = id_bytes.min(buffer.len());
-    if !receive_query_fragment(read(&mut buffer[..first])?, first, id_bytes) {
-        return Ok(None);
-    }
-    let mut remaining = id_bytes - first;
-    // MORE_DATA confirms there is a remainder of this same pipe message.
-    // Check its size before reserving the index for a large client request.
-    if remaining != 0 && remaining_message_bytes()? != remaining {
-        return Ok(None);
-    }
-    let sampled_bytes = first + remaining.min(buffer.len());
-    let same_id = |left: &[u8; FILE_ID_BYTES], right: &[u8; FILE_ID_BYTES]| left == right;
-    let mut first_groups = buffer[..first]
-        .as_chunks::<FILE_ID_BYTES>()
-        .0
-        .chunk_by(same_id)
-        .peekable();
-    let first_group = first_groups.next().expect("validated query is nonempty");
-    // Keep a two-ID fragment small even when its IDs alternate. A dense
-    // fragment stops this check as soon as a third ID appears.
-    let first_ids = first / FILE_ID_BYTES;
-    let capacity = first_groups.peek().map_or(1, |second_group| {
-        let grouped = first_group.len() + second_group.len();
-        let tail = &buffer[grouped * FILE_ID_BYTES..first];
-        if tail
-            .as_chunks::<FILE_ID_BYTES>()
-            .0
-            .iter()
-            .all(|id| *id == first_group[0] || *id == second_group[0])
-        {
-            return 2;
-        }
-        let observed = first_ids - grouped + 2;
-        observed * sampled_bytes / first
-    });
-    let mut parents = DirectoryParents::with_capacity(&first_group[0], capacity);
-    let mut next_index = 0usize;
-    let mut insert = |parents: &mut DirectoryParents, group: &[[u8; FILE_ID_BYTES]]| {
-        next_index += group.len();
-        parents.insert(group[0], (next_index - 1) as u16);
-    };
-    insert(&mut parents, first_group);
-    for group in first_groups {
-        insert(&mut parents, group);
-    }
+    let mut parents = DirectoryParents::default();
+    let mut remaining = id_bytes;
     while remaining != 0 {
         let size = remaining.min(buffer.len());
         if !receive_query_fragment(read(&mut buffer[..size])?, size, remaining) {
             return Ok(None);
         }
-        for group in buffer[..size].as_chunks::<FILE_ID_BYTES>().0.chunk_by(same_id) {
-            insert(&mut parents, group);
-        }
-        // A single distinct prefix can precede runs of the same directory.
-        // Reserve for the rest only after two fragments confirm distinct IDs.
-        if remaining == id_bytes - first && parents.len() == sampled_bytes / FILE_ID_BYTES {
-            parents.reserve_uniform((remaining - size) / FILE_ID_BYTES);
-        }
+        let start = id_bytes - remaining;
         remaining -= size;
+        // MORE_DATA confirms that the same message has a remainder.
+        // Check its size before reserving the index for a large request.
+        if start == 0 && remaining != 0 && remaining_message_bytes()? != remaining {
+            return Ok(None);
+        }
+        parents.insert_fragment(
+            buffer[..size].as_chunks::<FILE_ID_BYTES>().0,
+            start / FILE_ID_BYTES,
+            id_bytes / FILE_ID_BYTES,
+        );
     }
     Ok(Some(DirectoryQuery { journal, parents }))
 }

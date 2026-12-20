@@ -260,7 +260,7 @@ fn journal_read_requires_a_bounded_usn_interval_and_file_identity() {
     request.previous_usn = 0;
     request.volume_guid = "invalid";
     let mut parents = DirectoryParents::default();
-    parents.insert([1; FILE_ID_BYTES], 0);
+    parents.insert_fragment(&[[1; FILE_ID_BYTES]], 0, 1);
     let query = DirectoryQuery { journal: 42, parents };
     let (response, payload) = handle_request(&dispatcher, request, Some(query));
     assert_eq!(
@@ -382,19 +382,7 @@ fn directory_query_is_one_message_and_keeps_wire_indices() {
     .encode();
     let mut oversized = body.clone();
     oversized.push(0);
-    let mut sparse = vec![0; id_bytes];
-    sparse[DIRECTORY_QUERY_CHUNK_BYTES - 1] = 1;
-    let mut alternating = vec![0; id_bytes];
-    for id in alternating.as_chunks_mut::<FILE_ID_BYTES>().0.iter_mut().step_by(2) {
-        id[FILE_ID_BYTES - 1] = 1;
-    }
-    for (body, other_index) in [
-        (&body[..], None),
-        (&body[..body.len() - FILE_ID_BYTES], None),
-        (&oversized[..], None),
-        (&sparse[..], Some(1023)),
-        (&alternating[..], Some(u16::MAX - 1)),
-    ] {
+    for body in [&body[..], &body[..body.len() - FILE_ID_BYTES], &oversized[..]] {
         let mut messages = [announced.as_slice(), body].into_iter();
         let message = std::cell::Cell::new(messages.next().unwrap());
         let reads = std::cell::Cell::new(0);
@@ -417,18 +405,9 @@ fn directory_query_is_one_message_and_keeps_wire_indices() {
         if body.len() == id_bytes {
             let query = result.unwrap();
             assert_eq!(query.journal, 17);
-            if let Some(other_index) = other_index {
-                assert_eq!(query.parents.len(), 2);
-                assert!(query.parents.capacity() <= 4 * query.parents.len());
-                assert_eq!(query.parents.get(&[0; FILE_ID_BYTES]), Some(u16::MAX));
-                let mut other = [0; FILE_ID_BYTES];
-                other[FILE_ID_BYTES - 1] = 1;
-                assert_eq!(query.parents.get(&other), Some(other_index));
-            } else {
-                assert_eq!(query.parents.len(), usize::from(u16::MAX));
-                assert_eq!(query.parents.get(&(u128::MAX - 42).to_le_bytes()), Some(u16::MAX));
-                assert_eq!(query.parents.get(&(u128::MAX - 1024).to_le_bytes()), Some(1024));
-            }
+            assert_eq!(query.parents.len(), usize::from(u16::MAX));
+            assert_eq!(query.parents.get(&(u128::MAX - 42).to_le_bytes()), Some(u16::MAX));
+            assert_eq!(query.parents.get(&(u128::MAX - 1024).to_le_bytes()), Some(1024));
         } else {
             assert!(result.is_none());
             assert_eq!(

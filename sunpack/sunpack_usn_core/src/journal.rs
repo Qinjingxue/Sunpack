@@ -39,17 +39,44 @@ pub struct DirectoryParents {
 }
 
 impl DirectoryParents {
-    pub fn with_capacity(first_id: &[u8; FILE_ID_BYTES], capacity: usize) -> Self {
-        let mut parents = Self::default();
-        if short_directory_id(first_id).is_some() {
-            parents.short.reserve(capacity);
-        } else {
-            parents.wide.reserve(capacity);
+    // Each fragment contains consecutive wire positions. A repeated ID
+    // takes its last position even when its run crosses a fragment boundary.
+    pub fn insert_fragment(&mut self, ids: &[[u8; FILE_ID_BYTES]], start: usize, total: usize) {
+        let mut groups = ids.chunk_by(|a, b| a == b).peekable();
+        let Some(first) = groups.next() else { return; };
+        if start == 0 {
+            // Estimate at most two fragments. Repeated or alternating IDs
+            // should not reserve a dense index for a sparse message.
+            let capacity = groups.peek().map_or(1, |second| {
+                let grouped = first.len() + second.len();
+                if ids[grouped..].iter().all(|id| *id == first[0] || *id == second[0]) {
+                    return 2;
+                }
+                (ids.len() - grouped + 2) * total.min(2 * ids.len()) / ids.len()
+            });
+            if short_directory_id(&first[0]).is_some() {
+                self.short.reserve(capacity);
+            } else {
+                self.wide.reserve(capacity);
+            }
         }
-        parents
+        let mut next = start;
+        for group in std::iter::once(first).chain(groups) {
+            next += group.len();
+            self.insert(group[0], (next - 1) as u16);
+        }
+        // Reserve the rest only after two full fragments of distinct IDs
+        // with the same width. A short final fragment needs no reservation.
+        if start == ids.len() && total > next && self.len() == next {
+            if self.wide.is_empty() {
+                self.short.reserve(total - next);
+            } else if self.short.is_empty() {
+                self.wide.reserve(total - next);
+            }
+        }
     }
 
-    pub fn insert(&mut self, id: [u8; FILE_ID_BYTES], index: u16) {
+    fn insert(&mut self, id: [u8; FILE_ID_BYTES], index: u16) {
         if let Some(short) = short_directory_id(&id) {
             self.short.insert(*short, index);
         } else {
@@ -63,19 +90,6 @@ impl DirectoryParents {
 
     pub fn is_empty(&self) -> bool {
         self.short.is_empty() && self.wide.is_empty()
-    }
-
-    pub fn capacity(&self) -> usize {
-        self.short.capacity() + self.wide.capacity()
-    }
-
-    // Extend the reservation only when both observed fragments use one ID width.
-    pub fn reserve_uniform(&mut self, additional: usize) {
-        if self.wide.is_empty() {
-            self.short.reserve(additional);
-        } else if self.short.is_empty() {
-            self.wide.reserve(additional);
-        }
     }
 
     pub fn get(&self, id: &[u8]) -> Option<u16> {

@@ -15,7 +15,7 @@ impl BucketIndex {
             || (anchor.pe_state != PeState::None && !anchor.standalone)
     }
 
-    pub fn build(rows: &[RelationInput], filtered_keys: Option<&HashSet<String>>) -> Self {
+    pub fn build(rows: &[RelationInput]) -> Self {
         let mut out = Self::default();
         for row in rows.iter().filter(|r| r.anchor.as_deref().is_some_and(Self::has_seed)) {
             let stem = case_key(first_dot_stem(row.name()));
@@ -31,21 +31,21 @@ impl BucketIndex {
                 bucket.push(i);
             }
         }
-        if let Some(keys) = filtered_keys {
-            out.rows_by_stem.retain(|_, bucket| {
-                let Some(&i) = bucket.iter().find(|&&row| keys.contains(&rows[row].path_key)) else {
-                    return false;
-                };
-                // An interior local and its own stream's root are not two
-                // disks. Skip tail probing and filename inference for this
-                // isolated hypothesis. Other files and views can still pair.
-                let Some(local) = rows[i].anchor.as_deref().filter(|a| a.unpaired_zip_interior()) else {
-                    return true;
-                };
-                bucket.iter().any(|&j| j != i && (rows[j].path_key != rows[i].path_key
-                    || rows[j].anchor.as_ref().is_some_and(|a| a.view != local.view || !a.format.is_empty())))
-            });
-        }
         out
+    }
+
+    pub(super) fn retain_selected(&mut self, rows: &[RelationInput], selected: impl Fn(&str) -> bool) {
+        self.rows_by_stem.retain(|_, bucket| {
+            let Some(&i) = bucket.iter().find(|&&row| selected(&rows[row].path_key)) else {
+                return false;
+            };
+            // An interior local and its own stream's root are not two
+            // disks. Other files and views can still pair.
+            let Some(local) = rows[i].anchor.as_deref().filter(|a| a.unpaired_zip_interior()) else {
+                return true;
+            };
+            bucket.iter().any(|&j| j != i && (rows[j].path_key != rows[i].path_key
+                || rows[j].anchor.as_ref().is_some_and(|a| a.view != local.view || !a.format.is_empty())))
+        });
     }
 }

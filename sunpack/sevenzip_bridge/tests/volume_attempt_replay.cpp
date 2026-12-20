@@ -164,7 +164,7 @@ void check_chunked_request(const std::filesystem::path& archive) {
             request.archive_input.archive_path == archive.wstring() && plan.sources.size() == 2 &&
             plan.sources[1].start == 40 && plan.layouts.size() == 1 && plan.layouts[0][1].name == L"two" &&
             plan.domains == std::vector<std::vector<std::size_t>>{{0, 1}} &&
-            plan.minimum_slots[0] == 2 && plan.tail_totals[1] == UINT64_C(0x123456789) &&
+            plan.slot_bounds[0].minimum == 2 && plan.tail_totals[1] == UINT64_C(0x123456789) &&
             request.verified_password && request.verified_password->empty() &&
             request.password_candidates == std::vector<std::wstring>{L"\u8def"},
             "chunk boundary corrupted the request");
@@ -429,6 +429,7 @@ void warm_volume_waves_reuse_proofs(const std::filesystem::path& archive) {
     auto interleaved = plan;
     interleaved.domains.push_back({0, 1});
     interleaved.layouts.push_back({{1, L"one", 2}, {2, L"two", 0}, {3, L"three", 1}});
+    interleaved.prepare();
     CompleteVolumeGeometry geometry;
     require(geometry.known(interleaved, 0) && geometry.known(interleaved, 1) &&
         geometry.known(interleaved, 0) && geometry.inspected_choices == 10 &&

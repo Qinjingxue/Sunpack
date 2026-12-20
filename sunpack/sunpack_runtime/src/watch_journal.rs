@@ -1,12 +1,12 @@
 use crate::io::resource_lifecycle::TrackedFile;
 use crate::wal::{self, Kind};
 use crate::watch_store::NativeWatchOperations;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Poll, Waker};
 use std::thread;
 
@@ -46,8 +46,8 @@ impl Shared {
         let mut state = lock_state(self);
         loop {
             if let Poll::Ready(result) = state.progress(id, seq, goal) { return result; }
-            state = self
-                .cv
+            state = id
+                .progress
                 .wait(state)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -86,6 +86,7 @@ struct StreamFrontier {
 
 struct StreamId {
     key: Arc<str>,
+    progress: Condvar,
     retired: OnceLock<StreamFrontier>,
 }
 
@@ -255,6 +256,7 @@ struct StreamState {
     id: Arc<StreamId>,
     frontier: StreamFrontier,
     requested_seq: u64,
+    flush_queued: bool,
     durable_waiters: BTreeMap<u64, Waker>,
     segments: BTreeMap<u64, SegmentState>,
     #[cfg(test)]
@@ -269,10 +271,12 @@ impl StreamState {
             owners: 0,
             id: Arc::new(StreamId {
                 key,
+                progress: Condvar::new(),
                 retired: OnceLock::new(),
             }),
             frontier: StreamFrontier::default(),
             requested_seq: 0,
+            flush_queued: false,
             durable_waiters: BTreeMap::new(),
             segments: BTreeMap::new(),
             #[cfg(test)]
@@ -281,23 +285,41 @@ impl StreamState {
             flush_calls: 0,
         }
     }
+
+    fn flush_ready(&self) -> bool {
+        self.frontier.error.is_none()
+            && self.requested_seq > self.frontier.durable_seq
+            && self.frontier.written_seq >= self.requested_seq
+    }
+
+    fn request_flush(&mut self, queue: &mut VecDeque<Weak<StreamId>>, shared: &Shared, target: u64) {
+        self.requested_seq = self.requested_seq.max(target);
+        if !self.flush_queued && self.flush_ready() {
+            self.flush_queued = true;
+            queue.push_back(Arc::downgrade(&self.id));
+            if queue.len() == 1 { shared.flush_ready.notify_one(); }
+        }
+    }
 }
 
 #[derive(Default)]
 struct RuntimeState {
     streams: HashMap<Arc<str>, StreamState>,
+    // Coalesce by stream. A failed, retired incarnation cannot keep its
+    // stream data alive or trigger work for the next owner of that key.
+    flush_queue: VecDeque<Weak<StreamId>>,
 }
 
 struct Shared {
     state: Mutex<RuntimeState>,
-    cv: Condvar,
+    flush_ready: Condvar,
 }
 
 impl Shared {
     fn new() -> Self {
         Self {
             state: Mutex::new(RuntimeState::default()),
-            cv: Condvar::new(),
+            flush_ready: Condvar::new(),
         }
     }
 }
@@ -437,14 +459,13 @@ impl JournalRuntime {
         target_seq: u64,
     ) -> Result<NativeJournalTicket, String> {
         let mut state = lock_state(&self.shared);
-        let stream_state = state
-            .streams
+        let RuntimeState { streams, flush_queue } = &mut *state;
+        let stream_state = streams
             .get_mut(stream.key.as_ref())
             .filter(|state| Arc::ptr_eq(&state.id, stream))
             .ok_or("Watch journal stream is unavailable")?;
         if target_seq > stream_state.requested_seq {
-            stream_state.requested_seq = target_seq;
-            self.shared.cv.notify_all();
+            stream_state.request_flush(flush_queue, &self.shared, target_seq);
         }
         Ok(NativeJournalTicket::new(
             self.shared.clone(),
@@ -471,7 +492,7 @@ impl JournalRuntime {
                 stream_state.frontier.written_seq
             ));
         }
-        publish_frontier(&self.shared, state, stream);
+        publish_frontier(state, stream);
         Ok(())
     }
 
@@ -495,10 +516,10 @@ fn fail_stream(shared: &Shared, stream: &str, error: impl Into<String>) {
     if let Some(stream_state) = state.streams.get_mut(stream) {
         stream_state.frontier.error.get_or_insert_with(|| error.into());
     }
-    publish_frontier(shared, state, stream);
+    publish_frontier(state, stream);
 }
 
-fn publish_frontier(shared: &Shared, mut state: MutexGuard<'_, RuntimeState>, key: &str) {
+fn publish_frontier(mut state: MutexGuard<'_, RuntimeState>, key: &str) {
     let mut wakes = BTreeMap::new();
     if let Some(stream) = state.streams.get_mut(key) {
         let frontier = &stream.frontier;
@@ -512,6 +533,7 @@ fn publish_frontier(shared: &Shared, mut state: MutexGuard<'_, RuntimeState>, ke
                 }
             }
         }
+        stream.id.progress.notify_all();
         if retire {
             let stream = state.streams.remove(key).unwrap();
             // Tickets for this incarnation retain its final result across reopen.
@@ -520,7 +542,6 @@ fn publish_frontier(shared: &Shared, mut state: MutexGuard<'_, RuntimeState>, ke
         }
     }
     drop(state);
-    shared.cv.notify_all();
     for wake in wakes.into_values() { wake.wake(); }
 }
 
@@ -668,8 +689,8 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     file.write_shared(&payload.finish()?)?;
 
     let mut state = lock_state(shared);
-    let stream_state = state
-        .streams
+    let RuntimeState { streams, flush_queue } = &mut *state;
+    let stream_state = streams
         .get_mut(first.stream.key.as_ref())
         .ok_or_else(|| io::Error::other("Watch journal stream is unavailable"))?;
     let last_seq = batch.last().expect("non-empty batch").seq;
@@ -688,8 +709,9 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     {
         stream_state.write_calls += 1;
     }
-    stream_state.requested_seq = stream_state.requested_seq.max(requested);
-    shared.cv.notify_all();
+    // A flush request may have arrived before its append was written.
+    stream_state.request_flush(flush_queue, shared, requested);
+    stream_state.id.progress.notify_all();
     Ok(())
 }
 
@@ -713,18 +735,19 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     .or_insert_with(|| StreamState::new(key));
                 entry.owners += 1;
                 let id = entry.id.clone();
-                shared.cv.notify_all();
+                drop(state);
                 let _ = done.send(id);
             }
             WriterCommand::Release { stream, done } => {
                 let mut state = lock_state(&shared);
                 let mut target = 0;
-                if let Some(entry) = state.streams.get_mut(stream.key.as_ref()) {
+                let RuntimeState { streams, flush_queue } = &mut *state;
+                if let Some(entry) = streams.get_mut(stream.key.as_ref()) {
                     target = entry.frontier.written_seq;
-                    entry.requested_seq = entry.requested_seq.max(target);
+                    entry.request_flush(flush_queue, &shared, target);
                     entry.owners = entry.owners.saturating_sub(1);
                 }
-                publish_frontier(&shared, state, &stream.key);
+                publish_frontier(state, &stream.key);
                 if let Some(done) = done {
                     let _ = done.send(target);
                 }
@@ -767,8 +790,8 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                 boundary,
             } => {
                 let mut state = lock_state(&shared);
-                let Some(stream_state) = state
-                    .streams
+                let RuntimeState { streams, flush_queue } = &mut *state;
+                let Some(stream_state) = streams
                     .get_mut(stream.key.as_ref())
                     .filter(|stream| stream.frontier.error.is_none())
                 else {
@@ -791,7 +814,8 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                         stream_state.segments.remove(&sealed.start);
                         frontier.sealed_seq = frontier.sealed_seq.max(boundary);
                     } else {
-                        stream_state.requested_seq = stream_state.requested_seq.max(required);
+                        stream_state.request_flush(flush_queue, &shared, required);
+                        continue;
                     }
                 } else if frontier.durable_seq >= boundary {
                     // A segment loaded from a previous process has no native handle;
@@ -808,7 +832,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     );
                     continue;
                 }
-                shared.cv.notify_all();
+                stream_state.id.progress.notify_all();
             }
         }
     }
@@ -837,17 +861,15 @@ fn close_ready_segments(stream: &mut StreamState) {
 fn next_flush_work(shared: &Shared) -> FlushWork {
     let mut state = lock_state(shared);
     loop {
-        let candidate = state
-            .streams
-            .values_mut()
-            .find(|stream| {
-                let frontier = &stream.frontier;
-                frontier.error.is_none()
-                    && stream.requested_seq > frontier.durable_seq
-                    && frontier.written_seq >= stream.requested_seq
-            });
-
-        if let Some(stream) = candidate {
+        if let Some(id) = state.flush_queue.pop_front() {
+            if state.flush_queue.capacity() > 256 { crate::collections::trim_deque(&mut state.flush_queue); }
+            let Some(id) = id.upgrade() else { continue; };
+            let Some(stream) = state.streams.get_mut(&id.key)
+                .filter(|stream| Arc::ptr_eq(&stream.id, &id)) else { continue; };
+            // A new durable batch during fsync goes behind other ready
+            // streams. The previous sync may already cover a queued request.
+            stream.flush_queued = false;
+            if !stream.flush_ready() { continue; }
             let frontier = &mut stream.frontier;
             let target = frontier.written_seq;
             // Coalesce the records already written through this snapshot.
@@ -863,20 +885,20 @@ fn next_flush_work(shared: &Shared) -> FlushWork {
                 frontier.durable_seq = frontier.durable_seq.max(target);
                 close_ready_segments(stream);
                 let key = Arc::clone(&stream.id.key);
-                publish_frontier(shared, state, &key);
+                publish_frontier(state, &key);
                 state = lock_state(shared);
                 continue;
             }
 
             return FlushWork {
-                stream: stream.id.clone(),
+                stream: id,
                 target,
                 files,
             };
         }
 
         state = shared
-            .cv
+            .flush_ready
             .wait(state)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
     }
@@ -907,7 +929,7 @@ fn flusher_loop(shared: Arc<Shared>) {
                 .frontier
                 .error
                 .get_or_insert_with(|| format!("native Watch journal flush failed: {error}"));
-            publish_frontier(&shared, state, &stream.key);
+            publish_frontier(state, &stream.key);
             continue;
         }
         #[cfg(test)]
@@ -916,7 +938,7 @@ fn flusher_loop(shared: Arc<Shared>) {
         }
         stream_state.frontier.durable_seq = stream_state.frontier.durable_seq.max(target);
         close_ready_segments(stream_state);
-        publish_frontier(&shared, state, &stream.key);
+        publish_frontier(state, &stream.key);
     }
 }
 

@@ -1,8 +1,9 @@
+use crate::collections::SmallOrderedSet;
 use crate::io::cancellation::Cancellation;
 use crate::io::read_fault::ReadFault;
 use crate::io::resource_lifecycle::{ResourceRoots, TrackedFile};
 use crate::password::attempts::AttemptCache;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
@@ -1072,7 +1073,8 @@ struct CacheShard {
 
 struct CachedSource {
     path: Arc<Path>,
-    indices: HashSet<u64>,
+    // A short file usually has only one block in any given shard.
+    indices: SmallOrderedSet<u64>,
 }
 
 struct ReaderManager {
@@ -1138,12 +1140,11 @@ impl CacheShard {
         let generation = self.generation;
         self.by_source
             .entry(key.source_id)
+            .and_modify(|source| source.indices.insert(key.index))
             .or_insert_with(|| CachedSource {
                 path: Arc::clone(path),
-                indices: HashSet::new(),
-            })
-            .indices
-            .insert(key.index);
+                indices: SmallOrderedSet::One(key.index),
+            });
         self.entries.insert(
             key,
             CacheEntry {
@@ -1175,8 +1176,7 @@ impl CacheShard {
 
         if !source_removed {
             let source = self.by_source.get_mut(&key.source_id).expect("tracked cache source");
-            source.indices.remove(&key.index);
-            if source.indices.is_empty() {
+            if source.indices.remove(&key.index) {
                 self.by_source.remove(&key.source_id);
             }
         }
@@ -1186,7 +1186,7 @@ impl CacheShard {
         let Some(source) = self.by_source.remove(&source_id) else {
             return false;
         };
-        for index in source.indices {
+        for &index in source.indices.iter() {
             let key = BlockKey { source_id, index };
             self.remove_entry(&key, true);
         }

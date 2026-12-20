@@ -17,8 +17,8 @@ static std::vector<Composition> reference(const VolumeAttemptPlan& plan) {
     std::set<std::pair<std::size_t, Key>> seen;
     for (std::size_t layout = 0; layout < plan.layouts.size(); ++layout) {
         const auto& maximum = plan.layouts[layout];
-        const auto minimum = plan.minimum_slots.empty() || !plan.minimum_slots[layout]
-            ? maximum.size() : plan.minimum_slots[layout];
+        const auto minimum = plan.slot_bounds.empty() || !plan.slot_bounds[layout].minimum
+            ? maximum.size() : plan.slot_bounds[layout].minimum;
         // Expand tiny reference families explicitly, independently of the
         // production cursor's prefix/domain projection.
         for (auto count = maximum.size(); count >= minimum; --count) {
@@ -113,16 +113,17 @@ int main() {
     reachable.reserve(plan);
     if (!reachable.next(plan) || reachable.layout != 1 || reachable.next(plan)) return 5;
 
-    // The large unsatisfiable layout must not obstruct a later valid layout.
+    // Both domains have enough choices for their own six slots, but their
+    // union has only eleven sources. The twelfth belongs to the next layout.
     plan = {};
-    plan.sources.resize(11);
-    plan.domains = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {0}};
-    plan.layouts = {{}, {slot(0, 1)}};
-    for (std::size_t i = 0; i < 12; ++i) plan.layouts[0].push_back(slot(i, 0));
+    plan.sources.resize(12);
+    plan.domains = {{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, {11}};
+    plan.layouts = {{}, {slot(0, 2)}};
+    for (std::size_t i = 0; i < 12; ++i) plan.layouts[0].push_back(slot(i, i / 6));
     plan.prepare();
     VolumeAttemptCursor cursor;
     cursor.reserve(plan);
-    if (!cursor.next(plan) || cursor.layout != 1 || cursor.selected != std::vector<std::size_t>{0}
+    if (!cursor.next(plan) || cursor.layout != 1 || cursor.selected != std::vector<std::size_t>{11}
         || cursor.next(plan) || cursor.attempts != 1) return 2;
 
     std::mt19937 random(0x51A2);
@@ -151,7 +152,7 @@ int main() {
                 if (random() % 7 == 0) value.name += L"other";
                 layout.push_back(std::move(value));
             }
-            plan.minimum_slots.push_back(size > 1 && random() % 2 ? 2 + random() % (size - 1) : 0);
+            plan.slot_bounds.push_back({size > 1 && random() % 2 ? 2 + random() % (size - 1) : 0});
             if (trial % 2) plan.layout_password_domains.push_back(random() % 2);
         }
         if (!compare(plan)) { std::cerr << "plan mismatch: " << trial << '\n'; return 3; }

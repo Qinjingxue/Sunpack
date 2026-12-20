@@ -25,12 +25,12 @@ struct VolumeAttemptPlan {
     std::vector<unsigned long long> tail_totals;
     std::vector<std::vector<std::size_t>> domains;
     std::vector<std::vector<VolumeAttemptSlot>> layouts;
-    std::vector<std::size_t> minimum_slots;
+    // Wire slot numbers are strictly increasing and bounded by INT_MAX.
+    struct SlotBounds { unsigned int minimum = 0, maximum = 0; };
+    std::vector<SlotBounds> slot_bounds;
     std::vector<std::size_t> layout_password_domains;
     std::vector<VolumeSlotVariation> variation;
     std::vector<unsigned long long> domain_capacity;
-    bool insufficient_sources = false;
-    std::vector<unsigned char> feasible_layouts;
     struct LayoutPivot {
         std::size_t slot, source, layout;
         auto key() const { return std::pair{slot, source}; }
@@ -39,7 +39,8 @@ struct VolumeAttemptPlan {
     std::vector<std::size_t> pivot_slots;
 
     std::size_t minimum_slots_for(std::size_t layout) const {
-        return minimum_slots.empty() || !minimum_slots[layout] ? layouts[layout].size() : minimum_slots[layout];
+        const auto minimum = slot_bounds[layout].minimum;
+        return minimum ? minimum : layouts[layout].size();
     }
     std::size_t domain_for(std::size_t layout, std::size_t count, std::size_t ordinal) const {
         const auto& slots = layouts[layout];
@@ -100,28 +101,35 @@ struct VolumeAttemptPlan {
             if (!needed) break;
             needed = source.has_end ? needed - (std::min)(needed, source.end - source.start) : 0;
         }
-        insufficient_sources = needed != 0;
-        // Union each layout's reachable domains once, counting each source at
-        // most once. A family uses the maximum prefix's union: shortening can
-        // only remove sources, so this remains a conservative bound.
-        feasible_layouts.assign(layouts.size(), 1);
-        if (minimum_size && !insufficient_sources) {
-            std::vector<std::size_t> seen_source(sources.size()), seen_domain(domains.size());
+        // Overlapping domains can each meet their own demand but together
+        // have too few distinct sources. Count them during the byte-capacity
+        // scan. Shorter prefixes can only remove choices from this union.
+        slot_bounds.resize(layouts.size());
+        {
+            std::vector<std::size_t> seen_source(needed ? 0 : sources.size()), seen_domain(needed ? 0 : domains.size());
             for (std::size_t l = 0; l < layouts.size(); ++l) {
+                slot_bounds[l].maximum = 0;
+                if (needed || sources.size() < minimum_slots_for(l)) continue;
+                const auto maximum = layouts[l].size();
+                std::size_t reachable = 0;
                 auto missing = minimum_size;
                 for (const auto& slot : layouts[l]) {
-                    if (!missing) break;
+                    if (!missing && reachable >= maximum) break;
                     if (seen_domain[slot.domain] == l + 1) continue;
                     seen_domain[slot.domain] = l + 1;
                     for (auto source : domains[slot.domain]) {
                         if (seen_source[source] == l + 1) continue;
                         seen_source[source] = l + 1;
-                        const auto& range = sources[source];
-                        missing = range.has_end ? missing - (std::min)(missing, range.end - range.start) : 0;
-                        if (!missing) break;
+                        ++reachable;
+                        if (missing) {
+                            const auto& range = sources[source];
+                            missing = range.has_end ? missing - (std::min)(missing, range.end - range.start) : 0;
+                        }
+                        if (!missing && reachable >= maximum) break;
                     }
                 }
-                feasible_layouts[l] = missing == 0;
+                if (!missing && reachable >= minimum_slots_for(l))
+                    slot_bounds[l].maximum = static_cast<unsigned int>((std::min)(reachable, maximum));
             }
         }
         std::vector<VolumeSlotVariation> summaries;
@@ -187,7 +195,9 @@ struct VolumeAttemptCursor {
     std::size_t previous_layout_checks = 0;
 #endif
     void reserve(const VolumeAttemptPlan& plan) {
-        const auto maximum = plan.variation.size();
+        std::size_t maximum = 0;
+        for (auto bounds : plan.slot_bounds) maximum = std::max<std::size_t>(maximum, bounds.maximum);
+        if (!maximum) return;
         digits.reserve(maximum); selected.reserve(maximum);
         if (plan.minimum_size) { remaining.reserve(maximum + 1); suffix_capacity.reserve(maximum + 1); }
         used.assign(plan.sources.size(), 0);
@@ -245,7 +255,7 @@ struct VolumeAttemptCursor {
             if (!plan.layout_password_domains.empty() &&
                 plan.layout_password_domains[old] != plan.layout_password_domains[layout]) return false;
             const auto& previous = plan.layouts[old];
-            if (slot_count > previous.size() || slot_count < plan.minimum_slots_for(old)) return false;
+            if (slot_count > plan.slot_bounds[old].maximum || slot_count < plan.minimum_slots_for(old)) return false;
             for (std::size_t i = 0; i < slot_count; ++i) {
                 if (previous[i].number != slots[i].number || previous[i].name != slots[i].name) return false;
                 const auto older_domain = plan.domain_for(old, slot_count, i);
@@ -270,16 +280,15 @@ struct VolumeAttemptCursor {
         return false;
     }
     bool next(const VolumeAttemptPlan& plan, const std::atomic<bool>* cancel = nullptr) {
-        if (plan.insufficient_sources) return false;
         while (layout < plan.layouts.size()) {
             if (cancel && cancel->load(std::memory_order_relaxed)) return false;
-            if (!plan.feasible_layouts[layout]) { skip_layout(); continue; }
-            const auto& slots = plan.layouts[layout];
-            if (!slot_count) slot_count = slots.size();
+            if (!plan.slot_bounds[layout].maximum) { skip_layout(); continue; }
+            if (!slot_count) slot_count = plan.slot_bounds[layout].maximum;
             if (digits.empty()) {
                 depth = 0;
-                // Only domains referenced by this layout can be read below.
-                for (const auto& slot : slots) domain_remaining[slot.domain] = 0;
+                // The last slot of a shortened prefix uses the family's tail.
+                for (std::size_t i = 0; i < slot_count; ++i)
+                    domain_remaining[plan.domain_for(layout, slot_count, i)] = 0;
                 shared_domains.clear();
                 for (std::size_t i = 0; i < slot_count; ++i) {
                     const auto domain = plan.domain_for(layout, slot_count, i);

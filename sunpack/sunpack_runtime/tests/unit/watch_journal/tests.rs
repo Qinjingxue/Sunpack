@@ -63,7 +63,7 @@ fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
         assert_eq!(old.durable_waiters.len(), 1);
         old.frontier.durable_seq = u64::from(!failed);
         old.frontier.error = failed.then(|| "old stream failed".into());
-        publish_frontier(&shared, state, &key);
+        publish_frontier(state, &key);
         rx.try_recv().expect("flush or failure wakes its pending append");
         let mut state = lock_state(&shared);
         let mut next = StreamState::new(Arc::clone(&key));
@@ -157,34 +157,48 @@ fn seal_waits_for_durable_boundary_and_releases_segment() {
 }
 
 #[test]
-fn writer_batches_already_queued_appends_without_waiting() {
+fn queued_appends_batch_by_stream_and_share_flush_turns() {
     let shared = Arc::new(Shared::new());
     let (tx, rx) = mpsc::channel();
-    let segment = Arc::new(JournalSegment { start: 1, path: unique_path("writer_batch") });
-    let stream: Arc<str> = segment.path.to_string_lossy().as_ref().into();
-    let stream_state = StreamState::new(stream.clone());
-    let id = stream_state.id.clone();
-    lock_state(&shared)
-        .streams
-        .insert(stream.clone(), stream_state);
-    for seq in 1..=32u64 {
-        tx.send(WriterCommand::Append(AppendWorkItem {
-            stream: id.clone(),
-            segment: Arc::clone(&segment),
-            seq,
-            operations: empty_operations(),
-            durable: false,
-        }))
-        .unwrap();
+    let paths = [unique_path("writer_a"), unique_path("writer_b")];
+    for path in &paths {
+        let segment = Arc::new(JournalSegment { start: 1, path: path.clone() });
+        let stream = StreamState::new(path.to_string_lossy().as_ref().into());
+        for seq in 1..=32u64 {
+            tx.send(WriterCommand::Append(AppendWorkItem {
+                stream: stream.id.clone(),
+                segment: Arc::clone(&segment),
+                seq,
+                operations: empty_operations(),
+                durable: true,
+            })).unwrap();
+        }
+        lock_state(&shared).streams.insert(stream.id.key.clone(), stream);
     }
     drop(tx);
     writer_loop(shared.clone(), rx);
 
     let state = lock_state(&shared);
-    let stream_state = state.streams.get(stream.as_ref()).unwrap();
-    assert_eq!(stream_state.frontier.written_seq, 32);
-    assert_eq!(stream_state.frontier.written_bytes, fs::metadata(&segment.path).unwrap().len() - wal::FILE_HEADER_BYTES);
-    assert_eq!(stream_state.write_calls, 1);
+    for stream in state.streams.values() {
+        assert_eq!(stream.frontier.written_seq, 32);
+        assert_eq!(stream.frontier.written_bytes, fs::metadata(stream.id.key.as_ref()).unwrap().len() - wal::FILE_HEADER_BYTES);
+        assert_eq!(stream.write_calls, 1);
+        assert!(stream.flush_ready());
+    }
     drop(state);
-    let _ = fs::remove_file(&segment.path);
+    // Both stay dirty, as when a new append overtakes an in-flight sync.
+    let first = next_flush_work(&shared).stream;
+    {
+        let mut state = lock_state(&shared);
+        let RuntimeState { streams, flush_queue } = &mut *state;
+        let stream = streams.get_mut(&first.key).unwrap();
+        stream.frontier.written_seq += 1;
+        stream.request_flush(flush_queue, &shared, 33);
+        stream.request_flush(flush_queue, &shared, 33);
+        assert_eq!(flush_queue.len(), 2);
+    }
+    let second = next_flush_work(&shared).stream;
+    assert!(!Arc::ptr_eq(&first, &second));
+    drop(shared);
+    for path in paths { fs::remove_file(path).unwrap(); }
 }

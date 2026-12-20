@@ -26,6 +26,30 @@ fn record(major: u16, file_id: u128, usn: i64, reason: u32) -> Vec<u8> {
 }
 
 #[test]
+fn sparse_directory_fragments_keep_last_index_without_dense_reservation() {
+    let mut other = [0; FILE_ID_BYTES];
+    other[FILE_ID_BYTES - 1] = 1;
+    for alternating in [false, true] {
+        let mut ids = [[0; FILE_ID_BYTES]; 1024];
+        let mut parents = DirectoryParents::default();
+        if alternating {
+            for id in ids.iter_mut().step_by(2) { *id = other; }
+        } else {
+            ids[1023] = other;
+        }
+        let total = usize::from(u16::MAX) + 1;
+        for start in (0..total).step_by(ids.len()) {
+            parents.insert_fragment(&ids, start, total);
+            if !alternating { ids[1023] = [0; FILE_ID_BYTES]; }
+        }
+        assert_eq!(parents.len(), 2);
+        assert!(parents.short.capacity() + parents.wide.capacity() <= 4 * parents.len());
+        assert_eq!(parents.get(&[0; FILE_ID_BYTES]), Some(u16::MAX));
+        assert_eq!(parents.get(&other), Some(if alternating { u16::MAX - 1 } else { 1023 }));
+    }
+}
+
+#[test]
 fn probe_creates_journal_only_for_not_active_error() {
     use std::cell::Cell;
     let queries = Cell::new(0);

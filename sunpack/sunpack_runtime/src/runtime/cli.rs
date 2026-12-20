@@ -1111,9 +1111,7 @@ fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResul
     // A carrier can have both successful and failed segments in one round.
     // Clear old failures first so any current failure wins regardless of order.
     failed.extend(current.iter().filter(|archive| unsuccessful(archive)).map(|archive| path_key(&archive.path)));
-    if failed.capacity() > 256.max(failed.len().saturating_mul(4)) {
-        failed.shrink_to(failed.len().saturating_mul(2));
-    }
+    crate::collections::trim_set(failed);
 }
 
 fn path_key(path: &Path) -> String {

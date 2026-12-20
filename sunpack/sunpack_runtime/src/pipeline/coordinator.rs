@@ -40,6 +40,7 @@ use serde::Deserialize;
 #[cfg(test)]
 use serde_json::json;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::future::poll_fn;
@@ -1172,8 +1173,8 @@ struct CreatedOutputs(BTreeMap<String, CreatedOutput>);
 
 struct CreatedOutput {
     path: PathBuf,
-    archive: PathBuf,
-    sources: Vec<PathBuf>,
+    // Only root publishers need source ownership to retire a journal entry.
+    publication: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 #[derive(Default)]
@@ -1212,12 +1213,11 @@ impl CompletedPasswords {
 }
 
 impl CreatedOutputs {
-    fn register(registry: &Mutex<Self>, path: &Path, result: &ArchiveResult) {
+    fn register(registry: &Mutex<Self>, path: &Path, publication: Option<&ArchiveResult>) {
         let key = output_key(path);
         let output = CreatedOutput {
             path: path.to_owned(),
-            archive: result.path.clone(),
-            sources: result.source_paths.clone(),
+            publication: publication.map(|result| (result.path.clone(), result.source_paths.clone())),
         };
         registry.lock().unwrap().0.insert(key, output);
     }
@@ -1249,34 +1249,32 @@ impl CreatedOutputs {
         ancestors.any(|ancestor| outputs.0.contains_key(ancestor))
     }
 
-    fn relocate_flatten(&mut self, root: &Path, source: &Path, destination: &Path) {
+    fn relocate_flatten(registry: &Mutex<Self>, root: &Path, source: &Path, destination: &Path) {
         let key = output_key(root);
-        let prefix = format!("{}\\", key.trim_end_matches('\\'));
-        let mut keys = Vec::new();
-        if self.0.contains_key(&key) {
-            keys.push(key);
-        }
-        keys.extend(self.0.range(prefix.clone()..)
-            .take_while(|(item, _)| item.starts_with(&prefix))
-            .map(|(item, _)| item.clone()));
-        for key in keys {
-            if let Some(mut output) = self.0.remove(&key) {
-                if !super::relocate_flatten_output(&mut output.path, root, source, destination) {
-                    self.0.insert(key, output);
-                    continue;
+        let destination_key = if destination == root { key.clone() } else { output_key(destination) };
+        let mut outputs = registry.lock().unwrap();
+        let relocate = |_: &String, output: &mut CreatedOutput| {
+            super::relocate_flatten_output(&mut output.path, root, source, destination)
+        };
+        // Detach the whole moved tree before reinserting it. Its new keys may
+        // overlap old keys, including the root itself for outer-name flatten.
+        let root = outputs.0.extract_if(&key..=&key, relocate).next().map(|(_, owner)| owner);
+        let descendants: Vec<_> = outputs.0.extract_if(descendant_key_range(&key), relocate)
+            .map(|(_, output)| output).collect();
+        for mut output in root.into_iter().chain(descendants) {
+            if let Some((archive, sources)) = &mut output.publication {
+                if let Ok(tail) = archive.strip_prefix(source) {
+                    *archive = destination.join(tail);
                 }
-                if let Ok(tail) = output.archive.strip_prefix(source) {
-                    output.archive = destination.join(tail);
-                }
-                for path in &mut output.sources {
+                for path in sources {
                     if let Ok(tail) = path.strip_prefix(source) {
                         *path = destination.join(tail);
                     }
                 }
-                // Flattening a leaf into an already tracked root must retain
-                // the original root owner's receipt rather than overwrite it.
-                self.0.entry(output_key(&output.path)).or_insert(output);
             }
+            // Root first so a flattened leaf cannot replace its receipt.
+            let key = if output.path == destination { destination_key.clone() } else { output_key(&output.path) };
+            outputs.0.entry(key).or_insert(output);
         }
     }
 
@@ -1319,7 +1317,8 @@ impl CreatedOutputs {
             if !removed(key) {
                 return true;
             }
-            match observer.discard_output(&output.archive, &output.sources, &output.path) {
+            let Some((archive, sources)) = &output.publication else { return false; };
+            match observer.discard_output(archive, sources, &output.path) {
                 Ok(()) => false,
                 Err(error) => {
                     if observer_error.is_none() {
@@ -1990,7 +1989,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 let admission = this.task_admission(&task, &generations, &missing, watch_root,
                     |path| requested.as_ref().and_then(|(members, _)| members.get(path))
                         .or_else(|| captured.as_ref().and_then(|members| members.get(path))),
-                    requested.as_ref().and_then(|(_, layout)| *layout))?;
+                    requested.as_ref().and_then(|(_, layout)| *layout));
                 drop((requested, captured));
                 let mut completed_family = match admission {
                     TaskAdmission::Execute(family) => family,
@@ -2338,7 +2337,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 let (current_generations, missing, observations) = this.capture_generations(&replacement, watch_root);
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
-                                    |path| requested.as_ref().and_then(|members| members.get(path)), None)?;
+                                    |path| requested.as_ref().and_then(|members| members.get(path)), None);
                                 drop(requested);
                                 completed_family = match admission {
                                     TaskAdmission::Execute(family) => family,
@@ -3182,13 +3181,13 @@ impl<'run, O: Observer> Run<'run, O> {
         watch_root: bool,
         requested: impl Fn(&str) -> Option<&'a PhysicalFileGeneration>,
         requested_layout: Option<u128>,
-    ) -> io::Result<TaskAdmission> {
+    ) -> TaskAdmission {
         // Check the resolved physical family only after its lease is acquired.
         // Departed discovery proposals are not successful output reuse.
         if !missing.is_empty() {
             let departed: HashSet<_> = missing.iter().map(|path| path_key(&path.to_string_lossy())).collect();
             if task.input_paths().all(|path| departed.contains(&path_key(path))) {
-                return Ok(TaskAdmission::Skip);
+                return TaskAdmission::Skip;
             }
         }
         if let Some(peers) = task.watch_peers().filter(|_| watch_root) {
@@ -3198,22 +3197,22 @@ impl<'run, O: Observer> Run<'run, O> {
                 peers.get(key.as_str()).filter(|before| !current.matches_input(before)).map(|_| key.as_str())
             ).collect();
             if !changed.is_empty() {
-                return Ok(TaskAdmission::Changed(task.owned_paths.iter()
-                    .filter(|path| changed.contains(path_key(path).as_str())).map(PathBuf::from).collect()));
+                return TaskAdmission::Changed(task.owned_paths.iter()
+                    .filter(|path| changed.contains(path_key(path).as_str())).map(PathBuf::from).collect());
             }
         }
         if watch_root && task.owned_paths.len() > 1 {
             // Cache the execution candidates before the worker narrows them to
             // a winning composition. Cleanup-only companions stay outside this key.
             let members: HashSet<_> = task.input_paths().map(path_key).collect();
-            if members.len() < 2 { return Ok(TaskAdmission::Execute(None)); }
+            if members.len() < 2 { return TaskAdmission::Execute(None); }
             // main retains the complete pre-wait generation when a prior owner
             // consumed members, but only while every surviving member is unchanged.
-            let version = if generations.len() == members.len()
-                && members.iter().all(|path| generations.contains_key(path)) {
-                Some(generations.clone())
+            let complete = members.iter().all(|path| generations.contains_key(path));
+            let version = if complete && generations.len() == members.len() {
+                // A completion-cache hit only needs a borrowed view of the batch.
+                Some(Cow::Borrowed(generations))
             } else {
-                let complete = members.iter().all(|path| generations.contains_key(path));
                 members.into_iter().map(|path| {
                     let current = generations.get(&path);
                     if complete {
@@ -3223,7 +3222,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         current.is_none_or(|current| current.matches_input(previous))
                             .then(|| (path, previous.clone()))
                     }
-                }).collect::<Option<SourceGenerations>>()
+                }).collect::<Option<SourceGenerations>>().map(Cow::Owned)
             };
             if let Some(version) = version {
                 // The layout digest uses object IDs. Version matching and
@@ -3235,15 +3234,15 @@ impl<'run, O: Observer> Run<'run, O> {
                 if self.observer.completed_sources(&version, layout, volume) {
                     if self.watch_view_layout() && task.inputs.iter()
                         .any(|logical| changed_view_source(&logical.input, &version).is_some()) {
-                        return Ok(TaskAdmission::Execute(None));
+                        return TaskAdmission::Execute(None);
                     }
                     // Only the request that delivered the source publishes success.
-                    return Ok(TaskAdmission::Skip);
+                    return TaskAdmission::Skip;
                 }
-                return Ok(TaskAdmission::Execute(Some((Arc::new(version), layout))));
+                return TaskAdmission::Execute(Some((Arc::new(version.into_owned()), layout)));
             }
         }
-        Ok(TaskAdmission::Execute(None))
+        TaskAdmission::Execute(None)
     }
 
     fn rediscover_task(&self, task: &Task, id: TaskId, changed: Vec<PathBuf>, outcome: &mut Outcome) {
@@ -3457,22 +3456,7 @@ impl<'run, O: Observer> Run<'run, O> {
         self.notify(|| Event::Extracting { id });
         let mut output = if self.request.mode == Mode::Extract {
             let reserved = match retry_output {
-                Some(RetryOutput::Recreate(path)) => self.recreate_reserved_output(path, &result).await?,
-                Some(RetryOutput::Existing(path)) => {
-                    // This was a retained, claimed child slot whose cleanup
-                    // failed. Match main's mkdir(exist_ok=True) and start the
-                    // current attempt rather than accepting the old receipt.
-                    match self.observer.register_output(&result, path, false).await {
-                        Ok(()) => {
-                            CreatedOutputs::register(&self.created_outputs, path, &result);
-                            Ok(path.to_owned())
-                        }
-                        Err(error) if error.get_ref().is_some_and(|inner| inner.is::<super::OutputCreateError>()) => {
-                            Err(output_create_failure(error, path))
-                        }
-                        Err(error) => return Err(error),
-                    }
-                }
+                Some(slot) => self.retry_reserved_output(slot, &result).await?,
                 None => {
                     let preferred = carrier.map_or_else(
                         || self.preferred_output(&input, depth),
@@ -3949,10 +3933,15 @@ impl<'run, O: Observer> Run<'run, O> {
         root
     }
 
-    async fn recreate_reserved_output(&self, path: &Path, result: &ArchiveResult) -> io::Result<Result<PathBuf, Failure>> {
-        match self.observer.register_output(result, path, true).await {
+    async fn retry_reserved_output(&self, slot: RetryOutput<'_>, result: &ArchiveResult) -> io::Result<Result<PathBuf, Failure>> {
+        let (path, exclusive) = match slot {
+            RetryOutput::Recreate(path) => (path, true),
+            // A claimed slot whose cleanup failed can still be reused.
+            RetryOutput::Existing(path) => (path, false),
+        };
+        match self.observer.register_output(result, path, exclusive).await {
             Ok(()) => {
-                CreatedOutputs::register(&self.created_outputs, path, result);
+                CreatedOutputs::register(&self.created_outputs, path, O::PUBLISHES_ROOTS.then_some(result));
                 Ok(Ok(path.to_owned()))
             }
             Err(error) if error.get_ref().is_some_and(|inner| inner.is::<super::OutputCreateError>()) => {
@@ -3974,7 +3963,7 @@ impl<'run, O: Observer> Run<'run, O> {
             preferred, result, &*self.observer, self.output_names.owner, input,
         ).await?;
         if let Ok(path) = &reserved {
-            CreatedOutputs::register(&self.created_outputs, path, result);
+            CreatedOutputs::register(&self.created_outputs, path, O::PUBLISHES_ROOTS.then_some(result));
         }
         Ok(reserved)
     }
@@ -4192,7 +4181,7 @@ async fn flatten_result(
     };
     // Rollback follows the payload even if durable publication fails.
     if let Some(created) = created {
-        created.lock().unwrap().relocate_flatten(output, old, &new);
+        CreatedOutputs::relocate_flatten(created, output, old, &new);
     }
     crate::io::atomic_file::sync_parent(&new)?;
     observer.after_flatten(id, output, old, &new).await?;

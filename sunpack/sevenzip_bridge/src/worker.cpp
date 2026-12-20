@@ -295,7 +295,7 @@ void read_volume_plan(wire::RequestReader& reader, WorkerArchiveInput& input) {
                         return !names.insert(slot.name).second;
                     })) input.validation_error = "invalid volume attempt slot";
                 }
-                plan.minimum_slots.push_back(static_cast<std::size_t>(minimum));
+                plan.slot_bounds.push_back({static_cast<unsigned int>(minimum)});
             });
         } else reader.skip();
     });

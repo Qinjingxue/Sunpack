@@ -121,12 +121,9 @@ impl Hash for CaseKey<'_> {
 
 pub(super) fn related_rows(
     source: &RelationSource<'_>,
-    filtered_keys: &HashSet<String>,
+    selected: impl Fn(&str) -> bool,
     excluded: Option<&HashSet<String>>,
 ) -> Vec<usize> {
-    if filtered_keys.is_empty() {
-        return Vec::new();
-    }
     let excluded = excluded.filter(|keys| !keys.is_empty());
     let admitted = |key: &str| excluded.is_none_or(|keys| !keys.contains(key));
     let mut path = String::new();
@@ -134,7 +131,7 @@ pub(super) fn related_rows(
     let mut all_selected = true;
     for row in source.indices() {
         path_key_into(source.path(row), &mut path);
-        if filtered_keys.contains(path.as_str()) && admitted(&path) {
+        if selected(&path) && admitted(&path) {
             rows.push(row);
         } else {
             all_selected = false;

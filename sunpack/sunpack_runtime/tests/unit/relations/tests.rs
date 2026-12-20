@@ -203,7 +203,6 @@ fn marker_parser_keeps_apparent_format_before_or_after_marker() {
         assert_eq!(parsed.number, 2);
         assert_eq!(parsed.style, "part_numbered");
         assert_eq!(parsed.family, "7z");
-        assert_eq!(parsed.width, 4);
     }
 }
 

@@ -3,6 +3,29 @@ use crate::analysis_native::volume_anchor::VolumeAnchor;
 use crate::scan::directory::DirectoryEntryRecord;
 
 #[test]
+fn one_physical_row_preserves_both_embedded_heads_through_group_selection() {
+    use crate::analysis_native::volume_anchor::{FIRST, TERMINAL, RAR_VERSION_5, RAR_PART_NUMBERING};
+    let paths = ["same.photo", "same.tail"];
+    let (_, raw) = NativeDirectorySnapshot::from_views(vec![0, 1], paths.map(|path| DirectoryEntryRecord {
+        path: path.into(), size: Some(100), relation_member_eligible: true, ..Default::default()
+    }), Default::default(), Vec::new());
+    let anchors = [(0, 40), (0, 10), (1, 20)].map(|(disk, offset)| Arc::new(VolumeAnchor {
+        path: paths[disk].into(), size: 100, format: "rar", strong: true, multivolume: true,
+        structure_offset: Some(offset), payload_end: Some(offset + 15),
+        internal_volume_number: Some(disk as u32 + 1), relation_has_next: Some(disk == 0),
+        flags: RAR_VERSION_5 | RAR_PART_NUMBERING | if disk == 0 { FIRST } else { TERMINAL },
+        ..Default::default()
+    }));
+    let groups = resolve_embedded_volumes(&[raw], anchors.into(), &HashSet::new(), RelationCache::default());
+    let mut heads: Vec<_> = groups.iter().map(|group| {
+        assert!(group.relation_confirmed() && group.part_paths().any(|path| path == paths[1]));
+        group.entry_anchor().unwrap().structure_offset.unwrap()
+    }).collect();
+    heads.sort_unstable();
+    assert_eq!(heads, [10, 40]);
+}
+
+#[test]
 fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
     use crate::analysis_native::volume_anchor::probe_volume_anchor_path_cheap;
     use std::io::Write;

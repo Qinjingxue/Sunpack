@@ -469,8 +469,6 @@ struct ParsedVolume {
     prefix: String,
     number: u32,
     style: &'static str,
-    #[cfg(test)]
-    width: usize,
     family: &'static str,
     decorated: bool,
 }
@@ -678,12 +676,25 @@ fn resolve_shared_carrier_volumes(
             .or_default()
             .push(anchor);
     }
+    // Index only paths with competing slices. A directory-confirmed ZIP head
+    // can precede a local header in the same view, so its latest offset suffices.
+    let mut offsets = HashSet::new();
+    let mut last_local = HashMap::new();
     for (key, values) in &by_path {
-        if values.len() == 1 {
-            cache.anchors.insert(key.clone(), values[0].clone());
+        if let [only] = values.as_slice() {
+            cache.anchors.insert(key.clone(), Arc::clone(only));
+            continue;
+        }
+        for anchor in values {
+            let identity = (key.as_str(), anchor.format, anchor.view.as_ref());
+            offsets.insert((identity, anchor.structure_offset));
+            if anchor.has_any(ZIP_LOCAL_HEADER) {
+                let last = last_local.entry(identity).or_insert(anchor.structure_offset);
+                *last = (*last).max(anchor.structure_offset);
+            }
         }
     }
-    let selected = by_path.keys().cloned().collect();
+    let selected = |key: &str| by_path.contains_key(key);
     // Materialize only the active stem scopes once, independently of the
     // number of logical heads. Never scan the entire directory per segment.
     let mut proposals = Vec::new();
@@ -691,11 +702,11 @@ fn resolve_shared_carrier_volumes(
     for snapshot in snapshots {
         let source = RelationSource::Snapshot(snapshot, Some(&cache));
         let mut buckets: HashMap<String, Vec<RelationInput>> = HashMap::new();
-        for index in related_rows(&source, &selected, Some(excluded)) {
+        for index in related_rows(&source, selected, Some(excluded)) {
             let row = source.materialize(index);
             buckets.entry(case_key(first_dot_stem(row.name()))).or_default().push(row);
         }
-        for scope in buckets.into_values() {
+        for (stem, scope) in buckets {
             // A physical row can contain several logical volume slices. Keep
             // all already analyzed anchors before slot/layout construction;
             // never choose a representative anchor and try to repair it later.
@@ -720,7 +731,13 @@ fn resolve_shared_carrier_volumes(
                 if let Some(anchor) = &row.anchor { row.size = Some(anchor.size); }
                 rows.push(row);
             }
-            let name_index = BucketIndex::build(&rows, Some(&selected));
+            if !rows.iter().any(|row| row.anchor.as_deref().is_some_and(BucketIndex::has_seed)) {
+                continue;
+            }
+            // Expanding a physical row into slices never changes its filename.
+            let mut name_index = BucketIndex { rows_by_stem: HashMap::from([(stem, (0..rows.len()).collect())]) };
+            name_index.retain_selected(&rows, selected);
+            if name_index.rows_by_stem.is_empty() { continue; }
             // Proven logical slices may share a physical lease. Ordinary path
             // arbitration would erase a blocked sibling when another succeeds.
             for validation in resolve_candidate_validations(&mut rows, &name_index, Some(&cache), None) {
@@ -732,12 +749,18 @@ fn resolve_shared_carrier_volumes(
                     .filter(|(_, slot)| *slot == 1 || !has_head && *slot == 0)
                     .any(|(path, _)| {
                         let key = path_key(path);
-                        validation.anchor(&key).is_some_and(|head|
-                            by_path.get(&key).is_some_and(|anchors| anchors.iter().any(|anchor|
-                                anchor.format == validation.proposal.format
-                                    && anchor.view == head.view && (anchor.structure_offset == head.structure_offset
-                                        || head.has_any(ZIP_DIRECTORY_MEMBER) && anchor.has_any(ZIP_LOCAL_HEADER)
-                                            && anchor.structure_offset >= head.structure_offset))))
+                        let Some(head) = validation.anchor(&key) else { return false; };
+                        let Some(options) = by_path.get(&key) else { return false; };
+                        if let [only] = options.as_slice() {
+                            return only.format == validation.proposal.format && only.view == head.view
+                                && (only.structure_offset == head.structure_offset
+                                    || head.has_any(ZIP_DIRECTORY_MEMBER) && only.has_any(ZIP_LOCAL_HEADER)
+                                        && only.structure_offset >= head.structure_offset);
+                        }
+                        let identity = (key.as_str(), validation.proposal.format, head.view.as_ref());
+                        offsets.contains(&(identity, head.structure_offset))
+                            || head.has_any(ZIP_DIRECTORY_MEMBER)
+                                && last_local.get(&identity).is_some_and(|&last| last >= head.structure_offset)
                     });
                 if !selected {
                     continue;
@@ -754,14 +777,19 @@ fn resolve_shared_carrier_volumes(
             }
         }
     }
-    drop(mappings);
+    // Release the scan's shared anchors before unresolved heads need
+    // exclusive access below. Keep only the plain-path evidence for ZIP.
+    drop((mappings, offsets, last_local, cache));
+    let weak_zip = |a: &VolumeAnchor| a.view.is_some() && a.has_any(EMBEDDED_VOLUME)
+        && a.has_any(ZIP_LOCAL_HEADER) && !a.standalone && !a.unpaired_zip_interior();
+    let has_weak_zip = anchors.iter().any(|a| weak_zip(a));
+    let plain_paths: HashSet<_> = by_path.into_iter()
+        .filter(|(_, options)| has_weak_zip && options.iter().any(|a| a.view.is_none()))
+        .map(|(key, _)| key).collect();
     // Alternative sources are request-owned leases. A successful input only
     // commits its selected extents; overlapping candidates do not erase heads.
     let mut covered = HashSet::new();
     let mut output = Vec::new();
-    let weak_zip = |a: &VolumeAnchor| a.view.is_some() && a.has_any(EMBEDDED_VOLUME)
-        && a.has_any(ZIP_LOCAL_HEADER) && !a.standalone && !a.unpaired_zip_interior();
-    let has_weak_zip = anchors.iter().any(|a| weak_zip(a));
     let mut zip_disks = HashMap::<String, HashSet<_>>::new();
     for validation in proposals {
         let zip = has_weak_zip && validation.proposal.format == "zip";
@@ -787,20 +815,21 @@ fn resolve_shared_carrier_volumes(
         }
         output.push(NativeRelationGroup::Proposal(Box::new(validation)));
     }
-    let plain_paths: HashSet<_> = if has_weak_zip {
-        by_path.into_iter().filter(|(_, options)| options.iter().any(|a| a.view.is_none())).map(|(key, _)| key).collect()
-    } else { HashSet::new() };
+    let mut identity = (String::new(), None, None);
     for mut anchor in anchors {
-        let key = path_key(&anchor.path);
-        if covered.contains(&(key.clone(), anchor.structure_offset, anchor.view.clone())) {
+        crate::path_keys::path_key_into(&anchor.path, &mut identity.0);
+        identity.1 = anchor.structure_offset;
+        identity.2.clone_from(&anchor.view);
+        if covered.contains(&identity) {
             continue;
         }
+        let key = &identity.0;
         // Only an unresolved local with possible continuation can stand alone.
         // Keep its unknown slot out of numbered assignments.
         let local = weak_zip(&anchor) && anchor.structure_offset.is_some_and(|start| {
                 // A recognized ZIP disk can contain a later local member. Its
                 // missing marker must refer to the same physical header bytes.
-                if let Some(disks) = zip_disks.get(&key) {
+                if let Some(disks) = zip_disks.get(key) {
                     let end = start.saturating_add(30);
                     let header = crate::io::archive_state::PhysicalRanges::new(anchor.view.as_deref(), start, Some(end));
                     if disks.iter().any(|(v, lo, hi)| *lo <= start && end <= *hi
@@ -811,7 +840,7 @@ fn resolve_shared_carrier_volumes(
                 // Plain discovery already owns a local record whose entire
                 // remaining slice is an unchanged prefix of that plain input.
                 !anchor.view.as_ref().is_some_and(|v| v.unchanged(start, anchor.carrier_limit.unwrap_or(v.len()))
-                    && plain_paths.contains(&key))
+                    && plain_paths.contains(key))
             });
         let Some(number) = anchor.internal_volume_number.filter(|_| anchor.is_volume_entry())
             .or_else(|| local.then_some(0)) else {
@@ -845,11 +874,11 @@ fn resolve_shared_carrier_volumes(
                 logical_name,
                 style,
                 width: 3,
-                volumes: vec![(path.clone(), number)],
+                volumes: vec![(path, number)],
                 companions: Vec::new(),
             },
             facts: Arc::new(RelationCache {
-                anchors: HashMap::from([(path_key(&path), anchor)]),
+                anchors: HashMap::from([(std::mem::take(&mut identity.0), anchor)]),
                 ..Default::default()
             }),
             head_override: None,
@@ -888,11 +917,13 @@ fn build_candidate_groups(
 ) -> Vec<NativeRelationGroup> {
     let source = RelationSource::Snapshot(snapshot, cached);
     let mut output = Vec::new();
-    let mut directory_rows: Vec<_> = related_rows(&source, filtered_keys, excluded)
+    let selected = |key: &str| filtered_keys.contains(key);
+    let mut directory_rows: Vec<_> = related_rows(&source, selected, excluded)
         .into_iter()
         .map(|row| source.materialize(row))
         .collect();
-    let name_index = BucketIndex::build(&directory_rows, Some(filtered_keys));
+    let mut name_index = BucketIndex::build(&directory_rows);
+    name_index.retain_selected(&directory_rows, selected);
     let mut validations = resolve_candidate_validations(&mut directory_rows, &name_index, cached, prepared_zip_scan);
     validations.retain(|validation| match validation.status {
         ProposalStatus::Valid | ProposalStatus::NeedsPassword => true,
@@ -908,73 +939,29 @@ fn build_candidate_groups(
     // including competitors whose head was not selected by the caller.
     let validation_owned_paths: Vec<HashSet<String>> =
         validations.iter().map(validation_owned_paths).collect();
-    let password_conflicted = conflicting_indexes_among(
-        &validation_owned_paths,
-        validations.iter().enumerate().filter_map(|(index, validation)| {
-            (validation.status == ProposalStatus::NeedsPassword).then_some(index)
-        }),
-    );
-
     let mut claimed_paths = HashSet::new();
-    let mut password_paths = HashSet::new();
     let mut selected_groups = Vec::new();
-    for (index, validation) in validations.iter().enumerate() {
-        if validation.status != ProposalStatus::Valid {
-            continue;
-        }
-        let owned = &validation_owned_paths[index];
-        claimed_paths.extend(owned.iter().map(String::as_str));
-        if !owned.is_disjoint(filtered_keys) {
-            selected_groups.push(index);
-        }
-    }
-
-    // Only an unambiguous encrypted proposal is handed to the existing
-    // password path.  Ambiguous proposals must not claim the same
-    // physical files or suppress their ordinary single-file analysis.
-    for (index, validation) in validations.iter().enumerate() {
-        if validation.status != ProposalStatus::NeedsPassword {
-            continue;
-        }
-        if password_conflicted.contains(&index) {
-            continue;
-        }
-        let owned = &validation_owned_paths[index];
-        if owned.iter().any(|path| claimed_paths.contains(path.as_str())) {
-            continue;
-        }
-        password_paths.extend(owned.iter().map(String::as_str));
-        if !owned.is_disjoint(filtered_keys) {
-            selected_groups.push(index);
-        }
-    }
-
-    // A structurally proven volume set that is missing volumes is still
-    // one logical archive.  Hand it to Extraction as a split candidate so
-    // the worker makes the authoritative missing-volume decision (CLI
-    // partial recovery, Watch `suspended_missing_volume`) instead of the
-    // set silently vanishing from discovery.
-    let incomplete_indexes: Vec<usize> = validations
-        .iter()
-        .enumerate()
-        .filter_map(|(index, validation)| (validation.status == ProposalStatus::Inconclusive).then_some(index))
-        .collect();
-    let incomplete_conflicted =
-        conflicting_indexes_among(&validation_owned_paths, incomplete_indexes.iter().copied());
-    for index in incomplete_indexes {
-        if incomplete_conflicted.contains(&index) {
-            continue;
-        }
-        let owned = &validation_owned_paths[index];
-        if owned
-            .iter()
-            .any(|path| claimed_paths.contains(path.as_str()) || password_paths.contains(path.as_str()))
-        {
-            continue;
-        }
-        claimed_paths.extend(owned.iter().map(String::as_str));
-        if !owned.is_disjoint(filtered_keys) {
-            selected_groups.push(index);
+    // Validated groups take precedence. Encrypted and incomplete groups
+    // must also be unambiguous among their peers before claiming any path.
+    for status in [ProposalStatus::Valid, ProposalStatus::NeedsPassword, ProposalStatus::Inconclusive] {
+        let indexes = validations.iter().enumerate()
+            .filter_map(|(i, validation)| (validation.status == status).then_some(i));
+        let conflicts = if status == ProposalStatus::Valid || indexes.clone().nth(1).is_none() {
+            HashSet::new()
+        } else {
+            conflicting_indexes_among(&validation_owned_paths, indexes.clone())
+        };
+        for index in indexes {
+            let owned = &validation_owned_paths[index];
+            if status != ProposalStatus::Valid && (conflicts.contains(&index)
+                || owned.iter().any(|path| claimed_paths.contains(path.as_str())))
+            {
+                continue;
+            }
+            claimed_paths.extend(owned.iter().map(String::as_str));
+            if !owned.is_disjoint(filtered_keys) {
+                selected_groups.push(index);
+            }
         }
     }
     // Preserve arbitration order without copying the selected group's
@@ -989,7 +976,6 @@ fn build_candidate_groups(
     for row in directory_rows.into_iter().filter(|row| {
         filtered_keys.contains(&row.path_key)
             && !claimed_paths.contains(row.path_key.as_str())
-            && !password_paths.contains(row.path_key.as_str())
             && !row.anchor.as_ref().is_some_and(|a| {
                 a.unpaired_zip_interior() || (!a.standalone && !a.is_volume_entry()
                     && (a.multivolume || a.continuation_from_previous))
@@ -1526,11 +1512,7 @@ fn volume_candidates<'a>(
             }
             _ => (prefix.to_owned(), number, style, "generic"),
         };
-        Some(ParsedVolume {
-            prefix, number, style, family, decorated,
-            #[cfg(test)]
-            width: raw_number.len(),
-        })
+        Some(ParsedVolume { prefix, number, style, family, decorated })
     });
     std::iter::once_with(move || parse_zip_split_volume(filename, regexes))
         .chain(std::iter::once_with(move || parse_marker_numbered_volume(filename, regexes)))
@@ -1558,8 +1540,6 @@ fn parse_zip_split_volume(filename: &str, regexes: &RelationRegexes) -> Option<P
         prefix: captures.name("prefix")?.as_str().to_string(),
         number,
         style: "zip_spanned",
-        #[cfg(test)]
-        width: raw_number.len(),
         family: "zip",
         decorated: !tail.is_empty(),
     })
@@ -1625,8 +1605,6 @@ fn parse_marker_numbered_volume(path: &str, regexes: &RelationRegexes) -> Option
         },
         number,
         style,
-        #[cfg(test)]
-        width: raw_number.len(),
         family,
         decorated: !(tail.eq_ignore_ascii_case(".rar")
             || tail.eq_ignore_ascii_case(".7z")

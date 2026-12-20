@@ -28,7 +28,7 @@ fn row(name: &str, format: &'static str, slot: Option<u32>, terminal: bool) -> R
 }
 
 fn resolve(rows: &[RelationInput]) -> Vec<ProposalValidation> {
-    resolve_buckets(rows, &BucketIndex::build(rows, None), None)
+    resolve_buckets(rows, &BucketIndex::build(rows), None)
 }
 
 fn slots(validation: &ProposalValidation) -> Vec<u32> {
@@ -88,7 +88,7 @@ fn unnumbered_seven_zip_heads_keep_only_their_matching_tails() {
         files.push(file);
         rows.extend([first, last]);
     }
-    let index = BucketIndex::build(&rows, None);
+    let index = BucketIndex::build(&rows);
     structural::collect(&mut rows, &index, None);
     for file in files { std::fs::remove_file(file).unwrap(); }
     let groups = resolve_buckets(&rows, &index, None);
@@ -345,7 +345,7 @@ fn loose_numbers_ignore_context_and_ordinal_without_reparsing() {
             cache.names.insert(member.path_key.clone(), features);
         }
     }
-    let retried = resolve_buckets(&renamed, &BucketIndex::build(&renamed, None), Some(&cache));
+    let retried = resolve_buckets(&renamed, &BucketIndex::build(&renamed), Some(&cache));
     assert_eq!(slots(&retried[0]), vec![1, 2, 3]);
     assert_eq!(retried[0].reason, None);
     assert_eq!(retried[0].proposal.volumes[1].0, renamed[1].path);

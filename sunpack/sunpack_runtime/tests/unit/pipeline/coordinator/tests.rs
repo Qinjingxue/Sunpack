@@ -1096,28 +1096,28 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     assert_eq!(run.requested_generation(&task, true).unwrap().len(), 2);
     // Foreground/nested tasks and incomplete observations do not consume
     // the Watch-only completed family fact.
-    assert!(matches!(run.task_admission(&task, &generations, &[], false, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
+    assert!(matches!(run.task_admission(&task, &generations, &[], false, |_| None, None), TaskAdmission::Execute(None)));
     let mut partial = generations.clone();
     partial.remove(&path_key(&tail.to_string_lossy()));
-    assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
-    assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true, |_| None, None).unwrap(), TaskAdmission::Skip));
+    assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |_| None, None), TaskAdmission::Execute(None)));
+    assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true, |_| None, None), TaskAdmission::Skip));
     let single = Task { primary: None, owned_paths: vec![head.to_string_lossy().into_owned()],
         inputs: vec![LogicalInput {
             input: ArchiveInput::file(head.to_string_lossy().into_owned(), "zip".into(), "archive".into()),
             password: None, failure: None }],
         source: DiscoverySource::Relations, context: None };
-    assert!(matches!(run.task_admission(&single, &partial, &[], true, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
+    assert!(matches!(run.task_admission(&single, &partial, &[], true, |_| None, None), TaskAdmission::Execute(None)));
     assert_eq!(observer.queries.load(Ordering::SeqCst), 0);
     let requested_layout = observer.layout.get().copied();
-    assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |path| generations.get(path), requested_layout).unwrap(),
+    assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |path| generations.get(path), requested_layout),
         TaskAdmission::Skip));
     assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true,
-        |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Skip));
+        |path| generations.get(path), requested_layout), TaskAdmission::Skip));
     let changed = HashMap::from([(path_key(&head.to_string_lossy()), generations[&path_key(&tail.to_string_lossy())].clone())]);
-    assert!(matches!(run.task_admission(&task, &changed, &[tail.clone()], true, |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Execute(None)));
+    assert!(matches!(run.task_admission(&task, &changed, &[tail.clone()], true, |path| generations.get(path), requested_layout), TaskAdmission::Execute(None)));
     let mut changed_complete = generations.clone();
     changed_complete.extend(changed);
-    assert!(matches!(run.task_admission(&task, &changed_complete, &[], true, |path| generations.get(path), requested_layout).unwrap(), TaskAdmission::Execute(Some(_))));
+    assert!(matches!(run.task_admission(&task, &changed_complete, &[], true, |path| generations.get(path), requested_layout), TaskAdmission::Execute(Some(_))));
     assert_eq!(observer.queries.swap(0, Ordering::SeqCst), 2);
     assert!(missing.is_empty());
     let part = &mut task.inputs[0].input.parts[1];
@@ -1126,7 +1126,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         method: crate::io::view::ViewMethod::Apate, depth: 1, physical_size: 4,
         spans: vec![crate::io::view::Span { start: 0, end: 4, reverse: true }],
     }));
-    assert!(matches!(run.task_admission(&task, &generations, &[], true, |_| None, None).unwrap(), TaskAdmission::Execute(Some(_))));
+    assert!(matches!(run.task_admission(&task, &generations, &[], true, |_| None, None), TaskAdmission::Execute(Some(_))));
     task.inputs[0].input.parts[1].extent.view = None;
     assert_eq!(observer.queries.swap(0, Ordering::SeqCst), 1);
     // A successful worker can select only two of three candidate sources.
@@ -1153,7 +1153,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     let (physical, missing, _) = uncached.capture_generations(&alternative_task, true);
     let TaskAdmission::Execute(Some((cache_key, _))) = uncached.task_admission(
         &alternative_task, &physical, &missing, true, |_| None, None,
-    ).unwrap() else { panic!("uncached speculative family should execute"); };
+    ) else { panic!("uncached speculative family should execute"); };
     let candidate_paths = [&head, &tail, &alternative].map(|path| path_key(&path.to_string_lossy()));
     assert_eq!(cache_key.len(), candidate_paths.len());
     assert!(candidate_paths.iter().all(|path| cache_key.contains_key(path)));
@@ -1183,7 +1183,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     view.generation = Some(Arc::new(generations[&path_key(&head.to_string_lossy())].clone()));
     let original_view = task.inputs[0].input.parts[1].extent.view.replace(Arc::new(view));
     assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true,
-        |path| generations.get(path), Some(layout)).unwrap(), TaskAdmission::Execute(None)));
+        |path| generations.get(path), Some(layout)), TaskAdmission::Execute(None)));
     task.inputs[0].input.parts[1].extent.view = original_view;
     observer.queries.store(0, Ordering::SeqCst);
     fs::remove_file(&tail).unwrap();
@@ -1245,7 +1245,7 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
                 assert_eq!(generations[&path_key(&path.to_string_lossy())], capture_file_generation(&path).unwrap());
             }
         }
-        assert!(matches!(run.task_admission(&task, &generations, &absent, false, |_| None, None).unwrap(), TaskAdmission::Execute(None)));
+        assert!(matches!(run.task_admission(&task, &generations, &absent, false, |_| None, None), TaskAdmission::Execute(None)));
         if count == 2 {
             let input = task.inputs[0].input.clone();
             task.inputs.push(LogicalInput { input, password: Some(Arc::from("known")), failure: None });
@@ -1634,11 +1634,9 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
             // Current extraction uses current facts, not the old partial
             // marker or old success, even when best-effort cleanup failed.
             let current = receipt(&changed, DiscoverySource::Embedded, 1);
-            if cleared {
-                assert_eq!(crate::pipeline::block_on(run.recreate_reserved_output(&slot, &current)).unwrap().unwrap(), slot);
-            } else {
-                crate::pipeline::block_on(observer.register_output(&current, &slot, false)).unwrap();
-            }
+            let retry = if cleared { RetryOutput::Recreate(&slot) } else { RetryOutput::Existing(&slot) };
+            assert_eq!(crate::pipeline::block_on(run.retry_reserved_output(retry, &current)).unwrap().unwrap(), slot);
+            assert!(run.created_outputs.lock().unwrap().0[&output_key(&slot)].publication.is_none());
             fs::write(slot.join("new"), b"current attempt").unwrap();
             assert_eq!(slot.join("old").exists(), cleanup_locked);
             assert_eq!(fs::read_dir(&container).unwrap().count(), 2);
@@ -2239,7 +2237,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     original.failure = Some(Failure::new(FailureKind::MissingVolume, "missing"));
     let observer = |_: Event| {};
     let run = test_run(&engine, &request, &observer);
-    CreatedOutputs::register(&run.created_outputs, &output, &original);
+    CreatedOutputs::register(&run.created_outputs, &output, Some(&original));
 
     let last = root.join("split.7z.002");
     // NTFS permits shared writers on published names. Exercise the recovery
@@ -2312,7 +2310,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let before = run.watch_generations(&planned).unwrap().0;
     let admit = || {
         let (current, missing, _) = run.capture_generations(proposal, true);
-        run.task_admission(proposal, &current, &missing, true, |path| before.get(path), None).unwrap()
+        run.task_admission(proposal, &current, &missing, true, |path| before.get(path), None)
     };
     let TaskAdmission::Execute(Some((bound, _))) = admit() else { panic!("expected a bound volume group"); };
     drop(writer);
@@ -3052,7 +3050,7 @@ fn changed_id_replacement_without_output_clears_rejected_recovery() {
     let mut checkpoint = InputCheckpoint::create(&source, Arc::new(first.clone()), &failed, &generations, None).unwrap();
     checkpoint.install_report(InputCheckpoint::report_state(&first, &failed,
         Some(&output), None, 1, 1));
-    CreatedOutputs::register(&run.created_outputs, &output, &failed);
+    CreatedOutputs::register(&run.created_outputs, &output, Some(&failed));
     let mut outcome = Outcome::default();
     // Exercise real retry cleanup. The second input then fails before
     // writing output, while the original checkpoint still has partial facts.
@@ -3102,7 +3100,7 @@ fn replacement_recreates_the_original_numbered_reservation() {
     assert_ne!(output, preferred);
     fs::write(output.join("old"), b"payload").unwrap();
     assert!(run.discard_failed_output(&result, &output, &mut Outcome::default()).unwrap());
-    let recreated = crate::pipeline::block_on(run.recreate_reserved_output(&output, &result)).unwrap().unwrap();
+    let recreated = crate::pipeline::block_on(run.retry_reserved_output(RetryOutput::Recreate(&output), &result)).unwrap().unwrap();
     assert_eq!(recreated, output);
     assert!(output.is_dir());
     assert!(!output.join("old").exists());
@@ -3210,7 +3208,7 @@ fn failed_output_cleanup_is_local_but_journal_failure_propagates() {
     let mut outcome = Outcome::default();
     outcome.archives.push(receipt(&input, DiscoverySource::Embedded, 1));
     // Replaced non-directory output fails independently of ACL privileges.
-    CreatedOutputs::register(&run.created_outputs, &source, &failed);
+    CreatedOutputs::register(&run.created_outputs, &source, Some(&failed));
     assert!(!run.discard_failed_output(&failed, &source, &mut outcome).unwrap());
     assert_eq!(outcome.archives.len(), 1);
     assert_eq!(outcome.cleanup_results.len(), 1);
@@ -3258,7 +3256,7 @@ fn rollback_isolates_cleanup_failures_and_preserves_journal_errors() {
             archive.files = 1;
             archive.bytes = 12;
             outcome.checkpoints.push(InputCheckpoint::create(&source, Arc::new(input.clone()), &archive, &generations, None).unwrap());
-            CreatedOutputs::register(&created, output, &archive);
+            CreatedOutputs::register(&created, output, Some(&archive));
             outcome.archives.push(archive);
         }
         // Deterministic unsafe-root failure, independent of ACLs/admin rights.
@@ -3333,10 +3331,10 @@ fn cancellation_joins_nested_writer_then_rolls_back_only_uncommitted_trees() {
     let new = root.join("relocated");
     let ownership = receipt(&input, DiscoverySource::Embedded, 1);
     for path in [&old, &old.join("child"), &punctuation] {
-        CreatedOutputs::register(&moving, path, &ownership);
+        CreatedOutputs::register(&moving, path, Some(&ownership));
     }
-    let mut moving = moving.into_inner().unwrap();
-    moving.relocate_flatten(&old, &old, &new);
+    CreatedOutputs::relocate_flatten(&moving, &old, &old, &new);
+    let moving = moving.into_inner().unwrap();
     assert!(moving.0.contains_key(&output_key(&new.join("child"))));
     assert!(!moving.0.contains_key(&output_key(&old.join("child"))));
     assert!(moving.0.contains_key(&output_key(&punctuation)));
@@ -3345,7 +3343,7 @@ fn cancellation_joins_nested_writer_then_rolls_back_only_uncommitted_trees() {
     for path in [&parent, &nested, &sibling, &retry_child, &retained_finished, &retained_segment] {
         let mut archive = receipt(&input, DiscoverySource::Embedded, 1);
         archive.output = Some(path.clone());
-        CreatedOutputs::register(&created, path, &archive);
+        CreatedOutputs::register(&created, path, Some(&archive));
         outcome.archives.push(archive);
     }
     CreatedOutputs::commit_if_unowned(&created, &sibling);
@@ -3678,7 +3676,7 @@ fn retained_parent_does_not_publish_new_child_before_its_commit_boundary() {
         nested.output = Some(child.clone());
         nested.partial = partial;
         if partial { nested.failure = Some(Failure::new(FailureKind::Damaged, "accepted files")); }
-        CreatedOutputs::register(&run.created_outputs, &child, &nested);
+        CreatedOutputs::register(&run.created_outputs, &child, Some(&nested));
         let mut outcome = Outcome::default();
         outcome.archives = vec![outer, nested].into();
         outcome.uncommitted = true; // cancellation preceded the child's durable commit
@@ -3827,11 +3825,11 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     let mut nested = receipt(&input, DiscoverySource::Embedded, 2);
     nested.output = Some(child.clone());
     let created = Mutex::new(CreatedOutputs::default());
-    CreatedOutputs::register(&created, &output, &archive);
+    CreatedOutputs::register(&created, &output, Some(&archive));
     let mut leaf_archive = receipt(&input, DiscoverySource::Embedded, 2);
     leaf_archive.path = output.join("inner.zip");
-    CreatedOutputs::register(&created, &leaf, &leaf_archive);
-    CreatedOutputs::register(&created, &child, &nested);
+    CreatedOutputs::register(&created, &leaf, Some(&leaf_archive));
+    CreatedOutputs::register(&created, &child, Some(&nested));
     let mut children = Outcome::default();
     children.archives.push(nested);
     let observer = Discards(Mutex::default());
@@ -3840,7 +3838,7 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     let destination = numbered(&occupied, 1);
     assert_eq!(archive.output.as_ref(), Some(&destination));
     assert!(names.registry.lock().unwrap().claimed.contains_key(output_key(&destination).as_str()));
-    assert_eq!(created.lock().unwrap().0.get(&output_key(&destination)).unwrap().archive, source);
+    assert_eq!(created.lock().unwrap().0.get(&output_key(&destination)).unwrap().publication.as_ref().unwrap().0, source);
     let published_child = destination.join("child");
     assert_eq!(children.archives[0].output.as_ref(), Some(&published_child));
     assert!(published_child.join("payload.txt").is_file());
@@ -3924,7 +3922,7 @@ fn cancelled_carrier_cannot_replace_committed_password_with_rolled_back_segment(
         entry("committed", kept.clone()),
         entry("rolled-back", segment),
     ];
-    CreatedOutputs::register(&run.created_outputs, &root, &archives[1]);
+    CreatedOutputs::register(&run.created_outputs, &root, Some(&archives[1]));
     for (cancelled, expected) in [(false, "rolled-back"), (true, "committed")] {
         run.record_completed_passwords(archives.iter());
         let saved = std::mem::take(&mut *run.completed_passwords.lock().unwrap()).finish(cancelled);

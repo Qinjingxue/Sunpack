@@ -641,7 +641,8 @@ impl<T: Ord + ?Sized> MemberIndex<Arc<T>> {
             .or_insert_with(|| crate::collections::SmallOrderedSet::One(owner.clone()));
     }
 
-    pub(crate) fn remove(&mut self, path: &str, owner: &Arc<T>) {
+    pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, path: &str, owner: &Q)
+    where Arc<T>: std::borrow::Borrow<Q> {
         if self.0.get_mut(path).is_some_and(|keys| keys.remove(owner)) { self.0.remove(path); }
     }
 
@@ -668,11 +669,17 @@ impl<T: Ord + ?Sized> MemberIndex<Arc<T>> {
 impl MemberIndex<Arc<str>> {
     fn update(&mut self, key: &str, entry: &EntryRecord, insert: bool) {
         if !entry.waits_for_volume() { return; }
-        let head = Arc::<str>::from(key);
-        let peers = entry.volume_members().map(crate::path_keys::path_key)
-            .filter(|path| path != key).map(Arc::<str>::from);
-        for path in std::iter::once(Arc::clone(&head)).chain(peers) {
-            if insert { self.insert(path, &head); } else { self.remove(&path, &head); }
+        let head = insert.then(|| Arc::<str>::from(key));
+        if let Some(head) = &head { self.insert(Arc::clone(head), head); }
+        else { self.remove(key, key); }
+        // Retirement borrows both keys. Reuse one normalization buffer
+        // across all volumes, including when a WAL put replaces an entry.
+        let mut path = String::new();
+        for member in entry.volume_members() {
+            crate::path_keys::path_key_into(member, &mut path);
+            if path == key { continue; }
+            if let Some(head) = &head { self.insert(Arc::from(path.as_str()), head); }
+            else { self.remove(&path, key); }
         }
     }
 }
