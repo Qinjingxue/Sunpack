@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.package import wait_for_output
 from tests.helpers.real_archives import zip_bytes
 
 
@@ -88,6 +89,48 @@ def _kill_watch(package):
     owner.wait(timeout=30)
     for worker in workers:
         worker.wait(timeout=30)
+
+
+@pytest.mark.requires_watch_broker
+def test_watch_completed_ranges_survive_single_to_multi_and_another_append(package, tmp_path):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    output = tmp_path / "out"
+    package.configure(post_extract={"archive_cleanup_mode": "k", "flatten_single_directory": True})
+    sources = [watched / f"{name}.bin" for name in ("gap", "whole", "multi")]
+    for index, source in enumerate(sources):
+        first = zip_bytes({f"inner-{index}/first-{index}.txt": b"first"})
+        source.write_bytes([
+            b"prefix" + first + b"between",
+            first,
+            b"prefix" + first + b"between" + zip_bytes({"peer.txt": b"peer"}),
+        ][index])
+    package.json("watch", "add", watched, "-d", "-o", output)
+
+    def append(label):
+        for source in sources:
+            with source.open("ab") as stream:
+                stream.write(b"gap" + zip_bytes({f"{source.stem}-{label}.txt": b"new"}))
+
+    with package.watch_session():
+        for source in sources:
+            package.await_watch_event("done", path=source.name)
+        before = {p: p.stat().st_ino for p in output.rglob("*.txt")}
+        assert len(before) == 4
+
+    # The first append needs the saved receipt, the next the new mixed layout.
+    append("second")
+    with package.watch_session():
+        # A writer can resume while Watch is still publishing the previous batch.
+        for source in sources:
+            wait_for_output(output, f"{source.stem}-second.txt", b"new", interval=0.001)
+        append("third")
+        for source in sources:
+            wait_for_output(output, f"{source.stem}-third.txt", b"new")
+        package.json("watch", "reload")
+
+    assert all(path.stat().st_ino == identity for path, identity in before.items())
+    assert len(list(output.rglob("*.txt"))) == 10
 
 
 @pytest.mark.requires_watch_broker

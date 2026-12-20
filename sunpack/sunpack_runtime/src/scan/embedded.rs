@@ -117,6 +117,24 @@ pub(crate) struct EmbeddedCandidate {
 }
 
 impl EmbeddedCandidate {
+    /// Only self-contained archive formats have stable framing across an
+    /// append. Concatenated streams must still resolve their new end.
+    pub(crate) fn delivered(input: &crate::io::archive_state::ArchiveInput) -> Option<Self> {
+        let format = match input.format_hint.as_str() {
+            "zip" => "zip",
+            "7z" => "7z",
+            "rar" => "rar",
+            _ => return None,
+        };
+        let extent = &input.parts.first()?.extent;
+        let mut item = Self::bounded_archive(format, extent.start, extent.end?);
+        if format == "zip" {
+            item.zip_eocd_offset = Some(extent.start.checked_add(input.analysis.zip_eocd_offset?)?);
+        }
+        if input.analysis.password_required { item.kind = CandidateKind::EncryptedRar; }
+        Some(item)
+    }
+
     pub(crate) fn bounded_archive(format: &'static str, offset: u64, end: u64) -> Self {
         candidate(format, offset, Some(end), CandidateKind::Archive)
     }
@@ -355,6 +373,32 @@ pub(crate) fn scan_physical_for_views(path: &str) -> io::Result<NativeScanResult
     scan_embedded_view(&reader, reader.physical_generation(), None)
 }
 
+pub(crate) struct CompletedRanges {
+    pub generation: PhysicalFileGeneration,
+    pub segments: Vec<EmbeddedCandidate>,
+}
+
+/// The last range starting at or before the probe owns it, if it still
+/// covers the probe. Both volume claims and delivered segments are ordered.
+pub(super) fn covering_end<T>(ranges: &[T], offset: u64, bounds: impl Fn(&T) -> (u64, u64)) -> u64 {
+    let n = ranges.partition_point(|item| bounds(item).0 <= offset);
+    if n == 0 { 0 } else { bounds(&ranges[n - 1]).1 }
+}
+
+fn delivered_end(ranges: &[EmbeddedCandidate], offset: u64) -> u64 {
+    covering_end(ranges, offset, |item| (item.offset, item.end_offset.unwrap_or_default()))
+}
+
+impl CompletedRanges {
+    pub(super) fn scan(&self, path: &str) -> io::Result<NativeScanResult> {
+        let reader = ManagedReader::open(path)?;
+        if reader.physical_generation() != Some(&self.generation) {
+            return scan_embedded_view(&reader, reader.physical_generation(), None);
+        }
+        scan_embedded_chunks(&reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, Some(&self.generation), None, &self.segments)
+    }
+}
+
 /// Scope-local carrier evidence, usable only while this path names the scanned file.
 pub(crate) struct PreparedZipScan {
     path: String,
@@ -432,7 +476,7 @@ pub(crate) fn scan_embedded_view(
     reader: &ManagedReader,
     generation: Option<&PhysicalFileGeneration>, shared_empty: Option<&mut std::ops::Range<u64>>,
 ) -> io::Result<NativeScanResult> {
-    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty)
+    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty, &[])
 }
 
 fn embedded_matcher() -> &'static AhoCorasick {
@@ -461,6 +505,7 @@ fn scan_embedded_chunks(
     chunk_bytes: usize,
     generation: Option<&PhysicalFileGeneration>,
     shared_empty: Option<&mut std::ops::Range<u64>>,
+    delivered: &[EmbeddedCandidate],
 ) -> io::Result<NativeScanResult> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
@@ -487,14 +532,15 @@ fn scan_embedded_chunks(
     };
     // Zero is absent. A definite single signature stores its offset plus one.
     // Multiple or untracked signatures keep the legacy relation tail search.
-    let physical_zip_eocd = AtomicU64::new(0);
+    // Skipped bytes cannot supply absence/uniqueness proofs for other views.
+    let physical_zip_eocd = AtomicU64::new(if delivered.is_empty() { 0 } else { u64::MAX });
     // Out-of-order completions can shrink the empty interval around the
     // midpoint independently. A changed view range is never shared.
     let clean_start = AtomicU64::new(0);
     let clean_end = AtomicU64::new(file_size);
     let leading_legacy_tar = AtomicBool::new(false);
     let path = reader.iocp_path();
-    let physical_evidence = generation.is_some() && view.is_none() && path.is_some();
+    let physical_evidence = delivered.is_empty() && generation.is_some() && view.is_none() && path.is_some();
     let share = shared_empty.is_some() && view.is_some();
     let previous = shared_empty.as_deref().cloned().unwrap_or(0..0);
     let overlap = embedded_overlap();
@@ -505,7 +551,9 @@ fn scan_embedded_chunks(
     };
     let skip = |offset: u64, stop: u64| {
         let base = offset.saturating_sub(overlap as u64);
-        offset != 0 && stop <= previous.end && previous.start <= base && unchanged(base, stop)
+        // Both serial and IOCP scans reload overlap after a skipped chunk.
+        (offset != 0 && stop <= previous.end && previous.start <= base && unchanged(base, stop))
+            || stop <= delivered_end(delivered, base)
     };
     let scan = |sample: &[u8], carry: usize, base: u64| {
         if base == 0 && crate::formats::tar::possible_legacy_header(sample, file_size) {
@@ -517,7 +565,7 @@ fn scan_embedded_chunks(
             capture.record(&batch.results, base + carry as u64);
         }
         let first = batch.results.first_zip_eocd;
-        if file_size.saturating_sub(first) >= 22 {
+        if delivered.is_empty() && file_size.saturating_sub(first) >= 22 {
             if generation.is_some() || file_size <= chunk_bytes as u64 {
                 let after_first = (first - base) as usize + ZIP_EOCD.len();
                 // A signature can start only where the full fixed EOCD fits.
@@ -659,7 +707,7 @@ fn scan_embedded_chunks(
         };
         validate_raw_hits(
             &probe_reader, file_size, raw_hits, xz_footer_hits,
-            leading_legacy_tar.into_inner(),
+            leading_legacy_tar.into_inner(), delivered,
         )?
     };
     candidates.sort_by_key(|candidate| {
@@ -743,6 +791,7 @@ fn validate_raw_hits(
     raw_hits: HitView<'_>,
     xz_footer_hits: HitView<'_>,
     leading_legacy_tar: bool,
+    delivered: &[EmbeddedCandidate],
 ) -> io::Result<Vec<EmbeddedCandidate>> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     let mut suffixes: [FailedSuffixEvidence; StreamFormat::COUNT] = std::array::from_fn(|_| Default::default());
@@ -768,7 +817,10 @@ fn validate_raw_hits(
     if leading_end != 0 {
         zip64_hits.seek_ge(leading_end);
     }
-    for hit in zip64_hits {
+    // Edge chunks can still contain old directories. Only a directory
+    // outside the delivered bytes can introduce a new ZIP end.
+    let uncovered = |hit: &RawHit| hit.offset() >= delivered_end(delivered, hit.offset());
+    for hit in zip64_hits.filter(uncovered) {
         let reader: &ManagedReader = if use_windows {
             windowed.get_or_insert_with(|| reader.windowed_probe_reader())
         } else {
@@ -793,6 +845,7 @@ fn validate_raw_hits(
     if leading_end != 0 {
         eocds.seek_ge(leading_end);
     }
+    let mut eocds = eocds.filter(uncovered);
     let mut candidates = match (eocds.next(), eocds.next()) {
         (None, _) => Vec::new(),
         (Some(hit), None) => validate_zip_eocd(reader, file_size, hit.offset(), Some(&zip64_records), None)?
@@ -800,7 +853,7 @@ fn validate_raw_hits(
             .collect(),
         _ => raw_hits
             .par_iter_mask(1 << Signature::ZipEocd as u8)
-            .filter(|hit| hit.offset() >= leading_end)
+            .filter(|hit| hit.offset() >= leading_end && uncovered(hit))
             .map_init(Vec::new, |suffixes, hit| {
                 cancellation.run(|| {
                     validate_zip_eocd(reader, file_size, hit.offset(), Some(&zip64_records), Some(suffixes))
@@ -817,6 +870,7 @@ fn validate_raw_hits(
                 Ok(left)
             })?,
     };
+    candidates.extend_from_slice(delivered);
     if leading_end != 0 {
         candidates.retain(|item| item.offset >= leading_end);
     }
@@ -835,6 +889,7 @@ fn validate_raw_hits(
     // a prefix of an already-visible append. An independently verified ZIP
     // rooted at that end is a peer, not a continuation of this segment.
     for item in &mut candidates {
+        if item.format != "zip" { continue; }
         let Some(end) = item.end_offset else { continue };
         if file_size.saturating_sub(end) < 10
             || seeded_ranges.binary_search_by_key(&end, |range| range.0).is_ok()

@@ -1132,9 +1132,10 @@ impl Discovered {
         let mut embedded_tasks = Vec::new();
         while scope.batch.len() > 0 {
             request.cancel.check_io()?;
-            let rows = scope.batch.scan_frontier(&mut table, |table, row| {
-                Self::project_row(table, row, candidates, verified)
-            })?;
+            let rows = scope.batch.scan_frontier(&mut table, |path| {
+                let range = request.delivered.get(path)?;
+                super::InputCheckpoint::completed_ranges(&request.checkpoints[range.clone()])
+            }, |table, row| Self::project_row(table, row, candidates, verified))?;
             for row in rows {
                 match row {
                     Some(ProjectedRow::Task(task)) => embedded_tasks.push(task),
@@ -1363,7 +1364,7 @@ fn project_relation(
     task
 }
 
-fn file_segment(
+pub(super) fn file_segment(
     path: &str, name: String, format: &str, view: Option<&Arc<crate::io::view::ReadView>>,
     start: u64, end: Option<u64>, size: u64,
 ) -> ArchiveInput {
@@ -1375,6 +1376,14 @@ fn file_segment(
         })]);
     }
     input
+}
+
+pub(super) fn set_embedded_facts(input: &mut ArchiveInput, complete: bool, zip_eocd: Option<u64>, password_required: bool) {
+    input.analysis.origin = AnalysisOrigin::Embedded;
+    input.analysis.password_required = password_required;
+    input.analysis.structure_complete = input.format_hint == "lz4" && complete;
+    input.analysis.volume_completeness = Some(if complete { VolumeCompleteness::Complete } else { VolumeCompleteness::Unknown });
+    input.analysis.zip_eocd_offset = zip_eocd;
 }
 
 fn project_segments(
@@ -1450,17 +1459,8 @@ fn project_segments(
             continue;
         }
         let mut input = file_segment(&path, name.clone(), item.format, view.as_ref(), item.offset, end, scan.file_size());
-        input.analysis.origin = AnalysisOrigin::Embedded;
-        input.analysis.password_required = item.password_required();
-        input.analysis.structure_complete = item.format == "lz4" && end.is_some();
-        input.analysis.volume_completeness = Some(if end.is_some() && !awaiting_zip_tail {
-            VolumeCompleteness::Complete
-        } else {
-            VolumeCompleteness::Unknown
-        });
-        input.analysis.zip_eocd_offset = item
-            .zip_eocd_offset
-            .and_then(|offset| offset.checked_sub(item.offset));
+        set_embedded_facts(&mut input, end.is_some() && !awaiting_zip_tail,
+            item.zip_eocd_offset.and_then(|offset| offset.checked_sub(item.offset)), item.password_required());
         let mut failure = failure.and_then(|reason| discovery_failure(reason, DiscoverySource::Embedded, &input.entry_path));
         if let (Some(failure), Some(error)) = (&mut failure, errors.remove(&item.offset)) {
             failure.message = error;

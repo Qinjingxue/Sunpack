@@ -52,7 +52,7 @@ The worker's final result determines extraction success after decoding, writing 
 
 With `"complete"`, CLI, Watch and nested extraction discard failed segments individually and keep the output directories of successful siblings. Cleanup of a shared source requires every segment to succeed completely.
 
-When a segment fails, Watch keeps checkpoints for successful siblings. After the source grows, Watch reuses a delivered segment only if the USN journal confirms an append and the segment range and output directory identity still match. Watch removes the record when the source leaves the watched scope or all segments succeed. Changing `content_requirement` alone does not trigger a rescan. Subsequent file changes and manual retries use the new policy.
+Watch keeps checkpoints for fully extracted segments with known boundaries. If configured to keep the source, Watch retains these checkpoints even after all segments succeed. When the source grows, reuse requires a USN-confirmed append, a matching range and the same output directory identity. If a single segment gains siblings, its output stays in place and new segments go into the carrier directory. Watch discards the checkpoints when the source is deleted or leaves the watched scope. Changing `content_requirement` alone does not trigger a rescan. Subsequent file changes and manual retries use the new policy.
 
 The verification framework, method settings, completeness thresholds and quality scores have been removed. Installation upgrades discard the old `verification` configuration section. The partial-success setting remains available in the GUI; ordinary configuration takes precedence over an older advanced setting.
 

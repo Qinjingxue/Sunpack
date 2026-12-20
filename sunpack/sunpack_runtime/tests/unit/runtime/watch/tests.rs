@@ -1467,6 +1467,7 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
             path: carrier_text.into(), baseline: FileBaseline { size: 15, mtime: 1.0, ..Default::default() }, status: EntryStatus::FailedPassword, last_error: "blocked".into(),
             failure_kind: Some(FailureKind::WrongPassword),
             failure_payload: serde_json::Map::from_iter([("password_signature".into(), json!("stale"))]),
+            input_checkpoints: Default::default(),
             layout_checked_at: 0, selections: Box::default(),
             last_attempt_at: 1.0,
         };
@@ -2295,7 +2296,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 container.to_str().unwrap().to_owned(), OutputAction::Finish(true))?.unwrap();
             let candidate = watch_candidate_for_path(&source, None)?.unwrap();
             let mut blocker = observed_entry(&candidate, EntryStatus::FailedPassword);
-            blocker.failure_payload.insert("input_checkpoints".into(), Value::String(json!([{
+            blocker.input_checkpoints = crate::pipeline::StoredCheckpoints::Recovery(json!([{
                 "schema_version":1,"carrier":source,
                 "input":crate::io::archive_state::ArchiveInput::file(
                     source.to_string_lossy().into_owned(), "zip".into(), "logical-input".into(),
@@ -2304,7 +2305,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 "output":output,
                 "container":container,
                 "files":1,"bytes":9,"encrypted":false,"discovery_source":"embedded",
-            }]).to_string()));
+            }]).to_string().into_boxed_str());
             operations.put_entry(Arc::new(blocker));
             Ok(operations)
         }).unwrap();
@@ -2314,8 +2315,9 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         let journal = Arc::new(journal::Journal::open(&directory, 7).unwrap());
         let mut outputs = BTreeMap::new();
         let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
-        let checkpoints = restore_checkpoints(journal.state(), &candidate, &mut outputs, &mut Vec::new()).unwrap();
-        assert_eq!(checkpoints.len(), 1);
+        let mut request = Request::new(Vec::new(), Mode::Extract);
+        restore_checkpoints(journal.state(), &candidate, &mut outputs, &mut request).unwrap();
+        assert_eq!(request.checkpoints.len(), 1);
         let observer = WatchObserver {
             dedup: None,
             catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)),

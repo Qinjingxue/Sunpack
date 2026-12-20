@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::io::cancellation::Cancellation;
 pub use checkpoint::InputCheckpoint;
-pub(crate) use checkpoint::{InputRecovery, GeneratedSource};
+pub(crate) use checkpoint::{InputRecovery, GeneratedSource, StoredCheckpoints};
 pub use coordinator::Engine;
 pub(crate) use coordinator::{CommonAncestor, common_ancestor, common_output_base};
 pub(crate) use discovery::scan_options;
@@ -97,6 +97,8 @@ pub struct Request {
     pub(crate) password_scope: Option<PathBuf>,
     pub config: Arc<Config>,
     pub checkpoints: Vec<InputCheckpoint>,
+    // Only proven appends. Index the existing checkpoints without copying their ranges.
+    pub(crate) delivered: HashMap<String, std::ops::Range<usize>>,
     pub(crate) generated_sources: Vec<GeneratedSource>,
     pub(crate) cleanup_boundaries: Vec<PathBuf>,
     pub(crate) cancel: Cancellation,
@@ -138,6 +140,7 @@ impl Request {
             password_scope: None,
             config,
             checkpoints: Vec::new(),
+            delivered: HashMap::new(),
             generated_sources: Vec::new(),
             cleanup_boundaries: Vec::new(),
             cancel,

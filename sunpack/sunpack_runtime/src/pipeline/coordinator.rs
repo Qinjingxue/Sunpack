@@ -2101,6 +2101,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
                 let candidates = inherited_scope.unwrap_or_else(|| this.candidates.with_scope(owner_path.parent()));
                 let multi = task.inputs.len() > 1;
+                let keep_ranges = watch_root && depth == 1 && O::PUBLISHES_ROOTS
+                    && this.request.config.post_extract.archive_cleanup_mode == CleanupMode::Keep;
                 let positions = this.checkpoint_positions(&owner_path, &task.inputs);
                 let mut had_checkpoints = positions.iter().any(Option::is_some);
                 let preferred_carrier = (this.request.mode == Mode::Extract && (multi || had_checkpoints))
@@ -2110,6 +2112,10 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut recovery: Vec<_> = positions.into_iter().enumerate().map(|(index, position)| {
                     let Some(p) = position else { return SegmentRecovery::None };
                     let logical = &task.inputs[index];
+                    // A new suffix can turn an old ZIP end into an unfinished continuation.
+                    if logical.failure.is_some() && this.request.checkpoints[p].bound_segment(&owner_path) {
+                        return SegmentRecovery::None;
+                    }
                     if this.request.mode == Mode::Extract && !logical.failure.as_ref().is_some_and(|failure|
                         matches!(failure.context.as_deref(), Some(super::FailureContext::InputAdmission { .. })))
                         && this.retain_checkpoint(&logical.input, &this.request.checkpoints[p], &generations,
@@ -2174,6 +2180,12 @@ impl<'run, O: Observer> Run<'run, O> {
                             Some(SegmentRecovery::RetrySlot(p)) => this.request.checkpoints[*p].output_slot(),
                             Some(SegmentRecovery::Retained(p)) => {
                                 let checkpoint = &this.request.checkpoints[*p];
+                                // A single delivered segment can gain siblings on append.
+                                // Its directory stays in place and owns no slot in the new root.
+                                if checkpoint.has_output() && checkpoint.container().is_none() {
+                                    planned_slots.push(None);
+                                    continue;
+                                }
                                 checkpoint.output_slot().filter(|path| checkpoint.container() == Some(root)
                                     && (checkpoint.has_output() || OutputNames::retain(&this.output_names.registry,
                                         path, this.output_names.owner, Path::new(&logical.input.entry_path), Some(root))))
@@ -2415,8 +2427,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     } else { previous };
                     let keeps_replaced = replacement_checkpoint.is_some() && !replacement_matches;
                     if report_enabled && (multi || result.failure.is_some() || keeps_replaced) {
-                        // An ordinary successful input cannot be retried from its
-                        // own receipt. Nested blockers keep their own checkpoints.
+                        // An ordinary success has no recovery report.
                         let mut state = InputCheckpoint::report_state(&input, &result,
                             planned_output.as_deref().or(planned_slot),
                             state_previous, index + 1, report_count);
@@ -2442,7 +2453,8 @@ impl<'run, O: Observer> Run<'run, O> {
                     // A settled ordinary input needs only its output receipt.
                     // Retain analysis only when this carrier can create a recovery checkpoint.
                     let input = (this.request.mode == Mode::Extract
-                        && (multi || result.failure.is_some() || keeps_replaced)).then_some(input);
+                        && (multi || result.failure.is_some() || keeps_replaced
+                            || keep_ranges && InputCheckpoint::closed_input(&input, &owner_path))).then_some(input);
                     parent_outputs.push((result, inventory, input, id));
                     if multi { segment_outputs.push((slot.path, subtree)); }
                 }
@@ -2454,14 +2466,13 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Settle physical source ownership before releasing or flattening the carrier.
                     // Promoted retryable sources remain failures, but no longer block
                     // flattening the independent retained output subtree.
-                    let mut parent_checkpoints: Vec<_> = if this.request.mode == Mode::Extract
-                        && (multi || parent_outputs.first().is_some_and(|(result, ..)| result.failure.is_some())
-                            || replacement_retained.is_some())
-                    {
+                    let mut parent_checkpoints: Vec<_> = if parent_outputs.first().is_some_and(|(_, _, input, _)| input.is_some()) {
                         parent_outputs.iter_mut().enumerate().map(|(index, (result, _, input, _))| {
                             let input = input.take()?;
+                            let container = carrier.as_deref().filter(|root| result.output.as_deref()
+                                .is_none_or(|output| output.starts_with(root)));
                             let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(&input),
-                                result, &generations, carrier.as_deref())?;
+                                result, &generations, container)?;
                             checkpoint.install_report(report_states.get_mut(index).and_then(Option::take));
                             checkpoint.set_planned_output(segment_outputs.get_mut(index).and_then(|(slot, _)| slot.take()));
                             checkpoint.set_password_signature(|| candidates.signature(&input.entry_path));
@@ -2614,7 +2625,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         let mut checkpoint = parent_checkpoints.get_mut(index).and_then(Option::take);
                         if let Some(checkpoint) = &mut checkpoint {
                             checkpoint.settle_output(result.output.as_deref());
-                            if watch_root && multi && !physical_complete { checkpoint.bind_segment_output(); }
+                            if keep_ranges || watch_root && multi && !physical_complete { checkpoint.bind_segment_output(); }
                         }
                         // A cancelled newly created root remains uncommitted until
                         // request-level rollback has joined all recursive writers.
@@ -2894,7 +2905,14 @@ impl<'run, O: Observer> Run<'run, O> {
                         && completed.iter().all(|result| result.failure.is_none() && !result.partial)
                         && children.subtree_complete() && children.checkpoints.len() == 0
                     {
-                        outcome.checkpoints = Default::default();
+                        if keep_ranges {
+                            outcome.checkpoints.retain_mut(|checkpoint| {
+                                checkpoint.install_report(None);
+                                checkpoint.bound_segment(&owner_path)
+                            });
+                        } else {
+                            outcome.checkpoints = Default::default();
+                        }
                     }
                     // Capture above visits only this carrier's receipts, never its
                     // descendant tree. Splice outstanding descendant ownership last.
@@ -2979,6 +2997,11 @@ impl<'run, O: Observer> Run<'run, O> {
                                 self.request.origin == Origin::Watch, depth,
                             )
                             .is_some())
+            }
+            None if checkpoint.bound_segment(Path::new(&input.entry_path)) => {
+                // Flattening can adopt an inner directory name. The append proof
+                // checked its identity; only the configured parent must still match.
+                preferred_carrier.parent().map(resolved_key) == checkpoint.output().parent().map(resolved_key)
             }
             None => output_candidate(&self.preferred_output(input, depth), checkpoint.output()),
         };
@@ -5226,6 +5249,28 @@ pub(crate) struct RequestClaimGuard {
 }
 
 impl Engine {
+    /// A published Watch root can be admitted again before its batch exits.
+    /// Retire only this owner's finished trees, including nested reservations.
+    pub(crate) fn release_watch_outputs(&self, owner: u64, checkpoints: &[InputCheckpoint]) {
+        let mut previous = None;
+        for checkpoint in checkpoints {
+            if !checkpoint.bound_segment(checkpoint.carrier()) { continue; }
+            let root = checkpoint.container().unwrap_or_else(|| checkpoint.output());
+            if previous == Some(root) { continue; }
+            previous = Some(root);
+            let key = output_key(root);
+            let mut names = self.output_names.lock().unwrap();
+            names.release_path(&key, owner);
+            let range = descendant_key_range(&key);
+            let bounds = (std::ops::Bound::Included(range.start.as_str()), std::ops::Bound::Excluded(range.end.as_str()));
+            while let Some((child, claim)) = names.claimed.range::<str, _>(bounds).next() {
+                if claim.owner != owner { break; }
+                let child = Arc::clone(child);
+                names.release_path(&child, owner);
+            }
+        }
+    }
+
     pub(crate) fn retire_watch_inputs(&self, request: u64, paths: &HashSet<String>) {
         let mut state = self.leases.state.lock().unwrap();
         let Some(claim) = state.requests.get_mut(&request) else { return; };

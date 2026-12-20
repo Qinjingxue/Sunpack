@@ -36,7 +36,7 @@ fn zip_terminal_absence_preserves_split_headers_and_chunk_edges() {
         let path = temp_file("zip_terminal_proof", &data);
         let reader = ManagedReader::open(&path).unwrap();
         let generation = reader.physical_generation().cloned().unwrap();
-        let scan = scan_embedded_chunks(&reader, 64 * 1024, Some(&generation), None).unwrap();
+        let scan = scan_embedded_chunks(&reader, 64 * 1024, Some(&generation), None, &[]).unwrap();
         let anchors = scan.relation_anchors("", None);
         assert!(!anchors.is_empty());
         let absent = terminals.iter().all(|offset| data.len() - offset < 22);
@@ -117,7 +117,7 @@ fn streaming_view_stops_at_the_cancelled_chunk() {
     }
     let cancel = Cancellation::new();
     let reader = ManagedReader::new(Arc::new(CancelAfterFirstRead(cancel.clone())));
-    let result = cancel.run(|| scan_embedded_chunks(&reader, 64 * 1024, None, None));
+    let result = cancel.run(|| scan_embedded_chunks(&reader, 64 * 1024, None, None, &[]));
     assert!(result.is_err_and(|err| is_cancellation(&err)));
 }
 
@@ -138,7 +138,7 @@ fn mapped_scans_reload_overlap_before_a_changed_span() {
     let mut shared = 0..0;
     let mut scan = |depth, spans| {
         let view = Arc::new(ReadView { method: ViewMethod::Apate, depth, physical_size: size, spans, generation: None });
-        scan_embedded_chunks(&view.bind(&file).unwrap(), chunk, None, Some(&mut shared)).unwrap()
+        scan_embedded_chunks(&view.bind(&file).unwrap(), chunk, None, Some(&mut shared), &[]).unwrap()
     };
     let span = |start, end, reverse| Span { start, end, reverse };
     assert!(scan(1, vec![span(0, size, false)]).candidates().is_empty());
@@ -210,7 +210,7 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false,
+        false, &[],
     )
     .unwrap();
     assert_eq!(
@@ -276,7 +276,7 @@ fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
             source.len(),
             stored_hits(&hits).view(0),
             stored_hits(&[]).view(0),
-            false,
+            false, &[],
         )
         .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -332,7 +332,7 @@ fn xz_index_evidence_keeps_future_roots_under_read_budget_and_propagates_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false,
+        false, &[],
     )
     .unwrap();
     assert_eq!(
@@ -604,7 +604,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
                 source.len(),
                 stored_hits(&hits).view(0),
                 stored_hits(&[]).view(0),
-                false,
+                false, &[],
             )
             .unwrap_or_else(|error| panic!("{kind}: {error}")),
             expected,
@@ -628,7 +628,7 @@ fn long_zstd_concatenations_keep_their_original_root() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&[]).view(0),
-        false,
+        false, &[],
     )
     .unwrap();
     assert_eq!(candidates.len(), 1);
@@ -703,6 +703,33 @@ fn append_zip64_archive(data: &mut Vec<u8>, payload: &[u8]) -> (u64, u64) {
     data.extend_from_slice(&u32::MAX.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     (archive_start, data.len() as u64)
+}
+
+#[test]
+fn delivered_chunks_are_not_read_and_the_next_archive_can_straddle_the_seam() {
+    const CHUNK: usize = 64 * 1024;
+    struct Source(Vec<u8>);
+    impl crate::io::reader::ByteSource for Source {
+        fn len(&self) -> u64 { self.0.len() as u64 }
+        fn read_at(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            let start = offset as usize;
+            let end = (start + len).min(self.0.len());
+            assert!(end <= CHUNK || start >= 3 * CHUNK, "read inside delivered payload");
+            Ok(self.0[start..end].to_vec())
+        }
+    }
+    let mut bytes = vec![0; 13];
+    let (_, end) = append_zip64_archive(&mut bytes, &vec![0; 4 * CHUNK]);
+    let mut old = EmbeddedCandidate::bounded_archive("zip", 13, end);
+    old.zip_eocd_offset = Some(end - 22);
+    bytes.resize(5 * CHUNK - 2, 0);
+    let (start, stop) = append_zip64_archive(&mut bytes, b"new");
+    let reader = ManagedReader::new(Arc::new(Source(bytes)));
+    let scan = scan_embedded_chunks(&reader, CHUNK, None, None, std::slice::from_ref(&old)).unwrap();
+    assert_eq!(scan.candidates().len(), 2);
+    assert_eq!(scan.candidates()[0], old);
+    assert_eq!((scan.candidates()[1].offset, scan.candidates()[1].end_offset), (start, Some(stop)));
+    assert!(!scan.zip_eocd_absent && scan.unique_zip_eocd.is_none() && scan.empty_middle.is_none());
 }
 
 #[test]
@@ -1066,7 +1093,7 @@ fn validates_supported_stream_headers_in_one_pass() {
         &ManagedReader::open(&path).unwrap(),
         TEST_IOCP_CHUNK_SIZE,
         None,
-        None,
+        None, &[],
     )
     .unwrap();
     assert!(scan.raw_hit_count > 2000);

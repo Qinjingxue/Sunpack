@@ -64,7 +64,7 @@ fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
     let prepared = table.prepared_zip_scan.as_ref().unwrap();
     assert!(prepared.zip_eocd_absent());
     let EmbeddedOutcome::Scan(scan) =
-        scan_embedded_candidate(path_str, false, Some(PeState::None), Some(prepared), ScanRetention::Archives)
+        scan_embedded_candidate(path_str, false, Some(PeState::None), Some(prepared), ScanRetention::Archives, None)
     else {
         panic!("the carrier should retain the independent archive");
     };
@@ -146,7 +146,7 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
     assert_eq!(batch.peer_rows.as_ref().unwrap().len(), 1);
     assert_eq!(table.rows[1].path(), paths[1]);
     // All admitted peers can be scanned without a page boundary or duplicate job.
-    batch.scan_frontier(&mut table, |_, _| Ok(())).unwrap();
+    batch.scan_frontier(&mut table, |_| None, |_, _| Ok(())).unwrap();
     assert_eq!(table.rows.len(), 258);
     assert_eq!(batch.len(), 0);
     assert!(batch.peer_rows.is_none());

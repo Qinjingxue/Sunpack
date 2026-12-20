@@ -5,6 +5,7 @@ impl EntryRecord {
         Self {
             path: path.into(), status, baseline: FileBaseline { size, mtime: 1.0, ..Default::default() },
             last_error: String::new(), failure_kind: None, failure_payload: Map::new(),
+            input_checkpoints: Default::default(),
             layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
         }
     }

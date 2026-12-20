@@ -415,8 +415,7 @@ impl NativeEmbeddedBatch {
 
     fn claims_offset(&self, key: &str, offset: u64) -> bool {
         self.claimed_ranges.get(key).is_some_and(|ranges| {
-            let preceding = ranges.partition_point(|&(start, _)| start <= offset);
-            preceding != 0 && offset < ranges[preceding - 1].1
+            offset < super::embedded::covering_end(ranges, offset, |range| *range)
         })
     }
 
@@ -494,6 +493,7 @@ struct FrontierUpdates {
 
 fn scan_embedded_jobs<R: Send>(
     table: &NativeCandidateTable, batch: &NativeEmbeddedBatch,
+    delivered: impl Fn(&str) -> Option<super::embedded::CompletedRanges> + Sync,
     project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
     updates: &std::sync::Mutex<FrontierUpdates>,
 ) -> std::io::Result<Vec<R>> {
@@ -512,7 +512,7 @@ fn scan_embedded_jobs<R: Send>(
             },
         };
         let outcome = scan_embedded_candidate(path, batch.force_scan, pe,
-            table.prepared_zip_scan.as_ref(), retention);
+            table.prepared_zip_scan.as_ref(), retention, delivered(path).as_ref());
         batch.record_outcome(table, position, index, outcome, updates)
             .map(|row| project(table, row))
     };
@@ -550,10 +550,11 @@ impl NativeEmbeddedBatch {
     /// Completing these scans can nominate more peers in this root.
     pub(crate) fn scan_frontier<R: Send>(
         &mut self, table: &mut NativeCandidateTable,
+        delivered: impl Fn(&str) -> Option<super::embedded::CompletedRanges> + Sync,
         project: impl Fn(&NativeCandidateTable, EmbeddedPageRow) -> io::Result<R> + Sync,
     ) -> io::Result<Vec<R>> {
         let updates = std::sync::Mutex::new(FrontierUpdates::default());
-        let results = scan_embedded_jobs(table, self, project, &updates)?;
+        let results = scan_embedded_jobs(table, self, delivered, project, &updates)?;
         self.ids = Vec::new();
         let mut updates = updates.into_inner().unwrap();
         table.empty_middles.extend(updates.empty_middles);
@@ -1508,6 +1509,7 @@ fn scan_embedded_candidate(
     pe_state: Option<PeState>,
     prepared_zip_scan: Option<&PreparedZipScan>,
     retention: ScanRetention,
+    delivered: Option<&super::embedded::CompletedRanges>,
 ) -> EmbeddedOutcome {
     if path.is_empty() {
         return EmbeddedOutcome::Residual;
@@ -1545,7 +1547,11 @@ fn scan_embedded_candidate(
     }
     #[cfg(test)]
     peer_scan_tests::record_scan(path);
-    let result = if retention != ScanRetention::Archives { super::embedded::scan_physical_for_views(path) } else { scan_embedded_path(path) };
+    let result = match delivered {
+        Some(ranges) => ranges.scan(path),
+        None if retention != ScanRetention::Archives => super::embedded::scan_physical_for_views(path),
+        None => scan_embedded_path(path),
+    };
     match result {
         Ok(scan) if keep_scan(&scan) => EmbeddedOutcome::Scan(Arc::new(scan)),
         Ok(_) => EmbeddedOutcome::Residual,

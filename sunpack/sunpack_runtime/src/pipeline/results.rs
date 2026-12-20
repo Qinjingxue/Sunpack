@@ -203,7 +203,13 @@ impl RunOutcome {
         if !self.scan_incomplete && self.errors.is_empty() && self.cleanup_results.is_empty()
             && (self.archives.incomplete == 0 || self.archives.iter().all(|archive| archive.failure.is_none()))
         {
-            self.checkpoints = Results::default();
+            // Watch publishes shared volume owners at batch completion. Roots
+            // already published by the observer have returned an empty outcome.
+            if watch {
+                self.checkpoints.retain_mut(|c| c.bound_segment(c.carrier()));
+            } else {
+                self.checkpoints = Results::default();
+            }
             self.generated_sources = Results::default();
         }
         if self.archives.len() <= 1 {

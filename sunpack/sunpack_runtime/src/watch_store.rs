@@ -337,6 +337,7 @@ impl PendingRecord {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum EntryStatus {
+    Done,
     FailedPassword,
     SuspendedMissingVolume,
     FailedTerminal,
@@ -352,6 +353,7 @@ pub(crate) struct EntryRecord {
     pub(crate) last_error: String,
     pub(crate) failure_kind: Option<FailureKind>,
     pub(crate) failure_payload: Map<String, Value>,
+    pub(crate) input_checkpoints: crate::pipeline::StoredCheckpoints,
     pub(crate) last_attempt_at: f64,
     // Catalog revisions belong to the running process. Reconcile restored entries against the new catalog.
     #[serde(skip)]

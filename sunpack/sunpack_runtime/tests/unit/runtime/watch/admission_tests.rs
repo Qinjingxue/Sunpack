@@ -436,9 +436,13 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     let carrier = directory.join("settled.bin");
     fs::write(&carrier, b"carrier").unwrap();
     let candidate = watch_candidate_for_path(&carrier, None).unwrap().unwrap();
+    let delivered = directory.join("delivered.bin");
+    fs::write(&delivered, b"delivered").unwrap();
+    let done = watch_candidate_for_path(&delivered, None).unwrap().unwrap();
     scheduler.journal.commit(true, |_| {
         let mut operations = crate::watch_store::NativeWatchOperations::empty();
         operations.put_entry(Arc::new(observed_entry(&candidate, EntryStatus::FailedTerminal)));
+        operations.put_entry(Arc::new(observed_entry(&done, EntryStatus::Done)));
         Ok(operations)
     }).unwrap();
     fs::remove_dir_all(&directory).unwrap();
@@ -448,6 +452,7 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     assert_eq!(scheduler.journal.frontier_seq_for_test(), before + 1);
     assert!(scheduler.journal.state().pending(paths[0].to_str().unwrap()).is_none());
     assert!(scheduler.journal.state().entry(&candidate.path).is_none());
+    assert!(scheduler.journal.state().entry(&done.path).is_none());
     assert!(scheduler.journal.state().pending(owner).unwrap().has_output_work());
 }
 

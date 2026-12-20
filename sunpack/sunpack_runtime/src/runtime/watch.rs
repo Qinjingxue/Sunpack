@@ -5510,6 +5510,9 @@ impl Scheduler {
             // Failure recovery may retain a carrier across a retry. Successful
             // work is recovered through the pending output records below.
             let mut retained_containers = HashSet::new();
+            if let Some(container) = entry.as_ref().and_then(|e| e.input_checkpoints.container()) {
+                retained_containers.insert(key(container));
+            }
             for checkpoint in input_checkpoints(entry.as_deref())? {
                 if let Some(container) = checkpoint.retained_container() {
                     retained_containers.insert(key(container));
@@ -6184,9 +6187,7 @@ impl Scheduler {
         }
         let mut outputs = BTreeMap::new();
         for (_, input) in &candidates {
-            request.checkpoints.extend(restore_checkpoints(
-                self.journal.state(), &input.candidate, &mut outputs, &mut request.generated_sources,
-            )?);
+            restore_checkpoints(self.journal.state(), &input.candidate, &mut outputs, &mut request)?;
         }
         let layout_checked_at = self.journal.state().take_prepared_volumes(candidates.iter().map(|(key, _)| key.as_str()),
             &mut request.prepared_volumes);
@@ -6443,6 +6444,7 @@ impl Scheduler {
             self.journal.log(json!({"event":"pipeline_sources_released","owner":root.batch,"path":group.path}));
         }
         let (outcome, _) = result?;
+        self.engine.release_watch_outputs(root.request, &outcome.checkpoints);
         // Only the root's Toast callback reads this reply. Release all other
         // receipts before batching WAL waits with unrelated completions.
         let outcome = if batch.toast.is_some() { outcome } else { Outcome::default() };
@@ -6521,13 +6523,18 @@ impl Scheduler {
     fn observe_released_member(&mut self, root: &str, id: &str, claimed: &Mutex<ClaimedSources>,
         inputs: &HashMap<String, AdmittedInput>, removed: bool) -> io::Result<bool> {
         if removed && recorded_file_is_absent(id) {
+            // A departure can race the publication of a successful range.
+            self.retire_missing_entries(Some(id), false, Vec::new())?;
             self.invalidate_member(id, false, None)?;
             return Ok(false);
         }
         if !self.pending.contains_key(id) {
             let before = claimed.lock().unwrap().candidates.get(id).and_then(Option::as_ref).cloned();
+            // The lookup key is case-folded. Keep the physical spelling used by
+            // discovery so a write during publication can match its saved layout.
+            let path = before.as_ref().map_or(id, |row| row.path.as_str());
             // Only a surviving blocker may authorize a retry outside the watched root.
-            self.observe_candidate_with_event(root, id.to_owned(), CandidateAdmission::Observe,
+            self.observe_candidate_with_event(root, path.to_owned(), CandidateAdmission::Observe,
                 None, before.as_ref(), inputs.get(id).map(|input| input.quiet.clone()),
                 Some(if removed { &CandidateEvent::Removed }
                     else { &CandidateEvent::Business("pipeline_claim_released") }), None)?;
@@ -7013,9 +7020,11 @@ impl Scheduler {
                     continue;
                 }
             }
-            // Failure evidence belongs to the execution snapshot. The
+            // Recovery evidence belongs to the execution snapshot. The
             // original admission can be older, and a fresh open can be newer.
-            let sealed = if error.is_some() && !completed.cancelled {
+            let has_receipts = !outcome.checkpoints.is_empty() && request.recovery.is_none()
+                && !completed.cancelled;
+            let sealed = if (error.is_some() || has_receipts) && !completed.cancelled {
                 request.claimed.lock().unwrap().candidates.get(canonical_id).and_then(Option::as_ref).cloned()
             } else { None };
             let candidate = if let Some(input) = sealed {
@@ -7144,16 +7153,16 @@ impl Scheduler {
                     if regrouped_recovery.is_some() { regrouped_recoveries.push(candidate.path.clone()); }
                     entry
                 })
-            } else if segments.is_some() && request.recovery.is_none() && candidate.baseline.change_usn > 0
-                && failed_archive.is_some_and(|archive| archive.depth == start_depth)
+            } else if has_receipts && candidate.baseline.change_usn > 0
+                && (error.is_none() || segments.is_some() && failed_archive.is_some_and(|archive| archive.depth == start_depth))
             {
-                // A terminal failure has no password/layout waiter. Keep only
-                // successful siblings for a subsequent write at this path.
+                // Both complete carriers and terminal failures can own closed
+                // segments. Use the same WAL entry and departure lifetime.
                 let path = Path::new(&candidate.path);
                 let receipts: Vec<_> = recovery_receipts().direct(path)
                     .filter(|checkpoint| checkpoint.bound_segment(path)).collect();
-                (!receipts.is_empty()).then(|| {
-                    let mut entry = observed_entry(&candidate, EntryStatus::FailedTerminal);
+                (!receipts.is_empty() && !recorded_file_is_absent(&candidate.path)).then(|| {
+                    let mut entry = observed_entry(&candidate, if error.is_some() { EntryStatus::FailedTerminal } else { EntryStatus::Done });
                     store_checkpoints(&mut entry, &receipts);
                     Arc::new(entry)
                 })
@@ -7818,6 +7827,7 @@ fn observed_entry(
         last_error: String::new(),
         failure_kind: None,
         failure_payload: serde_json::Map::new(),
+        input_checkpoints: Default::default(),
         layout_checked_at: 0, selections: Box::default(),
         last_attempt_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -8455,7 +8465,7 @@ fn flatten_work_paths(record: &Value) -> io::Result<impl Iterator<Item = &str> +
 
 fn has_segment_receipts(entry: &crate::watch_store::EntryRecord) -> bool {
     let payload = &entry.failure_payload;
-    payload.contains_key("input_checkpoints") && !payload.contains_key("discovery_scope")
+    !entry.input_checkpoints.is_empty() && !payload.contains_key("discovery_scope")
         && (payload.contains_key("segments") || !payload.contains_key("source_group"))
 }
 
@@ -8470,15 +8480,14 @@ fn restore_checkpoints(
     state: &crate::watch_store::NativeWatchState,
     candidate: &WatchCandidateRow,
     outputs: &mut BTreeMap<String, String>,
-    generated: &mut Vec<GeneratedSource>,
-) -> io::Result<Vec<crate::pipeline::InputCheckpoint>> {
+    request: &mut Request,
+) -> io::Result<()> {
     let owner = candidate.path.as_str();
     let entry = state.entry(owner);
     if let Some(rows) = entry.as_ref().and_then(|e| e.failure_payload.get("generated_sources")).and_then(Value::as_array) {
-        for row in rows { generated.push(GeneratedSource::deserialize(row).map_err(io::Error::other)?); }
+        for row in rows { request.generated_sources.push(GeneratedSource::deserialize(row).map_err(io::Error::other)?); }
     }
-    let mut checkpoints = input_checkpoints(entry.as_deref())?;
-    if let Some(entry) = entry.filter(|entry| may_append(entry, candidate)) {
+    let checkpoints = if let Some(entry) = entry.as_deref().filter(|entry| may_append(entry, candidate)) {
         // Include CLOSE records: they can carry accumulated reasons.
         const DATA_EXTEND: u32 = 0x02;
         const DATA_OR_LIFETIME: u32 = 0x07 | 0x300 | 0x3000;
@@ -8488,9 +8497,20 @@ fn restore_checkpoints(
             snapshot.observation.change_usn == candidate.baseline.change_usn
                 && snapshot.captured.len == candidate.baseline.size
                 && snapshot.observation.change_reasons.is_some_and(|r| r.all & DATA_OR_LIFETIME == DATA_EXTEND));
-        checkpoints.retain_mut(|checkpoint| append.as_ref().is_some_and(|snapshot|
-            checkpoint.rebase_append(path, entry.baseline.size, &snapshot.captured)));
-    }
+        if let Some(snapshot) = append {
+            let mut checkpoints = entry.input_checkpoints.on_append(&entry.path, &entry.baseline, &snapshot.captured)?;
+            checkpoints.retain(|c| c.output_unchanged());
+            if !checkpoints.is_empty() {
+                let start = request.checkpoints.len();
+                request.delivered.insert(entry.path.clone(), start..start + checkpoints.len());
+            }
+            checkpoints
+        } else {
+            Vec::new()
+        }
+    } else {
+        input_checkpoints(entry.as_deref().filter(|entry| entry.status != EntryStatus::Done))?
+    };
     // Reusing a receipt deliberately skips register_output's exclusive create.
     // Restore its routing separately, before the engine discovers children.
     for checkpoint in &checkpoints {
@@ -8505,20 +8525,20 @@ fn restore_checkpoints(
             outputs.insert(key(container), owner.to_owned());
         }
     }
-    Ok(checkpoints)
+    if request.checkpoints.is_empty() { request.checkpoints = checkpoints; }
+    else { request.checkpoints.extend(checkpoints); }
+    Ok(())
 }
 
-// A single packed payload avoids holding a JSON object tree for every
-// dormant receipt. Named fields preserve optional layout facts across replay.
 fn store_checkpoints(entry: &mut crate::watch_store::EntryRecord, checkpoints: &[&crate::pipeline::InputCheckpoint]) {
-    if checkpoints.is_empty() { return; }
-    entry.failure_payload.insert("input_checkpoints".into(),
-        Value::String(serde_json::to_string(checkpoints).expect("serializable input checkpoints")));
+    let append_only = matches!(entry.status, EntryStatus::Done | EntryStatus::FailedTerminal);
+    entry.input_checkpoints = crate::pipeline::StoredCheckpoints::pack(Path::new(&entry.path),
+        append_only.then_some(&entry.baseline), checkpoints);
 }
 
 fn input_checkpoints(entry: Option<&crate::watch_store::EntryRecord>) -> io::Result<Vec<crate::pipeline::InputCheckpoint>> {
-    match entry.and_then(|entry| entry.failure_payload.get("input_checkpoints")).and_then(Value::as_str) {
-        Some(data) => serde_json::from_str(data).map_err(io::Error::other),
+    match entry {
+        Some(entry) => entry.input_checkpoints.recovery(),
         None => Ok(Vec::new()),
     }
 }
