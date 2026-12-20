@@ -795,7 +795,7 @@ pub(crate) trait Observer: Send + Sync {
 
     fn exclude_recovery_files(&self, _archive: &ArchiveResult, _paths: Vec<String>) -> io::Result<()> { Ok(()) }
 
-    fn after_outputs<'a>(&self, _archives: impl Iterator<Item = &'a ArchiveResult> + Send, _cleanup: Option<cleanup::CleanupReceipt<'_>>)
+    fn after_outputs<'a>(&self, _archives: impl Iterator<Item = (&'a ArchiveResult, Option<&'a mut InputCheckpoint>)> + Send, _cleanup: Option<cleanup::CleanupReceipt<'_>>)
         -> impl std::future::Future<Output = io::Result<()>> + Send {
         std::future::ready(Ok(()))
     }

@@ -512,7 +512,7 @@ fn scan_embedded_jobs<R: Send>(
             },
         };
         let outcome = scan_embedded_candidate(path, batch.force_scan, pe,
-            table.prepared_zip_scan.as_ref(), retention, delivered(path).as_ref());
+            table.prepared_zip_scan.as_ref(), retention, delivered(path));
         batch.record_outcome(table, position, index, outcome, updates)
             .map(|row| project(table, row))
     };
@@ -1509,7 +1509,7 @@ fn scan_embedded_candidate(
     pe_state: Option<PeState>,
     prepared_zip_scan: Option<&PreparedZipScan>,
     retention: ScanRetention,
-    delivered: Option<&super::embedded::CompletedRanges>,
+    delivered: Option<super::embedded::CompletedRanges>,
 ) -> EmbeddedOutcome {
     if path.is_empty() {
         return EmbeddedOutcome::Residual;
@@ -1547,10 +1547,10 @@ fn scan_embedded_candidate(
     }
     #[cfg(test)]
     peer_scan_tests::record_scan(path);
-    let result = match delivered {
-        Some(ranges) => ranges.scan(path),
-        None if retention != ScanRetention::Archives => super::embedded::scan_physical_for_views(path),
-        None => scan_embedded_path(path),
+    let result = if retention == ScanRetention::Archives && delivered.is_none() {
+        scan_embedded_path(path)
+    } else {
+        super::embedded::scan_physical(path, delivered)
     };
     match result {
         Ok(scan) if keep_scan(&scan) => EmbeddedOutcome::Scan(Arc::new(scan)),

@@ -367,12 +367,6 @@ pub(crate) fn scan_embedded_path(path: &str) -> io::Result<NativeScanResult> {
     scan_embedded_path_with_generation(path, None)
 }
 
-/// Pin the IOCP read and its negative evidence to the same generation.
-pub(crate) fn scan_physical_for_views(path: &str) -> io::Result<NativeScanResult> {
-    let reader = ManagedReader::open(path)?;
-    scan_embedded_view(&reader, reader.physical_generation(), None)
-}
-
 pub(crate) struct CompletedRanges {
     pub generation: PhysicalFileGeneration,
     pub segments: Vec<EmbeddedCandidate>,
@@ -389,14 +383,13 @@ fn delivered_end(ranges: &[EmbeddedCandidate], offset: u64) -> u64 {
     covering_end(ranges, offset, |item| (item.offset, item.end_offset.unwrap_or_default()))
 }
 
-impl CompletedRanges {
-    pub(super) fn scan(&self, path: &str) -> io::Result<NativeScanResult> {
-        let reader = ManagedReader::open(path)?;
-        if reader.physical_generation() != Some(&self.generation) {
-            return scan_embedded_view(&reader, reader.physical_generation(), None);
-        }
-        scan_embedded_chunks(&reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, Some(&self.generation), None, &self.segments)
-    }
+/// Pin both skipped ranges and view evidence to the file we actually opened.
+pub(super) fn scan_physical(path: &str, delivered: Option<CompletedRanges>) -> io::Result<NativeScanResult> {
+    let reader = ManagedReader::open(path)?;
+    let generation = reader.physical_generation();
+    let segments = delivered.filter(|ranges| generation == Some(&ranges.generation))
+        .map(|ranges| ranges.segments).unwrap_or_default();
+    scan_embedded_chunks(&reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, None, segments)
 }
 
 /// Scope-local carrier evidence, usable only while this path names the scanned file.
@@ -476,7 +469,7 @@ pub(crate) fn scan_embedded_view(
     reader: &ManagedReader,
     generation: Option<&PhysicalFileGeneration>, shared_empty: Option<&mut std::ops::Range<u64>>,
 ) -> io::Result<NativeScanResult> {
-    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty, &[])
+    scan_embedded_chunks(reader, MAX_DISCOVERY_IOCP_CHUNK_SIZE, generation, shared_empty, Vec::new())
 }
 
 fn embedded_matcher() -> &'static AhoCorasick {
@@ -505,7 +498,7 @@ fn scan_embedded_chunks(
     chunk_bytes: usize,
     generation: Option<&PhysicalFileGeneration>,
     shared_empty: Option<&mut std::ops::Range<u64>>,
-    delivered: &[EmbeddedCandidate],
+    delivered: Vec<EmbeddedCandidate>,
 ) -> io::Result<NativeScanResult> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
@@ -553,7 +546,7 @@ fn scan_embedded_chunks(
         let base = offset.saturating_sub(overlap as u64);
         // Both serial and IOCP scans reload overlap after a skipped chunk.
         (offset != 0 && stop <= previous.end && previous.start <= base && unchanged(base, stop))
-            || stop <= delivered_end(delivered, base)
+            || stop <= delivered_end(&delivered, base)
     };
     let scan = |sample: &[u8], carry: usize, base: u64| {
         if base == 0 && crate::formats::tar::possible_legacy_header(sample, file_size) {
@@ -791,7 +784,7 @@ fn validate_raw_hits(
     raw_hits: HitView<'_>,
     xz_footer_hits: HitView<'_>,
     leading_legacy_tar: bool,
-    delivered: &[EmbeddedCandidate],
+    delivered: Vec<EmbeddedCandidate>,
 ) -> io::Result<Vec<EmbeddedCandidate>> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     let mut suffixes: [FailedSuffixEvidence; StreamFormat::COUNT] = std::array::from_fn(|_| Default::default());
@@ -819,7 +812,7 @@ fn validate_raw_hits(
     }
     // Edge chunks can still contain old directories. Only a directory
     // outside the delivered bytes can introduce a new ZIP end.
-    let uncovered = |hit: &RawHit| hit.offset() >= delivered_end(delivered, hit.offset());
+    let uncovered = |hit: &RawHit| hit.offset() >= delivered_end(&delivered, hit.offset());
     for hit in zip64_hits.filter(uncovered) {
         let reader: &ManagedReader = if use_windows {
             windowed.get_or_insert_with(|| reader.windowed_probe_reader())
@@ -870,7 +863,12 @@ fn validate_raw_hits(
                 Ok(left)
             })?,
     };
-    candidates.extend_from_slice(delivered);
+    if !delivered.is_empty() {
+        // Appends usually have many retained segments and few new directories.
+        let mut retained = delivered;
+        retained.append(&mut candidates);
+        candidates = retained;
+    }
     if leading_end != 0 {
         candidates.retain(|item| item.offset >= leading_end);
     }

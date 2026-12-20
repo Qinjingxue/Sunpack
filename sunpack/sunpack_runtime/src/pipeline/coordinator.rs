@@ -972,8 +972,10 @@ impl OutputNames {
     fn retain(registry: &Mutex<Self>, path: &Path, owner: u64, source: &Path, input: Option<&Path>) -> bool {
         let key = output_key(path);
         let source = resolved_key(source);
-        let input = input.map(output_key);
-        let parent = output_key(path.parent().unwrap_or(Path::new(".")));
+        let parent = path.parent().unwrap_or(Path::new("."));
+        let other = input.filter(|&path| path != parent).map(output_key);
+        let parent = output_key(parent);
+        let input = input.map(|_| other.as_deref().unwrap_or(&parent));
         let mut names = registry.lock().unwrap();
         // Several continued carrier segments share one container. Only the
         // same physical source in this request may reuse that exact claim.
@@ -982,7 +984,7 @@ impl OutputNames {
         }) {
             return true;
         }
-        if names.conflicting_ancestor(&parent, owner, input.as_deref()).is_some() || names.has_under(&key) {
+        if names.conflicting_ancestor(&parent, owner, input).is_some() || names.has_under(&key) {
             return false;
         }
         names.claim(&key, owner, source);
@@ -1326,8 +1328,6 @@ impl CreatedOutputs {
         }
     }
 }
-
-type ParentOutput = (ArchiveResult, Option<NativeOutputInventory>, Option<Arc<ArchiveInput>>, TaskId);
 
 impl Segment {
     fn from_input(input: &ArchiveInput, index: usize) -> Self {
@@ -2109,6 +2109,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     .then(|| this.preferred_output(task.entry(), depth));
                 // Keep one plan per matched input. Reserve every retained output
                 // before retry slots, and all retry slots before allocating names.
+                let mut retained_container = None;
                 let mut recovery: Vec<_> = positions.into_iter().enumerate().map(|(index, position)| {
                     let Some(p) = position else { return SegmentRecovery::None };
                     let logical = &task.inputs[index];
@@ -2119,8 +2120,13 @@ impl<'run, O: Observer> Run<'run, O> {
                     if this.request.mode == Mode::Extract && !logical.failure.as_ref().is_some_and(|failure|
                         matches!(failure.context.as_deref(), Some(super::FailureContext::InputAdmission { .. })))
                         && this.retain_checkpoint(&logical.input, &this.request.checkpoints[p], &generations,
-                            preferred_carrier.as_deref().expect("extract recovery has a preferred output"), depth, &candidates)
+                            preferred_carrier.as_deref().expect("extract recovery has a preferred output"), depth,
+                            &candidates, retained_container)
                     {
+                        let checkpoint = &this.request.checkpoints[p];
+                        if retained_container.is_none() && checkpoint.retained_container().is_some() {
+                            retained_container = Some(checkpoint);
+                        }
                         SegmentRecovery::Retained(p)
                     } else { SegmentRecovery::Previous(p) }
                 }).collect();
@@ -2134,11 +2140,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 } else { count };
                 let ids = this.queue_inputs(&task, task_id, &recovery);
                 let mut carrier = if this.request.mode == Mode::Extract && multi {
-                    let existing = recovery.iter().filter_map(|slot| slot.retained(&this.request))
-                        .find_map(|checkpoint| checkpoint.retained_container())
-                        .map(Path::to_path_buf);
-                    match existing {
-                        Some(path) => Some(path),
+                    match retained_container.and_then(InputCheckpoint::container) {
+                        Some(path) => Some(path.to_owned()),
                         None if task.inputs.iter().enumerate()
                             .any(|(index, input)| !matches!(recovery.get(index), Some(SegmentRecovery::Retained(_))) && input.failure.is_none()) => {
                             let receipt = receipt(task.entry(), task.source, depth);
@@ -2209,9 +2212,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         planned_slots.push(slot);
                     }
                 }
-                let report_enabled = this.request.mode == Mode::Extract && task.owned_paths.iter()
-                    .all(|path| generations.contains_key(&path_key(path)));
-                let mut report_states = Vec::new();
+                let mut parent_checkpoints = Vec::new();
                 let mut replacement_retained = None;
                 let mut replacement_rows = None;
                 let mut volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&task);
@@ -2227,6 +2228,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     (logical, SegmentSlot { id, path: slots.next().flatten(), recovery: recovery.next().unwrap_or_default() })
                 });
                 let mut executed_inputs = Vec::new();
+                let mut physical_complete = true;
                 let single = if multi {
                     let run = Arc::clone(this);
                     let carrier: Option<Arc<Path>> = carrier.as_deref().map(Arc::from);
@@ -2246,8 +2248,12 @@ impl<'run, O: Observer> Run<'run, O> {
                             (result, created)
                         })
                     }).await;
-                    for (_, path) in &mut executed_inputs {
+                    for (segment, path) in &mut executed_inputs {
                         if let Some(path) = path.take() { shell.output(&path); }
+                        physical_complete &= segment.as_ref().is_ok_and(|s| {
+                            let result = &s.executed.result;
+                            result.failure.is_none() && !result.partial
+                        });
                     }
                     if executed_inputs.len() != count { cancel.check_io()?; }
                     Stage::Work.resume(&Cancellation::default()).await?;
@@ -2258,6 +2264,10 @@ impl<'run, O: Observer> Run<'run, O> {
                         completed_family.as_ref().map(|(members, _)| members.as_ref()),
                         &candidates, &spawner, |path| shell.output(path)).await)
                 };
+                // Successful siblings need report IDs and pre-cleanup paths only
+                // when another segment failed. A single input can still be replanned.
+                let report_enabled = this.request.mode == Mode::Extract && (!multi || !physical_complete)
+                    && physical_sources.iter().all(|path| generations.contains_key(&path_key(path)));
                 let mut parent_outputs = Vec::with_capacity(count);
                 let mut segment_outputs = Vec::new();
                 for (index, segment) in single.into_iter().chain(executed_inputs.into_iter().map(|(segment, _)| segment)).enumerate() {
@@ -2327,7 +2337,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 replacement_checkpoint = first_checkpoint;
                                 had_checkpoints |= replacement_checkpoint.is_some();
                                 let retry_output = executed.result.output.take().or(executed.planned_output.take());
-                                this.observer.after_outputs(std::iter::once(&executed.result), None).await?;
+                                this.observer.after_outputs(std::iter::once((&executed.result, None)), None).await?;
                                 if let Some(sources) = &mut sources { sources.refresh(&replacement.owned_paths); }
                                 drop(lease);
                                 let requested = this.requested_generation(&replacement, watch_root);
@@ -2394,7 +2404,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let Executed {
                         planned_output,
                         mut result,
-                        inventory,
+                        mut inventory,
                         mut input,
                     } = executed;
                     if this.request.mode == Mode::Scan || this.watch_view_layout() {
@@ -2417,6 +2427,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             result.volume_completeness = Some(VolumeCompleteness::Missing);
                         }
                     }
+                    if !multi { physical_complete = result.failure.is_none() && !result.partial; }
                     if result.failure.is_none() {
                         superseded_candidates.extend(attempted);
                     }
@@ -2426,7 +2437,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         replacement_checkpoint.as_ref().filter(|_| replacement_matches)
                     } else { previous };
                     let keeps_replaced = replacement_checkpoint.is_some() && !replacement_matches;
-                    if report_enabled && (multi || result.failure.is_some() || keeps_replaced) {
+                    let mut report = if report_enabled && (multi || result.failure.is_some() || keeps_replaced) {
                         // An ordinary success has no recovery report.
                         let mut state = InputCheckpoint::report_state(&input, &result,
                             planned_output.as_deref().or(planned_slot),
@@ -2434,8 +2445,8 @@ impl<'run, O: Observer> Run<'run, O> {
                         if result.retained && result.output.is_none() && checkpoint.is_some_and(|checkpoint| checkpoint.has_output()) {
                             InputCheckpoint::clear_report_output(&mut state);
                         }
-                        report_states.push(state);
-                    }
+                        state
+                    } else { None };
                     if keeps_replaced {
                         // A different logical ID leaves the failed first attempt
                         // in the carrier result even when its replacement succeeds.
@@ -2450,38 +2461,33 @@ impl<'run, O: Observer> Run<'run, O> {
                             result: super::TaskCompletion::from_result(&result),
                         });
                     }
-                    // A settled ordinary input needs only its output receipt.
-                    // Retain analysis only when this carrier can create a recovery checkpoint.
-                    let input = (this.request.mode == Mode::Extract
+                    // All sibling workers have joined. Apply the output policy before
+                    // capturing the final receipt, while the segment plan is still here.
+                    this.apply_complete_content_policy(&mut result, &mut inventory, &mut report,
+                        replacement_retained.as_mut(), &mut outcome)?;
+                    if this.request.mode == Mode::Extract
                         && (multi || result.failure.is_some() || keeps_replaced
-                            || keep_ranges && InputCheckpoint::closed_input(&input, &owner_path))).then_some(input);
-                    parent_outputs.push((result, inventory, input, id));
-                    if multi { segment_outputs.push((slot.path, subtree)); }
+                            || keep_ranges && InputCheckpoint::can_append(&input))
+                    {
+                        if index == 0 { parent_checkpoints.reserve_exact(count); }
+                        let container = carrier.as_deref().filter(|root| result.output.as_deref()
+                            .is_none_or(|output| output.starts_with(root)));
+                        let mut receipt = match checkpoint.filter(|c| result.retained && c.bound_segment(&owner_path)) {
+                            Some(saved) => Some(saved.clone()),
+                            None => InputCheckpoint::create(&owner_path, input, &result, &generations, container),
+                        };
+                        if let Some(c) = &mut receipt {
+                            c.install_report(report);
+                            c.set_planned_output(slot.path);
+                            c.set_password_signature(|path| candidates.signature(path));
+                        }
+                        parent_checkpoints.push(receipt);
+                    }
+                    parent_outputs.push((result, inventory, id));
+                    if multi { segment_outputs.push(subtree); }
                 }
-                // Reserve post-processing state only after every logical input finishes.
                 let postprocess = boxed_phase(move || async move {
                     let _shell = shell;
-                    this.apply_complete_content_policy(&mut parent_outputs, &mut report_states,
-                        replacement_retained.as_mut(), &mut outcome)?;
-                    // Settle physical source ownership before releasing or flattening the carrier.
-                    // Promoted retryable sources remain failures, but no longer block
-                    // flattening the independent retained output subtree.
-                    let mut parent_checkpoints: Vec<_> = if parent_outputs.first().is_some_and(|(_, _, input, _)| input.is_some()) {
-                        parent_outputs.iter_mut().enumerate().map(|(index, (result, _, input, _))| {
-                            let input = input.take()?;
-                            let container = carrier.as_deref().filter(|root| result.output.as_deref()
-                                .is_none_or(|output| output.starts_with(root)));
-                            let mut checkpoint = InputCheckpoint::create(&owner_path, Arc::clone(&input),
-                                result, &generations, container)?;
-                            checkpoint.install_report(report_states.get_mut(index).and_then(Option::take));
-                            checkpoint.set_planned_output(segment_outputs.get_mut(index).and_then(|(slot, _)| slot.take()));
-                            checkpoint.set_password_signature(|| candidates.signature(&input.entry_path));
-                            Some(checkpoint)
-                        }).collect()
-                    } else {
-                        Vec::new()
-                    };
-                    drop(report_states);
                     let replacement_result = replacement_retained.map(|checkpoint| {
                         let mut retained = checkpoint.result(depth);
                         if this.request.mode == Mode::Scan || this.watch_view_layout() {
@@ -2523,8 +2529,6 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     // A replaced attempt is report history after successful cleanup,
                     // not a failed input of the replacement's physical execution.
-                    let physical_complete = parent_outputs.iter()
-                        .all(|(result, ..)| result.failure.is_none() && !result.partial);
                     let cleanup_eligible = physical_complete && replacement_result.as_ref()
                         .is_none_or(|result| result.failure.is_none() && !result.partial);
                     let cleanup_mode = if dispatch_depth > 1 { CleanupMode::Delete }
@@ -2536,9 +2540,9 @@ impl<'run, O: Observer> Run<'run, O> {
                     // commit the group after all writers finish. CLI segments
                     // normally arrive already published.
                     let mut pending = Vec::new();
-                    for (index, (_, state)) in segment_outputs.iter_mut().enumerate() {
+                    for (index, state) in segment_outputs.iter_mut().enumerate() {
                         if !matches!(state, SegmentState::Settled(_)) {
-                            let (result, inventory, _, id) = &mut parent_outputs[index];
+                            let (result, inventory, id) = &mut parent_outputs[index];
                             pending.push((index, std::mem::take(result), inventory.take(), *id, std::mem::take(state)));
                         }
                     }
@@ -2561,10 +2565,10 @@ impl<'run, O: Observer> Run<'run, O> {
                         for entry in results {
                             let (index, result, state) = entry?;
                             parent_outputs[index].0 = result;
-                            segment_outputs[index].1 = state;
+                            segment_outputs[index] = state;
                         }
                     }
-                    let mut subtrees = segment_outputs.into_iter().map(|(_, state)| state);
+                    let mut subtrees = segment_outputs.into_iter();
                     let report_segments = multi && this.observer.worker_updates() == super::WorkerUpdates::All;
                     let mut ids = if report_segments { Vec::with_capacity(count) } else { Vec::new() };
                     let mut completed = Vec::with_capacity(count);
@@ -2572,7 +2576,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let mut layout_complete = true;
                     let mut carrier_children_complete = true;
                     let mut children = Outcome::default();
-                    for (index, (mut result, inventory, _, id)) in parent_outputs.into_iter().enumerate() {
+                    for (index, (mut result, inventory, id)) in parent_outputs.into_iter().enumerate() {
                         if report_segments { ids.push(id); }
                         let (mut descendants, ran_recursive_children) = match subtrees.next() {
                             Some(SegmentState::Settled(Some(branch))) => *branch,
@@ -2622,17 +2626,17 @@ impl<'run, O: Observer> Run<'run, O> {
                         }
                         outcome.deferred_flatten.append(&mut descendants.deferred_flatten);
                         carrier_children_complete &= children_complete;
-                        let mut checkpoint = parent_checkpoints.get_mut(index).and_then(Option::take);
-                        if let Some(checkpoint) = &mut checkpoint {
-                            checkpoint.settle_output(result.output.as_deref());
-                            if keep_ranges || watch_root && multi && !physical_complete { checkpoint.bind_segment_output(); }
+                        let mut checkpoint = parent_checkpoints.get_mut(index).and_then(Option::as_mut);
+                        if let Some(c) = checkpoint.as_deref_mut() {
+                            c.settle_output(result.output.as_deref());
                         }
                         // A cancelled newly created root remains uncommitted until
                         // request-level rollback has joined all recursive writers.
                         let commit_completed = !cancel.cancelled();
                         outputs_committed &= commit_completed || result.retained || result.output.is_none();
                         if !multi && (commit_completed || result.retained) {
-                            this.observer.after_outputs(std::iter::once(&result), delete_receipt.filter(|_| layout_complete)).await?;
+                            this.observer.after_outputs(std::iter::once((&result, checkpoint.filter(|_| keep_ranges))),
+                                delete_receipt.filter(|_| layout_complete)).await?;
                             // Cancellation after this durable commit must not roll it
                             // back. Match main's commit/check then retire ordering.
                             if commit_completed && physical_complete {
@@ -2644,9 +2648,6 @@ impl<'run, O: Observer> Run<'run, O> {
                         if let Some(source) = source {
                             source.release(commit_completed && layout_complete);
                             if commit_completed && layout_complete { cleanup_plan = plan; }
-                        }
-                        if let Some(checkpoint) = checkpoint {
-                            outcome.checkpoints.push(checkpoint);
                         }
                         children.checkpoints.append(&mut descendants.checkpoints);
                         outcome
@@ -2669,8 +2670,14 @@ impl<'run, O: Observer> Run<'run, O> {
                         if !publish {
                             outputs_committed &= completed.iter().all(|result| result.retained || result.output.is_none());
                         }
-                        this.observer.after_outputs(completed.iter().filter(|result| publish || result.retained), None).await?;
+                        let bind = keep_ranges || watch_root && !physical_complete;
+                        let mut receipts = parent_checkpoints.iter_mut();
+                        this.observer.after_outputs(completed.iter().filter_map(move |result| {
+                            let receipt = receipts.next().and_then(Option::as_mut).filter(|_| bind);
+                            (publish || result.retained).then_some((result, receipt))
+                        }), None).await?;
                     }
+                    for checkpoint in parent_checkpoints.into_iter().flatten() { outcome.checkpoints.push(checkpoint); }
                     if let Some(retained) = replacement_result { completed.push(retained); }
                     // Only the final carrier namespace is flattened. Individual segment
                     // layouts remain intact while any input or recursive subtree may resume.
@@ -2733,7 +2740,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 .expect("carrier has a retained output");
                             let first = &mut completed[index];
                             let segment = first.output.replace(root.clone());
-                            let published = this.observer.after_outputs(std::iter::once(&*first), delete_receipt.filter(|_| layout_complete)).await;
+                            let published = this.observer.after_outputs(std::iter::once((&*first, None)), delete_receipt.filter(|_| layout_complete)).await;
                             first.output = segment;
                             published?;
                         }
@@ -2906,10 +2913,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         && children.subtree_complete() && children.checkpoints.len() == 0
                     {
                         if keep_ranges {
-                            outcome.checkpoints.retain_mut(|checkpoint| {
-                                checkpoint.install_report(None);
-                                checkpoint.bound_segment(&owner_path)
-                            });
+                            outcome.checkpoints.retain_mut(|checkpoint| checkpoint.bound_segment(&owner_path));
                         } else {
                             outcome.checkpoints = Default::default();
                         }
@@ -2979,6 +2983,7 @@ impl<'run, O: Observer> Run<'run, O> {
         preferred_carrier: &Path,
         depth: usize,
         candidates: &CandidateSet,
+        retained_container: Option<&InputCheckpoint>,
     ) -> bool {
         if changed_view_source(input, generations).is_some()
             || !checkpoint.valid_for(input, generations)
@@ -2986,36 +2991,28 @@ impl<'run, O: Observer> Run<'run, O> {
             return false;
         }
         if !checkpoint.has_output() { return true; }
-        let destination_matches = match checkpoint.container() {
-            Some(container) => {
-                output_candidate(preferred_carrier, container)
-                    || (depth == self.request.start_depth
-                        && self
-                            .generated_source(
-                                &input.entry_path,
-                                generations,
-                                self.request.origin == Origin::Watch, depth,
-                            )
-                            .is_some())
-            }
-            None if checkpoint.bound_segment(Path::new(&input.entry_path)) => {
-                // Flattening can adopt an inner directory name. The append proof
-                // checked its identity; only the configured parent must still match.
-                preferred_carrier.parent().map(resolved_key) == checkpoint.output().parent().map(resolved_key)
-            }
-            None => output_candidate(&self.preferred_output(input, depth), checkpoint.output()),
-        };
-        if !destination_matches {
-            return false;
-        }
         let source = Path::new(&input.entry_path);
         let nested = (depth > 1).then_some(source);
         if let Some(container) = checkpoint.container() {
-            // The physical task owns the container even when its logical
-            // segments start in different files of the volume family.
-            if !OutputNames::retain(&self.output_names.registry, container, self.output_names.owner, checkpoint.carrier(), nested) {
-                return false;
+            // Siblings on the same physical input share the validated container
+            // reservation. A different volume still has to prove its own route.
+            let shared = retained_container.is_some_and(|prior| prior.container() == Some(container)
+                && prior.carrier() == checkpoint.carrier() && prior.input().entry_path == input.entry_path);
+            if !shared {
+                if !output_candidate(preferred_carrier, container)
+                    && !(depth == self.request.start_depth && self.generated_source(&input.entry_path, generations,
+                        self.request.origin == Origin::Watch, depth).is_some()) {
+                    return false;
+                }
+                if !OutputNames::retain(&self.output_names.registry, container, self.output_names.owner, checkpoint.carrier(), nested) {
+                    return false;
+                }
             }
+        } else if checkpoint.bound_segment(source) {
+            // Flattening can adopt an inner name. The identity was checked on restore.
+            if preferred_carrier.parent().map(resolved_key) != checkpoint.output().parent().map(resolved_key) { return false; }
+        } else if !output_candidate(&self.preferred_output(input, depth), checkpoint.output()) {
+            return false;
         }
         OutputNames::retain(&self.output_names.registry, checkpoint.output(), self.output_names.owner, source,
             checkpoint.container().or(nested))
@@ -3418,7 +3415,7 @@ impl<'run, O: Observer> Run<'run, O> {
             .map_or((&mut empty, false), |(outcome, scanned)| (outcome, *scanned));
         self.settle_output_tree(result, outcome, scanned).await?;
         if self.request.origin != Origin::Watch && (!self.request.cancel.cancelled() || result.retained) {
-            self.observer.after_outputs(std::iter::once(&*result), None).await?;
+            self.observer.after_outputs(std::iter::once((&*result, None)), None).await?;
         }
         Ok(SegmentState::Settled(branch))
     }
@@ -3836,28 +3833,24 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     fn apply_complete_content_policy(
-        &self, parent_outputs: &mut [ParentOutput], report_states: &mut [Option<ReportState>],
-        replacement_retained: Option<&mut InputCheckpoint>, outcome: &mut Outcome,
+        &self, result: &mut ArchiveResult, inventory: &mut Option<NativeOutputInventory>,
+        report: &mut Option<ReportState>, replacement_retained: Option<&mut InputCheckpoint>, outcome: &mut Outcome,
     ) -> io::Result<()> {
         if self.request.config.extraction.content_requirement != ContentRequirement::Complete {
             return Ok(());
         }
         // A replacement already discarded the first attempt's physical slot.
         if let Some(checkpoint) = replacement_retained { checkpoint.clear_recovery_output(); }
-        for (index, (result, inventory, ..)) in parent_outputs.iter_mut().enumerate() {
-            if result.failure.is_none() { continue; }
-            *inventory = None;
-            if let Some(output) = result.output.as_deref() {
-                if !self.discard_failed_output(result, output, outcome)? { continue; }
-                result.output = None;
-                result.files = 0;
-                result.bytes = 0;
-                result.recovered_complete_files = 0;
-            }
-            if let Some(state) = report_states.get_mut(index) {
-                InputCheckpoint::clear_report_output(state);
-            }
+        if result.failure.is_none() { return Ok(()); }
+        *inventory = None;
+        if let Some(output) = result.output.as_deref() {
+            if !self.discard_failed_output(result, output, outcome)? { return Ok(()); }
+            result.output = None;
+            result.files = 0;
+            result.bytes = 0;
+            result.recovered_complete_files = 0;
         }
+        InputCheckpoint::clear_report_output(report);
         Ok(())
     }
 
@@ -4835,7 +4828,7 @@ impl CommonAncestor {
 }
 
 fn output_candidate(preferred: &Path, actual: &Path) -> bool {
-    if resolved_key(preferred) == resolved_key(actual) {
+    if preferred == actual || resolved_key(preferred) == resolved_key(actual) {
         return true;
     }
     if preferred.parent().map(resolved_key) != actual.parent().map(resolved_key) {

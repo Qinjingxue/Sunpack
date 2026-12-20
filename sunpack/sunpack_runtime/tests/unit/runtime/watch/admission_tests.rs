@@ -1225,7 +1225,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     let output = base.join("winner");
     block_on(winner.register_output(&archive, &output, true)).unwrap();
     archive.output = Some(output);
-    winner.prepare_finished_output(&archive, Some(CleanupReceipt { id: 1, sources: &[] })).unwrap();
+    winner.prepare_finished_output(&archive, None, Some(CleanupReceipt { id: 1, sources: &[] })).unwrap();
     drop(winner);
     let mut outcome = Outcome::default();
     outcome.archives.push(archive);

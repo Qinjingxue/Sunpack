@@ -36,7 +36,7 @@ fn zip_terminal_absence_preserves_split_headers_and_chunk_edges() {
         let path = temp_file("zip_terminal_proof", &data);
         let reader = ManagedReader::open(&path).unwrap();
         let generation = reader.physical_generation().cloned().unwrap();
-        let scan = scan_embedded_chunks(&reader, 64 * 1024, Some(&generation), None, &[]).unwrap();
+        let scan = scan_embedded_chunks(&reader, 64 * 1024, Some(&generation), None, Vec::new()).unwrap();
         let anchors = scan.relation_anchors("", None);
         assert!(!anchors.is_empty());
         let absent = terminals.iter().all(|offset| data.len() - offset < 22);
@@ -117,7 +117,7 @@ fn streaming_view_stops_at_the_cancelled_chunk() {
     }
     let cancel = Cancellation::new();
     let reader = ManagedReader::new(Arc::new(CancelAfterFirstRead(cancel.clone())));
-    let result = cancel.run(|| scan_embedded_chunks(&reader, 64 * 1024, None, None, &[]));
+    let result = cancel.run(|| scan_embedded_chunks(&reader, 64 * 1024, None, None, Vec::new()));
     assert!(result.is_err_and(|err| is_cancellation(&err)));
 }
 
@@ -138,7 +138,7 @@ fn mapped_scans_reload_overlap_before_a_changed_span() {
     let mut shared = 0..0;
     let mut scan = |depth, spans| {
         let view = Arc::new(ReadView { method: ViewMethod::Apate, depth, physical_size: size, spans, generation: None });
-        scan_embedded_chunks(&view.bind(&file).unwrap(), chunk, None, Some(&mut shared), &[]).unwrap()
+        scan_embedded_chunks(&view.bind(&file).unwrap(), chunk, None, Some(&mut shared), Vec::new()).unwrap()
     };
     let span = |start, end, reverse| Span { start, end, reverse };
     assert!(scan(1, vec![span(0, size, false)]).candidates().is_empty());
@@ -210,7 +210,7 @@ fn xz_footer_evidence_preserves_false_headers_peers_and_lazy_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false, &[],
+        false, Vec::new(),
     )
     .unwrap();
     assert_eq!(
@@ -276,7 +276,7 @@ fn lz4_suffixes_keep_payload_roots_and_own_long_concatenations() {
             source.len(),
             stored_hits(&hits).view(0),
             stored_hits(&[]).view(0),
-            false, &[],
+            false, Vec::new(),
         )
         .unwrap();
         assert_eq!(candidates.len(), 1);
@@ -332,7 +332,7 @@ fn xz_index_evidence_keeps_future_roots_under_read_budget_and_propagates_io() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&ends).view(0),
-        false, &[],
+        false, Vec::new(),
     )
     .unwrap();
     assert_eq!(
@@ -604,7 +604,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
                 source.len(),
                 stored_hits(&hits).view(0),
                 stored_hits(&[]).view(0),
-                false, &[],
+                false, Vec::new(),
             )
             .unwrap_or_else(|error| panic!("{kind}: {error}")),
             expected,
@@ -628,7 +628,7 @@ fn long_zstd_concatenations_keep_their_original_root() {
         source.len(),
         stored_hits(&hits).view(0),
         stored_hits(&[]).view(0),
-        false, &[],
+        false, Vec::new(),
     )
     .unwrap();
     assert_eq!(candidates.len(), 1);
@@ -725,7 +725,7 @@ fn delivered_chunks_are_not_read_and_the_next_archive_can_straddle_the_seam() {
     bytes.resize(5 * CHUNK - 2, 0);
     let (start, stop) = append_zip64_archive(&mut bytes, b"new");
     let reader = ManagedReader::new(Arc::new(Source(bytes)));
-    let scan = scan_embedded_chunks(&reader, CHUNK, None, None, std::slice::from_ref(&old)).unwrap();
+    let scan = scan_embedded_chunks(&reader, CHUNK, None, None, vec![old.clone()]).unwrap();
     assert_eq!(scan.candidates().len(), 2);
     assert_eq!(scan.candidates()[0], old);
     assert_eq!((scan.candidates()[1].offset, scan.candidates()[1].end_offset), (start, Some(stop)));
@@ -1093,7 +1093,7 @@ fn validates_supported_stream_headers_in_one_pass() {
         &ManagedReader::open(&path).unwrap(),
         TEST_IOCP_CHUNK_SIZE,
         None,
-        None, &[],
+        None, Vec::new(),
     )
     .unwrap();
     assert!(scan.raw_hit_count > 2000);

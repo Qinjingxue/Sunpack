@@ -14,7 +14,7 @@ use crate::io::reader::PhysicalFileGeneration;
 use crate::pipeline::cleanup::{CleanupReceipt, CleanupSource};
 use crate::pipeline::{
     ArchiveGroup, ArchiveResult, Cancellation, Engine, Event, Failure, FailureKind, Mode, Observer, Origin, Outcome,
-    GeneratedSource, Request, InputFailure,
+    GeneratedSource, Request, InputFailure, StoredCheckpoints,
 };
 use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
 use crate::scan::directory::{NativeDirectoryScanOptions, NativeWatchCatalog};
@@ -7159,11 +7159,17 @@ impl Scheduler {
                 // Both complete carriers and terminal failures can own closed
                 // segments. Use the same WAL entry and departure lifetime.
                 let path = Path::new(&candidate.path);
-                let receipts: Vec<_> = recovery_receipts().direct(path)
-                    .filter(|checkpoint| checkpoint.bound_segment(path)).collect();
+                // Most completions publish one carrier. Its receipts are already
+                // contiguous and ordered, with no need for a source/descendant index.
+                let receipts = if active.inputs.len() == 1 && outcome.checkpoints.iter().all(|c| c.bound_segment(path)) {
+                    StoredCheckpoints::pack(&candidate.baseline, &outcome.checkpoints)
+                } else {
+                    let direct: Vec<_> = recovery_receipts().direct(path).filter(|c| c.bound_segment(path)).collect();
+                    StoredCheckpoints::pack(&candidate.baseline, &direct)
+                };
                 (!receipts.is_empty() && !recorded_file_is_absent(&candidate.path)).then(|| {
                     let mut entry = observed_entry(&candidate, if error.is_some() { EntryStatus::FailedTerminal } else { EntryStatus::Done });
-                    store_checkpoints(&mut entry, &receipts);
+                    entry.input_checkpoints = receipts;
                     Arc::new(entry)
                 })
             } else {
@@ -7933,7 +7939,8 @@ impl WatchObserver {
         output_owner(&self.outputs.lock().unwrap().paths, &key(path)).map(str::to_owned)
     }
 
-    fn prepare_finished_output(&self, archive: &ArchiveResult, cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+    fn prepare_finished_output(&self, archive: &ArchiveResult, checkpoint: Option<&mut crate::pipeline::InputCheckpoint>,
+        cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
         let Some(output) = &archive.output else {
             return Ok(());
         };
@@ -7952,6 +7959,9 @@ impl WatchObserver {
             });
             let mut operations = state.output_operation(&owner, task, output.clone(), OutputAction::Finish(keep))?
                 .unwrap_or_else(NativeWatchOperations::empty);
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.bind_segment_output(operations.finished_output_identity());
+            }
             if let Some((id, receipt)) = intent {
                 if let Some(identity) = operations.finished_output_identity().map(str::to_owned) {
                     store_source_cleanup(&mut operations, id, &owner, (&output, &identity), None, receipt.sources);
@@ -8222,8 +8232,10 @@ impl Observer for WatchObserver {
         Ok(())
     }
 
-    async fn after_outputs<'a>(&self, mut archives: impl Iterator<Item = &'a ArchiveResult> + Send, cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
-        self.journal.publish_output(Stage::Work, || archives.try_for_each(|archive| self.prepare_finished_output(archive, cleanup))).await
+    async fn after_outputs<'a>(&self, mut archives: impl Iterator<Item = (&'a ArchiveResult, Option<&'a mut crate::pipeline::InputCheckpoint>)> + Send,
+        cleanup: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        self.journal.publish_output(Stage::Work, || archives.try_for_each(|(archive, checkpoint)|
+            self.prepare_finished_output(archive, checkpoint, cleanup))).await
     }
 
     fn source_cleanup_done(&self, id: crate::pipeline::TaskId) {
@@ -8531,9 +8543,7 @@ fn restore_checkpoints(
 }
 
 fn store_checkpoints(entry: &mut crate::watch_store::EntryRecord, checkpoints: &[&crate::pipeline::InputCheckpoint]) {
-    let append_only = matches!(entry.status, EntryStatus::Done | EntryStatus::FailedTerminal);
-    entry.input_checkpoints = crate::pipeline::StoredCheckpoints::pack(Path::new(&entry.path),
-        append_only.then_some(&entry.baseline), checkpoints);
+    entry.input_checkpoints = StoredCheckpoints::for_retry(checkpoints);
 }
 
 fn input_checkpoints(entry: Option<&crate::watch_store::EntryRecord>) -> io::Result<Vec<crate::pipeline::InputCheckpoint>> {

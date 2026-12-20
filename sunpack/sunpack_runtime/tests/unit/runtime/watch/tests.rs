@@ -2360,7 +2360,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         crate::pipeline::block_on(observer.register_output(&failed, &failed_output, true)).unwrap();
         fs::write(failed_output.join("unverified.zip"), b"damaged bytes").unwrap();
         failed.output = Some(failed_output.clone());
-        crate::pipeline::block_on(observer.after_outputs(std::iter::once(&failed), None)).unwrap();
+        crate::pipeline::block_on(observer.after_outputs(std::iter::once((&failed, None)), None)).unwrap();
         assert!(failed_output.join("unverified.zip").is_file());
         let pending = journal.state().pending(owner).unwrap();
         assert!(!pending.active_outputs.values().any(|path| key(Path::new(path)) == key(&failed_output)));

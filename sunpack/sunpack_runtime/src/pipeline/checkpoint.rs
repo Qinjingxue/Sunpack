@@ -118,15 +118,16 @@ struct StoredRange {
 impl StoredCheckpoints {
     pub(crate) fn is_empty(&self) -> bool { matches!(self, Self::Empty) }
 
-    pub(crate) fn pack(path: &Path, baseline: Option<&FileBaseline>, checkpoints: &[&InputCheckpoint]) -> Self {
-        let Some(first) = checkpoints.first() else { return Self::Empty; };
+    pub(crate) fn pack(baseline: &FileBaseline, rows: &[impl std::borrow::Borrow<InputCheckpoint> + Serialize]) -> Self {
+        let checkpoints = rows.iter().map(std::borrow::Borrow::borrow);
+        let Some(first) = checkpoints.clone().next() else { return Self::Empty; };
         // Failures and multi-source layouts need full retry facts. Test the
         // entire group before allocating anything for the compact case.
-        let container = checkpoints.iter().find_map(|c| c.container());
+        let container = checkpoints.clone().find_map(|c| c.container());
         let Some(generation) = first.sources.first().map(|s| &s.generation) else { return Self::Empty; };
         let (volume, id) = generation.object_id();
-        if baseline.is_some_and(|b| b.size == generation.len && b.file_id.bytes == id)
-            && checkpoints.iter().all(|c| c.bound_segment(path) && c.sources.len() == 1
+        if baseline.size == generation.len && baseline.file_id.bytes == id
+            && checkpoints.clone().all(|c| c.sources.len() == 1
                 && &c.sources[0].generation == generation
                 && c.input.analysis.origin == AnalysisOrigin::Embedded && !c.input.analysis.distinguish_end
                 && c.input.analysis.zip_directory_id.is_none() && !c.input.mode.structured()
@@ -135,7 +136,7 @@ impl StoredCheckpoints {
                     None => c.output.is_absolute(),
                 })
         {
-            let ranges = checkpoints.iter().map(|c| {
+            let ranges = checkpoints.map(|c| {
                 let extent = c.input.physical_extents().next();
                 StoredRange {
                     start: extent.map_or(0, |e| e.start), end: extent.and_then(|e| e.end).unwrap_or(generation.len),
@@ -147,6 +148,11 @@ impl StoredCheckpoints {
             }).collect();
             return Self::Ranges(Arc::new(StoredCarrier { volume, container: container.map(Path::to_owned), ranges }));
         }
+        Self::for_retry(rows)
+    }
+
+    pub(crate) fn for_retry(checkpoints: &[impl Serialize]) -> Self {
+        if checkpoints.is_empty() { return Self::Empty; }
         Self::Recovery(serde_json::to_string(checkpoints).expect("serializable input checkpoints").into_boxed_str())
     }
 
@@ -318,6 +324,7 @@ impl InputCheckpoint {
     pub(super) fn settle_output(&mut self, output: Option<&Path>) {
         let output = output.unwrap_or(Path::new(""));
         if self.output.as_os_str() != output.as_os_str() {
+            self.output_id = None;
             self.output = output.to_owned();
         }
     }
@@ -500,29 +507,28 @@ impl InputCheckpoint {
 
     /// A full-file worker input can still have a proven end exactly at EOF.
     /// Mapped views and unresolved volume choices depend on the old layout.
-    pub(super) fn closed_input(input: &ArchiveInput, carrier: &Path) -> bool {
-        if input.volume_attempts.is_some() { return false; }
-        if input.mode == OpenMode::File {
-            return input.analysis.origin == AnalysisOrigin::Embedded
-                && input.analysis.volume_completeness == Some(VolumeCompleteness::Complete);
-        }
-        let mut found = false;
-        for extent in input.physical_extents().filter(|e| Path::new(&e.path) == carrier) {
-            if extent.view.is_some() || !extent.end.is_some_and(|end| extent.start < end) {
-                return false;
-            }
-            found = true;
-        }
-        found
+    pub(super) fn can_append(input: &ArchiveInput) -> bool {
+        input.volume_attempts.is_none() && (input.mode != OpenMode::File
+            || input.analysis.origin == AnalysisOrigin::Embedded
+                && input.analysis.volume_completeness == Some(VolumeCompleteness::Complete))
     }
 
-    pub(super) fn bind_segment_output(&mut self) {
-        if self.failure.is_some() || !self.has_output() { return; }
+    /// Use the identity of the committed directory. A retained receipt already
+    /// owns its original identity and must never be rebound to a replacement.
+    pub(crate) fn bind_segment_output(&mut self, identity: Option<&str>) {
+        if self.output_id.is_some() || self.failure.is_some() || !self.has_output()
+            || !Self::can_append(&self.input) { return; }
         let Some(source) = self.sources.iter().find(|s| s.path == self.carrier) else { return; };
-        if Self::closed_input(&self.input, &self.carrier)
-            && self.input.physical_extents().all(|e| Path::new(&e.path) != self.carrier
-                || e.end.is_some_and(|end| end <= source.generation.len)) {
-            self.output_id = crate::filesystem::directory_identity(&self.output).ok().map(Into::into);
+        let mut closed = self.input.mode == OpenMode::File;
+        for extent in self.input.physical_extents().filter(|e| Path::new(&e.path) == self.carrier) {
+            if extent.view.is_some() || !extent.end.is_some_and(|end| extent.start < end && end <= source.generation.len) {
+                return;
+            }
+            closed = true;
+        }
+        if closed {
+            self.output_id = identity.map(Arc::from).or_else(||
+                crate::filesystem::directory_identity(&self.output).ok().map(Into::into));
         }
     }
 
@@ -568,9 +574,9 @@ impl InputCheckpoint {
         Some(crate::scan::embedded::CompletedRanges { generation, segments })
     }
 
-    pub(super) fn set_password_signature(&mut self, signature: impl FnOnce() -> String) {
+    pub(super) fn set_password_signature(&mut self, signature: impl FnOnce(&str) -> String) {
         if let Some(receipt) = self.failure.as_mut().filter(|receipt| receipt.failure.is_password_retry()) {
-            Arc::make_mut(receipt).password_signature = Some(signature());
+            Arc::make_mut(receipt).password_signature = Some(signature(&self.input.entry_path));
         }
     }
 

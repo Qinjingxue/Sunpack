@@ -1098,7 +1098,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         async fn register_output(&self, _: &ArchiveResult, _: &Path, _: bool) -> io::Result<()> {
             panic!("completed output must not be created again")
         }
-        async fn after_outputs<'a>(&self, _: impl Iterator<Item = &'a ArchiveResult> + Send, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        async fn after_outputs<'a>(&self, _: impl Iterator<Item = (&'a ArchiveResult, Option<&'a mut InputCheckpoint>)> + Send, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
             panic!("completed output must not be republished")
         }
     }
@@ -1651,10 +1651,10 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
                 Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
             }
             let kept = &run.request.checkpoints[0];
-            assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.candidates));
+            assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.candidates, None));
             assert_eq!(kept.retained_container(), Some(container.as_path()));
             let previous = &run.request.checkpoints[1];
-            assert!(!run.retain_checkpoint(&changed, previous, &generations, &container, 1, &run.candidates));
+            assert!(!run.retain_checkpoint(&changed, previous, &generations, &container, 1, &run.candidates, None));
             assert!(run.retain_retry_slot(&changed, previous, &container));
             assert_eq!(previous.output(), slot);
             assert!(!run.retain_retry_slot(&changed, previous, &source.with_extension("unrelated")));
@@ -2836,7 +2836,7 @@ fn completed_failures_are_carried_until_their_dependencies_change() {
         // Successful receipts do not require opening any output directory.
         if kind.is_none() { result.output = Some(source.with_extension("not-created")); }
         let mut checkpoint = InputCheckpoint::create(&source, Arc::new(input.clone()), &result, &generations, None).unwrap();
-        checkpoint.set_password_signature(|| "before".into());
+        checkpoint.set_password_signature(|_| "before".into());
         let checkpoint: InputCheckpoint = serde_json::from_slice(
             &serde_json::to_vec(&checkpoint).unwrap(),
         ).unwrap();
@@ -2961,7 +2961,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                     if !has_output { result.output = None; result.files = 0; result.bytes = 0; }
                 }
                 let mut checkpoint = InputCheckpoint::create(&source, Arc::new((input).clone()), &result, &generations, Some(&container)).unwrap();
-                checkpoint.set_password_signature(|| CandidateSet::new(
+                checkpoint.set_password_signature(|_| CandidateSet::new(
                     Arc::from([]), None, None,
                 ).signature(&input.entry_path));
                 request.checkpoints.push(checkpoint);
@@ -3095,15 +3095,12 @@ fn changed_id_replacement_without_output_clears_rejected_recovery() {
     let mut second = receipt(&replacement, DiscoverySource::Relations, 1);
     second.failure = Some(Failure::new(FailureKind::WrongPassword, "password")
         .with_context(super::super::FailureContext::PasswordResolution));
-    let mut states = vec![InputCheckpoint::report_state(&replacement, &second,
-        Some(&output), None, 1, 1)];
-    let mut parent_outputs = vec![(second, None, Some(Arc::new(replacement)), 1)];
-    run.apply_complete_content_policy(&mut parent_outputs, &mut states, Some(&mut checkpoint), &mut outcome).unwrap();
+    let mut state = InputCheckpoint::report_state(&replacement, &second, Some(&output), None, 1, 1);
+    run.apply_complete_content_policy(&mut second, &mut None, &mut state, Some(&mut checkpoint), &mut outcome).unwrap();
     assert!(!checkpoint.has_output());
     outcome.checkpoints.push(checkpoint);
-    let (second, _, input, ..) = &parent_outputs[0];
-    let mut checkpoint = InputCheckpoint::create(&source, Arc::clone(input.as_ref().unwrap()), second, &generations, None).unwrap();
-    checkpoint.install_report(states[0].take());
+    let mut checkpoint = InputCheckpoint::create(&source, Arc::new(replacement), &second, &generations, None).unwrap();
+    checkpoint.install_report(state);
     outcome.checkpoints.push(checkpoint);
     let recovery = InputRecovery::capture(&outcome.checkpoints, &source, None,
         None, 1, true, true).unwrap();
@@ -3166,7 +3163,7 @@ fn failed_carrier_recovery_counts_choose_only_eligible_output_roots() {
             }
             let mut checkpoint = InputCheckpoint::create(&source, Arc::new(input.clone()), &result, &generations, Some(&container)).unwrap();
             checkpoint.install_report(InputCheckpoint::report_state(input, &result, None, None, index + 1, 2));
-            checkpoint.set_password_signature(|| "old".into());
+            checkpoint.set_password_signature(|_| "old".into());
             checkpoints.push(checkpoint);
         }
         // Only B's password change invalidates its receipt. A's physical
@@ -3496,10 +3493,10 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
                 .map(crate::scan::scope::OutputRootCreation::commit)
                 .map_err(super::super::OutputCreateError::wrap)
         }
-        async fn after_outputs<'a>(&self, archives: impl Iterator<Item = &'a ArchiveResult> + Send,
+        async fn after_outputs<'a>(&self, archives: impl Iterator<Item = (&'a ArchiveResult, Option<&'a mut InputCheckpoint>)> + Send,
             _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
             let mut events = self.published.lock().unwrap();
-            for archive in archives {
+            for (archive, _) in archives {
                 events.push((archive.depth, archive.offset));
                 if self.origin == Origin::Foreground && archive.depth == 1 && archive.offset != 0
                     && events.iter().any(|(depth, _)| *depth == 2)

@@ -235,7 +235,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         fs::write(base.join("output_identity"), output_identity(target).unwrap()).unwrap();
         archive.output = Some(output);
         let before = journal.frontier_seq_for_test();
-        crate::pipeline::block_on(observer.after_outputs(std::iter::once(&archive), Some(CleanupReceipt { id: 1, sources: &deletes }))).unwrap();
+        crate::pipeline::block_on(observer.after_outputs(std::iter::once((&archive, None)), Some(CleanupReceipt { id: 1, sources: &deletes }))).unwrap();
         assert_eq!(journal.frontier_seq_for_test(), before + 1);
         assert!(journal.state().runtime_record(&id).is_some());
         if case == "after_delete" {
