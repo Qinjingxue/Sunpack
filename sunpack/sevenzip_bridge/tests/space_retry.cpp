@@ -196,7 +196,7 @@ void r1_to_r6_and_r20_pause_and_resume(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1, 2);
 
     const auto job = writer.make_job(8 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
 
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
@@ -278,7 +278,7 @@ void r4_producer_backpressure(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 64);
 
     const auto job = writer.make_job(kBudget);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
 
     std::atomic<bool> producer_returned{false};
     std::atomic<std::uint32_t> produced{0};
@@ -332,7 +332,7 @@ void r11a_no_volume_gate_data_failure(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
 
     const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -387,7 +387,7 @@ void r13_abort_then_finish(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
 
     const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()), &processed);
     check(wait_until([&] { return gate->blocked(); }, 5s), "R-13: 必须进入暂停");
@@ -421,7 +421,7 @@ void r14_terminal_records_discarded(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1, 1);
 
     const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -503,7 +503,7 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
         const auto path = directory / L"r16-first.bin";
         writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
         const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                      &processed);
@@ -540,7 +540,7 @@ void r16_reaped_writer_does_not_poison_gate(const std::filesystem::path &directo
         const auto path = directory / L"r16-second.bin";
         writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
         const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                      &processed);
@@ -578,7 +578,7 @@ void r18_permanent_failure_records_discarded(const std::filesystem::path &direct
     writer.set_write_fault_for_test(ERROR_WRITE_FAULT, 1, 1);
 
     const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -615,7 +615,7 @@ void r9_flush_space_error(const std::filesystem::path &directory) {
     writer.set_flush_fault_for_test(ERROR_DISK_FULL, 1);
 
     const auto job = writer.make_job(4 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -755,7 +755,7 @@ void r11b_no_volume_gate_open_and_flush(const std::filesystem::path &directory) 
             existing << "existing";
         }
         const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         const unsigned char byte = 0xA5;
         std::uint32_t processed = 0;
         writer.write(file, &byte, 1, &processed);
@@ -792,7 +792,7 @@ void r11b_no_volume_gate_open_and_flush(const std::filesystem::path &directory) 
         writer.set_flush_fault_for_test(ERROR_DISK_FULL, 1);
 
         const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                      &processed);
@@ -873,7 +873,7 @@ void r21_open_space_error_is_retryable(const std::filesystem::path &directory) {
     }
 
     const auto job = writer.make_job(2 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -918,7 +918,7 @@ void r22_partial_write_then_space_failure(const std::filesystem::path &directory
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1, 1);
 
     const auto job = writer.make_job(2 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     std::uint32_t processed = 0;
     check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                        &processed) == S_OK,
@@ -964,8 +964,8 @@ void r24_cancel_queued_retry(const std::filesystem::path &directory) {
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 64);
     const auto a = writer.make_job(2 * kMib);
     const auto b = writer.make_job(2 * kMib);
-    const auto fa = writer.make_file(a, (directory / L"r24-a.bin").wstring(), 0, 0);
-    const auto fb = writer.make_file(b, (directory / L"r24-b.bin").wstring(), 1, 1);
+    const auto fa = writer.make_file(a, (directory / L"r24-a.bin").wstring(), 0);
+    const auto fb = writer.make_file(b, (directory / L"r24-b.bin").wstring(), 1);
     std::uint32_t processed = 0;
     writer.write(fa, payload.data(), static_cast<std::uint32_t>(payload.size()), &processed);
     check(wait_until([&] { return harness.gate->wait_call_count() > 0; }, 5s),
@@ -996,7 +996,7 @@ void r25_cancel_blocked_producer(const std::filesystem::path &directory) {
         const auto payload = make_payload(16 * kMib);
         const auto job = writer.make_job(2 * kMib);
         const auto name = shutdown ? L"r25-shutdown.bin" : L"r25-cancel.bin";
-        const auto file = writer.make_file(job, (directory / name).wstring(), 0, 0);
+        const auto file = writer.make_file(job, (directory / name).wstring(), 0);
         std::thread producer([&] {
             std::uint32_t processed = 0;
             writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()), &processed);
@@ -1031,7 +1031,7 @@ void r23_hot_path_never_enters_the_gate(const std::filesystem::path &directory) 
 
         const auto path = directory / L"r23-hot-path.bin";
         const auto job = writer.make_job(8 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                            &processed) == S_OK &&
@@ -1060,7 +1060,7 @@ void r23_hot_path_never_enters_the_gate(const std::filesystem::path &directory) 
         writer.set_write_fault_for_test(ERROR_DISK_FULL, 1);
 
         const auto job = writer.make_job(2 * kMib);
-        const auto file = writer.make_file(job, path.wstring(), 0, 0);
+        const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
                            &processed) == S_OK,
@@ -1080,7 +1080,7 @@ void r23_hot_path_never_enters_the_gate(const std::filesystem::path &directory) 
         const auto second_path = directory / L"r23-after-recovery.bin";
         const auto second_job = writer.make_job(2 * kMib);
         const auto second_file =
-            writer.make_file(second_job, second_path.wstring(), 0, 0);
+            writer.make_file(second_job, second_path.wstring(), 0);
         std::uint32_t second_processed = 0;
         check(writer.write(second_file, payload.data(),
                            static_cast<std::uint32_t>(payload.size()),

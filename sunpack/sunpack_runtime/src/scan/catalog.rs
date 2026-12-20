@@ -13,19 +13,32 @@ const HAS_MTIME: u8 = 4;
 const TRANSIENT: u8 = 8;
 const READY_MEMBER: u8 = 16;
 
-#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(from = "String", into = "String")]
+#[derive(Clone, Eq, PartialEq)]
 enum FileId {
     Usn { bytes: [u8; 16], len: u8 },
     Other(Box<str>),
 }
 
-impl From<String> for FileId {
-    fn from(value: String) -> Self { Self::new(&value) }
+impl Serialize for FileId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.text(&mut [0; 32]))
+    }
 }
 
-impl From<FileId> for String {
-    fn from(value: FileId) -> Self { value.text() }
+impl<'de> serde::Deserialize<'de> for FileId {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = FileId;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("file identifier")
+            }
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<FileId, E> {
+                Ok(FileId::new(value))
+            }
+        }
+        deserializer.deserialize_str(Visitor)
+    }
 }
 
 impl FileId {
@@ -54,17 +67,17 @@ impl FileId {
             Self::Other(value.into())
         }
     }
-    fn text(&self) -> String {
+    fn text<'a>(&'a self, buffer: &'a mut [u8; 32]) -> &'a str {
         match self {
-            Self::Other(value) => value.to_string(),
+            Self::Other(value) => value,
             Self::Usn { bytes, len } => {
                 const HEX: &[u8] = b"0123456789abcdef";
-                let mut text = String::with_capacity(*len as usize * 2);
-                for byte in &bytes[..*len as usize] {
-                    text.push(HEX[(byte >> 4) as usize] as char);
-                    text.push(HEX[(byte & 15) as usize] as char);
+                let text = &mut buffer[..usize::from(*len) * 2];
+                for (pair, byte) in text.chunks_exact_mut(2).zip(bytes) {
+                    pair[0] = HEX[(byte >> 4) as usize];
+                    pair[1] = HEX[(byte & 15) as usize];
                 }
-                text
+                std::str::from_utf8(text).unwrap()
             }
         }
     }
@@ -88,7 +101,7 @@ impl QuietSummary {
 }
 
 /// Accepted-event metadata, independent of a newer directory scan.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
 pub(crate) struct NativeWatchObservation {
     // Accepted-event metadata must survive a newer scan until admission. It is
     // a different version from the directory view, not a second directory row.
@@ -96,12 +109,13 @@ pub(crate) struct NativeWatchObservation {
     pub mtime: f64,
     file_id: FileId,
     pub change_usn: i64,
+    #[serde(skip)]
     pub quiet: QuietSummary,
 }
 
 impl NativeWatchObservation {
     pub(crate) fn file_id(&self) -> String {
-        self.file_id.text()
+        self.file_id.text(&mut [0; 32]).to_owned()
     }
 
     pub(super) fn physical_id(&self) -> Option<[u8; 16]> {
@@ -147,7 +161,7 @@ impl GeneratedBaseline {
 
     pub(super) fn source_changed(&self, current: &crate::postprocess::WatchCandidateRow) -> bool {
         crate::postprocess::watch_source_changed(
-            self.size, self.mtime, &self.file_id.text(), self.usn, current,
+            self.size, self.mtime, self.file_id.text(&mut [0; 32]), self.usn, current,
         )
     }
 }
@@ -250,7 +264,7 @@ impl Serialize for CatalogRowView<'_> {
         map.serialize_entry("size", &row.size())?;
         map.serialize_entry("mtime_ns", &row.mtime_ns())?;
         if let Some(o) = &row.observation {
-            map.serialize_entry("observed", &(o.size, o.mtime, o.file_id(), o.change_usn))?;
+            map.serialize_entry("observed", o)?;
         }
         if let Some(baseline) = generated {
             map.serialize_entry("generated", baseline)?;
@@ -275,9 +289,6 @@ impl BucketRows {
             Self::One(first) => *self = Self::Many(vec![Arc::clone(first), key]),
             Self::Many(keys) => keys.push(key),
         }
-    }
-    fn remove(&mut self, key: &str) -> bool {
-        self.retain(|value| value.as_ref() != key)
     }
     fn retain(&mut self, mut keep: impl FnMut(&Arc<str>) -> bool) -> bool {
         match self {
@@ -315,9 +326,6 @@ impl CatalogBucket {
     }
     pub fn iter(&self) -> std::slice::Iter<'_, Arc<str>> { self.rows.iter() }
     fn advance(&mut self) { self.ready_revision = next_revision(); }
-    fn push(&mut self, key: Arc<str>) { self.rows.push(key); }
-    fn remove(&mut self, key: &str) -> bool { self.rows.remove(key) }
-    fn retain(&mut self, keep: impl FnMut(&Arc<str>) -> bool) -> bool { self.rows.retain(keep) }
 }
 
 #[derive(Default)]
@@ -340,6 +348,13 @@ pub(crate) fn catalog_stem_into(path: &str, stem: &mut String) {
 fn catalog_stem_source(path: &str) -> &str {
     let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or_default();
     crate::relations::first_dot_stem(name)
+}
+
+pub(super) enum CatalogInput {
+    Scan,
+    Transient,
+    // Snapshot and WAL rows replace the entire saved observation, even when absent.
+    Replay(Option<Box<NativeWatchObservation>>),
 }
 
 impl ScopeCatalog {
@@ -413,31 +428,46 @@ impl ScopeCatalog {
         true
     }
 
-    pub fn insert_key(&mut self, key: Arc<str>, record: DirectoryEntryRecord) {
-        self.insert_row(key, record, false);
-    }
-    pub fn insert_transient(&mut self, key: Arc<str>, record: DirectoryEntryRecord) {
-        self.insert_row(key, record, true);
-    }
-    fn insert_row(&mut self, mut key: Arc<str>, record: DirectoryEntryRecord, transient: bool) {
-        if let Some(old) = self.rows.get_mut(key.as_ref()) {
-            if !transient
-                && old.persistent()
-                && old.is_dir() == record.is_dir
-                && old.matches_path(&record.path)
-            {
-                if old.size() != record.size || old.mtime_ns() != record.mtime_ns {
-                    old.cheap_anchor = None;
-                    crate::io::reader::invalidate_reader_path(|| &record.path);
+    pub fn insert_row(&mut self, key: Arc<str>, record: DirectoryEntryRecord, input: CatalogInput) {
+        use std::collections::btree_map::Entry as RowEntry;
+        let transient = matches!(input, CatalogInput::Transient);
+        let flags = u8::from(record.is_dir) * DIRECTORY
+            | u8::from(record.size.is_some()) * HAS_SIZE
+            | u8::from(record.mtime_ns.is_some()) * HAS_MTIME
+            | u8::from(transient) * TRANSIENT;
+        let mut reuse_indexes = false;
+        let mut ready = 0;
+        let mut observation = None;
+        let slot = match self.rows.entry(key) {
+            RowEntry::Vacant(slot) => slot,
+            RowEntry::Occupied(mut slot) => {
+                let old = slot.get_mut();
+                reuse_indexes = !transient && old.persistent() && old.is_dir() == record.is_dir;
+                if reuse_indexes && old.matches_path(&record.path) {
+                    if let CatalogInput::Replay(saved) = input {
+                        old.observation = saved;
+                    } else if old.size() != record.size || old.mtime_ns() != record.mtime_ns {
+                        old.cheap_anchor = None;
+                        crate::io::reader::invalidate_reader_path(|| &record.path);
+                    }
+                    old.size = record.size.unwrap_or(0);
+                    old.mtime_ns = record.mtime_ns.unwrap_or(0);
+                    old.flags = (old.flags & READY_MEMBER) | flags;
+                    return;
                 }
-                old.size = record.size.unwrap_or(0);
-                old.mtime_ns = record.mtime_ns.unwrap_or(0);
-                old.flags = (old.flags & READY_MEMBER) | u8::from(record.is_dir) * DIRECTORY
-                    | u8::from(record.size.is_some()) * HAS_SIZE
-                    | u8::from(record.mtime_ns.is_some()) * HAS_MTIME;
-                return;
+                let (key, mut old) = slot.remove_entry();
+                observation = old.observation.take();
+                if reuse_indexes {
+                    ready = old.flags & READY_MEMBER;
+                    self.release_parent(&old);
+                } else {
+                    self.remove_indexes(&key, &old, None);
+                }
+                let RowEntry::Vacant(slot) = self.rows.entry(key) else { unreachable!() };
+                slot
             }
-        }
+        };
+        if let CatalogInput::Replay(saved) = input { observation = saved; }
         let split = record.path.rfind(['\\', '/']).map_or(0, |index| index + 1);
         let (parent, name) = record.path.split_at(split);
         let parent = if let Some(value) = self.parents.get(parent) {
@@ -447,46 +477,26 @@ impl ScopeCatalog {
             self.parents.insert(Arc::clone(&value));
             value
         };
-        let mut row = CatalogRow {
+        if !transient && !reuse_indexes {
+            self.persistent_len += 1;
+            if !record.is_dir {
+                let stem = catalog_stem(name).into_boxed_str();
+                let key = Arc::clone(slot.key());
+                match self.buckets.entry(stem) {
+                    Entry::Occupied(mut bucket) => bucket.get_mut().rows.push(key),
+                    Entry::Vacant(bucket) => { bucket.insert(CatalogBucket::new(key)); }
+                }
+            }
+        }
+        slot.insert(CatalogRow {
             parent,
             name: name.into(),
             size: record.size.unwrap_or(0),
             mtime_ns: record.mtime_ns.unwrap_or(0),
-            flags: u8::from(record.is_dir) * DIRECTORY
-                | u8::from(record.size.is_some()) * HAS_SIZE
-                | u8::from(record.mtime_ns.is_some()) * HAS_MTIME
-                | u8::from(transient) * TRANSIENT,
-            observation: None,
+            flags: flags | ready,
+            observation,
             cheap_anchor: None,
-        };
-        let mut reuse_indexes = false;
-        if let Some((old_key, mut old)) = self.rows.remove_entry(key.as_ref()) {
-            key = old_key;
-            row.observation = old.observation.take();
-            reuse_indexes = old.persistent() && row.persistent() && old.is_dir() == row.is_dir();
-            if reuse_indexes {
-                row.flags |= old.flags & READY_MEMBER;
-                self.release_parent(&old);
-            } else {
-                self.remove_indexes(&key, &old, None);
-            }
-        }
-        if row.persistent() {
-            self.persistent_len += usize::from(!reuse_indexes);
-            if !row.is_dir() {
-                let stem = catalog_stem(&record.path).into_boxed_str();
-                match self.buckets.entry(stem) {
-                    Entry::Occupied(mut bucket) => {
-                        if !reuse_indexes { bucket.get_mut().push(Arc::clone(&key)); }
-                    }
-                    Entry::Vacant(bucket) => {
-                        debug_assert!(!reuse_indexes);
-                        bucket.insert(CatalogBucket::new(Arc::clone(&key)));
-                    }
-                }
-            }
-        }
-        self.rows.insert(key, row);
+        });
     }
     fn remove_indexes(&mut self, key: &str, row: &CatalogRow, dirty: Option<&mut HashSet<String>>) {
         if row.persistent() {
@@ -499,7 +509,7 @@ impl ScopeCatalog {
                     }
                     if let Some(dirty) = dirty.filter(|_| matches!(&bucket.rows, BucketRows::Many(_))) {
                         dirty.insert(stem);
-                    } else if bucket.remove(key) {
+                    } else if bucket.rows.retain(|value| value.as_ref() != key) {
                         self.buckets.remove(stem.as_str());
                     }
                 }
@@ -530,7 +540,7 @@ impl ScopeCatalog {
             if self
                 .buckets
                 .get_mut(stem.as_str())
-                .is_some_and(|bucket| bucket.retain(|key| self.rows.contains_key(key)))
+                .is_some_and(|bucket| bucket.rows.retain(|key| self.rows.contains_key(key)))
             {
                 self.buckets.remove(stem.as_str());
             }

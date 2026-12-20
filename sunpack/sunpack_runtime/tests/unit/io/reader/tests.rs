@@ -439,20 +439,24 @@ fn targeted_cache_cleanup_drops_peak_allocations_and_keeps_live_borrows() {
     for key in keys.drain(..2 * CACHE_ORDER_COMPACT_STALE_MIN) {
         assert!(shard.remove_source(key.source_id));
     }
-    shard.compact_stale_orders();
+    shard.compact_stale_orders(false);
     assert_eq!(shard.hot.stale, CACHE_ORDER_COMPACT_STALE_MIN);
     assert_eq!(shard.general.stale, CACHE_ORDER_COMPACT_STALE_MIN);
     for key in keys {
         assert!(shard.remove_source(key.source_id));
     }
-    shard.compact_stale_orders();
+    shard.compact_stale_orders(false);
     assert_eq!(shard.entries.len(), 1);
     assert!(shard.entries.capacity() <= 256 && shard.by_source.capacity() <= 256);
     assert!(shard.hot.order.capacity() <= 256 && shard.general.order.capacity() <= 256);
     assert!(Arc::ptr_eq(&shard.entries[&live].data, &payload));
     assert!(shard.remove_source(live.source_id));
-    shard.compact_stale_orders();
+    shard.compact_stale_orders(false);
     assert_eq!(shard.hot.bytes + shard.general.bytes, 0);
+    assert!(shard.entries.is_empty() && shard.by_source.is_empty());
+    assert!(shard.hot.order.is_empty() && shard.general.order.is_empty());
+    assert!(shard.entries.capacity() <= 16 && shard.by_source.capacity() <= 16);
+    shard.compact_stale_orders(true);
     assert_eq!(
         shard.entries.capacity()
             + shard.by_source.capacity()

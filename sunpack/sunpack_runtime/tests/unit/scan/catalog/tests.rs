@@ -6,10 +6,10 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     let file = |name: &str| DirectoryEntryRecord { path: name.to_owned(), ..Default::default() };
     let head = r"C:\in\beta.part1.bin";
     let middle = r"C:\in\beta.part02.bin";
-    table.insert_key(head.into(), file(head));
+    table.insert_row(head.into(), file(head), CatalogInput::Scan);
     assert!(!table.admit_member(head, false, None));
     let started = current_revision();
-    table.insert_key(middle.into(), file(middle));
+    table.insert_row(middle.into(), file(middle), CatalogInput::Scan);
     assert!(table.buckets["beta"].ready_revision <= started);
     assert!(table.admit_member(middle, true, None));
     let ready = table.buckets["beta"].ready_revision;
@@ -18,7 +18,7 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     // Refreshing inventory or replaying admission is not a new generation.
     let mut metadata = file(middle);
     metadata.mtime_ns = Some(100);
-    table.insert_key(middle.into(), metadata);
+    table.insert_row(middle.into(), metadata, CatalogInput::Scan);
     assert!(!table.admit_member(middle, true, None));
     assert!(!table.admit_member(head, true, None));
     assert_eq!(table.buckets["beta"].ready_revision, ready);
@@ -26,7 +26,7 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     // A Watch content change does not wake peers until the member is ready.
     table.invalidate_member(middle, false);
     assert_eq!(table.buckets["beta"].ready_revision, ready);
-    table.insert_key(middle.into(), file(middle));
+    table.insert_row(middle.into(), file(middle), CatalogInput::Scan);
     assert!(table.admit_member(middle, true, None));
     let updated = table.buckets["beta"].ready_revision;
     assert!(updated > ready);

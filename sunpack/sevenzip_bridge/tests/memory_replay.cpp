@@ -301,7 +301,7 @@ void sparse_replay(const std::filesystem::path &directory) {
     auto writer = std::make_shared<AsyncFileWriter>();
     writer->set_max_write_chunk_for_test(4093);
     auto job = writer->make_job();
-    auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
+    auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
     {
         CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
         for (std::size_t offset = 0; offset < expected.size();) {
@@ -346,7 +346,7 @@ void replay_trims_already_written_tail(const std::filesystem::path &directory) {
 
     auto writer = std::make_shared<AsyncFileWriter>();
     const auto job = writer->make_job();
-    const auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
+    const auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
     {
         CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
         const auto size = static_cast<UInt32>(expected.size());
@@ -357,7 +357,7 @@ void replay_trims_already_written_tail(const std::filesystem::path &directory) {
         writer->record_operation_result(file, 0);
     }
     require(writer->finish_job(job) == S_OK, "tail replay could not finalize EOF");
-    AsyncFileWriter::save_drained_receipt(*file, replay);
+    AsyncFileWriter::save_file_receipt(*file, receipt);
     require(writer->snapshot_meters().written_bytes == 0, "tail replay rewrote confirmed bytes");
     require(receipt.complete && receipt.written.bytes() == expected.size() && receipt.padded_eof == 0,
         "tail replay published an incomplete receipt");
@@ -396,7 +396,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
         NativeCpuJobContext credits(cpu, {});
         credits.acquire_extra(1);
         const auto job = writer->make_job(2 * MiB, memory.cancel);
-        auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
+        auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
         std::vector<unsigned char> payload(MiB, 0x5A);
         for (int i = 0; i < 16; ++i) {
             UInt32 done = 0;
@@ -404,7 +404,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
         }
         writer->close_file(file);
         const auto result = writer->finish_job(job);
-        AsyncFileWriter::save_drained_receipt(*file, replay);
+        AsyncFileWriter::save_file_receipt(*file, receipt);
         return result;
     });
     require(ready(blocked), "disk wait was not established");
@@ -435,7 +435,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     state->space_gate->poll(64 * MiB);
     {
         auto job = writer->make_job(0, memory.cancel);
-        auto file = writer->make_file(job, receipt.path, 0, 0, {}, &receipt);
+        auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
         CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
         std::vector<unsigned char> bytes(4 * MiB, 0x5A);
         UInt32 done = 0;
@@ -443,7 +443,7 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
         writer->record_operation_result(file, 0);
         stream.Release();
         require(writer->finish_job(job) == S_OK, "recovered resources did not finish output");
-        AsyncFileWriter::save_drained_receipt(*file, replay);
+        AsyncFileWriter::save_file_receipt(*file, receipt);
     }
     require(!state->space_gate->blocked() && receipt.complete, "resource gates failed to recover independently");
     state->space_gate->unregister_job("combined");

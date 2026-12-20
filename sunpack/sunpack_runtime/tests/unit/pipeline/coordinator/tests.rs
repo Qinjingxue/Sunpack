@@ -195,6 +195,36 @@ fn request_notifications_are_separate_from_physical_family_leases() {
 }
 
 #[test]
+fn watch_retires_selected_spellings_before_releasing_the_physical_claim() {
+    let engine = Engine::new(PathBuf::new());
+    let mut claim = RequestClaim::new(Origin::Watch);
+    let key = r"c:\real.7z";
+    let identity = (3, [2; 16]);
+    for path in [r"C:\link.7z", key, r"C:\another.7z", r"C:\other.7z"] {
+        let canonical = if path == r"C:\other.7z" { r"c:\other.7z" } else { key };
+        claim.add(ClaimedInput {
+            path: path.into(), key: canonical.into(), directory: false,
+            alias: path_key(path) != canonical, object: Some(identity),
+        });
+    }
+    engine.leases.state.lock().unwrap().requests.insert(1, claim);
+    let retire = |path: &str| engine.retire_watch_inputs(1, &HashSet::from([path_key(path)]));
+    retire(key);
+    retire(r"C:\link.7z");
+    retire(key);
+    {
+        let state = engine.leases.state.lock().unwrap();
+        let claim = &state.requests[&1];
+        assert_eq!(claim.paths[key].path, Path::new(r"C:\another.7z"));
+        assert_eq!(claim.objects[&identity], 2);
+    }
+    retire(r"C:\another.7z");
+    assert_eq!(engine.leases.state.lock().unwrap().requests[&1].objects[&identity], 1);
+    retire(r"C:\other.7z");
+    assert!(engine.leases.state.lock().unwrap().requests.is_empty());
+}
+
+#[test]
 fn split_failure_suffixes_preserve_disguises_and_unicode_decimal_digits() {
     for path in [r"C:\folder.part1.rar\archive.PaRt١٢.RaR.cover", "archive.z０१", "archive.९८७.bin", "archive.001"] {
         assert!(looks_like_split_archive_name(path), "{path}");

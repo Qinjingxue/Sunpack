@@ -84,9 +84,9 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         deep: true, root: key(&base), recovery: None, password_scope: base.clone(),
         password_signature: password_source_signature(&scheduler.user_password_signature,
             &scheduler.passwords.snapshot().scope_signature(&base)).into(),
-        inputs: [head, tail, &shared, other].into_iter().map(|path|
-            watch_candidate_for_path(path, None).unwrap().unwrap()).collect(),
-        quiet: HashMap::new(), dirty: HashMap::new(), claimed: Arc::default(),
+        inputs: tests::admitted_inputs([head, tail, &shared, other].into_iter().map(|path|
+            watch_candidate_for_path(path, None).unwrap().unwrap())),
+        dirty: HashMap::new(), claimed: Arc::default(),
         groups, toast: None, task: None,
     };
     scheduler.apply_completion("one-batch", context, Completed {

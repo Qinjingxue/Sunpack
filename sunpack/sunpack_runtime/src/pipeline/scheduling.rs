@@ -3,7 +3,7 @@
 
 use super::{Cancellation, Origin};
 use crate::io::resource_lifecycle::IdleRayonPool;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::future::{poll_fn, Future};
@@ -583,22 +583,14 @@ impl<'a> RequestState<'a> {
 
     fn finished(&self) -> bool { self.next_id != 0 && self.tasks.is_empty() }
 
-    fn ready(&mut self, id: usize) -> Option<PollJob<'a>> {
-        let stage = self.tasks[&id].wake.stage.lock().unwrap().clone();
-        if let Some(stage) = stage.filter(|stage| !stage.cancel.cancelled()) {
-            if let Some(slot) = self.scheduler.acquire_or_queue(self.request, self.origin, id, &self.signals, stage.name) {
-                return Some(self.job(id, Some(slot)));
-            }
-            self.tasks.get_mut(&id).unwrap().status = Status::Queued;
-            None
-        } else { Some(self.job(id, None)) }
-    }
-
     fn job(&mut self, id: usize, slot: Option<Slot>) -> PollJob<'a> {
         let task = self.tasks.get_mut(&id).unwrap();
-        task.status = Status::Running { notified: false };
-        PollJob { id, slot, wake: Arc::clone(&task.wake), parked: Arc::clone(&task.future),
-            signals: self.signals.clone(), cancel: self.cancel.clone() }
+        let cancel = match std::mem::replace(&mut task.status, Status::Running { notified: false }) {
+            Status::Queued { cancel, .. } => cancel,
+            _ => self.cancel.clone(),
+        };
+        PollJob { slot, wake: Arc::clone(&task.wake), parked: Arc::clone(&task.future),
+            failure: None, cancel }
     }
 
     fn handle(&mut self, signal: Signal) -> Option<PollJob<'a>> {
@@ -608,20 +600,19 @@ impl<'a> RequestState<'a> {
                 let id = self.next_id;
                 self.next_id += 1;
                 let wake = Arc::new(TaskWake { id, pending: AtomicBool::new(false),
-                    tx: self.signals.clone(), stage: Mutex::default() });
+                    tx: self.signals.clone() });
                 self.tasks.insert(id, TaskState { wake,
                     future: Arc::new(Mutex::new(Some(future))), status: Status::Parked });
-                return self.ready(id);
+                return Some(self.job(id, None));
             }
             Signal::Wake(id) => {
                 if let Some(task) = self.tasks.get_mut(&id) {
                     task.wake.pending.store(false, Ordering::Release);
                     match &mut task.status {
-                        Status::Parked => return self.ready(id),
+                        Status::Parked => return Some(self.job(id, None)),
                         Status::Running { notified } => *notified = true,
-                        Status::Queued => {
-                            let cancelled = task.wake.stage.lock().unwrap().as_ref().is_some_and(|stage| stage.cancel.cancelled());
-                            if cancelled && self.scheduler.withdraw(self.request, self.origin, id) {
+                        Status::Queued { cancel, .. } => {
+                            if cancel.cancelled() && self.scheduler.withdraw(self.request, self.origin, id) {
                                 return Some(self.job(id, None));
                             }
                         }
@@ -633,10 +624,26 @@ impl<'a> RequestState<'a> {
                 // before its first poll still skips the operation in stage().
                 return Some(self.job(id, Some(slot)));
             }
-            Signal::Parked(id) => {
+            Signal::Parked(id, Some(StageIntent { name, cancel })) => {
+                let cancelled = cancel.cancelled();
+                let slot = if cancelled { None } else {
+                    self.scheduler.acquire_or_queue(self.request, self.origin, id, &self.signals, name)
+                };
+                let task = self.tasks.get_mut(&id).unwrap();
+                // Only a queued stage needs a cancellation wake. subscribe also
+                // wakes if cancellation raced with admission.
+                let queued = !cancelled && slot.is_none();
+                let subscription = if queued {
+                    let wake = Arc::clone(&task.wake);
+                    cancel.subscribe(move || wake.wake_by_ref())
+                } else { None };
+                task.status = Status::Queued { cancel, _subscription: subscription };
+                if !queued { return Some(self.job(id, slot)); }
+            }
+            Signal::Parked(id, None) => {
                 let task = self.tasks.get_mut(&id).unwrap();
                 if matches!(task.status, Status::Running { notified: true }) {
-                    return self.ready(id);
+                    return Some(self.job(id, None));
                 } else { task.status = Status::Parked; }
             }
             Signal::Done(id) => {
@@ -650,19 +657,16 @@ impl<'a> RequestState<'a> {
 }
 
 struct PollJob<'a> {
-    id: usize,
     slot: Option<Slot>,
     wake: Arc<TaskWake>,
     parked: Arc<Mutex<Option<Task<'a, ()>>>>,
-    signals: Signals,
+    failure: Option<io::Error>,
     cancel: Cancellation,
 }
 
 impl PollJob<'_> {
     fn fail_stage(mut self, error: io::Error) {
-        if let Some(stage) = self.wake.stage.lock().unwrap().as_ref() {
-            let _ = stage.failure.set(error);
-        }
+        self.failure = Some(error);
         drop(self.slot.take());
         self.poll();
     }
@@ -671,27 +675,26 @@ impl PollJob<'_> {
         let mut future = self.parked.lock().unwrap().take().unwrap();
         // A stage grant applies to this continuation only. External async wakes
         // resume as control work unless a new explicit stage boundary is reached.
-        let execution_cancel = if let Some(stage) = self.wake.stage.lock().unwrap().take() {
-            stage.granted.store(true, Ordering::Release);
-            stage.cancel.clone()
-        } else { self.cancel.clone() };
-        let previous = CURRENT_TASK.with(|task| task.replace(Some(Arc::clone(&self.wake))));
+        let previous = CURRENT_TASK.with(|task| task.replace(Some(PollContext {
+            identity: Arc::as_ptr(&self.wake).cast(), in_stage: self.slot.is_some(),
+            failure: self.failure, next: None,
+        })));
         let _current = CurrentTask(previous);
-        let _stage = CurrentStage(IN_STAGE.with(|active| active.replace(self.slot.is_some())));
         let waker = Waker::from(Arc::clone(&self.wake));
         // Spawner catches task panics and settles their Join before this returns.
-        let signal = match execution_cancel.run(|| future.as_mut().poll(&mut Context::from_waker(&waker))) {
+        let signal = match self.cancel.run(|| future.as_mut().poll(&mut Context::from_waker(&waker))) {
             Poll::Ready(()) => {
                 drop(future);
-                Signal::Done(self.id)
+                Signal::Done(self.wake.id)
             }
             Poll::Pending => {
                 *self.parked.lock().unwrap() = Some(future);
-                Signal::Parked(self.id)
+                let next = CURRENT_TASK.with(|task| task.borrow_mut().as_mut().unwrap().next.take());
+                Signal::Parked(self.wake.id, next)
             }
         };
         drop(self.slot);
-        let _ = self.signals.send(signal);
+        let _ = self.wake.tx.send(signal);
     }
 }
 
@@ -702,7 +705,7 @@ struct TaskState<'a> {
 }
 
 enum Status {
-    Queued,
+    Queued { cancel: Cancellation, _subscription: Option<crate::io::cancellation::Subscription> },
     Running { notified: bool },
     Parked,
 }
@@ -711,29 +714,33 @@ enum Signal {
     Spawned,
     Wake(usize),
     Granted(usize, Slot),
-    Parked(usize),
+    Parked(usize, Option<StageIntent>),
     Done(usize),
 }
 
 struct TaskWake {
-    stage: Mutex<Option<Arc<StageIntent>>>,
     id: usize,
     pending: AtomicBool,
     tx: Signals,
 }
 
+struct PollContext {
+    identity: *const (),
+    in_stage: bool,
+    failure: Option<io::Error>,
+    next: Option<StageIntent>,
+}
 thread_local! {
-    static CURRENT_TASK: RefCell<Option<Arc<TaskWake>>> = const { RefCell::new(None) };
-    static IN_STAGE: Cell<bool> = const { Cell::new(false) };
+    static CURRENT_TASK: RefCell<Option<PollContext>> = const { RefCell::new(None) };
 }
 /// Compare only within a synchronous scope. PollJob keeps this allocation
 /// alive even while Rayon runs another task on the same worker.
 pub(crate) fn current_task_identity() -> *const () {
-    CURRENT_TASK.with(|task| task.borrow().as_ref().map_or(std::ptr::null(), |wake| Arc::as_ptr(wake).cast()))
+    CURRENT_TASK.with(|task| task.borrow().as_ref().map_or(std::ptr::null(), |task| task.identity))
 }
 
 pub(crate) fn in_control_poll() -> bool {
-    CURRENT_TASK.with(|task| task.borrow().is_some()) && !in_stage()
+    CURRENT_TASK.with(|task| task.borrow().as_ref().is_some_and(|task| !task.in_stage))
 }
 
 /// Continue a short blocking phase in the current slot. After an async wait
@@ -742,49 +749,42 @@ pub(crate) async fn resume_stage(name: &'static str, cancel: &Cancellation) -> i
     if in_control_poll() { stage(name, cancel).await } else { cancel.check_io() }
 }
 
-pub(super) fn in_stage() -> bool { IN_STAGE.with(Cell::get) }
-struct CurrentStage(bool);
-impl Drop for CurrentStage {
-    fn drop(&mut self) { IN_STAGE.with(|active| active.set(self.0)); }
+pub(super) fn in_stage() -> bool {
+    CURRENT_TASK.with(|task| task.borrow().as_ref().is_some_and(|task| task.in_stage))
 }
-struct CurrentTask(Option<Arc<TaskWake>>);
+struct CurrentTask(Option<PollContext>);
 impl Drop for CurrentTask {
     fn drop(&mut self) { CURRENT_TASK.with(|task| { task.replace(self.0.take()); }); }
 }
 struct StageIntent {
     name: &'static str,
     cancel: Cancellation,
-    granted: AtomicBool,
-    failure: OnceLock<io::Error>,
 }
 
 /// The future owns its stack across this boundary. Only the synchronous stage
 /// continuation consumes blocking capacity; ordinary async wakeups do not.
 pub(crate) async fn stage(name: &'static str, cancel: &Cancellation) -> io::Result<()> {
-    let mut intent: Option<Arc<StageIntent>> = None;
-    let mut subscription = None;
-    poll_fn(|cx| {
+    let mut requested = false;
+    poll_fn(|_| CURRENT_TASK.with(|task| {
         cancel.check_io()?;
-        if let Some(error) = intent.as_ref().and_then(|stage| stage.failure.get()) {
-            return Poll::Ready(Err(io::Error::new(error.kind(), error.to_string())));
-        }
-        if intent.as_ref().is_some_and(|stage| stage.granted.load(Ordering::Acquire)) {
-            return Poll::Ready(Ok(()));
-        }
-        let Some(task) = CURRENT_TASK.with(|task| task.borrow().clone()) else {
+        let mut current = task.borrow_mut();
+        let Some(task) = current.as_mut() else {
             // Synchronous helpers/tests outside a request already own their caller.
             return Poll::Ready(Ok(()));
         };
-        if intent.is_none() {
-            let stage = Arc::new(StageIntent { name, cancel: cancel.clone(), granted: AtomicBool::new(false), failure: OnceLock::new() });
-            *task.stage.lock().unwrap() = Some(Arc::clone(&stage));
-            intent = Some(stage);
-            let wake = cx.waker().clone();
-            subscription = cancel.subscribe(move || wake.wake_by_ref());
-            cx.waker().wake_by_ref();
+        if !requested {
+            // Parked delivers the intent to the driver in the same event.
+            task.next = Some(StageIntent { name, cancel: cancel.clone() });
+            requested = true;
+        } else if let Some(error) = task.failure.take() {
+            return Poll::Ready(Err(error));
+        } else if task.in_stage && task.next.is_none() {
+            // A fresh poll owns the grant. A second poll of this future
+            // inside the requesting continuation must still yield.
+            return Poll::Ready(Ok(()));
         }
         Poll::Pending
-    }).await
+    })).await
 }
 
 impl Wake for TaskWake {

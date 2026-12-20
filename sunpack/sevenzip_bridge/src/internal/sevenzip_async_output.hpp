@@ -249,16 +249,13 @@ namespace sunpack::sevenzip
             FileState(
                 JobStatePtr state,
                 std::filesystem::path file_path,
-                UInt32 archive_index,
                 std::size_t trace,
                 const ArchiveItemMetadata &file_metadata)
-                : item_index(archive_index),
-                  trace_index(trace),
+                : trace_index(trace),
                   job(std::move(state)),
                   path(std::move(file_path)),
                   metadata(file_metadata) {}
 
-            const UInt32 item_index = 0;
             const std::size_t trace_index = 0;
 
             // finish_job synchronizes with the last close. Once the decoder
@@ -452,7 +449,6 @@ namespace sunpack::sevenzip
         FileStatePtr make_file(
             const JobStatePtr &job,
             std::filesystem::path path,
-            UInt32 item_index,
             std::size_t trace_index,
             const ArchiveItemMetadata &metadata = {},
             ReplayFile *replay = nullptr,
@@ -460,7 +456,7 @@ namespace sunpack::sevenzip
         {
             assert(job);
             auto file = std::make_shared<FileState>(
-                job, std::move(path), item_index, trace_index, metadata);
+                job, std::move(path), trace_index, metadata);
             file->replay = replay;
             // Partial sectors require an extra EOF update. Amortize it over
             // a longer stream. Unknown lengths can start direct on a full block.
@@ -486,9 +482,17 @@ namespace sunpack::sevenzip
             return file;
         }
 
-        static void save_drained_receipt(FileState &file, ExtractionReplay &saved) {
+        static void save_file_receipt(FileState &file, ReplayFile &receipt) noexcept
+        {
             assert(file.closed.load(std::memory_order_relaxed));
-            save_file_receipt(file, saved.files[file.item_index]);
+            if (receipt.path.empty()) receipt.path = std::move(file.path);
+            receipt.created = receipt.created || file.output_created;
+            receipt.written = std::move(file.written_ranges_);
+            receipt.complete = receipt.complete ||
+                (file.hresult == S_OK && file.decoder_succeeded.load(std::memory_order_relaxed));
+            receipt.has_mtime = file.has_mtime_ns;
+            receipt.mtime = file.mtime_ns;
+            receipt.padded_eof = file.padded_eof;
         }
 
         std::size_t idle_memory_bytes() noexcept {
@@ -935,18 +939,6 @@ namespace sunpack::sevenzip
         }
 
     private:
-        static void save_file_receipt(FileState &file, ReplayFile &receipt) noexcept
-        {
-            if (receipt.path.empty()) receipt.path = std::move(file.path);
-            receipt.created = receipt.created || file.output_created;
-            receipt.written = std::move(file.written_ranges_);
-            receipt.complete = receipt.complete ||
-                (file.hresult == S_OK && file.decoder_succeeded.load(std::memory_order_relaxed));
-            receipt.has_mtime = file.has_mtime_ns;
-            receipt.mtime = file.mtime_ns;
-            receipt.padded_eof = file.padded_eof;
-        }
-
         void trim_free_payloads_locked(std::size_t remaining, std::size_t max_payload = kStreamBufferSize) noexcept
         {
             // Producers take from the back. Preserve their nearest buffers

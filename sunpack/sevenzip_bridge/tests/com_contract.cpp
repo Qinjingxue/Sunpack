@@ -250,7 +250,7 @@ void check_completed_outputs_release_past_decoder_failure()
         // Close-only jobs share the same FIFO with one writer. Draining this
         // sentinel proves all earlier closes have completed before the sweep.
         const auto sentinel_job = writer->make_job();
-        const auto sentinel = writer->make_file(sentinel_job, (root / L"sentinel").wstring(), 0, 0);
+        const auto sentinel = writer->make_file(sentinel_job, (root / L"sentinel").wstring(), 0);
         writer->close_file(sentinel);
         check(writer->finish_job(sentinel_job) == S_OK, "all earlier output closes drained");
         {
@@ -831,6 +831,11 @@ void check_output_path_reservations()
     std::printf("Async output path reservations\n");
     const auto root = std::filesystem::temp_directory_path() /
         (L"sunpack-reserved-paths-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const auto mapped = safe_relative_item_path(L"./long-directory-name//NUL .txt\\a:b?./");
+    check(mapped && mapped->native() == L"long-directory-name\\_NUL .txt\\a_b__" &&
+          !safe_relative_item_path(L"a/..\\b") && !safe_relative_item_path(L"C:foo") &&
+          !safe_relative_item_path(L"\\root") && !safe_relative_item_path(L"./."),
+          "mixed separators preserve component mapping and reject non-relative or empty names");
     OutputPathAllocator paths(root);
     const std::filesystem::path original = L"entry.txt";
     check(paths.allocate(original, true) == original, "first output keeps original name");

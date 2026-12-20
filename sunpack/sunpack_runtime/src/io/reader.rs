@@ -770,7 +770,7 @@ impl Drop for FileSource {
             shards &= shards - 1;
             if let Ok(mut shard) = manager.cache_shards[index].lock() {
                 if shard.remove_source(self.identity.source_id) {
-                    shard.compact_stale_orders();
+                    shard.compact_stale_orders(false);
                 }
             }
         }
@@ -928,9 +928,7 @@ impl ByteSource for FileSource {
         }
         let len = len.min((self.len() - offset) as usize);
         if len > MAX_CACHEABLE_READ_BYTES {
-            let data = self.with_file(|file| read_file_at(file, offset, len))?;
-
-            return Ok(data);
+            return self.with_file(|file| read_file_at(file, offset, len));
         }
 
         let mut output = crate::io::resource_error::bytes_with_capacity(len)?;
@@ -947,9 +945,7 @@ impl ByteSource for FileSource {
         }
         let len = buffer.len().min((self.len() - offset) as usize);
         if len > MAX_CACHEABLE_READ_BYTES {
-            let count = self.with_file(|file| positional_read(file, &mut buffer[..len], offset))?;
-
-            return Ok(count);
+            return self.with_file(|file| positional_read(file, &mut buffer[..len], offset));
         }
 
         let mut written = 0usize;
@@ -983,9 +979,7 @@ impl ByteSource for FileSource {
             return Ok(Vec::new());
         }
         let len = len.min((self.len() - offset) as usize);
-        let data = self.with_file(|file| read_file_at(file, offset, len))?;
-
-        Ok(data)
+        self.with_file(|file| read_file_at(file, offset, len))
     }
 
     fn read_direct_into_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
@@ -994,9 +988,7 @@ impl ByteSource for FileSource {
             return Ok(0);
         }
         let len = buffer.len().min((self.len() - offset) as usize);
-        let count = self.with_file(|file| positional_read(file, &mut buffer[..len], offset))?;
-
-        Ok(count)
+        self.with_file(|file| positional_read(file, &mut buffer[..len], offset))
     }
 }
 
@@ -1193,7 +1185,7 @@ impl CacheShard {
         true
     }
 
-    fn compact_stale_orders(&mut self) {
+    fn compact_stale_orders(&mut self, release_small: bool) {
         // Payloads are freed immediately. Rebuild the order only when enough
         // obsolete keys can pay for visiting the live keys too.
         for queue in [&mut self.hot, &mut self.general] {
@@ -1210,13 +1202,18 @@ impl CacheShard {
                 });
                 queue.stale = 0;
             }
-            crate::collections::trim_deque(&mut queue.order);
+            if release_small || queue.order.capacity() > 16 {
+                crate::collections::trim_deque(&mut queue.order);
+            }
         }
-        // Targeted cleanup already runs outside the block-read hot path.
-        // Release empty allocations and shrink large sparse indexes while
-        // unrelated readers keep their entries and borrowed data.
-        crate::collections::trim_map(&mut self.entries);
-        crate::collections::trim_map(&mut self.by_source);
+        // A short probe often empties a shard. Keep only small backing
+        // allocations between files, never the data, paths or source IDs.
+        if release_small || self.entries.capacity() > 16 {
+            crate::collections::trim_map(&mut self.entries);
+        }
+        if release_small || self.by_source.capacity() > 16 {
+            crate::collections::trim_map(&mut self.by_source);
+        }
     }
 }
 
@@ -1256,7 +1253,7 @@ impl ReaderManager {
             for source_id in source_ids {
                 shard.remove_source(source_id);
             }
-            shard.compact_stale_orders();
+            shard.compact_stale_orders(true);
         }
         Ok(())
     }
@@ -1428,6 +1425,7 @@ pub(crate) fn clear_idle_reader_bookkeeping() {
     }
     for shard in &manager.cache_shards {
         if let Ok(mut shard) = shard.lock() {
+            shard.compact_stale_orders(true);
             if shard.loads.is_empty() {
                 shard.loads.shrink_to_fit();
             }

@@ -1090,7 +1090,7 @@ fn scan_diagnostics_do_not_override_watch_completion() {
     }];
     // Scan diagnostics cannot override an archive result even when they
     // resolve to the same owner.
-    assert!(completion_input_errors(&errors, &outputs, &HashMap::new(), &[]).is_empty());
+    assert!(completion_input_errors(&errors, &outputs, &HashMap::new(), &HashMap::new()).is_empty());
     errors.push(InputError {
         path: nested.into(),
         message: "embedded read failed".into(),
@@ -1098,7 +1098,7 @@ fn scan_diagnostics_do_not_override_watch_completion() {
         failure: Some(Box::new(crate::pipeline::Failure::new(FailureKind::FilesystemError, "embedded read failed"))),
         scan_operation: None,
     });
-    let paths = completion_input_errors(&errors, &outputs, &HashMap::new(), &[]);
+    let paths = completion_input_errors(&errors, &outputs, &HashMap::new(), &HashMap::new());
     assert_eq!(paths.len(), 2);
     assert_eq!(paths[&key(root)].failure.as_ref().unwrap().kind, FailureKind::FilesystemError);
     assert_eq!(paths[&key(nested)].message, "embedded read failed");
@@ -1113,21 +1113,29 @@ fn scan_diagnostics_do_not_override_watch_completion() {
                 file_id: String::new(), change_usn: 0, change_reasons: None,
             },
         });
+    // A residual peer arriving first cannot replace an exact source error
+    // or hide it by using the same catalog stem in another directory.
     let errors = [
-        InputError {
-            path: inputs[1].path.as_str().into(), message: "admitted source".into(),
-            kind: InputErrorKind::EmbeddedDiscovery, failure: None,
-            scan_operation: None,
-        },
         InputError {
             path: r"C:\watch\series.002".into(), message: "residual peer".into(),
             kind: InputErrorKind::EmbeddedDiscovery, failure: None,
             scan_operation: None,
         },
+        InputError {
+            path: inputs[0].path.as_str().into(), message: "admitted source".into(),
+            kind: InputErrorKind::EmbeddedDiscovery, failure: None,
+            scan_operation: None,
+        },
     ];
-    let paths = completion_input_errors(&errors, &BTreeMap::new(), &HashMap::new(), &inputs);
-    assert_eq!(paths[&watch_path_key(&inputs[0].path)].message, "residual peer");
-    assert_eq!(paths[&watch_path_key(&inputs[1].path)].message, "admitted source");
+    let paths = completion_input_errors(&errors, &BTreeMap::new(), &HashMap::new(), &admitted_inputs(inputs.clone()));
+    assert_eq!(paths[&watch_path_key(&inputs[0].path)].message, "admitted source");
+    assert_eq!(paths[&watch_path_key(&inputs[1].path)].message, "residual peer");
+}
+
+pub(super) fn admitted_inputs(rows: impl IntoIterator<Item = WatchCandidateRow>) -> HashMap<String, AdmittedInput> {
+    rows.into_iter().map(|candidate| (watch_path_key(&candidate.path), AdmittedInput {
+        candidate, quiet: quiet::Activity::default(),
+    })).collect()
 }
 
 pub(super) fn completion_archive(path: &str, depth: usize, kind: Option<FailureKind>) -> ArchiveResult {
@@ -1720,13 +1728,13 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
         .map(|(id, pending)| (id.clone(), Some(pending.candidate.clone()))).collect();
     pending.get_mut(&changed).unwrap().candidate.observation.change_usn += 1;
     pending.get_mut(&changed).unwrap().candidate.size += 1;
-    let mut inputs = Vec::new();
-    let mut trackers = HashMap::new();
+    let mut inputs = HashMap::new();
     let claimed = Mutex::new(ClaimedSources { candidates: captured, ..Default::default() });
-    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &claimed, &mut inputs, &mut trackers,
+    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &claimed, &mut inputs,
         |_, _| panic!("a newer or unobservable sibling must remain pending"));
     let mut captured = claimed.into_inner().unwrap().candidates;
-    let tracker = trackers.remove(&watch_path_key("split.002")).unwrap();
+    let input = inputs.remove(&watch_path_key("split.002")).unwrap();
+    let tracker = input.quiet;
     let learned = tracker.summary().seconds;
     assert_eq!(tracker.sample_count(), 4);
     assert_eq!(tracker.summary().cadence, 5.0);
@@ -1735,9 +1743,8 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     assert_eq!(tracker.sample_count(), 5);
     assert_eq!(tracker.summary().cadence, 1.0);
     assert!(tracker.summary().seconds < learned);
-    assert!(trackers.is_empty());
-    assert_eq!(inputs.len(), 1);
-    assert_eq!(inputs[0].path, "split.002");
+    assert!(inputs.is_empty());
+    assert_eq!(input.candidate.path, "split.002");
     assert_eq!(pending.len(), 1);
     assert_eq!(unpublished, HashSet::from([changed.clone()]));
     assert!(due.is_empty());

@@ -5101,6 +5101,7 @@ struct RequestClaim {
     origin: Origin,
     paths: HashMap<String, ClaimPath>,
     has_aliases: bool,
+    watch_keys: HashMap<String, String>,
     directories: HashSet<String>,
     objects: HashMap<(u64, [u8; 16]), usize>,
 }
@@ -5111,6 +5112,7 @@ impl RequestClaim {
             origin,
             paths: HashMap::new(),
             has_aliases: false,
+            watch_keys: HashMap::new(),
             directories: HashSet::new(),
             objects: HashMap::new(),
         }
@@ -5122,16 +5124,24 @@ impl RequestClaim {
                 .insert(input.key.trim_end_matches('\\').to_owned());
         }
         self.has_aliases |= input.alias;
+        // Watch completions carry the selected spelling. Only noncanonical
+        // spellings need a reverse lookup, including extended Windows paths.
+        if self.origin == Origin::Watch && (input.alias || input.path.as_os_str().as_encoded_bytes().starts_with(br"\\?\")) {
+            self.watch_keys.insert(path_key(&input.path.to_string_lossy()), input.key.clone());
+        }
         match self.paths.entry(input.key) {
             std::collections::hash_map::Entry::Vacant(entry) => {
                 if let Some(identity) = input.object {
                     *self.objects.entry(identity).or_default() += 1;
                 }
-                entry.insert(ClaimPath { path: input.path, watch_aliases: Vec::new(), object: input.object });
+                entry.insert(ClaimPath { path: input.path, watch_aliases: BTreeMap::new(), object: input.object });
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if self.origin == Origin::Watch && entry.get().path != input.path {
-                    entry.get_mut().watch_aliases.push(input.path);
+                    let spelling = path_key(&input.path.to_string_lossy());
+                    if spelling != path_key(&entry.get().path.to_string_lossy()) {
+                        entry.get_mut().watch_aliases.insert(spelling, input.path);
+                    }
                 }
             }
         }
@@ -5189,7 +5199,7 @@ impl RequestClaim {
 
 struct ClaimPath {
     path: PathBuf,
-    watch_aliases: Vec<PathBuf>,
+    watch_aliases: BTreeMap<String, PathBuf>,
     object: Option<(u64, [u8; 16])>,
 }
 
@@ -5244,33 +5254,29 @@ impl Engine {
         let Some(claim) = state.requests.get_mut(&request) else { return; };
         if claim.origin != Origin::Watch || !claim.directories.is_empty() { return; }
         let mut changed = false;
-        let (claimed, objects) = (&mut claim.paths, &mut claim.objects);
-        let mut retire_object = |identity| {
-            changed = true;
-            if let Some(identity) = identity {
-                let count = objects.get_mut(&identity).expect("claimed file identity");
-                *count -= 1;
-                if *count == 0 { objects.remove(&identity); }
-            }
-        };
-        if claim.has_aliases {
-            // Keep the canonical claim until each selected spelling retires.
-            claimed.retain(|_, input| {
-                input.watch_aliases.retain(|path| !paths.contains(&path_key(&path.to_string_lossy())));
-                if !paths.contains(&path_key(&input.path.to_string_lossy())) { return true; }
-                if let Some(alias) = input.watch_aliases.pop() {
-                    input.path = alias;
-                    true
-                } else {
-                    retire_object(input.object);
-                    false
+        for path in paths {
+            let alias = claim.watch_keys.remove(path);
+            let key = alias.as_ref().unwrap_or(path);
+            if alias.is_some() || !claim.watch_keys.is_empty() {
+                // A canonical name may retire before its selected aliases.
+                // Visit only this claim, never the rest of the Watch batch.
+                let Some(input) = claim.paths.get_mut(key) else { continue };
+                if input.watch_aliases.remove(path).is_some() { continue; }
+                if path_key(&input.path.to_string_lossy()) != *path { continue; }
+                if let Some((_, next)) = input.watch_aliases.pop_first() {
+                    input.path = next;
+                    continue;
                 }
-            });
-        } else {
-            for path in paths {
-                if let Some(input) = claimed.remove(path) { retire_object(input.object); }
+            }
+            let Some(input) = claim.paths.remove(key) else { continue };
+            changed = true;
+            if let Some(identity) = input.object {
+                let count = claim.objects.get_mut(&identity).expect("claimed file identity");
+                *count -= 1;
+                if *count == 0 { claim.objects.remove(&identity); }
             }
         }
+        if claim.watch_keys.capacity() > 256 { crate::collections::trim_map(&mut claim.watch_keys); }
         if !changed { return; }
         if claim.paths.is_empty() {
             state.requests.remove(&request);

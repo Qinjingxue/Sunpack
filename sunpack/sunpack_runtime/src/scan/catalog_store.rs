@@ -1,5 +1,5 @@
 //! Disposable filename cache. Reuses the Watch journal writer on a separate stream.
-use super::catalog::{CatalogRowView, GeneratedBaseline, ScopeCatalog};
+use super::catalog::{CatalogInput, CatalogRowView, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
 use super::directory::DirectoryEntryRecord;
 use crate::io::scratch::Spool;
 use crate::path_keys::path_key;
@@ -33,27 +33,23 @@ struct StoredRow {
     is_dir: bool,
     size: Option<u64>,
     mtime_ns: Option<u64>,
-    observed: Option<(u64, f64, String, i64)>,
+    observed: Option<Box<NativeWatchObservation>>,
     generated: Option<Box<GeneratedBaseline>>,
 }
 impl StoredRow {
     fn insert(self, catalog: &mut ScopeCatalog) {
         let key: Arc<str> = Arc::from(path_key(&self.path));
-        catalog.insert_key(Arc::clone(&key), DirectoryEntryRecord {
+        catalog.insert_row(Arc::clone(&key), DirectoryEntryRecord {
             path: self.path,
             is_dir: self.is_dir,
             size: self.size,
             mtime_ns: self.mtime_ns,
             ..DirectoryEntryRecord::default()
-        });
+        }, CatalogInput::Replay(self.observed));
         if let Some(baseline) = self.generated {
             catalog.set_generated(&key, *baseline);
         } else {
             catalog.generated.remove(key.as_ref());
-        }
-        if let Some((size, mtime, id, usn)) = self.observed {
-            let row = catalog.rows.get_mut(key.as_ref()).unwrap();
-            row.remember_observation(size, mtime, &id, usn, true);
         }
     }
 }

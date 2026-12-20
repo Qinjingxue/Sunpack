@@ -23,9 +23,9 @@ fn checkpoint_reopens_the_live_catalog_but_leaves_the_closed_catalog_recoverable
 }
 
 #[test]
-fn saved_catalog_rows_keep_the_legacy_messagepack_format() {
+fn replay_replaces_observations_and_generated_baselines_in_full() {
     #[derive(Serialize)]
-    struct LegacyRow {
+    struct SavedRow {
         path: &'static str,
         is_dir: bool,
         size: Option<u64>,
@@ -37,7 +37,7 @@ fn saved_catalog_rows_keep_the_legacy_messagepack_format() {
     }
 
     let rows = [
-        LegacyRow {
+        SavedRow {
             path: r"C:\Catalog\Output",
             is_dir: true,
             size: None,
@@ -45,13 +45,21 @@ fn saved_catalog_rows_keep_the_legacy_messagepack_format() {
             observed: None,
             generated: None,
         },
-        LegacyRow {
+        SavedRow {
             path: r"C:\Catalog\Output\Archive.Bin",
             is_dir: false,
             size: Some(42),
             mtime_ns: Some(10_000_000_000),
-            observed: Some((42, 10.0, "file-id".into(), 7)),
+            observed: Some((42, 10.0, "0123456789abcdef".into(), 7)),
             generated: Some((42, 10.0, "file-id".into(), 6)),
+        },
+        SavedRow {
+            path: r"C:\Catalog\Output\Archive.Bin",
+            is_dir: false,
+            size: Some(0),
+            mtime_ns: Some(11_000_000_000),
+            observed: None,
+            generated: None,
         },
     ];
     let mut catalog = ScopeCatalog::default();

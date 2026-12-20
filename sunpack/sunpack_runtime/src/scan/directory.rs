@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
-use super::catalog::{catalog_stem, CatalogRow, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
+use super::catalog::{catalog_stem, CatalogInput, CatalogRow, GeneratedBaseline, NativeWatchObservation, ScopeCatalog};
 use super::path_filter::{FilterPath, PathRule, PathRuleScratch};
 use super::scope::NativeDiscoveryScope;
 use crate::core::config::NumericBounds;
@@ -1826,7 +1826,7 @@ impl NativeWatchCatalog {
             }
             return;
         }
-        table.insert_transient(
+        table.insert_row(
             Arc::from(key.as_str()),
             DirectoryEntryRecord {
                 path: path.to_owned(),
@@ -1836,6 +1836,7 @@ impl NativeWatchCatalog {
                 relation_member_eligible: false,
                 relation_anchor: None,
             },
+            CatalogInput::Transient,
         );
         table.rows.get_mut(key.as_str()).unwrap()
             .remember_observation(size, mtime, file_id, change_usn, phase_boundary);
@@ -2334,7 +2335,7 @@ fn apply_catalog_scan(
             if changed.is_some() {
                 changed_keys.push(Arc::clone(&key));
             }
-            catalog.insert_key(Arc::clone(&key), record);
+            catalog.insert_row(Arc::clone(&key), record, CatalogInput::Scan);
             if baseline { catalog.admit_member(&key, true, None); }
             if let Some((size, mtime, observed)) = observation {
                 if baseline { catalog.set_generated(&key, GeneratedBaseline::new(size, mtime, &observed.file_id, observed.change_usn)); }

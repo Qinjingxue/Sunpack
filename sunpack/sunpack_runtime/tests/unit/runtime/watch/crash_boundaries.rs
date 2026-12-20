@@ -351,7 +351,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             max_depth: usize::MAX,
             deep: false,
             root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
-            inputs: vec![old, same], quiet: HashMap::new(), dirty, claimed: captured, groups, toast: None, task: None,
+            inputs: tests::admitted_inputs([old, same]), dirty, claimed: captured, groups, toast: None, task: None,
         }, Completed { cancelled: true, result: Err(io::Error::other("cancelled owner")),
              outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.len(), 1);
@@ -388,7 +388,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             scheduler.apply_completion("claim", CompletionContext {
                 max_depth: usize::MAX, deep: false, root: key(&watched), recovery: None,
                 password_scope: watched.clone(), password_signature: Arc::default(),
-                inputs: vec![candidate], quiet: HashMap::new(), dirty: HashMap::new(),
+                inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(),
                 claimed: Arc::new(Mutex::new(claimed)), toast: None, task: None,
                 groups: group.members.iter().map(|path| (watch_path_key(path), Arc::clone(&group))).collect(),
             }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
@@ -432,7 +432,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             scheduler.apply_completion("late-old-failure", CompletionContext {
             max_depth: usize::MAX,
                 deep: false, root: key(&watched), recovery: None, password_scope: watched.clone(), password_signature: Arc::default(),
-                inputs: vec![candidate.clone()], quiet: HashMap::new(), dirty: HashMap::new(),
+                inputs: tests::admitted_inputs([candidate.clone()]), dirty: HashMap::new(),
                 claimed: Arc::default(), groups: HashMap::new(), toast: None, task: None,
             }, Completed { cancelled: false, result: Ok(outcome),
                  outputs: BTreeMap::new() }).unwrap();

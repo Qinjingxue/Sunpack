@@ -32,6 +32,7 @@
 #include <mutex>
 
 #include <string>
+#include <string_view>
 #include <stdexcept>
 
 #include <unordered_set>
@@ -586,7 +587,7 @@ namespace sunpack::sevenzip
 
     // CON/PRN/AUX/NUL/COM1-9/LPT1-9 are reserved with any extension ("con.txt")
     // and with spaces before the extension ("nul .txt").
-    inline bool is_windows_reserved_device_name(const std::wstring &part)
+    inline bool is_windows_reserved_device_name(std::wstring_view part)
     {
         std::size_t stem = part.find(L'.');
         if (stem == std::wstring::npos)
@@ -624,64 +625,38 @@ namespace sunpack::sevenzip
     // spaces and device names would create entries ordinary tools cannot remove,
     // and the remaining characters fail the item.  Mirror 7-Zip's extractor:
     // replace them with '_' and prefix reserved device names.
-    inline void make_windows_safe_path_part(std::wstring &part)
+    inline void make_windows_safe_path_part(std::wstring_view part, std::wstring &output)
     {
-        for (auto &value : part)
-        {
-            if (is_windows_invalid_name_char(value))
-            {
-                value = L'_';
-            }
-        }
-        for (std::size_t index = part.size(); index > 0 && (part[index - 1] == L'.' || part[index - 1] == L' '); --index)
-        {
-            part[index - 1] = L'_';
-        }
-        if (is_windows_reserved_device_name(part))
-        {
-            part.insert(part.begin(), L'_');
-        }
+        if (!output.empty()) output.push_back(L'\\');
+        const auto start = output.size();
+        for (const auto value : part)
+            output.push_back(is_windows_invalid_name_char(value) ? L'_' : value);
+        for (auto i = output.size(); i > start && (output[i - 1] == L'.' || output[i - 1] == L' '); --i)
+            output[i - 1] = L'_';
+        if (is_windows_reserved_device_name(std::wstring_view(output).substr(start)))
+            output.insert(start, 1, L'_');
     }
 
-    inline std::optional<std::filesystem::path> safe_relative_item_path(std::filesystem::path candidate)
+    inline std::optional<std::filesystem::path> safe_relative_item_path(const std::filesystem::path &candidate)
     {
-        if (candidate.empty() || candidate.has_root_path())
+        if (candidate.empty() || candidate.has_root_path()) return std::nullopt;
+
+        // Keep the filesystem root check, but avoid a path and a string
+        // allocation for each component of a nested member.
+        std::wstring_view remaining = candidate.native();
+        std::wstring normalized;
+        normalized.reserve(remaining.size());
+        while (!remaining.empty())
         {
-
-            return std::nullopt;
+            const auto separator = remaining.find_first_of(L"/\\");
+            const auto part = remaining.substr(0, separator);
+            if (part == L"..") return std::nullopt;
+            if (!part.empty() && part != L".") make_windows_safe_path_part(part, normalized);
+            if (separator == std::wstring_view::npos) break;
+            remaining.remove_prefix(separator + 1);
         }
-
-        std::filesystem::path normalized;
-
-        for (const auto &part : candidate)
-        {
-
-            auto text = part.wstring();
-
-            if (text.empty() || text == L"." || text == L"/" || text == L"\\")
-            {
-
-                continue;
-            }
-
-            if (text == L"..")
-            {
-
-                return std::nullopt;
-            }
-
-            make_windows_safe_path_part(text);
-
-            normalized /= text;
-        }
-
-        if (normalized.empty())
-        {
-
-            return std::nullopt;
-        }
-
-        return normalized;
+        if (normalized.empty()) return std::nullopt;
+        return std::filesystem::path(std::move(normalized));
     }
 
     class ExtractToDiskCallback final : public CMyUnknownImp, public IArchiveExtractCallback, public ICryptoGetTextPassword
@@ -850,7 +825,11 @@ namespace sunpack::sevenzip
                 replay_->initialized = true;
                 output_paths_->preserve_replay();
                 try {
-                    for (const auto &state : async_files_) AsyncFileWriter::save_drained_receipt(*state, *replay_);
+                    for (const auto &state : async_files_)
+                    {
+                        const auto index = output_trace_.items[state->trace_index].index;
+                        AsyncFileWriter::save_file_receipt(*state, replay_->files[index]);
+                    }
                     for (const auto &item : output_trace_.items)
                         if (!item.is_dir && item.done && !item.output_path.empty()) {
                             auto [entry, inserted] = replay_->files.try_emplace(item.index);
@@ -1167,7 +1146,7 @@ namespace sunpack::sevenzip
             if (async_files_.size() == async_files_.capacity())
                 async_files_.reserve((std::min)(next_snapshot_sweep_, 2 * (async_files_.size() + 1)));
             auto file = async_writer_->make_file(
-                async_job_, std::move(target), index, current_trace_index_, metadata, receipt, expected_size);
+                async_job_, std::move(target), current_trace_index_, metadata, receipt, expected_size);
             async_files_.push_back(file);
             CMyComPtr<ISequentialOutStream> stream_owner(new AsyncFileOutStream(async_writer_, std::move(file)));
             *outStream = stream_owner.Detach();

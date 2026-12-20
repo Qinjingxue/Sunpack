@@ -97,7 +97,7 @@ bool write_same_file_concurrently(const std::filesystem::path& directory) {
     times.defined |= ArchiveItemMetadata::Attributes;
     times.attributes = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE;
     const auto file = writer->make_file(
-        job, (directory / L"parallel.bin").wstring(), 0, 0, times);
+        job, (directory / L"parallel.bin").wstring(), 0, times);
     CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
     // Start with a partial buffer and then grow it before submission. The
     // content check below also verifies the staged prefix survives growth.
@@ -151,7 +151,7 @@ bool write_zero_length_file(const std::filesystem::path& directory) {
     // 1965 is representable on disk but not by the unsigned Unix-ns inventory.
     times.modification = FILETIME{0x4EF30000, 0x019816FE};
     const auto file = writer.make_file(
-        job, (directory / L"empty.bin").wstring(), 1, 1, times);
+        job, (directory / L"empty.bin").wstring(), 1, times);
     // Force close to finish before the decoder result, without a timing race
     // or sleep. Other tests record the result before close and miss this case.
     writer.close_file(file);
@@ -177,7 +177,7 @@ bool file_opened_by_its_tail_has_exact_contents(const std::filesystem::path& dir
     AsyncFileWriter writer;
     const auto job = writer.make_job();
     const auto path = directory / L"tail-only.bin";
-    const auto file = writer.make_file(job, path.wstring(), 0, 0);
+    const auto file = writer.make_file(job, path.wstring(), 0);
     const auto size = static_cast<UInt32>(expected.size());
     UInt32 processed = 0;
     if (writer.write(file, expected.data(), size, &processed) != S_OK || processed != size) return false;
@@ -211,13 +211,13 @@ bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directo
         }
     });
     const auto blocked_job = writer.make_job();
-    const auto blocked = writer.make_file(blocked_job, blocked_path.wstring(), 0, 0);
+    const auto blocked = writer.make_file(blocked_job, blocked_path.wstring(), 0);
     writer.close_file(blocked);
     const bool began = entered_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     auto sibling = std::async(std::launch::async, [&] {
         writer.cancel_job(blocked_job);
         const auto job = writer.make_job();
-        const auto file = writer.make_file(job, (directory / L"independent-open.bin").wstring(), 0, 0);
+        const auto file = writer.make_file(job, (directory / L"independent-open.bin").wstring(), 0);
         const unsigned char payload = 0x73;
         UInt32 processed = 0;
         writer.write(file, &payload, 1, &processed);
@@ -248,7 +248,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
     });
     const auto closes = writer.make_job();
     for (unsigned i = 0; i < 3; ++i) {
-        auto file = writer.make_file(closes, (directory / (L"close-latch-" + std::to_wstring(i))).wstring(), i, i);
+        auto file = writer.make_file(closes, (directory / (L"close-latch-" + std::to_wstring(i))).wstring(), i);
         writer.close_file(file);
     }
     bool full = false;
@@ -257,7 +257,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
         full = gate.wait_for(lock, std::chrono::seconds(5), [&] { return entered >= 2; });
     }
     const auto job = writer.make_job();
-    const auto file = writer.make_file(job, (directory / L"write-during-close.bin").wstring(), 0, 0);
+    const auto file = writer.make_file(job, (directory / L"write-during-close.bin").wstring(), 0);
     // A full block enters IOCP without requesting close.
     const std::vector<unsigned char> payload(1U << 20, 0x73);
     UInt32 processed = 0;
@@ -310,7 +310,7 @@ bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::pa
         [](void* context) noexcept { ++static_cast<Latch*>(context)->ended; }});
     if (writer.finish_job(writer.make_job(), &cpu) != S_OK || latch.began || latch.ended) return false;
     const auto job = writer.make_job();
-    const auto file = writer.make_file(job, path, 0, 0);
+    const auto file = writer.make_file(job, path, 0);
     writer.close_file(file);
     return writer.finish_job(job, &cpu) == S_OK && latch.began == 1 && latch.ended == 1 &&
         writer.take_file_snapshot(file).closed;
@@ -328,9 +328,9 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     auto released = release.get_future();
     AsyncFileWriter writer(std::make_shared<VolumeState>("test:queue", false), config);
     const auto job = writer.make_job();
-    const auto first = writer.make_file(job, first_path, 0, 0);
-    const auto queued = writer.make_file(job, (directory / L"queue-close.bin").wstring(), 1, 1);
-    const auto output = writer.make_file(job, output_path.wstring(), 2, 2);
+    const auto first = writer.make_file(job, first_path, 0);
+    const auto queued = writer.make_file(job, (directory / L"queue-close.bin").wstring(), 1);
+    const auto output = writer.make_file(job, output_path.wstring(), 2);
     writer.set_open_probe_for_test([&](const std::wstring& path) {
         if (path == first_path) {
             entered.set_value();
@@ -375,7 +375,7 @@ bool timestamp_failure_does_not_fail_content(const std::filesystem::path& direct
     times.modification = FILETIME{0, 0x80000000}; // outside Windows' valid time range
     const auto job = writer.make_job();
     const auto path = directory / L"invalid-time.bin";
-    const auto file = writer.make_file(job, path.wstring(), 0, 0, times);
+    const auto file = writer.make_file(job, path.wstring(), 0, times);
     const unsigned char payload[] = {1, 2, 3};
     std::uint32_t processed = 0;
     if (writer.write(file, payload, sizeof(payload), &processed) != S_OK || processed != sizeof(payload))
@@ -390,7 +390,7 @@ bool timestamp_failure_does_not_fail_content(const std::filesystem::path& direct
 
     const auto next_job = writer.make_job(0, nullptr, false);
     const auto next_path = directory / L"valid-time.bin";
-    const auto next = writer.make_file(next_job, next_path.wstring(), 1, 1, historical_times());
+    const auto next = writer.make_file(next_job, next_path.wstring(), 1, historical_times());
     writer.record_operation_result(next, 0);
     writer.close_file(next);
     if (writer.finish_job(next_job) != S_OK) return false;
@@ -408,7 +408,7 @@ bool closes_after_delayed_open_failure(const std::filesystem::path& directory) {
 
     AsyncFileWriter writer;
     const auto job = writer.make_job();
-    const auto file = writer.make_file(job, path.wstring(), 2, 2);
+    const auto file = writer.make_file(job, path.wstring(), 2);
     const unsigned char byte = 0xA5;
     std::uint32_t processed = 0;
     if (writer.write(file, &byte, 1, &processed) != S_OK || processed != 1) {
@@ -446,7 +446,7 @@ bool cancelled_job_returns_pending_to_zero(const std::filesystem::path& director
     std::vector<unsigned char> payload(payload_size, 0x5A);
     const auto job = writer.make_job(job_budget);
     const auto file = writer.make_file(
-        job, (directory / L"cancelled.bin").wstring(), 3, 3);
+        job, (directory / L"cancelled.bin").wstring(), 3);
 
     std::uint32_t processed = 0;
     std::promise<void> accepted;
@@ -508,7 +508,7 @@ bool cleanup_survives_allocation_failure(const std::filesystem::path& directory)
     for (std::size_t index = 0; index < files.size(); ++index) {
         const auto name = L"oom-" + std::to_wstring(index);
         files[index] = writer.make_file(index % 2 ? sibling : first,
-            (directory / name).wstring(), static_cast<UInt32>(index), index);
+            (directory / name).wstring(), index);
         const unsigned char byte = 1;
         UInt32 processed = 0;
         if (writer.write(files[index], &byte, 1, &processed) != S_OK || processed != 1) return false;
@@ -550,7 +550,7 @@ bool quiescence_tracks_jobs_and_files(const std::filesystem::path& directory) {
         return false;
     }
     const auto file = writer.make_file(
-        job, (directory / L"quiescent.bin").wstring(), 6, 6);
+        job, (directory / L"quiescent.bin").wstring(), 6);
     if (writer.is_quiescent()) {
         std::cerr << "writer with a live file reported quiescent\n";
         return false;
@@ -708,7 +708,7 @@ bool registry_reclaims_aggregate_small_pools(const std::filesystem::path& direct
             const auto name = L"pool-" + std::to_wstring(i) + L"-" + std::to_wstring(phase) + L".bin";
             const auto path = directory / name;
             auto job = writer.make_job();
-            auto file = writer.make_file(job, path.wstring(), 0, 0);
+            auto file = writer.make_file(job, path.wstring(), 0);
             UInt32 processed = 0;
             if (writer.write(file, payload.data(), static_cast<UInt32>(payload.size()), &processed) != S_OK ||
                 processed != payload.size()) return false;
@@ -845,7 +845,7 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
     const std::vector<unsigned char> payload(64U << 10, 0x51);
     std::vector<AsyncFileWriter::FileStatePtr> files;
     for (unsigned i = 0; i < 12; ++i) {
-        auto file = writer->make_file(job, (directory / (L"batch-" + std::to_wstring(i))).wstring(), i, i);
+        auto file = writer->make_file(job, (directory / (L"batch-" + std::to_wstring(i))).wstring(), i);
         UInt32 processed = 0;
         if (writer->write(file, payload.data(), static_cast<UInt32>(payload.size()), &processed) != S_OK ||
             processed != payload.size()) return false;
@@ -867,7 +867,7 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
     // A smaller batch keeps the same writer busy but no longer needs the
     // large payloads. Advance only their retention clock.
     const auto tiny_job = writer->make_job();
-    const auto tiny_file = writer->make_file(tiny_job, (directory / L"batch-tiny").wstring(), 0, 0);
+    const auto tiny_file = writer->make_file(tiny_job, (directory / L"batch-tiny").wstring(), 0);
     UInt32 processed = 0;
     if (writer->write(tiny_file, payload.data(), 64, &processed) != S_OK || processed != 64) return false;
     writer->record_operation_result(tiny_file, 0);
