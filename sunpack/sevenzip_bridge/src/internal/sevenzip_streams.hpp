@@ -103,14 +103,15 @@ namespace sunpack::sevenzip
 
     // A range can switch files inside a noexcept decoder callback. Retire
     // the old handle before building the new path, even if allocation fails.
-    inline HRESULT open_input_file(HANDLE &handle, const std::wstring &path, DWORD flags = 0) noexcept
+    inline HRESULT open_input_file(HANDLE &handle, const std::wstring &path, DWORD flags = 0,
+                                   DWORD access = GENERIC_READ) noexcept
     {
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
         handle = INVALID_HANDLE_VALUE;
         try
         {
             const auto native = win32_extended_path(path);
-            handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            handle = CreateFileW(native.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | flags, nullptr);
             return handle == INVALID_HANDLE_VALUE ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
         }
@@ -149,25 +150,35 @@ namespace sunpack::sevenzip
         catch (const std::bad_alloc &) { trace->last_source_path.clear(); }
     }
 
+    struct FileGeneration {
+        std::array<std::uint64_t, 4> stamp;
+        UInt64 size;
+
+        HRESULT read(HANDLE file, FILE_BASIC_INFO &basic) noexcept
+        {
+            LARGE_INTEGER length;
+            FILE_ID_INFO id;
+            if (!GetFileSizeEx(file, &length) ||
+                !GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
+                !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)))
+                return HRESULT_FROM_WIN32(GetLastError());
+            size = static_cast<UInt64>(length.QuadPart);
+            stamp[0] = id.VolumeSerialNumber;
+            std::memcpy(stamp.data() + 1, id.FileId.Identifier, sizeof(id.FileId.Identifier));
+            stamp[3] = static_cast<UInt64>(basic.LastWriteTime.QuadPart);
+            return S_OK;
+        }
+    };
+
     inline HRESULT validate_file_generation(HANDLE file, const ReadView *view) noexcept
     {
         if (!view || !view->file_generation) return S_OK;
-        LARGE_INTEGER length{};
-        if (!GetFileSizeEx(file, &length)) return HRESULT_FROM_WIN32(GetLastError());
-        if (static_cast<UInt64>(length.QuadPart) != view->physical_size)
-            return HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
-
-        FILE_ID_INFO id{};
-        FILE_BASIC_INFO basic{};
-        // Rust only issues a generation after both extended queries succeed.
-        if (!GetFileInformationByHandleEx(file, FileIdInfo, &id, sizeof(id)) ||
-            !GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)))
-            return HRESULT_FROM_WIN32(GetLastError());
-        std::array<std::uint64_t, 4> current{};
-        current[0] = id.VolumeSerialNumber;
-        std::memcpy(current.data() + 1, id.FileId.Identifier, sizeof(id.FileId.Identifier));
-        current[3] = static_cast<UInt64>(basic.LastWriteTime.QuadPart);
-        return current == *view->file_generation ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
+        FileGeneration current;
+        FILE_BASIC_INFO basic;
+        const auto hr = current.read(file, basic);
+        if (FAILED(hr)) return hr;
+        return current.size == view->physical_size && current.stamp == *view->file_generation
+            ? S_OK : HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
     }
 
     struct PrefetchSource

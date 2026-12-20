@@ -795,58 +795,78 @@ void r21_open_space_error_is_retryable(const std::filesystem::path &directory) {
     check(read_file(path) == payload, "R-21: 数据必须完整");
 }
 
-// R-22 同一 buffer 内"部分成功 → 空间失败 → 恢复后必须从中间续写"
+// R-22: two jobs on one volume. A short write confirms one prefix before
+// each full-disk episode. Neither job is closed or submitted again in between.
 void r22_partial_write_then_space_failure(const std::filesystem::path &directory) {
-    // 把单次 WriteFile 限制成 256 KiB，强制产生"部分成功 + 随后空间失败"的组合：
-    // 真实的 NTFS 满盘报的是整请求失败，走不到这条路径。
+    std::atomic<unsigned> failed_writes{0};
     Harness harness(directory, 1, 8);
     auto &writer = *harness.writer;
+    constexpr std::size_t chunk = 256 * 1024;
+    writer.set_max_write_chunk_for_test(chunk);
+    writer.set_failure_classifier_for_test([&](DWORD error) {
+        if (!sunpack::sevenzip::is_space_exhaustion_error(error)) return false;
+        ++failed_writes;
+        return true;
+    });
 
-    constexpr std::size_t kPayload = 1 * kMib;
-    constexpr std::size_t kChunk = 256 * 1024;
-    const auto payload = make_payload(kPayload);
-    const auto path = directory / L"r22-partial.bin";
+    const std::vector<std::string> ids{"A", "B"};
+    for (const auto &id : ids) harness.gate->register_job(id);
+    const auto a = writer.make_job(2 * kMib), b = writer.make_job(2 * kMib);
+    const auto path_a = directory / L"r22-a.bin", path_b = directory / L"r22-b.bin";
+    const auto fa = writer.make_file(a, path_a.wstring(), 0);
+    const auto fb = writer.make_file(b, path_b.wstring(), 0);
+    const auto first = make_payload(2 * kMib);
+    const std::vector<unsigned char> second(first.rbegin(), first.rend());
 
-    writer.set_max_write_chunk_for_test(static_cast<std::uint32_t>(kChunk));
-    // 第 1 次 WriteFile 放过（成功写 kChunk），第 2 次注入空间失败。
-    writer.set_write_fault_for_test(ERROR_DISK_FULL, 1, 1);
+    for (unsigned round = 0; round != 2; ++round) {
+        // Let one real WriteFile succeed, then fail each job once. Which
+        // request actually receives the probe depends on IOCP completion order.
+        writer.set_write_fault_for_test(ERROR_DISK_FULL, 2, 1);
+        const auto submit = [&](const auto &file, const auto &payload) {
+            std::uint32_t done = 0;
+            return writer.write(file, payload.data() + round * kMib, kMib, &done) == S_OK && done == kMib;
+        };
+        if (!check(submit(fa, first) && submit(fb, second) && wait_until([&] {
+                return failed_writes == 2 * (round + 1) && harness.gate->blocked();
+            }, 5s), "R-22: both original jobs must stall on each partial release")) {
+            harness.cancel_and_finish(a);
+            harness.cancel_and_finish(b);
+            return;
+        }
+        const auto paused = writer.snapshot_meters();
+        check(paused.written_bytes == 2 * round * kMib + chunk &&
+              paused.accepted_bytes == 2 * (round + 1) * kMib &&
+              paused.pending_bytes == 2 * kMib - chunk && !paused.discarded_bytes,
+              "R-22: an interrupted write must account for exactly its confirmed prefix");
+        if (!check(harness.release_probe_and_wait_ready() && wait_until([&] {
+                return writer.snapshot_meters().pending_bytes == 0;
+            }, 5s), "R-22: one successful probe must unblock both original jobs")) {
+            harness.cancel_and_finish(a);
+            harness.cancel_and_finish(b);
+            return;
+        }
+    }
+    for (const auto &file : {fa, fb}) {
+        writer.record_operation_result(file, 0);
+        writer.close_file(file);
+    }
+    for (const auto &job : {a, b}) check(writer.finish_job(job) == S_OK, "R-22: original job failed");
+    for (const auto &id : ids) harness.gate->unregister_job(id);
 
-    const auto job = writer.make_job(2 * kMib);
-    const auto file = writer.make_file(job, path.wstring(), 0);
-    std::uint32_t processed = 0;
-    check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),
-                       &processed) == S_OK,
-          "R-22: 写入必须被接受");
-
-    check(wait_until([&] { return harness.gate->blocked(); }, 5s),
-          "R-22: 部分成功后的空间失败必须让卷进入暂停");
-
-    // 暂停期间：已确认落盘的前缀必须恰好被记账一次。
-    const auto paused = writer.snapshot_meters();
-    check(paused.written_bytes == kChunk,
-          "R-22: 暂停期间 written 必须等于已确认落盘的前缀（256 KiB）");
-    check(paused.accepted_bytes == kPayload, "R-22: accepted 必须仍是完整 payload");
-    check(paused.discarded_bytes == 0, "R-22: 暂停期间 discarded 必须为 0");
-    check(paused.accepted_bytes ==
-              paused.written_bytes + paused.discarded_bytes + paused.pending_bytes,
-          "R-22: 暂停期间记账不变量必须保持");
-
-    check(harness.release_probe_and_wait_ready(), "R-22: 恢复后必须回到 Ready");
-    writer.record_operation_result(file, 0);
-    writer.close_file(file);
-    check(writer.finish_job(job) == S_OK, "R-22: 恢复后 job 必须成功");
-
+    using Kind = VolumeSpaceTransition::Kind;
+    const auto events = harness.log->snapshot();
+    check(events.size() == 4, "R-22: expected two blocked/resumed pairs");
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        check(event.kind == (i % 2 ? Kind::Resumed : Kind::Blocked) && event.episode_id == i / 2 + 1 &&
+              std::is_permutation(ids.begin(), ids.end(), event.job_ids.begin(), event.job_ids.end()),
+              "R-22: volume recovery must match the original jobs and episode");
+    }
     const auto metrics = writer.snapshot_meters();
-    check(metrics.written_bytes == kPayload,
-          "R-22: written 必须**恰好**等于 payload —— 多一字节就说明前缀被重复记账");
-    check(metrics.accepted_bytes == kPayload, "R-22: accepted 必须等于 payload");
-    check(metrics.discarded_bytes == 0, "R-22: 成功路径不得产生 discarded");
-    check(metrics.pending_bytes == 0, "R-22: pending 必须归零");
-    check(metrics.accepted_bytes ==
-              metrics.written_bytes + metrics.discarded_bytes + metrics.pending_bytes,
-          "R-22: 结束时必须保持 accepted == written + discarded + pending");
-    check(read_file(path) == payload,
-          "R-22: 输出必须逐字节等于 payload（续写不得丢数据、不得错位）");
+    check(metrics.written_bytes == 4 * kMib && metrics.accepted_bytes == metrics.written_bytes &&
+          !metrics.discarded_bytes && !metrics.pending_bytes && metrics.completed_jobs == 2,
+          "R-22: resumed writes must settle each byte exactly once");
+    check(read_file(path_a) == first && read_file(path_b) == second, "R-22: wrong data, offset or job");
 }
 
 // Cancelling one job must drain its deferred requests while the same volume's

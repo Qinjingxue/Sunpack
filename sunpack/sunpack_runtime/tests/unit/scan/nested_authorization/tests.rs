@@ -40,11 +40,39 @@ fn nested_authorization_requires_both_root_and_local_scope() {
 }
 
 #[test]
-fn project_ratio_uses_candidate_share_of_all_projects() {
-    assert_eq!(project_ratio(0, 0), 0.0);
-    assert_eq!(project_ratio(1, 0), 1.0);
-    assert_eq!(project_ratio(1, 19), 0.05);
-    assert_eq!(project_ratio(2, 3), 0.4);
+fn split_members_share_one_project_and_empty_entries_still_count() {
+    use crate::scan::directory::DirectoryEntryRecord;
+
+    let head = r"C:\out\Pack\head.bin";
+    let tail = r"C:\out\Pack\tail.bin";
+    let records = [
+        (head, 550, false),
+        (tail, 550, false),
+        (r"C:\out\Pack\notes.dat", 100, false),
+        (r"C:\out\Pack\empty", 0, true),
+        (r"C:\out\Pack\zero.bin", 0, false),
+    ].map(|(path, size, is_dir)| DirectoryEntryRecord {
+        path: path.into(), size: Some(size), is_dir, ..Default::default()
+    });
+    let (_, snapshot) = NativeDirectorySnapshot::from_views(
+        Vec::new(), records, Default::default(), Vec::new(),
+    );
+
+    // Bytes count each physical source once, including repeated views of
+    // the head. The root score is 11/13, the Pack score is 11/14.
+    for (minimum_authorization_score, expected) in [(0.78, true), (0.80, false)] {
+        let decision = authorize_nested_candidates(
+            &snapshot, Path::new(r"C:\out"),
+            std::iter::once((head, [head, tail, r"c:\OUT\pack\HEAD.bin"].into_iter())),
+            AuthorizationConfig {
+                enabled: true,
+                byte_ratio_exponent: 1.0,
+                project_ratio_exponent: 1.0,
+                minimum_authorization_score,
+            },
+        );
+        assert_eq!(decision, [expected]);
+    }
 }
 
 #[test]

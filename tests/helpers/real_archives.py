@@ -580,7 +580,7 @@ def create_zip64_archive(
         payload["marker_name"]: (source_dir / payload["marker_name"]).read_bytes(),
         "payload.bin": (source_dir / "payload.bin").read_bytes(),
     }
-    archive_path.write_bytes(_craft_small_zip64(entries))
+    archive_path.write_bytes(_upgrade_zip64_tail(zip_bytes(entries)))
     shutil.rmtree(source_dir, ignore_errors=True)
     return _case_from_payload(
         root, case_id, "zip", archive_dir, archive_path, payload, zip64=True
@@ -595,6 +595,7 @@ def create_zip_multidisk_archive(
     password: str | None = None,
     encryption: str = "ZipCrypto",
     split_volume_size: int | None = None,
+    zip64: bool = False,
 ) -> ArchiveCase:
     """Convert a tool-created ZIP to PKZIP disks with disk-relative offsets.
 
@@ -645,7 +646,8 @@ def create_zip_multidisk_archive(
     for index, start in enumerate(range(0, len(data), chunk)):
         suffix = ".zip" if index == last else f".z{index + 1:02}"
         path = case.archive_dir / f"{case_id}{suffix}"
-        path.write_bytes(data[start:start + chunk])
+        part = data[start:start + chunk]
+        path.write_bytes(_upgrade_zip64_tail(part) if zip64 and index == last else part)
         paths.append(path)
     command = [str(require_7z()), "t", str(paths[-1]), "-y"]
     if password is not None:
@@ -653,58 +655,20 @@ def create_zip_multidisk_archive(
     run_cmd(command, case.archive_dir)
     case.entry_path = paths[0]
     case.split = True
-    case.metadata.update(multidisk=True, disk_count=len(paths), volume_paths=paths)
+    case.metadata.update(multidisk=True, disk_count=len(paths), volume_paths=paths, zip64=zip64)
     return case
 
 
-def _craft_small_zip64(entries: dict[str, bytes]) -> bytes:
-    """Rewrite a normal small zip into a valid ZIP64 archive.
-
-    Layout per APPNOTE: central directory, ZIP64 end-of-central-directory record,
-    ZIP64 EOCD locator, classic EOCD with sentinel entry counts/offsets.
-    Validated against 7-Zip and python zipfile (testzip).
-    """
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for name, data in entries.items():
-            archive.writestr(name, data)
-    data = buffer.getvalue()
-    eocd_offset = data.rfind(b"PK\x05\x06")
-    if eocd_offset == -1:
-        raise ValueError("generated zip has no end-of-central-directory record")
-    comment_len = struct.unpack_from("<H", data, eocd_offset + 20)[0]
-    eocd = data[eocd_offset : eocd_offset + 22 + comment_len]
-    disk_no, cd_disk, entries_disk, entries_total, cd_size, cd_offset = struct.unpack_from(
-        "<HHHHII", eocd, 4
-    )
-    body = data[:eocd_offset]
-    zip64_eocd_offset = len(body)
-    zip64_eocd = struct.pack(
-        "<4sQHHLLQQQQ",
-        b"PK\x06\x06",
-        44,
-        45,
-        45,
-        disk_no,
-        cd_disk,
-        entries_disk,
-        entries_total,
-        cd_size,
-        cd_offset,
-    )
-    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, zip64_eocd_offset, 1)
-    classic = struct.pack(
-        "<4sHHHHIIH",
-        b"PK\x05\x06",
-        disk_no,
-        cd_disk,
-        0xFFFF,
-        0xFFFF,
-        0xFFFFFFFF,
-        0xFFFFFFFF,
-        0,
-    )
-    return body + zip64_eocd + locator + classic
+def _upgrade_zip64_tail(data: bytes | bytearray) -> bytes:
+    """Upgrade a generated, comment-free terminal disk, keeping offsets disk-relative."""
+    assert data[-22:-18] == b"PK\x05\x06" and data[-2:] == bytes(2)
+    fields = struct.unpack_from("<HHHHII", data, len(data) - 18)
+    disk = fields[0]
+    record = struct.pack("<4sQHHIIQQQQ", b"PK\x06\x06", 44, 45, 45, *fields)
+    locator = struct.pack("<4sIQI", b"PK\x06\x07", disk, len(data) - 22, disk + 1)
+    # For split sets, recover both disk numbers from the wide record alone.
+    disks = b"\xff" * 4 if disk else bytes(4)
+    return b"".join((data[:-22], record, locator, b"PK\x05\x06", disks, b"\xff" * 12, bytes(2)))
 
 
 def create_rar4_archive(

@@ -638,22 +638,24 @@ fn long_zstd_concatenations_keep_their_original_root() {
     );
 }
 
-fn append_zip64_archive(data: &mut Vec<u8>) -> (u64, u64) {
+fn append_zip64_archive(data: &mut Vec<u8>, payload: &[u8]) -> (u64, u64) {
     let archive_start = data.len() as u64;
     let name = b"x";
+    let checksum = crc32(payload).to_le_bytes();
+    let size = (payload.len() as u32).to_le_bytes();
     data.extend_from_slice(ZIP_LOCAL);
     data.extend_from_slice(&45u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
-    data.extend_from_slice(&crc32(b"x").to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&checksum);
+    data.extend_from_slice(&size);
+    data.extend_from_slice(&size);
     data.extend_from_slice(&(name.len() as u16).to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(name);
-    data.push(b'x');
+    data.extend_from_slice(payload);
 
     let cd_offset = data.len() as u64 - archive_start;
     let cd_start = data.len();
@@ -664,9 +666,9 @@ fn append_zip64_archive(data: &mut Vec<u8>) -> (u64, u64) {
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
-    data.extend_from_slice(&crc32(b"x").to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
-    data.extend_from_slice(&1u32.to_le_bytes());
+    data.extend_from_slice(&checksum);
+    data.extend_from_slice(&size);
+    data.extend_from_slice(&size);
     data.extend_from_slice(&(name.len() as u16).to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
     data.extend_from_slice(&0u16.to_le_bytes());
@@ -775,22 +777,28 @@ fn exact_7z_range_suppresses_valid_inner_stream_before_validation() {
 
 #[test]
 fn aggregates_embedded_zip64_from_locator_eocd_and_local_links() {
-    let mut data = b"sfx-prefix".to_vec();
-    let (start, end) = append_zip64_archive(&mut data);
+    // Each decoy claims a single-entry directory, but none points at one.
+    let mut decoy = [0u8; 22];
+    decoy[..4].copy_from_slice(ZIP_EOCD);
+    decoy[8] = 1;
+    decoy[10] = 1;
+    decoy[12] = 46;
+    let mut data = vec![b'x'; 46];
+    data.extend_from_slice(&decoy);
+    let (start, end) = append_zip64_archive(&mut data, &decoy);
+    // Disk numbers, too, may be supplied exclusively by the ZIP64 record.
+    data[end as usize - 18..end as usize - 14].fill(0xff);
+    data.extend_from_slice(&decoy);
     let path = temp_file("embedded_zip64", &data);
 
     let result = scan_embedded_path(path.to_str().unwrap()).unwrap();
-    let zip = result
-        .candidates
-        .iter()
-        .find(|candidate| candidate.format == "zip")
-        .expect("ZIP64 must become one logical candidate");
-
-    assert_eq!(zip.offset, start);
-    assert_eq!(zip.end_offset, Some(end));
-    assert_eq!(zip.zip_eocd_offset, Some(end - 22));
+    assert_eq!(
+        result.candidates.iter().map(|item| (item.format, item.offset, item.end_offset, item.zip_eocd_offset))
+            .collect::<Vec<_>>(),
+        [("zip", start, Some(end), Some(end - 22))],
+    );
     // Losing the final byte must not turn the fully sized local into junk.
-    fs::write(&path, &data[..data.len() - 1]).unwrap();
+    fs::write(&path, &data[..end as usize - 1]).unwrap();
     let cut = scan_embedded_path(path.to_str().unwrap()).unwrap();
     assert!(cut.candidates.iter().any(|c| c.offset == start && c.awaits_zip_tail()));
     let _ = fs::remove_file(path);
@@ -825,7 +833,7 @@ fn leading_v7_tar_owns_member_archives_and_keeps_an_appended_peer() {
     gzip.write_all(b"independent peer").unwrap();
     let gzip = gzip.finish().unwrap();
     let mut zip = Vec::new();
-    append_zip64_archive(&mut zip);
+    append_zip64_archive(&mut zip, b"x");
     let mut data = Vec::new();
     append_tar_member(&mut data, "inner.zip", &zip);
     data[257..265].fill(0);

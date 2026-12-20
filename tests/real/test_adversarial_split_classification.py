@@ -6,8 +6,8 @@ from shutil import copyfile
 import pytest
 
 from tests.helpers.native_fixture import file_inventory
-from tests.helpers.real_archives import run_cmd
-from tests.real.archive_boundary import extract_report, require_generator
+from tests.helpers.real_archives import run_cmd, zip_bytes
+from tests.real.archive_boundary import assert_extracted, extract_report, require_generator
 from tests.real.plan7_watch_downloads.plan7_support import FACTORY, watch_setup
 
 
@@ -99,6 +99,56 @@ def test_same_named_encrypted_split_sets_keep_distinct_blockers(package, tmp_pat
     assert {kind for path, kind in failures if path.parent.name == "incomplete"} <= {"missing_volume"}, failures
     assert not any(path.is_file() for path in output.rglob("*"))
     assert file_inventory(inputs) == original_inputs
+
+
+@pytest.mark.requires_watch_broker
+def test_watch_delivers_interleaved_unnumbered_sets_when_one_middle_is_late(package, tmp_path):
+    # Both encrypted sets share a stem, a volume size and the password list.
+    # The ready set and independent ZIP must finish without the absent middle.
+    groups = [
+        FACTORY.create(
+            tmp_path / "fixtures", name, "7z", password=f"{name}-key", split=True,
+            payload_size=112 * 1024, split_volume_size=32 * 1024,
+        ) for name in ("first", "other")
+    ]
+    waiting, ready = groups
+    passwords = ["unused-key", ready.password, waiting.password]
+    parts = []
+    for case, suffixes in zip(groups, (("zx", "gp", "mq", "bu"), ("ad", "wx", "fk", "nz"))):
+        volumes = sorted(case.archive_dir.iterdir())
+        parts.append([
+            path.rename(path.with_name(f"release.{ext}"))
+            for path, ext in zip(volumes, suffixes, strict=True)
+        ])
+    watch = watch_setup(package, tmp_path, passwords=passwords, start=False)
+    missing = parts[0][1]
+    for pair in zip(*parts):
+        for part in pair:
+            if part != missing:
+                copyfile(part, watch.root / part.name)
+    independent = zip_bytes({"barrier.txt": b"standalone"})
+    (watch.root / "independent.zip").write_bytes(independent)
+    with package.watch_session():
+        watch.await_event("done", path="independent.zip")
+        watch.await_event("done", path=parts[1][0].name)
+        assert_extracted(ready, watch.output)
+        assert not list(watch.output.rglob(waiting.marker_name))
+        assert all((watch.root / p.name).is_file() for p in parts[0] if p != missing)
+
+        # Supply only the missing bytes. No rename, restart or resubmission.
+        copyfile(missing, watch.root / missing.name)
+        watch.await_event("done", path=parts[0][0].name)
+
+    for case in groups:
+        marker, = watch.output.rglob(case.marker_name)
+        assert_extracted(case, marker.parent, exact=True)
+    assert [p.read_bytes() for p in watch.output.rglob("barrier.txt")] == [b"standalone"]
+    assert sum(p.is_file() for p in watch.output.rglob("*")) == 1 + sum(
+        len(case.metadata["expected_files"]) for case in groups
+    )
+    assert (watch.root / "independent.zip").read_bytes() == independent
+    for part in (*parts[0], *parts[1]):
+        assert (watch.root / part.name).read_bytes() == part.read_bytes()
 
 
 @pytest.mark.parametrize("origin", ["cli", WATCH])

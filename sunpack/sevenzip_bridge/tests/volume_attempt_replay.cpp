@@ -17,10 +17,8 @@ RequestOutcome run_fixture_request(WorkerRequest& request,
     return run_request(request, writer, cancel);
 }
 
-thread_local VolumeAttemptCursor* withdrawing_cursor = nullptr;
-thread_local NativeMemoryJob* withdrawing_job = nullptr;
-thread_local std::size_t withdrawing_domain = 0;
-bool injected = false;
+std::atomic<bool> withdraw_on_enumeration{false};
+
 void require(bool condition, const char* message) {
     if (!condition) { std::cerr << message << '\n'; std::exit(2); }
 }
@@ -182,12 +180,13 @@ void check_chunked_request(const std::filesystem::path& archive) {
 void* operator new(std::size_t size) {
     void* value = std::malloc(size ? size : 1);
     if (!value) throw std::bad_alloc();
-    if (withdrawing_cursor && size == sizeof(std::size_t) &&
-        withdrawing_cursor->shared_domains.empty() && withdrawing_cursor->domain_remaining.size() > withdrawing_domain &&
-        withdrawing_cursor->domain_remaining[withdrawing_domain] == 2) {
-        withdrawing_cursor = nullptr;
-        injected = true;
-        withdrawing_job->owner.retry(*withdrawing_job);
+    if (size == sizeof(std::size_t) && current_extraction_replay && withdraw_on_enumeration.load()) {
+        auto& cursor = current_extraction_replay->volumes;
+        auto* job = current_native_memory_job();
+        if (job && cursor.shared_domains.empty() && cursor.domain_remaining.size() > 1 &&
+            cursor.domain_remaining[1] == 2 && withdraw_on_enumeration.exchange(false)) {
+            job->owner.retry(*job);
+        }
     }
     return value;
 }
@@ -195,14 +194,8 @@ void operator delete(void* value) noexcept { std::free(value); }
 void operator delete(void* value, std::size_t) noexcept { std::free(value); }
 
 
-void request_recovery(const std::filesystem::path& archive, const std::filesystem::path& destination,
-                      bool after_failure, bool user_cancel) {
-    NativeMemoryManager manager(0, {}, [] { return 1LL << 30; });
-    NativeMemoryJob job(manager);
-    manager.begin(job);
-    NativeMemoryScope memory(&job);
-    ExtractionReplay replay;
-    ExtractionReplayScope scope(&replay);
+WorkerRequest withdrawal_request(const std::filesystem::path& archive,
+                                 const std::filesystem::path& destination, bool after_failure) {
     WorkerRequest request;
     request.job_id = "enumeration-withdrawal";
     request.output_dir = destination.wstring();
@@ -217,15 +210,24 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     plan.domains = {{2}, {0, 1}};
     if (after_failure) plan.layouts.push_back({{1, L"v1", 0}});
     plan.layouts.push_back({{1, L"v1", 1}, {2, L"v2", 1}});
-    injected = false;
-    withdrawing_cursor = &replay.volumes;
-    withdrawing_domain = 1;
-    withdrawing_job = &job;
+    withdraw_on_enumeration.store(true);
+    return request;
+}
+
+void request_recovery(const std::filesystem::path& archive, const std::filesystem::path& destination,
+                      bool after_failure, bool user_cancel) {
+    NativeMemoryManager manager(0, {}, [] { return 1LL << 30; });
+    NativeMemoryJob job(manager);
+    manager.begin(job);
+    NativeMemoryScope memory(&job);
+    ExtractionReplay replay;
+    ExtractionReplayScope scope(&replay);
+    auto request = withdrawal_request(archive, destination, after_failure);
     std::ostringstream output;
     auto* previous = std::cout.rdbuf(output.rdbuf());
     auto outcome = run_fixture_request(request, job.cancel);
     std::cout.rdbuf(previous);
-    require(injected, "did not reach cursor enumeration");
+    require(!withdraw_on_enumeration.load(), "did not reach cursor enumeration");
     require(outcome.code == kMemoryRetry && outcome.response.empty(), "withdrawal did not request a retry");
     check_final_results(output, 0);
     require(replay.volumes.attempts == (after_failure ? 1 : 0), "withdrawal counted an unfinished candidate");
@@ -946,6 +948,62 @@ void competing_volume_keeps_registered_root(const std::filesystem::path& archive
         "successful fallback wrote incorrect output");
 }
 
+void parked_input_generation(const std::filesystem::path& archive, const std::filesystem::path& destination) {
+    // Replace the source after the real executor releases its decoder, before
+    // it queues the retry. The replacement has identical length and file times.
+    struct Frames : std::stringbuf {
+        std::filesystem::path source, replacement;
+        bool swapped = false;
+        int sync() override {
+            if (!replacement.empty() && !swapped && str().find("memory_reclaimed") != std::string::npos)
+                swapped = MoveFileExW(replacement.c_str(), source.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+            return 0;
+        }
+    };
+    const auto replacement = archive.parent_path() / L"replacement.zip";
+    std::filesystem::copy_file(archive, replacement);
+    {
+        std::fstream file(replacement, std::ios::in | std::ios::out | std::ios::binary);
+        // Rename the member in both the local and central records.
+        for (auto offset : {30, 49 + 46}) file.seekp(offset).write("no", 2);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA times{};
+    require(GetFileAttributesExW(archive.c_str(), GetFileExInfoStandard, &times), "read original times");
+    auto file = CreateFileW(replacement.c_str(), FILE_WRITE_ATTRIBUTES, 0, nullptr,
+                            OPEN_EXISTING, 0, nullptr);
+    require(file != INVALID_HANDLE_VALUE &&
+            SetFileTime(file, &times.ftCreationTime, nullptr, &times.ftLastWriteTime), "copy input times");
+    CloseHandle(file);
+
+    for (bool replace : {false, true}) {
+        Frames frames;
+        frames.source = archive;
+        if (replace) frames.replacement = replacement;
+        const auto output = destination / (replace ? L"changed" : L"unchanged");
+        auto* previous = std::cout.rdbuf(&frames);
+        {
+            NativeJobExecutor executor(1, 0);
+            executor.submit(withdrawal_request(archive, output, false));
+            executor.stop(false);
+        }
+        std::cout.rdbuf(previous);
+        const auto result = frames.str();
+        require(result.find("memory_reclaimed") != std::string::npos, "did not park the request");
+        if (replace) {
+            require(frames.swapped, "input was not replaced at memory withdrawal");
+            require(result.find(wire::key("failure_kind") + wire::text("input_stream")) != std::string::npos &&
+                    result.find(wire::key("hresult") + wire::number(HRESULT_FROM_WIN32(ERROR_FILE_INVALID))) != std::string::npos,
+                    "memory replay reused a replacement with the same size and timestamps");
+            require(!std::filesystem::exists(output) || std::filesystem::is_empty(output),
+                    "memory replay published a replacement's payload");
+        } else {
+            std::ifstream member(output / L"ok.txt", std::ios::binary);
+            require(std::string(std::istreambuf_iterator<char>(member), {}) == "cursor replay",
+                    "unchanged input did not survive withdrawal");
+        }
+    }
+}
+
 int main() {
     // Tiny stored ZIP: ok.txt contains "cursor replay". Split through the
     // member's data so success requires both chosen ranges in the right order.
@@ -976,8 +1034,10 @@ int main() {
     sole_injective_composition_skips_member_probe(archive, root / L"direct");
     last_password_extracts_into_existing_destination(root / L"encrypted.zip", root / L"existing");
     unsigned index = 0;
-    for (bool after_failure : {false, true}) for (bool cancel : {false, true})
-        request_recovery(archive, root / std::to_wstring(++index), after_failure, cancel);
+    for (bool cancel : {false, true})
+        request_recovery(archive, root / std::to_wstring(++index), true, cancel);
+    request_recovery(archive, root / L"early-cancel", false, true);
+    parked_input_generation(archive, root / L"parked");
     std::filesystem::remove_all(root);
     std::cout << "enumeration withdrawal, replay and user cancellation passed\n";
 }

@@ -6,6 +6,7 @@ import pytest
 
 from tests.helpers.marker_utils import marker_present
 from tests.helpers.native_fixture import assemble_carrier
+from tests.helpers.real_archives import zip_bytes
 from tests.real.archive_boundary import assert_extracted, extract_report, failure_kinds
 from tests.real.plan7_watch_downloads.plan7_support import (
     FACTORY, Watch, download, source_directory_cleaned, stage_initial, wait_for, watch_setup,
@@ -71,6 +72,63 @@ def test_nested_carrier_ratio_is_local_to_each_extracted_tree(package, tmp_path,
         else:
             assert not leaves
             assert [path.read_bytes() for path in carriers] == [(tmp_path / f"{name}.opaque").read_bytes()]
+
+
+def test_recursive_authorization_recounts_physical_carriers_in_each_output(package, tmp_path, entry_mode):
+    # In each branch with a sidecar, embedded ZIP carriers occupy 80% of
+    # the bytes. One carrier scores .80 and two score 8/9. Together they
+    # score 6/7, just above the default .85 gate. Filtering note.dat out
+    # of discovery must not remove it from either denominator.
+    left, right = [
+        (bytes(256) + zip_bytes({f"{name}.txt": name.encode()})).ljust(8192, b"#")
+        for name in ("left", "right")
+    ]
+    both = left + right
+    note = b"x" * 4096
+    bundle = zip_bytes({
+        "root.zip": zip_bytes({"local/both.raw": both, "note.dat": note}),
+        "branches.zip": zip_bytes({
+            "preserve/both.raw": both, "preserve/note.dat": note,
+            "deliver/left.raw": left, "deliver/right.raw": right, "deliver/note.dat": note,
+        }),
+        "control.zip": zip_bytes({"both.raw": both}),
+    })
+    package.configure(
+        embedded_scan={"enabled": True, "recursive_candidate_ratio": 0},
+        filesystem={"scan_filters_enabled": True, "scan_filters": [{
+            "name": "blacklist", "enabled": True, "full_names": [{"value": "note.dat", "regex": False}],
+        }]},
+    )
+    output = tmp_path / "out"
+    if entry_mode == "cli":
+        source = tmp_path / "bundle.zip"
+        source.write_bytes(bundle)
+        assert extract_report(package, source, output)["summary"]["success_count"] == 7
+    else:
+        watch = watch_setup(package, tmp_path, passwords=[], start=False)
+        source = watch.root / "bundle.zip"
+        source.write_bytes(bundle)
+        with package.watch_session():
+            watch.await_event("done", path=source.name)
+        watch.assert_no_terminal_failures()
+
+    # The control proves both ranges are discoverable. Their numbered wrapper
+    # names may vary, so compare the actual payloads including multiplicity.
+    expected = {
+        "root/local/both.raw": both, "root/note.dat": note,
+        "branches/preserve/both.raw": both, "branches/preserve/note.dat": note,
+        "branches/deliver/note.dat": note, "branches/deliver/left/left.txt": b"left",
+        "branches/deliver/right/right.txt": b"right",
+        "control/left.txt": b"left", "control/right.txt": b"right",
+    }
+    tree = output / "bundle"
+    actual = []
+    for path in output.rglob("*"):
+        if path.is_file():
+            name = f"control/{path.name}" if path.is_relative_to(tree / "control") else path.relative_to(tree).as_posix()
+            actual.append((name, path.read_bytes()))
+    assert sorted(actual) == sorted(expected.items())
+    assert source.read_bytes() == bundle
 
 
 def test_blacklisted_middle_volume_is_admitted_after_rename(package, tmp_path, entry_mode):

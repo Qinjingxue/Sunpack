@@ -1,46 +1,5 @@
 use super::*;
-use std::io::{BufRead, Read, Write};
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
-
-const CRASH_READY: &str = "sunpack-journal-crash-ready";
-
-fn wait_for_test_process_death() -> ! {
-    println!("{CRASH_READY}");
-    io::stdout().flush().unwrap();
-    let mut byte = [0];
-    io::stdin().read_exact(&mut byte).unwrap();
-    panic!("the parent must kill the journal owner without unwinding");
-}
-
-fn kill_test_journal_owner(test: &str, configure: impl FnOnce(&mut Command)) {
-    let module = module_path!().split_once("::").unwrap().1;
-    let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["--exact", &format!("{module}::{test}"), "--include-ignored", "--nocapture"])
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
-    configure(&mut command);
-    let mut child = command.spawn().unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let (send, ready) = mpsc::sync_channel(1);
-    let reader = thread::spawn(move || {
-        for line in io::BufReader::new(stdout).lines() {
-            if line.unwrap().contains(CRASH_READY) {
-                let _ = send.send(());
-                return;
-            }
-        }
-    });
-    let reached = ready.recv_timeout(Duration::from_secs(30));
-    // Kill on timeout too, so a failed boundary cannot strand an owner
-    // or its exclusive state lock.
-    let killed = child.kill();
-    let status = child.wait().unwrap();
-    reader.join().unwrap();
-    reached.expect("journal child did not reach the requested crash boundary");
-    killed.unwrap();
-    assert!(!status.success());
-}
+use super::super::crash_boundaries::{kill_test_journal_owner, wait_for_test_process_death};
 
 #[test]
 fn deferred_completion_submits_every_projection_before_waiting() {
@@ -177,21 +136,35 @@ fn configured_retention_applies_before_first_writer_pass() {
 // the three durable representations with one coarse recovery scenario.
 #[test]
 fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
+    use super::super::{admission_tests::audit_scheduler, CandidateAdmission};
+    use crate::watch_store::Cursor;
+    use std::collections::BTreeMap;
+
     const CHILD: &str = "SUNPACK_JOURNAL_CRASH_CHILD";
     const PHASE: &str = "SUNPACK_JOURNAL_CRASH_PHASE";
-    if let Some(marker) = std::env::var_os(CHILD) {
-        let marker = PathBuf::from(marker);
-        let dir = marker.with_extension("state");
-        let owned = marker.with_extension("owned");
+    let before = Cursor { journal_id: 3, next_usn: 41 };
+    let after = Cursor { next_usn: 42, ..before };
+    if let Some(base) = std::env::var_os(CHILD) {
+        let base = PathBuf::from(base);
+        let dir = base.join("state");
+        let owned = base.join("owned");
         fs::create_dir(&owned).unwrap();
-        let journal = Journal::open(&dir, 7).unwrap();
+        let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+        let journal = Arc::clone(&scheduler.journal);
         journal.commit(true, |state| {
             let operations = NativeWatchOperations::password_generation(1, "one".into());
             let identity = crate::filesystem::directory_identity(owned.to_str().unwrap())?;
             state.register_output_paths(&[owned.to_string_lossy().into_owned()], &[&identity]);
             Ok(operations)
         }).unwrap();
-        journal.commit(true, |_| Ok(NativeWatchOperations::password_generation(2, "two".into()))).unwrap();
+        let input = base.join("input");
+        let mut observe = |name: &str, cursor| {
+            let path = input.join(name);
+            fs::write(&path, name.as_bytes()).unwrap();
+            scheduler.enqueue(&key(&input), path.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+            scheduler.persist_candidates(BTreeMap::from([("volume".into(), cursor)]), true).unwrap();
+        };
+        observe("earlier.zip", before);
         let phase = std::env::var(PHASE).unwrap();
         // Hold SHARE_DELETE closed only in the published/pre-retirement
         // case. Snapshot publication succeeds while its covered WAL stays.
@@ -208,22 +181,27 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
         } else {
             assert!(!dir.join("state.snapshot").exists());
         }
-        // A tail after the captured prefix must survive both retained and
-        // retired covered segments, rather than being discarded on open.
-        journal.commit(true, |_| Ok(NativeWatchOperations::password_generation(3, "three".into()))).unwrap();
+        // Exercise the actual admission transaction following the checkpoint.
+        observe("trial.zip", after);
+        assert_eq!(journal.frontier_seq_for_test(), 3);
         wait_for_test_process_death();
     }
 
     for phase in ["before_snapshot", "published", "retired"] {
-        let marker = crate::test_support::temp_file("journal_process_death", b"generation");
-        let dir = marker.with_extension("state");
-        let owned = marker.with_extension("owned");
-        kill_test_journal_owner("hard_process_death_replays_checkpoint_and_retirement_boundaries", |command| {
-            command.env(CHILD, &marker).env(PHASE, phase);
+        let base = crate::test_support::Directory::new("journal_process_death");
+        let dir = base.0.join("state");
+        let owned = base.0.join("owned");
+        let earlier = key(&base.0.join("input/earlier.zip"));
+        let source = key(&base.0.join("input/trial.zip"));
+        kill_test_journal_owner(module_path!(), "hard_process_death_replays_checkpoint_and_retirement_boundaries", |command| {
+            command.env(CHILD, &base.0).env(PHASE, phase);
         });
         for _ in 0..2 {
             let journal = Journal::open(&dir, 7).unwrap();
-            assert_eq!(journal.state().password_generation(), 3, "{phase}");
+            assert_eq!(journal.state().password_generation(), 1, "{phase}");
+            assert_eq!(journal.state().watch_cursor("volume"), Some(after));
+            assert!(journal.state().pending_by_key(&earlier).is_some());
+            assert_eq!(journal.state().pending_by_key(&source).unwrap().baseline.size, b"trial.zip".len() as u64);
             assert!(journal.state().active_output_keys().is_empty());
             let mut events = vec![owned.join("nested.zip")];
             journal.filter_owned_events(&mut events, &owned);
@@ -232,9 +210,19 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
                 assert!(!segment_path(&dir, 1).exists());
             }
         }
-        fs::remove_dir_all(&dir).unwrap();
-        fs::remove_dir(&owned).unwrap();
-        fs::remove_file(marker).unwrap();
+        if phase == "retired" {
+            // Lose the last byte of the same transaction. A cursor ahead
+            // of its missing input would make USN replay skip it forever.
+            let path = segment_path(&dir, 3);
+            let tail = OpenOptions::new().write(true).open(&path).unwrap();
+            tail.set_len(tail.metadata().unwrap().len() - 1).unwrap();
+            drop(tail);
+            let journal = Journal::open(&dir, 7).unwrap();
+            assert_eq!(journal.state().watch_cursor("volume"), Some(before));
+            assert!(journal.state().pending_by_key(&earlier).is_some());
+            assert!(journal.state().pending_by_key(&source).is_none());
+            assert_eq!(fs::metadata(path).unwrap().len(), crate::wal::FILE_HEADER_BYTES);
+        }
     }
 }
 
@@ -302,7 +290,7 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
     assert_eq!(completed["parts"], json!(["disguised.bin", "disguised.002"]));
     assert_eq!(completed["outputs"], json!(["previous-output"]));
 
-    kill_test_journal_owner("cpp_query_recovers_durable_blocker_after_writer_death", |command| {
+    kill_test_journal_owner(module_path!(), "cpp_query_recovers_durable_blocker_after_writer_death", |command| {
         command.env(CHILD, &dir.0);
     });
     let manifest: crate::io::display_store::Manifest =

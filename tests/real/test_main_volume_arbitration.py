@@ -211,6 +211,7 @@ def test_pkzip_terminal_disk_with_long_trailer_and_disguised_names(package, tmp_
 def test_pkzip_arbitrates_unnumbered_data_disks(package, tmp_path, entry_mode):
     case = create_zip_multidisk_archive(
         tmp_path / "fixtures", "opaque", payload_size=136 * 1024, split_volume_size=40 * 1024,
+        zip64=entry_mode == "cli",
     )
     head, second, third, tail = (
         path.rename(path.with_name(f"shared.{suffix}.图片"))

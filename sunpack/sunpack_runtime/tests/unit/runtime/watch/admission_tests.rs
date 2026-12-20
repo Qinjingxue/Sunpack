@@ -330,8 +330,11 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert!(scheduler.prepare_ready_blocking(retry - Duration::from_millis(1), 1).unwrap().is_empty());
     assert_eq!(scheduler.pending[&id].busy_retry.delay_ms, first_delay);
 
-    // Another conflict without a new write reuses the content deadline.
-    // A newly started content timer would outlast the sharing backoff.
+    // Overlap two writers. Closing the first does not release the file or
+    // start a new content timer while the second still holds write access.
+    let mut resumed = fs::OpenOptions::new().write(true).share_mode(7).open(&source).unwrap();
+    let reader = fs::File::open(&source).unwrap();
+    drop(writer);
     let pending = &scheduler.pending[&id];
     pending.quiet.set_seconds(30.0);
     let content_due = pending.quiet.deadline().unwrap();
@@ -344,14 +347,26 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     let due = scheduler.pending[&id].due;
     scheduler.candidate_diagnostics.admit(due, &id, 0);
     assert!(scheduler.candidate_diagnostics.paths.contains_key(id.as_str()));
-    drop(writer);
+
+    // The final in-place patch restores the timestamp and loses its directory
+    // notification. The pending check must seal this version even with a
+    // lingering reader. No extra capture or explicit CLOSE drives the check.
+    let before = scheduler.pending[&id].candidate.baseline;
+    let mtime = resumed.metadata().unwrap().modified().unwrap();
+    resumed.write_all(b"final").unwrap();
+    resumed.set_times(fs::FileTimes::new().set_modified(mtime)).unwrap();
+    drop(resumed);
+    let current = watch_candidate_for_path(&source, None).unwrap().unwrap().baseline;
+    assert_eq!((current.size, current.mtime), (before.size, before.mtime));
+    assert_ne!(current.change_usn, before.change_usn);
     let mut ready = scheduler.prepare_ready_blocking(due, 1).unwrap();
     if ready.is_empty() {
         let due = scheduler.pending[&id].due;
         ready = scheduler.prepare_ready_blocking(due, 1).unwrap();
     }
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].1.candidate.baseline.size, b"first chunk without notification more data".len() as u64);
+    assert_eq!(ready[0].1.candidate.baseline, current);
+    drop(reader);
     assert!(ready[0].1.busy_retry.until.is_none());
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.candidate_diagnostics.deadline().is_none());

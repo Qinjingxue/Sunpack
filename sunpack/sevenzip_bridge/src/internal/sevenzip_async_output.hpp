@@ -1408,8 +1408,6 @@ namespace sunpack::sevenzip
                 defer_space_work(WorkItem::data(buffer), held_probe ? 0 : result.win32_error);
                 return;
             }
-            if (result.kind == AttemptResult::Kind::SpaceFailure)
-                record_failure(file, HRESULT_FROM_WIN32(result.win32_error));
             release_buffer(buffer, file, result.kind);
         }
 
@@ -1951,7 +1949,7 @@ namespace sunpack::sevenzip
                 defer_space_work(WorkItem::close(file), held_probe ? 0 : result.win32_error);
                 return;
             }
-            if (result.kind == AttemptResult::Kind::SpaceFailure || result.kind == AttemptResult::Kind::PermanentFailure)
+            if (result.kind == AttemptResult::Kind::PermanentFailure)
                 record_failure(file, HRESULT_FROM_WIN32(result.win32_error));
             {
                 std::lock_guard<std::mutex> lock(mutex_);

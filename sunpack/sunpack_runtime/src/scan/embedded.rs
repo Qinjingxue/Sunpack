@@ -6,7 +6,7 @@ use crate::analysis_native::volume_anchor::{
     SEVEN_ZIP_CARRIER_INTERRUPTED, ZIP_CARRIER_CHECKED, ZIP_LOCAL_HEADER, ZIP_LOCAL_INTERIOR, ZIP_SPLIT_START,
     ZIP_TAIL_CHECKED,
 };
-use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, CD_SIG};
+use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, zip64, CD_SIG};
 use crate::io::iocp;
 use crate::io::reader::{
     capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
@@ -776,7 +776,7 @@ fn validate_raw_hits(
         };
         reader.hint_probe_window(hit.offset());
         let fixed = read_at(reader, hit.offset(), 56)?;
-        if let Some(record) = crate::formats::zip::zip64::parse_record(&fixed) {
+        if let Some(record) = zip64::parse_record(&fixed) {
             if let Some(end) = hit
                 .offset()
                 .checked_add(12 + record.record_size)
@@ -1326,7 +1326,7 @@ fn fixed_header_invalid(pattern: usize, bytes: &[u8]) -> bool {
             .is_some_and(|header| !zip_local_fixed_plausible(header)),
         Signature::ZipEocd => bytes
             .get(..22)
-            .is_some_and(|header| !zip_eocd_fixed_plausible(header)),
+            .is_some_and(|header| zip_eocd_fixed(header).is_none()),
         Signature::SevenZip => bytes
             .get(..32)
             .is_some_and(|header| !seven_zip_start_header_valid(header)),
@@ -1351,22 +1351,27 @@ fn fixed_header_invalid(pattern: usize, bytes: &[u8]) -> bool {
     }
 }
 
-fn zip_eocd_fixed_plausible(header: &[u8]) -> bool {
-    if header.len() < 22 || &header[..4] != ZIP_EOCD {
-        return false;
-    }
-    let disk = u16::from_le_bytes([header[4], header[5]]);
-    let cd_disk = u16::from_le_bytes([header[6], header[7]]);
-    if disk != 0 || cd_disk != 0 {
-        return false;
+// A standalone disk number must be zero or be supplied by ZIP64. Retain
+// partial fields only while proving a cut after a visible directory.
+fn zip_eocd_disks(header: &[u8], allow_zip64: bool) -> bool {
+    header.get(4..).unwrap_or_default().chunks(2).take(2).all(|field| {
+        matches!(field, [0] | [0, 0]) || allow_zip64 && matches!(field, [0xff] | [0xff, 0xff])
+    })
+}
+
+fn zip_eocd_fixed(header: &[u8]) -> Option<(u64, bool)> {
+    if header.len() < 22 || !header.starts_with(ZIP_EOCD) || !zip_eocd_disks(header, true) {
+        return None;
     }
     let entries_on_disk = u16::from_le_bytes([header[8], header[9]]);
     let entries_total = u16::from_le_bytes([header[10], header[11]]);
-    let needs_zip64 = u32::from_le_bytes(header[12..16].try_into().unwrap()) == u32::MAX
+    let needs_zip64 = header[4..8] != [0; 4]
+        || u32::from_le_bytes(header[12..16].try_into().unwrap()) == u32::MAX
         || u32::from_le_bytes(header[16..20].try_into().unwrap()) == u32::MAX
         || entries_on_disk == u16::MAX
         || entries_total == u16::MAX;
-    needs_zip64 || entries_on_disk == entries_total
+    (needs_zip64 || entries_on_disk == entries_total)
+        .then(|| (22 + u16::from_le_bytes([header[20], header[21]]) as u64, needs_zip64))
 }
 
 fn validate_candidate(
@@ -1604,7 +1609,8 @@ fn zip_directory_cut(file: &ManagedReader, base: u64, start: u64, entries: usize
     }
     // ZIP64 inserts a variable-length end record and a 20-byte locator
     // between the directory and the classic EOCD. Skip only declared bytes.
-    if prefix(&tail, b"PK\x06\x06") {
+    let has_zip64 = prefix(&tail, b"PK\x06\x06");
+    if has_zip64 {
         if tail.len() < 12 {
             return Ok(true);
         }
@@ -1627,9 +1633,9 @@ fn zip_directory_cut(file: &ManagedReader, base: u64, start: u64, entries: usize
     }
     // Junk following a broken EOCD must not invent a long ZIP comment.
     if tail.len() < 22 {
-        return Ok(prefix(&tail, ZIP_EOCD) && tail.iter().skip(4).take(4).all(|&b| b == 0));
+        return Ok(prefix(&tail, ZIP_EOCD) && zip_eocd_disks(&tail, has_zip64));
     }
-    Ok(zip_eocd_fixed_plausible(&tail) && eocd_len(&tail).is_some_and(|len| len > file.len() - at))
+    Ok(zip_eocd_fixed(&tail).is_some_and(|(len, wide)| (!wide || has_zip64) && len > file.len() - at))
 }
 
 fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>) -> io::Result<Option<EmbeddedCandidate>> {
@@ -1654,12 +1660,7 @@ fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>
     Ok(root)
 }
 
-type Zip64Records = BTreeMap<u64, Vec<(u64, crate::formats::zip::zip64::EndRecord)>>;
-
-fn eocd_len(header: &[u8]) -> Option<u64> {
-    (header.len() >= 22 && header.starts_with(ZIP_EOCD))
-        .then(|| 22 + u16::from_le_bytes([header[20], header[21]]) as u64)
-}
+type Zip64Records = BTreeMap<u64, Vec<(u64, zip64::EndRecord)>>;
 
 fn validate_zip_eocd(
     file: &ManagedReader,
@@ -1669,60 +1670,25 @@ fn validate_zip_eocd(
     suffixes: Option<&mut Vec<DirectorySuffix>>,
 ) -> std::io::Result<Option<EmbeddedCandidate>> {
     let header = read_at(file, eocd_offset, 22)?;
-    let Some(end) = eocd_len(&header).and_then(|len| eocd_offset.checked_add(len)) else {
+    let Some((len, needs_zip64)) = zip_eocd_fixed(&header) else {
         return Ok(None);
     };
-    if end > size {
+    let Some(end) = eocd_offset.checked_add(len).filter(|&end| end <= size) else {
         return Ok(None);
-    }
-    let disk = u16::from_le_bytes([header[4], header[5]]);
-    let cd_disk = u16::from_le_bytes([header[6], header[7]]);
-    if disk != 0 || cd_disk != 0 {
-        return Ok(None);
-    }
-    let classic_cd_size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64;
-    let classic_cd_offset = u32::from_le_bytes(header[16..20].try_into().unwrap()) as u64;
-    let classic_entries_on_disk = u16::from_le_bytes(header[8..10].try_into().unwrap()) as u64;
-    let classic_entries_total = u16::from_le_bytes(header[10..12].try_into().unwrap()) as u64;
-    let needs_zip64 = classic_cd_size == u32::MAX as u64
-        || classic_cd_offset == u32::MAX as u64
-        || classic_entries_on_disk == u16::MAX as u64
-        || classic_entries_total == u16::MAX as u64;
-    let zip64 = match parse_zip64_end_records(file, eocd_offset, zip64_records) {
-        Ok(records) => records,
+    };
+    let records = parse_zip64_end_records(file, eocd_offset, zip64_records);
+    let (directory_end, cd_size, recorded_cd_offset, entries_total) = match records {
+        Ok(Some((offset, record))) => (offset, record.cd_size, record.cd_offset, record.total_entries),
+        Ok(None) if needs_zip64 => return Ok(None),
+        Ok(None) => (
+            eocd_offset,
+            u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64,
+            u32::from_le_bytes(header[16..20].try_into().unwrap()) as u64,
+            u16::from_le_bytes(header[10..12].try_into().unwrap()) as u64,
+        ),
         Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
         Err(error) => return Err(error),
     };
-    if needs_zip64 && zip64.is_none() {
-        return Ok(None);
-    }
-    let (directory_end, cd_size, recorded_cd_offset, entries_total, locator_archive_offset) =
-        if let Some(zip64) = zip64 {
-            if zip64.disk != 0 || zip64.cd_disk != 0 || zip64.entries_on_disk != zip64.entries_total
-            {
-                return Ok(None);
-            }
-            (
-                zip64.record_offset,
-                zip64.cd_size,
-                zip64.cd_offset,
-                zip64.entries_total,
-                zip64
-                    .record_offset
-                    .checked_sub(zip64.recorded_record_offset),
-            )
-        } else {
-            if classic_entries_on_disk != classic_entries_total {
-                return Ok(None);
-            }
-            (
-                eocd_offset,
-                classic_cd_size,
-                classic_cd_offset,
-                classic_entries_total,
-                None,
-            )
-        };
     // Even an empty central-directory entry occupies 46 bytes.
     if entries_total > cd_size / 46 {
         return Ok(None);
@@ -1734,9 +1700,6 @@ fn validate_zip_eocd(
     let Some(archive_offset) = actual_cd_start.checked_sub(recorded_cd_offset) else {
         return Ok(None);
     };
-    if locator_archive_offset.is_some_and(|offset| offset != archive_offset) {
-        return Ok(None);
-    }
     if !validate_zip_boundary_evidence(
         file,
         actual_cd_start,
@@ -1752,22 +1715,11 @@ fn validate_zip_eocd(
     Ok(Some(resolved))
 }
 
-struct Zip64EndRecords {
-    record_offset: u64,
-    recorded_record_offset: u64,
-    disk: u32,
-    cd_disk: u32,
-    entries_on_disk: u64,
-    entries_total: u64,
-    cd_size: u64,
-    cd_offset: u64,
-}
-
 fn parse_zip64_end_records(
     file: &ManagedReader,
     eocd_offset: u64,
     records: Option<&Zip64Records>,
-) -> io::Result<Option<Zip64EndRecords>> {
+) -> io::Result<Option<(u64, zip64::EndRecord)>> {
     if eocd_offset < 20 {
         return Ok(None);
     }
@@ -1775,7 +1727,7 @@ fn parse_zip64_end_records(
     if locator.len() != 20 || &locator[..4] != b"PK\x06\x07" {
         return Ok(None);
     }
-    let locator_fields = crate::formats::zip::zip64::parse_locator(&locator)
+    let locator_fields = zip64::parse_locator(&locator)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let recorded_record_offset = locator_fields.record_offset;
     let disk_count = locator_fields.total_disks;
@@ -1784,13 +1736,12 @@ fn parse_zip64_end_records(
     }
 
     let locator_offset = eocd_offset - 20;
-    let valid = |offset: u64, record: &crate::formats::zip::zip64::EndRecord| {
+    let valid = |offset: u64, record: &zip64::EndRecord| {
         record.disk == 0
             && record.cd_disk == 0
             && record.disk_entries == record.total_entries
             && offset >= recorded_record_offset
-            && offset.checked_sub(recorded_record_offset)
-                == offset.checked_sub(record.cd_size).and_then(|start| start.checked_sub(record.cd_offset))
+            && record.cd_offset.checked_add(record.cd_size) == Some(recorded_record_offset)
     };
     let located = if let Some(records) = records {
         records.get(&locator_offset).and_then(|items| {
@@ -1798,24 +1749,12 @@ fn parse_zip64_end_records(
         })
     } else if recorded_record_offset.checked_add(56).is_some_and(|end| end <= locator_offset) {
         let fixed = read_at(file, recorded_record_offset, 56)?;
-        crate::formats::zip::zip64::parse_record(&fixed)
+        zip64::parse_record(&fixed)
             .filter(|record| recorded_record_offset.checked_add(12 + record.record_size) == Some(locator_offset)
                 && valid(recorded_record_offset, record))
             .map(|record| (recorded_record_offset, record))
     } else { None };
-    let Some((record_offset, record)) = located else {
-        return Ok(None);
-    };
-    Ok(Some(Zip64EndRecords {
-        record_offset,
-        recorded_record_offset,
-        disk: record.disk,
-        cd_disk: record.cd_disk,
-        entries_on_disk: record.disk_entries,
-        entries_total: record.total_entries,
-        cd_size: record.cd_size,
-        cd_offset: record.cd_offset,
-    }))
+    Ok(located)
 }
 
 fn validate_zip_boundary_evidence(

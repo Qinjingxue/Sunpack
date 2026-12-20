@@ -2304,8 +2304,9 @@ private:
             // between the executor and its queues. The inline entry path
             // moves with the request object and is read from it on replay.
             const std::wstring* part_path = nullptr;
-            WIN32_FILE_ATTRIBUTE_DATA data{};
-            bool present = false;
+            // Ordinary attempts only need the inexpensive attributes. At
+            // withdrawal replace them with the same generation used by read views.
+            std::variant<std::monostate, WIN32_FILE_ATTRIBUTE_DATA, sunpack::sevenzip::FileGeneration> version;
         };
         static bool read_stamp(const std::wstring& path, WIN32_FILE_ATTRIBUTE_DATA& data) {
             const auto native_path = sunpack::sevenzip::win32_extended_path(path);
@@ -2315,7 +2316,8 @@ private:
             if (!request.scan_only) replay.emplace();
             std::wstring_view first_path;
             std::optional<std::unordered_set<std::wstring_view>> additional_paths;
-            const auto remember = [&](const std::wstring &path, const std::wstring* part_path) {
+            const auto& input = request.archive_input;
+            const auto remember = [&](const std::wstring& path, const sunpack::sevenzip::ReadView* view) {
                 if (path.empty() || path == first_path) return;
                 if (first_path.empty()) {
                     first_path = path;
@@ -2323,24 +2325,51 @@ private:
                     if (!additional_paths) additional_paths.emplace();
                     if (!additional_paths->insert(path).second) return;
                 }
-                InputStamp stamp;
-                stamp.part_path = part_path;
-                stamp.present = read_stamp(path, stamp.data);
-                inputs.push_back(stamp);
+                auto& stamp = inputs.emplace_back();
+                if (path != input.archive_path) stamp.part_path = &path;
+                if (view && view->file_generation) {
+                    stamp.version = sunpack::sevenzip::FileGeneration{*view->file_generation, view->physical_size};
+                } else {
+                    WIN32_FILE_ATTRIBUTE_DATA data;
+                    if (read_stamp(path, data)) stamp.version = data;
+                }
             };
-            remember(request.archive_input.archive_path, nullptr);
-            for (const auto &path : request.archive_input.part_paths) remember(path, &path);
-            for (const auto &range : request.archive_input.ranges) remember(range.path, &range.path);
-            for (const auto &range : request.archive_input.volume_attempts.sources) remember(range.path, &range.path);
+            // Prefer the generation already bound by Rust, including the head
+            // that may also be listed as the request's inline entry path.
+            for (const auto& range : input.volume_attempts.sources) remember(range.path, range.view.get());
+            for (const auto& range : input.ranges) remember(range.path, range.view.get());
+            for (const auto& path : input.part_paths) remember(path, nullptr);
+            remember(input.archive_path, nullptr);
         }
-        bool inputs_unchanged(const WorkerArchiveInput& input) const {
-            for (const auto &stamp : inputs) {
-                WIN32_FILE_ATTRIBUTE_DATA data{};
-                const bool present = read_stamp(stamp.part_path ? *stamp.part_path : input.archive_path, data);
-                if (present != stamp.present || (present &&
-                    (data.nFileSizeHigh != stamp.data.nFileSizeHigh || data.nFileSizeLow != stamp.data.nFileSizeLow ||
-                     CompareFileTime(&data.ftLastWriteTime, &stamp.data.ftLastWriteTime) != 0 ||
-                     CompareFileTime(&data.ftCreationTime, &stamp.data.ftCreationTime) != 0))) return false;
+        bool verify_inputs(const WorkerArchiveInput& input, bool resuming) {
+            using namespace sunpack::sevenzip;
+            for (auto& stamp : inputs) {
+                if (!resuming && !std::holds_alternative<WIN32_FILE_ATTRIBUTE_DATA>(stamp.version)) continue;
+                const auto& path = stamp.part_path ? *stamp.part_path : input.archive_path;
+                if (std::holds_alternative<std::monostate>(stamp.version)) {
+                    WIN32_FILE_ATTRIBUTE_DATA data;
+                    if (read_stamp(path, data)) return false;
+                    continue;
+                }
+                HANDLE file = INVALID_HANDLE_VALUE;
+                if (FAILED(open_input_file(file, path, 0, FILE_READ_ATTRIBUTES))) return false;
+                FileGeneration current;
+                FILE_BASIC_INFO basic;
+                const auto hr = current.read(file, basic);
+                CloseHandle(file);
+                if (FAILED(hr)) return false;
+                if (const auto* initial = std::get_if<WIN32_FILE_ATTRIBUTE_DATA>(&stamp.version)) {
+                    const auto same_time = [](FILETIME time, LARGE_INTEGER actual) {
+                        return time.dwLowDateTime == actual.LowPart && time.dwHighDateTime == DWORD(actual.HighPart);
+                    };
+                    if (current.size != ((std::uint64_t(initial->nFileSizeHigh) << 32) | initial->nFileSizeLow) ||
+                        !same_time(initial->ftLastWriteTime, basic.LastWriteTime) ||
+                        !same_time(initial->ftCreationTime, basic.CreationTime)) return false;
+                    stamp.version = current;
+                } else {
+                    const auto& saved = std::get<FileGeneration>(stamp.version);
+                    if (current.size != saved.size || current.stamp != saved.stamp) return false;
+                }
             }
             return true;
         }
@@ -2715,6 +2744,19 @@ private:
             }
             const std::string& job_id = job.request.job_id;
             auto& control = *job.control;
+            const auto input_changed = [&]() -> RequestOutcome {
+                sunpack::sevenzip::NativeMemoryScope response_memory(nullptr);
+                // Use the ordinary changed-stream signal so Watch can resolve
+                // and resubmit the affected members with its existing guard.
+                return {1, wire::object() + wire::key("type") + wire::text("result") +
+                    wire::key("job_id") + wire::text(job_id) + wire::key("status") + wire::text("failed") +
+                    wire::key("native_status") + wire::text("error") +
+                    wire::key("failure_kind") + wire::text("input_stream") +
+                    wire::key("hresult") + wire::number(HRESULT_FROM_WIN32(ERROR_FILE_INVALID)) +
+                    wire::key("failure_stage") + wire::text("native_replay") +
+                    wire::key("message") + wire::text("archive input changed while waiting for memory, rescan required") +
+                    wire::end()};
+            };
             auto &memory_job = job.execution->memory;
             bool executing = true;
             const auto retire_execution = [&] {
@@ -2756,10 +2798,8 @@ private:
                 sunpack::sevenzip::ExtractionReplayScope replay_scope(replay ? &*replay : nullptr);
                 try {
                     const bool interrupted = memory_job.cancel->load(std::memory_order_acquire);
-                    if (replaying && !interrupted && !job.execution->inputs_unchanged(job.request.archive_input)) {
-                        sunpack::sevenzip::NativeMemoryScope response_memory(nullptr);
-                        outcome = {1, (wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(job_id) +
-                            (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("input_changed") + wire::key("failure_stage") + wire::text("native_replay") + wire::key("message") + wire::text("archive input changed while waiting for memory; rescan required") + wire::end())};
+                    if (replaying && !interrupted && !job.execution->verify_inputs(job.request.archive_input, true)) {
+                        outcome = input_changed();
                     } else if (!job.request.scan_only && !interrupted) {
                         auto lease = job.request.output_volume_key.empty()
                             ? writer_registry_.acquire(synthetic_volume_key(job_id))
@@ -2823,6 +2863,11 @@ private:
             // Pending output and decoder threads have drained. Parked tasks
             // retain neither dictionaries, writer leases nor execution threads.
             retire_execution();
+            if (outcome.code == kMemoryRetry && !replaying && !control.cancelled.load(std::memory_order_acquire)) {
+                try {
+                    if (!job.execution->verify_inputs(job.request.archive_input, false)) outcome = input_changed();
+                } catch (...) { outcome = {-100, {}}; }
+            }
             if (outcome.code == kMemoryRetry) {
                 if (auto& replay = job.execution->replay) {
                     // The next composition setup rebuilds these read ranges.

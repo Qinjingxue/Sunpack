@@ -6,6 +6,44 @@ use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+const CRASH_READY: &str = "sunpack-journal-crash-ready";
+
+pub(super) fn wait_for_test_process_death() -> ! {
+    println!("{CRASH_READY}");
+    io::stdout().flush().unwrap();
+    let mut byte = [0];
+    io::stdin().read_exact(&mut byte).unwrap();
+    panic!("the parent must kill the journal owner without unwinding");
+}
+
+pub(super) fn kill_test_journal_owner(module: &str, test: &str, configure: impl FnOnce(&mut Command)) {
+    let module = module.split_once("::").unwrap().1;
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", &format!("{module}::{test}"), "--include-ignored", "--nocapture"])
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    configure(&mut command);
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, ready) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        for line in io::BufReader::new(stdout).lines() {
+            if line.unwrap().contains(CRASH_READY) {
+                let _ = send.send(());
+                return;
+            }
+        }
+    });
+    let reached = ready.recv_timeout(Duration::from_secs(30));
+    // Kill on timeout too, so a failed boundary cannot strand an owner
+    // or its exclusive state lock.
+    let killed = child.kill();
+    let status = child.wait().unwrap();
+    reader.join().unwrap();
+    reached.expect("journal child did not reach the requested crash boundary");
+    killed.unwrap();
+    assert!(!status.success());
+}
+
 #[test]
 fn recycle_replay_preserves_replacement_and_ordinary_recycle_named_directory() {
     let original = crate::test_support::temp_file("recycle_replay_identity", b"archive");
@@ -30,7 +68,6 @@ fn recycle_replay_preserves_replacement_and_ordinary_recycle_named_directory() {
 fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
     const CHILD: &str = "SUNPACK_FLATTEN_CRASH_CHILD";
     const PHASE: &str = "SUNPACK_FLATTEN_CRASH_PHASE";
-    const READY: &str = "sunpack-flatten-crash-ready";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
         let owner = base.join("carrier.bin");
@@ -46,6 +83,11 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         fs::write(&nested, b"nested archive").unwrap();
         fs::write(&settled_child, b"completed child archive").unwrap();
         fs::write(nested_output.join("payload"), b"committed payload").unwrap();
+        fs::hard_link(nested_output.join("payload"), leaf.join("alias")).unwrap();
+        fs::create_dir(leaf.join("empty-dir")).unwrap();
+        fs::write(leaf.join("empty-file"), b"").unwrap();
+        fs::create_dir(base.join("inner")).unwrap();
+        fs::write(base.join("inner/alias"), b"pre-existing user file").unwrap();
         let payload_identity = output_identity(nested_output.to_str().unwrap()).unwrap();
         fs::write(base.join("identity"), payload_identity).unwrap();
         let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
@@ -98,38 +140,15 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             let record = journal.state().runtime_record(&format!("flatten|{}", key(&root))).unwrap();
             assert_eq!(record["outputs_rebased"], true);
         }
-        println!("{READY}");
-        io::stdout().flush().unwrap();
-        let mut byte = [0];
-        io::stdin().read_exact(&mut byte).unwrap();
-        panic!("parent must terminate owner without unwinding");
+        wait_for_test_process_death();
     }
 
     for phase in ["prepared", "root_moved", "published", "rebased"] {
-        let marker = crate::test_support::temp_file("flatten_hard_death", b"");
-        let base = marker.with_extension("case");
-        fs::create_dir(&base).unwrap();
-        let test_name = format!("{}::hard_death_recovers_flatten_publication_and_rebase_boundaries",
-            module_path!().split_once("::").unwrap().1);
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &test_name, "--nocapture"])
-            .env(CHILD, &base).env(PHASE, phase)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-            .spawn().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (send, ready) = mpsc::sync_channel(1);
-        let reader = thread::spawn(move || {
-            for line in io::BufReader::new(stdout).lines() {
-                if line.unwrap().contains(READY) { let _ = send.send(()); return; }
-            }
+        let fixture = crate::test_support::Directory::new("flatten_hard_death");
+        let base = &fixture.0;
+        kill_test_journal_owner(module_path!(), "hard_death_recovers_flatten_publication_and_rebase_boundaries", |command| {
+            command.env(CHILD, base).env(PHASE, phase);
         });
-        let reached = ready.recv_timeout(Duration::from_secs(30));
-        let killed = child.kill();
-        let status = child.wait().unwrap();
-        reader.join().unwrap();
-        reached.expect("flatten owner did not reach the requested durable boundary");
-        killed.unwrap();
-        assert!(!status.success());
         let owner = base.join("carrier.bin");
         let root = base.join("output");
         let destination = base.join("inner(1)");
@@ -146,6 +165,12 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             assert_eq!(fs::read(leaf.join("nested.zip")).or_else(|_| fs::read(destination.join("nested.zip"))).unwrap(),
                 b"nested archive", "the pending child was not an authorized cleanup member");
             assert_eq!(fs::read(destination.join("nested/payload")).unwrap(), b"committed payload");
+            assert_eq!(capture_file_generation(&destination.join("nested/payload")).unwrap().object_id(),
+                capture_file_generation(&destination.join("alias")).unwrap().object_id());
+            assert_eq!(fs::read(destination.join("empty-file")).unwrap(), b"");
+            assert!(fs::read_dir(destination.join("empty-dir")).unwrap().next().is_none());
+            assert_eq!(fs::read(base.join("inner/alias")).unwrap(), b"pre-existing user file");
+            assert!(!root.exists());
             assert_eq!(output_identity(destination.join("nested").to_str().unwrap()).unwrap(),
                 fs::read_to_string(base.join("identity")).unwrap());
             assert!(!work.exists(), "{phase}/{reopen}");
@@ -159,8 +184,6 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             assert!(!journal.state().owns_path(root.to_str().unwrap()));
             assert!(!journal.state().owns_path(work.to_str().unwrap()));
         }
-        fs::remove_dir_all(&base).unwrap();
-        fs::remove_file(marker).unwrap();
     }
 }
 
@@ -168,7 +191,6 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
 fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replacements() {
     const CHILD: &str = "SUNPACK_DELETE_CRASH_CHILD";
     const CASE: &str = "SUNPACK_DELETE_CRASH_CASE";
-    const READY: &str = "sunpack-delete-crash-ready";
     let id = source_cleanup_id("crashed", 1);
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
@@ -177,7 +199,16 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         let path = source.to_str().unwrap();
         let target = output.to_str().unwrap();
         fs::write(&source, b"archive").unwrap();
-        let deletes = [CleanupSource { recycle: false, path: source.clone(), generation: capture_file_generation(&source).unwrap() }];
+        let case = std::env::var(CASE).unwrap();
+        let mut deletes = vec![CleanupSource { recycle: false, path: source.clone(), generation: capture_file_generation(&source).unwrap() }];
+        if case == "busy" {
+            for name in ["empty/part2.bin", "shared/part3.bin"] {
+                let path = base.join(name);
+                fs::create_dir(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"selected part").unwrap();
+                deletes.push(CleanupSource { recycle: false, generation: capture_file_generation(&path).unwrap(), path });
+            }
+        }
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
         journal.commit(true, |_| Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
             [(path.into(), FileBaseline { size: 7, mtime: 1.0, ..Default::default() }, String::new(), None)],
@@ -198,6 +229,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
             }),
         };
         let mut archive = super::tests::completion_archive(path, 1, None);
+        archive.source_paths.extend(deletes.iter().skip(1).map(|source| source.path.clone()));
         crate::pipeline::block_on(observer.register_output(&archive, &output, true)).unwrap();
         fs::write(output.join("payload"), b"delivered").unwrap();
         fs::write(base.join("output_identity"), output_identity(target).unwrap()).unwrap();
@@ -206,42 +238,22 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         crate::pipeline::block_on(observer.after_outputs(std::iter::once(&archive), Some(CleanupReceipt { id: 1, sources: &deletes }))).unwrap();
         assert_eq!(journal.frontier_seq_for_test(), before + 1);
         assert!(journal.state().runtime_record(&id).is_some());
-        if std::env::var(CASE).unwrap() == "after_delete" {
+        if case == "after_delete" {
             assert!(crate::pipeline::cleanup::clean_source(&deletes[0], true).unwrap());
             observer.source_cleanup_done(1);
             assert!(journal.state().runtime_record(&id).is_none());
             assert_eq!(journal.frontier_seq_for_test(), before + 1);
         }
-        println!("{READY}");
-        io::stdout().flush().unwrap();
-        io::stdin().read_exact(&mut [0]).unwrap();
-        panic!("parent must terminate owner without unwinding");
+        wait_for_test_process_death();
     }
 
     use std::os::windows::fs::OpenOptionsExt;
     for case in ["ordinary", "busy", "changed_in_place", "replace_source", "replace_output", "after_delete"] {
-        let marker = crate::test_support::temp_file("delete_hard_death", b"");
-        let base = marker.with_extension("case");
-        fs::create_dir(&base).unwrap();
-        let test = format!("{}::hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replacements",
-            module_path!().split_once("::").unwrap().1);
-        let mut child = Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--nocapture"])
-            .env(CHILD, &base).env(CASE, case)
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let (send, ready) = mpsc::sync_channel(1);
-        let reader = thread::spawn(move || {
-            for line in io::BufReader::new(stdout).lines() {
-                if line.unwrap().contains(READY) { let _ = send.send(()); return; }
-            }
+        let fixture = crate::test_support::Directory::new("delete_hard_death");
+        let base = &fixture.0;
+        kill_test_journal_owner(module_path!(), "hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replacements", |command| {
+            command.env(CHILD, base).env(CASE, case);
         });
-        let reached = ready.recv_timeout(Duration::from_secs(30));
-        let killed = child.kill();
-        let status = child.wait().unwrap();
-        reader.join().unwrap();
-        reached.expect("delete owner did not reach the durable boundary");
-        killed.unwrap();
-        assert!(!status.success());
         let output = base.join("output");
         let source = base.join("archive.zip");
         if case == "replace_source" { fs::rename(&source, base.join("original.zip")).unwrap(); }
@@ -250,6 +262,9 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
             fs::rename(&output, base.join("original_output")).unwrap();
             fs::create_dir(&output).unwrap();
             fs::write(output.join("payload"), b"replacement").unwrap();
+        }
+        if case == "busy" {
+            fs::write(base.join("shared/user.bin"), b"unselected").unwrap();
         }
         let held = matches!(case, "busy" | "changed_in_place").then(|| {
             fs::OpenOptions::new().write(true).share_mode(7).open(&source).unwrap()
@@ -266,6 +281,14 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         }
         if case == "changed_in_place" { held.as_ref().unwrap().set_len(1).unwrap(); }
         drop(held);
+        if case == "busy" {
+            // The busy head kept the entire receipt live. Replay it again
+            // after a successfully removed peer's name has been reused.
+            assert!(!base.join("empty").exists());
+            assert!(!base.join("shared/part3.bin").exists());
+            assert_eq!(fs::read(base.join("shared/user.bin")).unwrap(), b"unselected");
+            fs::write(base.join("shared/part3.bin"), b"new occupant!").unwrap();
+        }
         {
             let journal = journal::Journal::open(&state_dir, 7).unwrap();
             recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true).unwrap();
@@ -285,9 +308,11 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         }
         let journal = journal::Journal::open(&state_dir, 7).unwrap();
         assert!(journal.state().runtime_record(&id).is_none(), "{case}: flush did not persist receipt retirement");
-        drop(journal);
-        fs::remove_dir_all(&base).unwrap();
-        fs::remove_file(marker).unwrap();
+        if case == "busy" {
+            assert_eq!(fs::read(base.join("shared/part3.bin")).unwrap(), b"new occupant!");
+            assert_eq!(fs::read(base.join("shared/user.bin")).unwrap(), b"unselected");
+            assert_eq!(fs::read(output.join("payload")).unwrap(), b"delivered");
+        }
     }
 }
 

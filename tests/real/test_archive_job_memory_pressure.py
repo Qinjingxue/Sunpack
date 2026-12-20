@@ -2,13 +2,14 @@
 
 import random
 import shutil
+import zlib
 from pathlib import Path
 
 import pytest
 
 from tests.helpers.native_fixture import file_inventory
 from tests.helpers.package import Package
-from tests.helpers.real_archives import create_7z_archive
+from tests.helpers.real_archives import create_7z_archive, zip_bytes
 from tests.helpers.windows_job import WindowsJob
 from tests.real.archive_boundary import extract_report
 from tests.real.plan7_watch_downloads.plan7_support import watch_setup
@@ -42,32 +43,28 @@ def decoder_archives(tmp_path_factory):
         source.mkdir()
         name = f"payload-{index}.dat"
         block = random.Random(index).randbytes(MIB)
+        checksum = 0
         with (source / name).open("wb") as payload:
             for _ in range(40):
                 payload.write(block)
+                checksum = zlib.crc32(block, checksum)
+            expected[name] = {"size": payload.tell(), "crc32": checksum}
         archive = archives / f"decoder-{index}.7z"
         create_7z_archive(source, archive, compression_method="LZMA2:d=32m:fb=16:mf=hc4",
                           compression_level=1)
-        expected[name] = file_inventory(source)[name]
         shutil.rmtree(source)
+    # A small Deflate job must also complete in the same capped process tree.
+    # Relative finish order depends on the host and is not a correctness rule.
+    content = b"lightweight payload\n" * 2048
+    (archives / "light.zip").write_bytes(zip_bytes({"light.txt": content}))
+    expected["light.txt"] = {"size": len(content), "crc32": zlib.crc32(content)}
     return archives, expected
 
 
-def _assert_runtime_in_job(package, job):
-    owner = package.runtime_owner()
+def _assert_tree_in_job(owner, job):
     assert job.contains(owner.pid), owner
-    return owner
-
-
-def _assert_workers_in_job(owner, job):
     workers = [child for child in owner.children() if child.name() == "sunpack_sevenzip_worker.exe"]
     assert workers and all(job.contains(worker.pid) for worker in workers), workers
-
-
-def _shutdown(package, owner):
-    result = package.run("--persistent-shutdown")
-    assert result.returncode == 0, (result.stdout, result.stderr)
-    owner.wait(timeout=30)
 
 
 def _assert_output(output, expected):
@@ -83,10 +80,9 @@ def test_cli_extracts_concurrent_decoders_with_capped_commit(package, tmp_path, 
         capped = _CappedPackage(package, job)
         report = extract_report(capped, source, output)
         assert report["summary"]["success_count"] == len(expected), report
-        owner = _assert_runtime_in_job(capped, job)
-        _assert_workers_in_job(owner, job)
+        _assert_tree_in_job(capped.runtime_owner(), job)
+        assert capped.json("daemon", "stop")["summary"]["running"] is False
         _assert_output(output, expected)
-        _shutdown(capped, owner)
 
 
 @pytest.mark.requires_watch_broker
@@ -95,13 +91,13 @@ def test_watch_extracts_concurrent_decoders_with_capped_commit(package, tmp_path
     with WindowsJob(JOB_LIMIT) as job:
         capped = _CappedPackage(package, job)
         watch = watch_setup(capped, tmp_path, passwords=(), start=False)
-        for archive in source.iterdir():
+        archives = list(source.iterdir())
+        for archive in archives:
             shutil.copyfile(archive, watch.root / archive.name)
         with capped.watch_session():
-            owner = _assert_runtime_in_job(capped, job)
-            for archive in source.iterdir():
+            owner = capped.runtime_owner()
+            for archive in archives:
                 capped.await_watch_event("done", path=archive.name)
-            _assert_workers_in_job(owner, job)
-            watch.assert_no_terminal_failures()
-            _assert_output(watch.output, expected)
-        _shutdown(capped, owner)
+            _assert_tree_in_job(owner, job)
+        watch.assert_no_terminal_failures()
+        _assert_output(watch.output, expected)

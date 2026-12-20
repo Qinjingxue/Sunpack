@@ -170,6 +170,20 @@ void batched_waiter_admission() {
     manager.park(second, cancel, [&](bool value) { second_admitted.set_value(value); },
         [&](bool pause, const auto &, auto) { if (pause) second_paused.set_value(true); });
     require(ready(first_wait) && ready(second_wait), "both replay requests must be waiting");
+
+    // Restore just enough room for a later small decoder and its workspace.
+    // The two older dictionaries must neither block it nor consume its grant.
+    NativeMemoryJob light(manager);
+    light.required = 4 * MiB;
+    std::promise<bool> small_admitted;
+    auto small_result = small_admitted.get_future();
+    capacity = 20 * MiB;
+    manager.park(light, cancel, [&](bool value) { small_admitted.set_value(value); });
+    require(ready(small_result) && first_result.wait_for(0s) == std::future_status::timeout &&
+            second_result.wait_for(0s) == std::future_status::timeout,
+            "a small request must progress while both larger dictionaries remain parked");
+    manager.end(light);
+
     capacity = 40 * MiB;
     manager.changed();
     require(ready(first_result), "available capacity must admit the first waiter");
@@ -389,18 +403,21 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     ExtractionReplay replay;
     auto &receipt = replay.files[0];
     receipt.path = (directory / (memory_first ? L"memory-first.bin" : L"disk-first.bin")).native();
+    // Exceed the two-buffer producer window and leave an unaligned tail.
+    // Both attempts must decode the same data, including the confirmed range.
+    std::vector<unsigned char> payload(4 * MiB + 137);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<unsigned char>(i * 13 + i / 509);
+    const auto size = static_cast<UInt32>(payload.size());
     NativeCpuBudget cpu(2);
     require(cpu.try_acquire_base(), "base credit unavailable");
     auto decode = std::async(std::launch::async, [&] {
         NativeCpuJobContext credits(cpu, {});
-        credits.acquire_extra(1);
+        require(credits.acquire_extra(1) == 1, "decoder credit unavailable");
         const auto job = writer->make_job(2 * MiB, memory.cancel);
         auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
-        std::vector<unsigned char> payload(MiB, 0x5A);
-        for (int i = 0; i < 16; ++i) {
-            UInt32 done = 0;
-            if (writer->write(file, payload.data(), payload.size(), &done) != S_OK) break;
-        }
+        UInt32 done = 0;
+        require(writer->write(file, payload.data(), size, &done) == E_ABORT && done < size,
+                "memory withdrawal must interrupt the backpressured producer");
         writer->close_file(file);
         const auto result = writer->finish_job(job);
         AsyncFileWriter::save_file_receipt(*file, receipt);
@@ -413,38 +430,48 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     cpu.release(1);
     manager.end(memory);
     require(cpu.reserved_credits() == 0, "a memory waiter retained CPU credits");
-    require(writer->snapshot_meters().pending_bytes == 0, "disk retry retained output buffers after revoke");
+    const auto interrupted = writer->snapshot_meters();
+    require(!interrupted.pending_bytes && interrupted.written_bytes == MiB &&
+            receipt.written.bytes() == MiB && !receipt.complete,
+            "withdrawal must release pending buffers and retain only the confirmed block");
     // One outstanding space failure enters the existing probe path. Normal
     // successful IO deliberately bypasses gate bookkeeping altogether.
     writer->set_write_fault_for_test(ERROR_DISK_FULL, 1);
     if (memory_first) { capacity = 64 * MiB; manager.changed(); }
     std::atomic<bool> cancel{false};
-    std::promise<bool> resume;
-    auto available = resume.get_future();
-    manager.park(memory, cancel, [&](bool value) { resume.set_value(value); });
+    std::promise<bool> paused, resume;
+    auto waiting = paused.get_future(), available = resume.get_future();
+    manager.park(memory, cancel, [&](bool value) { resume.set_value(value); },
+        [&](bool pause, const auto &, auto) { if (pause) paused.set_value(true); });
     if (!memory_first) {
-        gate->poll(64 * MiB);
-        require(cpu.reserved_credits() == 0, "disk recovery revived a memory waiter prematurely");
+        require(ready(waiting), "disk-first case never entered memory wait");
+        require(gate->poll(64 * MiB), "disk recovery did not issue the probe");
+        require(available.wait_for(0s) == std::future_status::timeout && !cpu.reserved_credits(),
+                "disk recovery revived a memory waiter prematurely");
         capacity = 64 * MiB; manager.changed();
     }
-    require(ready(available), "memory did not recover while disk remained full");
+    require(ready(available), "memory did not recover");
     manager.begin(memory);
     manager.set_wake(memory, [writer] { writer->wake_waiters(); });
-    // Disk recovers independently; its real successful write settles the probe.
-    gate->poll(64 * MiB);
+    // A probe issued while memory was scarce must survive until replay.
+    if (memory_first) require(gate->poll(64 * MiB), "memory recovery lost the disk wait");
     {
         auto job = writer->make_job(0, memory.cancel);
         auto file = writer->make_file(job, receipt.path, 0, {}, &receipt);
         CMyComPtr<ISequentialOutStream> stream(new AsyncFileOutStream(writer, file));
-        std::vector<unsigned char> bytes(4 * MiB, 0x5A);
         UInt32 done = 0;
-        require(stream->Write(bytes.data(), bytes.size(), &done) == S_OK && done == bytes.size(), "combined replay failed");
+        require(stream->Write(payload.data(), size, &done) == S_OK && done == size, "combined replay failed");
         writer->record_operation_result(file, 0);
         stream.Release();
         require(writer->finish_job(job) == S_OK, "recovered resources did not finish output");
         AsyncFileWriter::save_file_receipt(*file, receipt);
     }
-    require(!gate->blocked() && receipt.complete, "resource gates failed to recover independently");
+    require(!gate->blocked() && receipt.complete && receipt.written.bytes() == size &&
+            writer->snapshot_meters().written_bytes == size, "combined replay rewrote or lost a confirmed range");
+    std::ifstream input(receipt.path, std::ios::binary);
+    std::vector<unsigned char> actual(size);
+    require(input.read(reinterpret_cast<char *>(actual.data()), size) && input.peek() == EOF && actual == payload,
+            "combined replay delivered different bytes or a padded tail");
     gate->unregister_job("combined");
     manager.end(memory);
     manager.stop();

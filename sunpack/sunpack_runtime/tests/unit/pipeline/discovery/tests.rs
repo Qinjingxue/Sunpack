@@ -3,6 +3,39 @@ use super::*;
 const STORED_ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00item.txtpayloadPK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x15j,B\x07\x00\x00\x00\x07\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00item.txtPK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x006\x00\x00\x00-\x00\x00\x00\x00\x00";
 
 #[test]
+fn deep_scan_keeps_independent_archives_after_a_complete_leading_zip() {
+    let mut data = STORED_ZIP.to_vec();
+    // Minimal complete 7z and RAR5 peers, each with its own CRC-protected headers.
+    let seven = data.len() as u64;
+    data.extend_from_slice(b"7z\xbc\xaf\x27\x1c\x00\x04");
+    data.extend(crc32fast::hash(&[0; 20]).to_le_bytes());
+    data.extend([0; 20]);
+    let rar = data.len() as u64;
+    data.extend_from_slice(b"Rar!\x1a\x07\x01\x00");
+    for block in [[3, 1, 0, 0], [3, 5, 0, 0]] {
+        data.extend(crc32fast::hash(&block).to_le_bytes());
+        data.extend(block);
+    }
+    let end = data.len() as u64;
+    data.extend_from_slice(b"trailer");
+    let path = crate::test_support::temp_file("serial_peers", &data);
+    let mut request = Request::new(vec![path.clone()], super::super::Mode::Scan);
+    request.deep = true;
+    let options = scan_options(&request.config, true).unwrap();
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let result = discover(&request, &options, &candidates, false).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(result.errors.is_empty());
+    let mut hits: Vec<_> = result.tasks.iter().flat_map(|task| &task.inputs).map(|item| {
+        assert!(item.failure.is_none());
+        let extent = &item.input.parts[0].extent;
+        (item.input.format_hint.as_str(), extent.start, extent.end)
+    }).collect();
+    hits.sort_unstable_by_key(|hit| hit.1);
+    assert_eq!(hits, [("zip", 0, Some(seven)), ("7z", seven, Some(rar)), ("rar", rar, Some(end))]);
+}
+
+#[test]
 fn raw_zip_disjoint_heads_keep_only_compatible_tails() {
     let root = crate::test_support::temp_file("zip_peer_tails", &[]);
     std::fs::remove_file(&root).unwrap();

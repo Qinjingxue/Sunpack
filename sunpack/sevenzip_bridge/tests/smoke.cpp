@@ -366,7 +366,18 @@ bool check_cpu_budget_accounts_base_and_decoder_credits() {
             snapshot.peak_extra_credits != 4) {
             return false;
         }
-        job.release_extra(2);
+        // A second archive must share the remaining credits with the first
+        // decoder, then grow its own decoder as the first releases threads.
+        if (!budget.try_acquire_base()) return false;
+        {
+            NativeCpuJobContext peer(budget, {});
+            if (peer.acquire_extra(6, 3) != 0 || peer.acquire_extra(6) != 2 ||
+                budget.try_acquire_base()) return false;
+            job.release_extra(2);
+            if (peer.acquire_extra(2, 2) != 2 || peer.snapshot().current_extra_credits != 4 ||
+                budget.reserved_credits() != 8) return false;
+        }
+        budget.release(1);
         if (budget.reserved_credits() != 3 ||
             job.snapshot().current_extra_credits != 2) {
             return false;
