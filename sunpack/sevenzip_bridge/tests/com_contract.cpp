@@ -22,12 +22,12 @@ using namespace sunpack::sevenzip;
 
 #ifdef SUP7Z_DEBUG
 namespace {
-thread_local bool reject_receipt_allocations = false;
+thread_local bool reject_allocations = false;
 }
 
 void* operator new(std::size_t size)
 {
-    if (!reject_receipt_allocations)
+    if (!reject_allocations)
         if (auto* memory = std::malloc(size ? size : 1)) return memory;
     throw std::bad_alloc();
 }
@@ -866,13 +866,27 @@ void check_output_path_reservations()
 }
 
 #ifdef SUP7Z_DEBUG
-void check_replay_receipt_allocation_failure()
+void check_output_allocation_failures()
 {
     const auto root = std::filesystem::temp_directory_path() /
         (L"sunpack-replay-receipt-" + std::to_wstring(GetCurrentProcessId()));
     NativeMemoryManager manager(0);
     NativeMemoryJob job(manager);
     NativeMemoryScope memory(&job);
+    // Converting a name longer than the inline string capacity can fail
+    // before the first output trace exists. It must not terminate the worker.
+    {
+        CMyComPtr<IInArchive> archive(new EntryArchive(L"long-member-name.txt", false));
+        ExtractOutputTrace trace;
+        CMyComPtr<IArchiveExtractCallback> callback(new ExtractToDiskCallback(
+            archive, L"", win32_extended_path(root.wstring()), {}, trace, 1, std::make_shared<AsyncFileWriter>()));
+        CMyComPtr<ISequentialOutStream> stream;
+        reject_allocations = true;
+        const auto hr = callback->GetStream(0, &stream, kExtractMode);
+        reject_allocations = false;
+        check(hr == E_OUTOFMEMORY && !stream && trace.last_hresult == E_OUTOFMEMORY,
+              "member name allocation failure reaches memory recovery through COM");
+    }
     ExtractionReplay replay;
     ExtractionReplayScope replay_scope(&replay);
     CMyComPtr<IInArchive> archive(new EntryArchive(L"entry", false));
@@ -887,9 +901,9 @@ void check_replay_receipt_allocation_failure()
     stream.Release();
     check(accepted && callback->SetOperationResult(kOpOk) == S_OK, "receipt fixture wrote a file");
     job.revoked.store(true);
-    reject_receipt_allocations = true;
+    reject_allocations = true;
     raw->finalize_output();
-    reject_receipt_allocations = false;
+    reject_allocations = false;
     {
         std::ifstream file(root / L"entry", std::ios::binary);
         check(file.get() == 'x' && replay.receipt_allocation_failed,
@@ -943,7 +957,7 @@ int main()
     check_open_archive_stream_ownership();
     check_output_path_reservations();
 #ifdef SUP7Z_DEBUG
-    check_replay_receipt_allocation_failure();
+    check_output_allocation_failures();
     check_tentative_output_reservations();
 #endif
 

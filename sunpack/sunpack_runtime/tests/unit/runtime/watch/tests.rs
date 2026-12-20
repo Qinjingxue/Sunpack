@@ -1901,6 +1901,13 @@ fn root_completion_wakes_watch_and_drain_before_batch_exit() {
     assert_eq!(signals.completed, ["batch"]);
 }
 
+impl SourceGroups {
+    fn insert(&mut self, group: Arc<SourceGroup>) {
+        let keys: Vec<_> = group.members.iter().map(|path| watch_path_key(path)).collect();
+        self.insert_claim(group, &keys);
+    }
+}
+
 #[test]
 fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     let a = Path::new(r"C:\watch\a.001");
@@ -1944,6 +1951,7 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     };
     // The shared tail is absent from logical projection, but final
     // retirement must release its claim and rearm any parked generation.
+    assert_eq!(completion_claims(None, &aliases, &claimed).count(), 3);
     assert!(completion_claims(None, &aliases, &claimed).any(|path| path == &key(tail)));
     assert!(!completion_claims(Some(1), &aliases, &claimed).any(|path| path == &key(tail)));
 }

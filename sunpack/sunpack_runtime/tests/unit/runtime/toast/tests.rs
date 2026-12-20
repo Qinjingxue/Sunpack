@@ -389,9 +389,7 @@ fn settled_roots_survive_sibling_cancel_or_request_error_without_duplicate_repor
             path: "a.zip".into(), mode: "delete", status: CleanupStatus::Failed,
             error_code: 5, message: "source busy".into(),
         });
-        activity.root_finished(1, &done);
-        assert!(!activity.needs_root_report(1));
-        activity.record_root(1, Path::new("a.zip"), &done);
+        assert!(!activity.root_finished(1, &done));
         activity.report_finished(1, false);
         {
             let state = publisher.shared.state.lock().unwrap();
@@ -406,11 +404,10 @@ fn settled_roots_survive_sibling_cancel_or_request_error_without_duplicate_repor
         let mut failed = Outcome::default();
         failed.archives.push(archive("c.zip", Some(FailureKind::Damaged)));
         activity.event(Event::Finished { id: 3, result: crate::pipeline::TaskCompletion { status: crate::pipeline::TaskStatus::Failed, failure: None, output: None } });
-        activity.root_finished(3, &failed);
-        assert!(activity.needs_root_report(3));
+        assert!(activity.root_finished(3, &failed));
         activity.record_root(3, Path::new("c.zip"), &failed);
         activity.report_finished(3, false);
-        assert!(!activity.needs_root_report(3));
+        assert!(!activity.root_finished(3, &failed));
         assert_eq!(current(&publisher).status, "2/3 finished");
         let owner = |path: &Path| {
             let path = path.to_string_lossy();

@@ -988,6 +988,13 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     let WatchFamily::Owner(owner) = leases.claim_watch(1, &members, &layouts, &leader) else {
         panic!("first request owns extraction");
     };
+    let with_password = engine.prepare(Request {
+        passwords: Arc::from([Arc::<str>::from("another candidate")]), ..request.clone()
+    }, Arc::new(notify), 6).unwrap();
+    let WatchFamily::Owner(password_owner) = leases.claim_watch(6, &members, &layouts, &with_password.request) else {
+        panic!("an explicit password can change extraction even with the same builtin snapshot");
+    };
+    drop(password_owner);
     let different_policy = Arc::new(Request { deep: true, ..request });
     let WatchFamily::Owner(other) = leases.claim_watch(2, &members, &layouts, &different_policy) else {
         panic!("different policy must execute independently");
@@ -1408,7 +1415,8 @@ fn retry_panel_uses_checkpoint_positions_without_creating_execution_work() {
     checkpoint.install_report(InputCheckpoint::report_state(&inputs[0], &result,
         Some(&output), None, 4, 7));
     let engine = Engine::new(PathBuf::from("unused-worker"));
-    let request = Request::new(vec![source.clone()], Mode::Extract);
+    let mut request = Request::new(vec![source.clone()], Mode::Extract);
+    request.checkpoints.push(checkpoint);
     let events = Mutex::new(Vec::new());
     let observer = |event: Event| { events.lock().unwrap().push(event); };
     let run = test_run(&engine, &request, &observer);
@@ -1417,7 +1425,7 @@ fn retry_panel_uses_checkpoint_positions_without_creating_execution_work() {
         inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
         source: DiscoverySource::Embedded, context: None,
     };
-    let ids = run.queue_inputs(&task, 1000, &[Some(&checkpoint), None], true);
+    let ids = run.queue_inputs(&task, 1000, &[SegmentRecovery::Retained(0), SegmentRecovery::None]);
     assert_eq!(ids.len(), 2);
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 2);
@@ -1620,12 +1628,14 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
             for (index, checkpoint) in request.checkpoints.iter().enumerate() {
                 Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
             }
-            let kept = run.checkpoint_for(&inputs[0], Some(&run.request.checkpoints[0]), &generations, &container, 1, &run.candidates).unwrap();
+            let kept = &run.request.checkpoints[0];
+            assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.candidates));
             assert_eq!(kept.retained_container(), Some(container.as_path()));
-            assert!(run.checkpoint_for(&changed, Some(&run.request.checkpoints[1]), &generations, &container, 1, &run.candidates).is_none());
-            let previous = run.retry_slot_for(&changed, Some(&run.request.checkpoints[1]), &container).unwrap();
+            let previous = &run.request.checkpoints[1];
+            assert!(!run.retain_checkpoint(&changed, previous, &generations, &container, 1, &run.candidates));
+            assert!(run.retain_retry_slot(&changed, previous, &container));
             assert_eq!(previous.output(), slot);
-            assert!(run.retry_slot_for(&changed, Some(&run.request.checkpoints[1]), &source.with_extension("unrelated")).is_none());
+            assert!(!run.retain_retry_slot(&changed, previous, &source.with_extension("unrelated")));
             assert!(!previous.output_slot_for(&changed, &slot), "carrier root is never a child retry slot");
             let held = cleanup_locked.then(|| fs::OpenOptions::new().read(true).share_mode(3)
                 .open(slot.join("old")).unwrap());

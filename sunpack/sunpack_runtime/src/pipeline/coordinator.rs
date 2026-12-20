@@ -226,7 +226,7 @@ impl Engine {
         }
         let resolve_aliases = request.inputs.len() > 1 && self.leases.has_aliases(request_id);
         let candidates = CandidateSet::new(
-            std::mem::take(&mut request.passwords),
+            Arc::clone(&request.passwords),
             request.password_snapshot.clone(),
             request.password_scope.as_deref(),
         );
@@ -1334,12 +1334,41 @@ impl CreatedOutputs {
 
 type ParentOutput = (ArchiveResult, Option<NativeOutputInventory>, Option<Arc<ArchiveInput>>, TaskId);
 
+impl Segment {
+    fn from_input(input: &ArchiveInput, index: usize) -> Self {
+        let extent = input.physical_extents().next();
+        Self { format: input.format_hint.clone(), index,
+            offset: extent.map_or(0, |extent| extent.start),
+            end_offset: extent.and_then(|extent| extent.end) }
+    }
+}
+
 struct SegmentSlot {
     id: TaskId,
     path: Option<PathBuf>,
-    checkpoint: Option<usize>,
-    retained: bool,
-    retry: bool,
+    recovery: SegmentRecovery,
+}
+
+#[derive(Clone, Copy, Default)]
+enum SegmentRecovery {
+    #[default]
+    None,
+    Previous(usize),
+    Retained(usize),
+    RetrySlot(usize),
+}
+
+impl SegmentRecovery {
+    fn previous(self, request: &Request) -> Option<&InputCheckpoint> {
+        match self {
+            Self::None => None,
+            Self::Previous(i) | Self::Retained(i) | Self::RetrySlot(i) => Some(&request.checkpoints[i]),
+        }
+    }
+
+    fn retained(self, request: &Request) -> Option<&InputCheckpoint> {
+        if let Self::Retained(i) = self { Some(&request.checkpoints[i]) } else { None }
+    }
 }
 
 #[derive(Default)]
@@ -1435,7 +1464,7 @@ impl<'run, O: Observer> Run<'run, O> {
             }
             early = Some(spawner.spawn(Box::pin(async move {
                 owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await?;
-                owner.plan_stage().await?;
+                resume_stage("discovery", &owner.request.cancel).await?;
                 owner.execute_batch(Discovered { tasks, ..Default::default() }, owner.request.start_depth,
                     scope, None, children, None, sources).await
             })));
@@ -1466,7 +1495,7 @@ impl<'run, O: Observer> Run<'run, O> {
         // A completed handshake may have resumed this request on the control
         // driver. Generations, leases and batch planning can all touch disk.
         let discovered = match worker.and(discovered) {
-            Ok(batch) => self.plan_stage().await.map(|()| batch),
+            Ok(batch) => resume_stage("discovery", &self.request.cancel).await.map(|()| batch),
             Err(error) => Err(error),
         };
         let discovered = match discovered {
@@ -1506,11 +1535,6 @@ impl<'run, O: Observer> Run<'run, O> {
         let result = self.finish(executed).await.map(PublicOutcome::from);
         if let Some(watch) = watch { watch.finish(&result, &self.request.cancel); }
         result
-    }
-
-    async fn plan_stage(&self) -> io::Result<()> {
-        if super::scheduling::in_stage() { self.request.cancel.check_io() }
-        else { stage("discovery", &self.request.cancel).await }
     }
 
     fn cleanup_owners(&self, tasks: &[Task]) -> Option<Vec<CleanupOwner>> {
@@ -1851,27 +1875,22 @@ impl<'run, O: Observer> Run<'run, O> {
         id
     }
 
-    fn queue_inputs(&self, task: &Task, task_id: TaskId,
-        previous: &[Option<&InputCheckpoint>], has_retained: bool) -> Vec<TaskId> {
+    fn queue_inputs(&self, task: &Task, task_id: TaskId, recovery: &[SegmentRecovery]) -> Vec<TaskId> {
         let count = task.inputs.len();
-        let position = |index: usize| previous.get(index).copied().flatten()
+        if count == 1 { return Vec::new(); }
+        let position = |index: usize| recovery.get(index).and_then(|slot| slot.previous(&self.request))
             .and_then(InputCheckpoint::report_position).unwrap_or(index + 1);
         let register = |index: usize| {
-            if count == 1 { return task_id; }
             let input = &task.inputs[index].input;
-            let extent = input.physical_extents().next();
-            self.queue_task(input, Some(task_id), || Some(Segment {
-                format: input.format_hint.clone(), index: position(index),
-                offset: extent.map_or(0, |extent| extent.start),
-                end_offset: extent.and_then(|extent| extent.end),
-            }))
+            self.queue_task(input, Some(task_id), || Some(Segment::from_input(input, position(index))))
         };
         // Main merges unchanged siblings into the selected display plan and
         // orders that merged plan by its stable positions. Those siblings are
         // already in our task.inputs: only registration order changes, never
         // input execution order. Ordinary and already ordered plans allocate no
         // extra ordering buffer.
-        if has_retained && (1..count).any(|index| position(index - 1) > position(index)) {
+        if recovery.iter().any(|slot| matches!(slot, SegmentRecovery::Retained(_)))
+            && (1..count).any(|index| position(index - 1) > position(index)) {
             let mut order: Vec<_> = (0..count).collect();
             order.sort_by_key(|&index| position(index));
             let mut ids = vec![task_id; count];
@@ -1892,15 +1911,9 @@ impl<'run, O: Observer> Run<'run, O> {
         };
         // main task_replanned registers the current input, then merges the
         // retained first attempt by stable position. No execution is queued.
-        let segment = |input: &ArchiveInput, index| {
-            let extent = input.physical_extents().next();
-            Segment { format: input.format_hint.clone(), index,
-                offset: extent.map_or(0, |extent| extent.start),
-                end_offset: extent.and_then(|extent| extent.end) }
-        };
-        let active = self.queue_task(input, Some(task_id), || Some(segment(input, 1)));
+        let active = self.queue_task(input, Some(task_id), || Some(Segment::from_input(input, 1)));
         let retained = self.queue_task(previous.input(), Some(task_id),
-            || Some(segment(previous.input(), previous.report_position().unwrap_or(1))));
+            || Some(Segment::from_input(previous.input(), previous.report_position().unwrap_or(1))));
         if let Some(failure) = previous.failure() {
             self.notify(|| {
                 let mut result = super::TaskCompletion::failed(failure);
@@ -1950,11 +1963,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 && this.request.mode == Mode::Extract;
             let captured = requested.is_none().then(|| this.requested_generation(&task, watch_root)).flatten();
             let mut lease = this.claim_task(&task, keys).await?;
-            if super::scheduling::in_stage() {
-                cancel.check_io()?;
-            } else {
-                stage("preflight", cancel).await?;
-            }
+            resume_stage("preflight", cancel).await?;
             // Stage and lease waiters keep the planned input, without the execution frame.
             let execution = boxed_phase(move || async move {
                 let mut outcome = Outcome::default();
@@ -2018,8 +2027,8 @@ impl<'run, O: Observer> Run<'run, O> {
                     // task_started in main registers segment rows even when task
                     // preflight prevents execution. Queued here only registers the
                     // observer row; no segment is submitted to the scheduler.
-                    if task.inputs.len() > 1 {
-                        for (index, id) in this.queue_inputs(&task, task_id, &[], false).into_iter().enumerate() {
+                    if task.inputs.len() > 1 && this.observer.worker_updates() == super::WorkerUpdates::All {
+                        for (index, id) in this.queue_inputs(&task, task_id, &[]).into_iter().enumerate() {
                             let logical = &task.inputs[index];
                             let original = if discovery_blocked { logical.failure.as_ref() }
                                 else { preflight_failures.get(index).and_then(Option::as_ref) };
@@ -2091,42 +2100,40 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
                 let candidates = inherited_scope.unwrap_or_else(|| this.candidates.with_scope(owner_path.parent()));
                 let multi = task.inputs.len() > 1;
-                let preferred_carrier = (this.request.mode == Mode::Extract && (multi || !this.checkpoints.is_empty()))
-                    .then(|| this.preferred_output(task.entry(), depth));
                 let positions = this.checkpoint_positions(&owner_path, &task.inputs);
-                let report_previous: Vec<_> = positions.iter()
-                    .map(|position| position.map(|p| &this.request.checkpoints[p])).collect();
-                let retained: Vec<_> = task
-                    .inputs
-                    .iter().zip(&report_previous)
-                    .map(|(logical, previous)| {
-                        if this.request.mode != Mode::Extract || logical.failure.as_ref().is_some_and(|failure|
-                            matches!(failure.context.as_deref(), Some(super::FailureContext::InputAdmission { .. })))
-                        { None } else {
-                            previous.and_then(|previous| this.checkpoint_for(&logical.input, Some(previous), &generations,
-                                preferred_carrier.as_deref().expect("extract recovery has a preferred output"), depth, &candidates))
-                        }
-                    })
-                    .collect();
+                let mut had_checkpoints = positions.iter().any(Option::is_some);
+                let preferred_carrier = (this.request.mode == Mode::Extract && (multi || had_checkpoints))
+                    .then(|| this.preferred_output(task.entry(), depth));
+                // Keep one plan per matched input. Reserve every retained output
+                // before retry slots, and all retry slots before allocating names.
+                let mut recovery: Vec<_> = positions.into_iter().enumerate().map(|(index, position)| {
+                    let Some(p) = position else { return SegmentRecovery::None };
+                    let logical = &task.inputs[index];
+                    if this.request.mode == Mode::Extract && !logical.failure.as_ref().is_some_and(|failure|
+                        matches!(failure.context.as_deref(), Some(super::FailureContext::InputAdmission { .. })))
+                        && this.retain_checkpoint(&logical.input, &this.request.checkpoints[p], &generations,
+                            preferred_carrier.as_deref().expect("extract recovery has a preferred output"), depth, &candidates)
+                    {
+                        SegmentRecovery::Retained(p)
+                    } else { SegmentRecovery::Previous(p) }
+                }).collect();
                 let mut split_input = task.entry().mode.structured() || task.entry().physical_paths().nth(1).is_some();
                 let count = task.inputs.len();
-                let mut had_checkpoints = report_previous.iter().any(Option::is_some);
-                let continued_output = retained.iter().flatten().any(|checkpoint| checkpoint.continuable_output());
+                let continued_output = recovery.iter().filter_map(|slot| slot.retained(&this.request))
+                    .any(InputCheckpoint::continuable_output);
                 let report_count = if continued_output {
-                    report_previous.iter().flatten().map(|checkpoint| checkpoint.report_input_count())
+                    recovery.iter().filter_map(|slot| slot.previous(&this.request)).map(InputCheckpoint::report_input_count)
                         .max().unwrap_or(0).max(count)
                 } else { count };
-                let ids = this.queue_inputs(&task, task_id, &report_previous, retained.iter().any(Option::is_some));
+                let ids = this.queue_inputs(&task, task_id, &recovery);
                 let mut carrier = if this.request.mode == Mode::Extract && multi {
-                    let existing = retained
-                        .iter()
-                        .flatten()
+                    let existing = recovery.iter().filter_map(|slot| slot.retained(&this.request))
                         .find_map(|checkpoint| checkpoint.retained_container())
                         .map(Path::to_path_buf);
                     match existing {
                         Some(path) => Some(path),
                         None if task.inputs.iter().enumerate()
-                            .any(|(index, input)| retained.get(index).is_none_or(Option::is_none) && input.failure.is_none()) => {
+                            .any(|(index, input)| !matches!(recovery.get(index), Some(SegmentRecovery::Retained(_))) && input.failure.is_none()) => {
                             let receipt = receipt(task.entry(), task.source, depth);
                             match this.reserve_output(preferred_carrier.expect("carrier has a preferred output"), &receipt, None).await? {
                                 Ok(path) => {
@@ -2149,25 +2156,29 @@ impl<'run, O: Observer> Run<'run, O> {
                 // A retry can invalidate the old result without invalidating its
                 // output slot. Main keeps those slots only inside a carrier whose
                 // unchanged siblings already justified retaining the root.
-                let retry_slots: Vec<_> = task.inputs.iter().zip(&retained).zip(&report_previous)
-                    .map(|((logical, checkpoint), previous)| {
-                        checkpoint.is_none().then(|| carrier.as_deref()
-                            .and_then(|root| this.retry_slot_for(&logical.input, *previous, root))).flatten()
-                    })
-                    .collect();
-                // Reserve logical names in input order before discovery/password
-                // failures can return. A planned slot is not a physical output.
                 let mut planned_slots = Vec::new();
                 if let Some(root) = carrier.as_deref() {
+                    for (slot, logical) in recovery.iter_mut().zip(&task.inputs) {
+                        if let SegmentRecovery::Previous(p) = *slot {
+                            if this.retain_retry_slot(&logical.input, &this.request.checkpoints[p], root) {
+                                *slot = SegmentRecovery::RetrySlot(p);
+                            }
+                        }
+                    }
+                    // Reserve logical names in input order before discovery/password
+                    // failures can return. A planned slot is not a physical output.
                     planned_slots.reserve_exact(count);
                     for (index, logical) in task.inputs.iter_mut().enumerate() {
-                        let previous = retained.get(index).copied().flatten()
-                            .or_else(|| retry_slots.get(index).copied().flatten())
-                            .filter(|checkpoint| checkpoint.container() == Some(root))
-                            .and_then(InputCheckpoint::output_slot);
-                        let slot = previous.filter(|path| OutputNames::retain(&this.output_names.registry,
-                            path, this.output_names.owner, Path::new(&logical.input.entry_path), Some(root),
-                        ));
+                        let slot = match recovery.get(index) {
+                            Some(SegmentRecovery::RetrySlot(p)) => this.request.checkpoints[*p].output_slot(),
+                            Some(SegmentRecovery::Retained(p)) => {
+                                let checkpoint = &this.request.checkpoints[*p];
+                                checkpoint.output_slot().filter(|path| checkpoint.container() == Some(root)
+                                    && (checkpoint.has_output() || OutputNames::retain(&this.output_names.registry,
+                                        path, this.output_names.owner, Path::new(&logical.input.entry_path), Some(root))))
+                            }
+                            _ => None,
+                        };
                         let slot = if let Some(slot) = slot {
                             Some(slot.to_owned())
                         } else {
@@ -2185,7 +2196,6 @@ impl<'run, O: Observer> Run<'run, O> {
                         planned_slots.push(slot);
                     }
                 }
-                let mut parent_outputs = Vec::with_capacity(count);
                 let report_enabled = this.request.mode == Mode::Extract && task.owned_paths.iter()
                     .all(|path| generations.contains_key(&path_key(path)));
                 let mut report_states = Vec::new();
@@ -2197,13 +2207,11 @@ impl<'run, O: Observer> Run<'run, O> {
                 let mut superseded_candidates = HashSet::new();
                 let source = task.source;
                 let mut slots = planned_slots.into_iter();
-                let mut checkpoint_slots = positions.into_iter().enumerate().map(|(i, position)|
-                    (position, retained[i].is_some(), retry_slots[i].is_some())).collect::<Vec<_>>().into_iter();
-                let mut segment_ids = multi.then(|| ids.clone().into_iter());
+                let mut recovery = recovery.into_iter();
+                let mut segment_ids = ids.into_iter();
                 let mut inputs = task.inputs.into_iter().map(move |logical| {
-                    let id = segment_ids.as_mut().and_then(Iterator::next).unwrap_or(task_id);
-                    let (checkpoint, retained, retry) = checkpoint_slots.next().unwrap_or_default();
-                    (logical, SegmentSlot { id, path: slots.next().flatten(), checkpoint, retained, retry })
+                    let id = segment_ids.next().unwrap_or(task_id);
+                    (logical, SegmentSlot { id, path: slots.next().flatten(), recovery: recovery.next().unwrap_or_default() })
                 });
                 let mut executed_inputs = Vec::new();
                 let single = if multi {
@@ -2237,12 +2245,13 @@ impl<'run, O: Observer> Run<'run, O> {
                         completed_family.as_ref().map(|(members, _)| members.as_ref()),
                         &candidates, &spawner, |path| shell.output(path)).await)
                 };
+                let mut parent_outputs = Vec::with_capacity(count);
                 let mut segment_outputs = Vec::new();
                 for (index, segment) in single.into_iter().chain(executed_inputs.into_iter().map(|(segment, _)| segment)).enumerate() {
                     let SegmentOutput { slot, mut executed, before_worker, mut attempted, subtree, mut cleanup } = segment?;
                     outcome.cleanup_results.append(&mut cleanup);
-                    let previous = slot.checkpoint.map(|i| &this.request.checkpoints[i]);
-                    let checkpoint = previous.filter(|_| slot.retained);
+                    let previous = slot.recovery.previous(&this.request);
+                    let checkpoint = slot.recovery.retained(&this.request);
                     let planned_slot = slot.path.as_deref();
                     let mut id = slot.id;
                     let mut replacement_checkpoint = None;
@@ -2306,7 +2315,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 drop(lease);
                                 let requested = this.requested_generation(&replacement, watch_root);
                                 lease = this.claim_task(&replacement, None).await?;
-                                stage("preflight", cancel).await?;
+                                resume_stage("preflight", cancel).await?;
                                 let (current_generations, missing, observations) = this.capture_generations(&replacement, watch_root);
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
@@ -2542,12 +2551,15 @@ impl<'run, O: Observer> Run<'run, O> {
                         }
                     }
                     let mut subtrees = segment_outputs.into_iter().map(|(_, state)| state);
+                    let report_segments = multi && this.observer.worker_updates() == super::WorkerUpdates::All;
+                    let mut ids = if report_segments { Vec::with_capacity(count) } else { Vec::new() };
                     let mut completed = Vec::with_capacity(count);
                     let mut outputs_committed = true;
                     let mut layout_complete = true;
                     let mut carrier_children_complete = true;
                     let mut children = Outcome::default();
                     for (index, (mut result, inventory, _, id)) in parent_outputs.into_iter().enumerate() {
+                        if report_segments { ids.push(id); }
                         let (mut descendants, ran_recursive_children) = match subtrees.next() {
                             Some(SegmentState::Settled(Some(branch))) => *branch,
                             Some(SegmentState::Settled(None)) => (Outcome::default(), false),
@@ -2938,25 +2950,21 @@ impl<'run, O: Observer> Run<'run, O> {
             })
     }
 
-    fn checkpoint_for<'b>(
+    fn retain_checkpoint(
         &self,
         input: &ArchiveInput,
-        previous: Option<&'b InputCheckpoint>,
+        checkpoint: &InputCheckpoint,
         generations: &HashMap<String, PhysicalFileGeneration>,
         preferred_carrier: &Path,
         depth: usize,
         candidates: &CandidateSet,
-    ) -> Option<&'b InputCheckpoint> {
-        if self.request.mode != Mode::Extract {
-            return None;
-        }
-        let checkpoint = previous?;
+    ) -> bool {
         if changed_view_source(input, generations).is_some()
             || !checkpoint.valid_for(input, generations)
             || !checkpoint.password_unchanged(|| candidates.signature(&input.entry_path)) {
-            return None;
+            return false;
         }
-        if !checkpoint.has_output() { return Some(checkpoint); }
+        if !checkpoint.has_output() { return true; }
         let destination_matches = match checkpoint.container() {
             Some(container) => {
                 output_candidate(preferred_carrier, container)
@@ -2972,7 +2980,7 @@ impl<'run, O: Observer> Run<'run, O> {
             None => output_candidate(&self.preferred_output(input, depth), checkpoint.output()),
         };
         if !destination_matches {
-            return None;
+            return false;
         }
         let source = Path::new(&input.entry_path);
         let nested = (depth > 1).then_some(source);
@@ -2980,11 +2988,11 @@ impl<'run, O: Observer> Run<'run, O> {
             // The physical task owns the container even when its logical
             // segments start in different files of the volume family.
             if !OutputNames::retain(&self.output_names.registry, container, self.output_names.owner, checkpoint.carrier(), nested) {
-                return None;
+                return false;
             }
         }
         OutputNames::retain(&self.output_names.registry, checkpoint.output(), self.output_names.owner, source,
-            checkpoint.container().or(nested)).then_some(checkpoint)
+            checkpoint.container().or(nested))
     }
 
     fn checkpoint_anchor_index(&self) -> &RecoveryAnchorIndex {
@@ -3034,32 +3042,32 @@ impl<'run, O: Observer> Run<'run, O> {
         let Some((owner, group)) = group else { return vec![None; inputs.len()]; };
         // A fallback anchor can be shared by several views or directories.
         // Reserve exact identities first so input order cannot steal a receipt.
-        let exact: Vec<_> = inputs.iter().map(|logical|
+        let mut exact: Vec<_> = inputs.iter().map(|logical|
             group.get(checkpoint_input_id(&logical.input).as_str()).copied()).collect();
         if exact.iter().all(Option::is_some) {
             return exact;
         }
         let mut used: HashSet<_> = exact.iter().flatten().copied().collect();
-        inputs.iter().zip(exact).map(|(logical, exact)| {
+        for (logical, position) in inputs.iter().zip(&mut exact) {
+            if position.is_some() { continue; }
             let input = &logical.input;
-            let previous = exact.or_else(|| {
-                let anchors = self.checkpoint_anchor_index().get(&input.format_hint)?;
-                let mut matched = None;
-                for anchor in recovery_anchors(input) {
-                    for (candidate_owner, candidate) in anchors.get(&anchor).into_iter().flatten() {
-                        let candidate = *candidate;
-                        if used.contains(&candidate) || candidate_owner != owner { continue; }
-                        let saved = &self.request.checkpoints[candidate].input().analysis;
-                        if !saved.compatible_directory(&input.analysis) { continue; }
-                        if matched.is_some_and(|previous| previous != candidate) { return None; }
-                        matched = Some(candidate);
+            let Some(anchors) = self.checkpoint_anchor_index().get(&input.format_hint) else { continue };
+            'search: for anchor in recovery_anchors(input) {
+                for (candidate_owner, candidate) in anchors.get(&anchor).into_iter().flatten() {
+                    let candidate = *candidate;
+                    if used.contains(&candidate) || candidate_owner != owner { continue; }
+                    let saved = &self.request.checkpoints[candidate].input().analysis;
+                    if !saved.compatible_directory(&input.analysis) { continue; }
+                    if position.is_some_and(|previous| previous != candidate) {
+                        *position = None;
+                        break 'search;
                     }
+                    *position = Some(candidate);
                 }
-                matched
-            });
-            if let Some(index) = previous { used.insert(index); }
-            previous
-        }).collect()
+            }
+            if let Some(index) = *position { used.insert(index); }
+        }
+        exact
     }
 
     #[cfg(test)]
@@ -3068,14 +3076,13 @@ impl<'run, O: Observer> Run<'run, O> {
             .map(|position| position.map(|p| &self.request.checkpoints[p])).collect()
     }
 
-    fn retry_slot_for<'b>(&self, input: &ArchiveInput, previous: Option<&'b InputCheckpoint>, carrier: &Path) -> Option<&'b InputCheckpoint> {
-        let checkpoint = previous?;
-        if !checkpoint.output_slot_for(input, carrier) { return None; }
+    fn retain_retry_slot(&self, input: &ArchiveInput, checkpoint: &InputCheckpoint, carrier: &Path) -> bool {
+        if !checkpoint.output_slot_for(input, carrier) { return false; }
         // The root was retained through an unchanged sibling above.
         OutputNames::retain(&self.output_names.registry,
             checkpoint.output_slot().expect("matching output slot"), self.output_names.owner,
             Path::new(&input.entry_path), Some(carrier),
-        ).then_some(checkpoint)
+        )
     }
 
     async fn claim_task(&self, task: &Task, keys: Option<HashSet<Arc<str>>>) -> io::Result<Lease> {
@@ -3259,7 +3266,6 @@ impl<'run, O: Observer> Run<'run, O> {
         candidates: &CandidateSet, spawner: &Spawner<'run>, created: impl FnOnce(&Path) + Send,
     ) -> io::Result<SegmentOutput> {
         let id = slot.id;
-        let previous = slot.checkpoint.map(|i| &self.request.checkpoints[i]);
         if multi { self.notify(|| Event::Started { id }); }
         let mut outcome = Outcome::default();
         let before_worker = logical.failure.is_some();
@@ -3270,7 +3276,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 .map(path_key)
                 .collect::<Vec<_>>()
         });
-        let mut executed = if let Some(checkpoint) = previous.filter(|_| slot.retained) {
+        let mut executed = if let Some(checkpoint) = slot.recovery.retained(&self.request) {
             let input = checkpoint.shared_input();
             let mut result = checkpoint.result(depth);
             if multi && checkpoint.container() != carrier && result.failure.is_some() {
@@ -3297,7 +3303,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 inventory: None,
             }
         } else {
-            let retry_output = if let Some(previous) = previous.filter(|_| slot.retry) {
+            let retry_output = if let SegmentRecovery::RetrySlot(p) = slot.recovery {
+                let previous = &self.request.checkpoints[p];
                 stage("preflight", &self.request.cancel).await?;
                 let result = previous.result(depth);
                 let slot = previous.output_slot().expect("selected retry slot");
@@ -3582,11 +3589,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut input = Arc::new(input);
         let native = match self.engine.worker(&self.request.config.performance.worker, &self.request.cancel).await {
             Ok(worker) => {
-                if super::scheduling::in_stage() {
-                    self.request.cancel.check_io()?;
-                } else {
-                    stage("extract_prepare", &self.request.cancel).await?;
-                }
+                resume_stage("extract_prepare", &self.request.cancel).await?;
                 // Materialize the worker request only when it can be sent.
                 // Pending jobs keep their plans without a second JSON copy.
                 let volume_key = if output_string.is_empty() {
@@ -5321,6 +5324,7 @@ impl Leases {
                 && request.output_root == owner.output_root && request.password_scope == owner.password_scope
                 && request.recursive == owner.recursive
                 && Arc::ptr_eq(&request.config, &owner.config)
+                && request.passwords == owner.passwords
                 && match (&request.password_snapshot, &owner.password_snapshot) {
                     (Some(request), Some(owner)) => Arc::ptr_eq(request, owner),
                     (None, None) => true,

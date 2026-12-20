@@ -2482,24 +2482,28 @@ struct ClaimedSources {
 }
 
 impl ClaimedSources {
-    fn capture(&mut self, members: &[String], observations: Vec<Option<WatchCandidateRow>>) -> io::Result<()> {
+    fn capture(&mut self, members: &[String], observations: Vec<Option<WatchCandidateRow>>) -> io::Result<Vec<String>> {
         if self.cancelled {
             return Err(crate::io::cancellation::cancelled_io());
         }
         let mut observations = observations.into_iter();
+        // Share the normalized keys with ownership, scheduling and notification.
+        // Keep the original spelling for physical probes and durable receipts.
+        let mut keys = Vec::with_capacity(members.len());
         for member in members {
             let id = watch_path_key(member);
             // A volume retry acquires a new lease. Only the observation taken
             // on that lease's handle can supersede a previous claim. A missing
             // sample or bookkeeping-only claim must never resample a replacement.
             match observations.next() {
-                Some(Some(row)) => { self.candidates.insert(id, Some(row)); }
-                Some(None) => { self.candidates.entry(id).or_insert(None); }
-                None => { self.candidates.entry(id).or_insert_with(||
+                Some(Some(row)) => { self.candidates.insert(id.clone(), Some(row)); }
+                Some(None) => { self.candidates.entry(id.clone()).or_insert(None); }
+                None => { self.candidates.entry(id.clone()).or_insert_with(||
                     watch_candidate_for_path(Path::new(member), None).ok().flatten()); }
             }
+            keys.push(id);
         }
-        Ok(())
+        Ok(keys)
     }
 }
 
@@ -2510,7 +2514,8 @@ fn completion_claims<'a>(
     groups: &'a HashMap<String, Arc<SourceGroup>>,
     claimed: &'a ClaimedSources,
 ) -> impl Iterator<Item = &'a String> {
-    groups.keys().chain(task.is_none().then_some(&claimed.candidates).into_iter().flat_map(HashMap::keys))
+    groups.keys().chain(task.is_none().then_some(&claimed.candidates).into_iter()
+        .flat_map(HashMap::keys).filter(move |path| !groups.contains_key(*path)))
 }
 
 struct AdmittedInput {
@@ -2646,11 +2651,11 @@ impl SourceGroups {
         }
     }
 
-    fn insert(&mut self, group: Arc<SourceGroup>) {
+    fn insert_claim(&mut self, group: Arc<SourceGroup>, keys: &[String]) {
         let root = key(&group.path);
         self.release_plan(&root);
         if let Some(previous) = self.roots.remove(&root) { self.release(&previous); }
-        for member in &group.members { *self.members.entry(watch_path_key(member)).or_default() += 1; }
+        for member in keys { *self.members.entry(member.clone()).or_default() += 1; }
         self.roots.insert(root, group);
     }
 
@@ -6343,22 +6348,21 @@ impl Scheduler {
         }
         let siblings = claimed.candidates.iter()
             .filter(|(path, _)| !active.inputs.contains_key(*path))
-            .filter_map(|(_, candidate)| candidate.as_ref());
+            .filter_map(|(id, candidate)| candidate.as_ref().map(|input| (id, input)));
         let mut interrupted = crate::watch_store::NativeWatchOperations::empty();
-        for input in active.inputs.values().map(|input| &input.candidate).chain(siblings) {
-            let id = watch_path_key(&input.path);
-            if claimed.finished.contains(&id)
-                || self.active_paths.get(&id).is_some_and(|owner| owner.as_ref() != batch)
-                || self.hub.claims.lock().unwrap().get(&id).is_some_and(|owners| owners.iter().any(|owner| owner.as_ref() != batch))
-                || self.pending.get(&id).is_some_and(|pending| quiet::changed(input, &pending.candidate))
+        for (id, input) in active.inputs.iter().map(|(id, input)| (id, &input.candidate)).chain(siblings) {
+            if claimed.finished.contains(id)
+                || self.active_paths.get(id).is_some_and(|owner| owner.as_ref() != batch)
+                || self.hub.claims.lock().unwrap().get(id).is_some_and(|owners| owners.iter().any(|owner| owner.as_ref() != batch))
+                || self.pending.get(id).is_some_and(|pending| quiet::changed(input, &pending.candidate))
                 || recorded_file_is_absent(&input.path)
             {
                 continue;
             }
             interrupted.put_entry(Arc::new(observed_entry(input, "interrupted")));
-            if let Some(pending) = self.pending.remove(&id) {
+            if let Some(pending) = self.pending.remove(id) {
                 self.due.remove(&(pending.due, id.clone()));
-                self.unpublished.remove(&id);
+                self.unpublished.remove(id);
             }
         }
         // Claims now see the cancellation flag. The scheduler applies any
@@ -8114,8 +8118,7 @@ impl Observer for WatchObserver {
             // Output probes and report writes run on the root's own stage;
             // independent roots can finish while the scheduler admits new work.
             crate::pipeline::stage("watch_failure_report", &Cancellation::new()).await?;
-            toast.root_finished(id, &outcome);
-            if toast.needs_root_report(id) {
+            if toast.root_finished(id, &outcome) {
                 toast.record_root(id, path, &outcome);
             }
             completion.failed = false;
@@ -8168,22 +8171,20 @@ impl Observer for WatchObserver {
             path: path.to_owned(),
             members,
         });
-        {
+        let keys = {
             let mut claimed = self.claimed.lock().unwrap();
             // Serialize the execution snapshot with cancellation.
-            claimed.capture(&group.members, observations)?;
+            let keys = claimed.capture(&group.members, observations)?;
             let mut aliases = self.groups.lock().unwrap();
-            aliases.insert(Arc::clone(&group));
+            aliases.insert_claim(Arc::clone(&group), &keys);
             let mut claims = self.hub.claims.lock().unwrap();
-            for member in &group.members {
-                let key = watch_path_key(member);
-                claims.entry(key).and_modify(|owners| owners.insert(Arc::clone(&self.batch)))
+            for key in &keys {
+                claims.entry(key.clone()).and_modify(|owners| owners.insert(Arc::clone(&self.batch)))
                     .or_insert_with(|| SmallOrderedSet::One(Arc::clone(&self.batch)));
             }
-        }
-        self.hub.update(|signals| {
-            signals.claimed.extend(group.members.iter().map(|path| watch_path_key(path)));
-        });
+            keys
+        };
+        self.hub.update(|signals| signals.claimed.extend(keys));
         let mut inputs = inputs;
         let mut record = if inputs.len() == 1 && inputs.next().unwrap().volume_attempts.as_ref()
             .is_some_and(|plan| plan.layouts.len() > 1 || plan.domains.iter().any(|d| d.choices.len() > 1)) {

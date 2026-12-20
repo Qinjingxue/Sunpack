@@ -14,6 +14,7 @@
 
 #ifdef _WIN32
 #include "password_proof_property.hpp"
+#include "Windows/PropVariant.h"
 
 #include <algorithm>
 #include <deque>
@@ -831,7 +832,7 @@ namespace sunpack::sevenzip
             // before waiting for output, keeping only directory replay data.
             output_paths_->retire_names();
             // Archives without hard links have no further use for member names.
-            if (hard_links_.empty()) decltype(hard_link_names_){}.swap(hard_link_names_);
+            if (hard_links_.empty()) decltype(original_names_){}.swap(original_names_);
             const HRESULT writer_error = async_writer_->finish_job(async_job_, cpu);
             bool has_failed_file = false;
             for (const auto &state : async_files_)
@@ -967,14 +968,32 @@ namespace sunpack::sevenzip
                 return S_OK;
             }
 
+            // No allocation failure may escape the noexcept COM callback.
+            // Path conversion and growing the trace can fail before a stream exists.
+            try
+            {
+                return open_member_stream(index, outStream, track_membership);
+            }
+            catch (const std::bad_alloc &)
+            {
+                output_error_ = true;
+                mark_current_item_failure(E_OUTOFMEMORY);
+                return E_OUTOFMEMORY;
+            }
+            catch (...)
+            {
+                output_error_ = true;
+                mark_current_item_failure(E_FAIL);
+                return E_FAIL;
+            }
+        }
+
+    private:
+        HRESULT open_member_stream(UInt32 index, ISequentialOutStream **outStream, bool track_membership)
+        {
             if (deferred_item_reservation_ && output_trace_.items.size() >= kSnapshotBatch)
             {
-                try { reserve_output_items(deferred_item_reservation_); }
-                catch (const std::bad_alloc &)
-                {
-                    mark_current_item_failure(E_OUTOFMEMORY);
-                    return E_OUTOFMEMORY;
-                }
+                reserve_output_items(deferred_item_reservation_);
                 deferred_item_reservation_ = 0;
             }
 
@@ -995,8 +1014,7 @@ namespace sunpack::sevenzip
                 next_snapshot_sweep_ = pending + (std::max)(kSnapshotBatch, pending / 2);
             }
 
-            PROPVARIANT value{};
-
+            NWindows::NCOM::CPropVariant value;
             bool is_dir = false;
 
             if (get_item_property(archive_, index, kpidIsDir, value))
@@ -1077,11 +1095,11 @@ namespace sunpack::sevenzip
             item.expected_size = expected_size;
             item.has_expected_size = has_expected_size;
             item.password_proof = password_proof;
-            // Keep names only for potential hard-link targets. Positions
-            // correspond to trace entries, including empty directory slots.
-            if (supports_hard_links_)
-                hard_link_names_.push_back(is_dir ? std::wstring{} : std::move(name));
-            const auto &member_name = supports_hard_links_ && !is_dir ? hard_link_names_.back() : name;
+            // Even a failed entry must shadow an earlier hard-link target of
+            // the same name. Drop the original once the output path can stand in.
+            const bool track_name = supports_hard_links_ && !is_dir;
+            if (track_name) original_names_.emplace_back(current_trace_index_, std::move(name));
+            const auto &member_name = track_name ? original_names_.back().second : name;
 
             // Like 7z's normal x mode, ignore entries denoting the output root.
             if (is_dir && (member_name == L"." || member_name == L"./" || member_name == L".\\"))
@@ -1110,7 +1128,6 @@ namespace sunpack::sevenzip
                 const auto found = replay_->files.find(index);
                 if (found != replay_->files.end()) receipt = &found->second;
             }
-            try
             {
                 // 目录创建失败按真实 std::error_code 判定并透传，空间错误码不能被吞成 E_FAIL。
                 std::error_code directory_error;
@@ -1152,6 +1169,10 @@ namespace sunpack::sevenzip
                     if (directory_ready)
                     {
                         item.output_path = relative.generic_wstring();
+                        if (track_name && std::equal(member_name.begin(), member_name.end(),
+                                item.output_path.begin(), item.output_path.end(),
+                                [](wchar_t a, wchar_t b) { return a == b || (a == L'\\' && b == L'/'); }))
+                            original_names_.pop_back();
                     }
                 }
 
@@ -1165,27 +1186,15 @@ namespace sunpack::sevenzip
                     return hr;
                 }
             }
-            catch (const std::bad_alloc &)
-            {
-                output_error_ = true;
-                mark_current_item_failure(E_OUTOFMEMORY);
-                return E_OUTOFMEMORY;
-            }
-            catch (...)
-            {
-                // Preserve the explicit allocation error above for replay.
-
-                output_error_ = true;
-
-                mark_current_item_failure(E_FAIL);
-
-                return E_FAIL;
-            }
 
             // Link entries contain no decoder payload. In particular RAR5 must
             // receive a null stream, otherwise it tries to decode an empty body.
             if (is_hard_link) return defer_hard_link(std::move(hard_link));
             const auto metadata = read_item_metadata(index, false);
+            // make_file registers a pending output. A later vector allocation
+            // failure would leave it outside the replay receipt list.
+            if (async_files_.size() == async_files_.capacity())
+                async_files_.reserve((std::min)(next_snapshot_sweep_, 2 * (async_files_.size() + 1)));
             auto file = async_writer_->make_file(
                 async_job_, target.native(), index, current_trace_index_, metadata, receipt, expected_size);
             async_files_.push_back(file);
@@ -1195,6 +1204,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
+    public:
         HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) SUP7Z_NOEXCEPT override { return S_OK; }
 
         HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) SUP7Z_NOEXCEPT override
@@ -1280,7 +1290,6 @@ namespace sunpack::sevenzip
             // Each decoded entry reserves one name. Missing parent entries
             // can grow the set only when the archive actually needs them.
             output_paths_->reserve(count);
-            if (supports_hard_links_) hard_link_names_.reserve(count);
         }
 
         void apply_file_snapshot(std::size_t trace_index, AsyncFileWriter::FileSnapshot snapshot)
@@ -1342,7 +1351,9 @@ namespace sunpack::sevenzip
         {
             // Release the archive names and occurrence index before creating
             // links, since those filesystem operations may wait for space.
-            const auto names = std::move(hard_link_names_);
+            const auto names = std::move(original_names_);
+            auto original = names.begin();
+            const auto &items = output_trace_.items;
             struct TargetOccurrences
             {
                 std::size_t first = HardLink::kNoSource;
@@ -1351,7 +1362,7 @@ namespace sunpack::sevenzip
             std::unordered_map<std::wstring_view, TargetOccurrences> targets;
             for (const auto &link : hard_links_) targets.try_emplace(link.target);
             std::size_t next_link = 0;
-            for (std::size_t i = 0; i < names.size(); ++i)
+            for (std::size_t i = 0; i < items.size(); ++i)
             {
                 if (next_link < hard_links_.size() && hard_links_[next_link].trace == i)
                 {
@@ -1359,8 +1370,10 @@ namespace sunpack::sevenzip
                     auto &link = hard_links_[next_link++];
                     link.source = targets.at(link.target).last;
                 }
-                if (names[i].empty()) continue;
-                const auto found = targets.find(archive_path_key(names[i]));
+                if (items[i].is_dir) continue;
+                const auto found = original != names.end() && original->first == i
+                    ? targets.find(archive_path_key((original++)->second))
+                    : targets.find(items[i].output_path);
                 if (found == targets.end()) continue;
                 auto &target = found->second;
                 if (target.first == HardLink::kNoSource) target.first = i;
@@ -1759,7 +1772,7 @@ namespace sunpack::sevenzip
 
         ExtractOutputTrace &output_trace_;
         std::vector<HardLink> hard_links_;
-        std::vector<std::wstring> hard_link_names_;
+        std::vector<std::pair<std::size_t, std::wstring>> original_names_;
         bool supports_hard_links_ = false;
 
         std::shared_ptr<AsyncFileWriter> async_writer_;

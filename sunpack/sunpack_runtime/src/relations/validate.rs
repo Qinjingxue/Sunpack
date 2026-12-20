@@ -1,8 +1,18 @@
 use super::*;
 use crate::formats::zip::RelationLocalFields;
+use crate::path_keys::path_key_into;
 
-/// No I/O and no Python conversions: validate the unique mapping against the
-/// head/tail/role facts that the collector already acquired.
+impl ProposalValidation {
+    fn volume_anchors(&self) -> impl DoubleEndedIterator<Item = (u32, Option<&VolumeAnchor>)> {
+        let mut key = String::new();
+        self.proposal.volumes.iter().map(move |(path, number)| {
+            path_key_into(path, &mut key);
+            (*number, self.anchor(&key))
+        })
+    }
+}
+
+/// Reuse the collected volume facts. Only a 7z NextHeader may require a read.
 pub(super) fn validate(validation: &mut ProposalValidation) {
     if validation.attempts.is_some() {
         return;
@@ -24,29 +34,23 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
         return;
     }
     let proposal = &validation.proposal;
-    let unresolved_head = proposal.head_path()
-        .and_then(|path| validation.facts.anchors.get(&path_key(path)).map(Arc::as_ref))
-        .is_some_and(VolumeAnchor::has_unresolved_carrier_extent);
-    if let Some((key, end)) = mapped_carrier_end(
-        proposal.format,
-        proposal.style == "zip_spanned",
-        proposal
-            .volumes
-            .iter()
-            .map(|p| (p.1, validation.facts.anchors.get(&path_key(&p.0)).map(Arc::as_ref))),
-    )
-    .map(|(head, end)| (path_key(&head.path), end))
-    {
+    let spanned = proposal.style == "zip_spanned";
+    let (unresolved_head, mapped) = {
+        let mut parts = validation.volume_anchors();
+        match parts.next() {
+            Some((1, Some(head))) if head.has_unresolved_carrier_extent() => {
+                let end = mapped_carrier_end(head, proposal.format, spanned, parts);
+                (true, end.map(|end| (path_key(&head.path), end)))
+            }
+            _ => (false, None),
+        }
+    };
+    if let Some((key, end)) = mapped {
         let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(&key).unwrap();
         Arc::make_mut(anchor).payload_end = Some(end);
     }
-    let anchors = &validation.facts.anchors;
-    let get = |path: &str| anchors.get(&path_key(path)).map(Arc::as_ref);
-    (validation.status, validation.reason) = assignment_status(
-        proposal.format,
-        proposal.style == "zip_spanned",
-        proposal.volumes.iter().map(|p| (p.1, get(&p.0))),
-    );
+    let result = assignment_status(proposal.format, spanned, validation.volume_anchors());
+    (validation.status, validation.reason) = result;
     // A unique filename mapping is still only a hypothesis until the actual
     // NextHeader extent agrees with the CRC stored in the already-read head.
     if proposal.format == "7z" && validation.status == ProposalStatus::Valid {
@@ -79,12 +83,8 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
 
 fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<Option<bool>> {
     use crate::formats::seven_zip::update_relation_crc;
-    let Some(first) = validation
-        .proposal
-        .volumes
-        .first()
-        .and_then(|p| validation.facts.anchors.get(&path_key(&p.0)))
-    else {
+    let mut parts = validation.volume_anchors().map(|(_, anchor)| anchor);
+    let Some(first) = parts.next().flatten() else {
         return Ok(None);
     };
     let Some(next) = first.seven_zip_next_header.as_ref() else {
@@ -94,11 +94,7 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
     let Some(end) = start.checked_add(next.size) else {
         return Ok(Some(false));
     };
-    let last = validation
-        .proposal
-        .volumes
-        .last()
-        .and_then(|p| validation.facts.anchors.get(&path_key(&p.0)));
+    let last = validation.volume_anchors().next_back().and_then(|(_, anchor)| anchor);
     // The structure-only pass has already checked this exact terminal range.
     if let Some(tail) = last.filter(|a| a.has_any(TERMINAL) && !a.has_any(FIRST) && a.size >= next.size)
         .and_then(|a| a.seven_zip_next_header.as_ref()).filter(|tail| tail.size == next.size) {
@@ -107,8 +103,8 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
     let mut crc = crc32fast::Hasher::new();
     let mut logical = 0u64;
     let mut consumed = 0u64;
-    for part in &validation.proposal.volumes {
-        let Some(anchor) = validation.facts.anchors.get(&path_key(&part.0)) else {
+    for part in std::iter::once(Some(first)).chain(parts) {
+        let Some(anchor) = part else {
             return Ok(None);
         };
         let base = anchor.structure_offset.unwrap_or(0);
@@ -119,9 +115,10 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
         let finish = end.min(stop);
         if begin < finish {
             let reader = anchor.open()?.probe_reader();
-            update_relation_crc(&reader, base + begin - logical, finish - begin, &mut crc)?;
+            update_relation_crc(&reader, base + (begin - logical), finish - begin, &mut crc)?;
             consumed += finish - begin;
         }
+        if stop >= end { break; }
         logical = stop;
     }
     Ok(Some(consumed == next.size && crc.finalize() == next.crc))
@@ -135,27 +132,34 @@ pub(super) fn raw_zip_directory_heads(
 ) -> Option<(Vec<usize>, HashMap<usize, Option<u64>>)> {
     use crate::formats::zip::visit_relation_directory;
     let directory = directory.in_raw_tail()?;
+    // Each row belongs to one local key. Fold repeated directory records
+    // before expanding the matching group of physical views.
     let mut matched = Vec::new();
+    let mut extra_groups = HashSet::new();
     let mut members = HashMap::new();
     let complete = visit_relation_directory(&tail.open().ok()?, directory, |record, values| {
         if values.disk == 0 && (competing_views || values.local_offset == 0) {
             let fields = RelationLocalFields::new(record.method, record.flags, record.crc32,
                 values.compressed, values.uncompressed);
             let Some(locals) = heads.get(&(record.name, fields)) else { return };
-            for &i in locals {
-                if values.local_offset == 0 {
-                    matched.push(i);
-                } else {
-                    members.entry(i).and_modify(|old| {
-                        if *old != Some(values.local_offset) { *old = None; }
-                    }).or_insert(Some(values.local_offset));
+            let group = locals[0];
+            if values.local_offset == 0 {
+                if matched.is_empty() || (matched[0] != group && extra_groups.insert(group)) {
+                    matched.extend_from_slice(locals);
                 }
+            } else {
+                let offset = match members.get(&group) {
+                    None => Some(values.local_offset),
+                    Some(Some(old)) if *old != values.local_offset => None,
+                    _ => return,
+                };
+                members.extend(locals.iter().map(|&i| (i, offset)));
             }
         }
     }).ok()?;
+    if !complete || matched.is_empty() { return None; }
     matched.sort_unstable();
-    matched.dedup();
-    complete.then_some((matched, members))
+    Some((matched, members))
 }
 
 /// A sibling's start is only an upper bound: padding is not archive data.
@@ -169,61 +173,47 @@ pub(super) fn spanned_carrier_end(
     if lengths.any(|value| value != length) {
         return None;
     }
+    carrier_end(head, length)
+}
+
+fn carrier_end(head: &VolumeAnchor, length: u64) -> Option<u64> {
     let end = head.structure_offset.unwrap_or(0).checked_add(length)?;
     (length > 0 && end <= head.carrier_limit.unwrap_or(head.size) && end <= head.size)
         .then_some(end)
 }
 
+fn seven_zip_carrier_end(head: &VolumeAnchor, rest: u64) -> Option<u64> {
+    let total = head.expected_logical_size?.checked_sub(head.structure_offset.unwrap_or(0))?;
+    carrier_end(head, total.checked_sub(rest)?)
+}
+
 fn mapped_carrier_end<'a>(
+    head: &VolumeAnchor,
     format: &str,
     spanned: bool,
-    parts: impl Iterator<Item = (u32, Option<&'a VolumeAnchor>)> + Clone,
-) -> Option<(&'a VolumeAnchor, u64)> {
-    let head = parts.clone().find(|(n, _)| *n == 1)?.1?;
-    if !head.has_unresolved_carrier_extent() || format == "rar" {
-        return None;
+    mut parts: impl DoubleEndedIterator<Item = (u32, Option<&'a VolumeAnchor>)>,
+) -> Option<u64> {
+    if format == "7z" {
+        let rest = parts.try_fold(0u64, |sum, (_, a)| sum.checked_add(a?.payload_size()))?;
+        return seven_zip_carrier_end(head, rest);
     }
-    let limit = head.carrier_limit.unwrap_or(head.size);
-    let base = head.structure_offset.unwrap_or(0);
-    let length = if format == "7z" {
-        let expected = head.expected_logical_size?.checked_sub(base)?;
-        let rest = parts
-            .clone()
-            .filter(|(n, _)| *n > 1)
-            .try_fold(0u64, |sum, (_, a)| sum.checked_add(a?.payload_size()))?;
-        expected.checked_sub(rest)?
-    } else if format == "zip" && !spanned {
-        let tail = parts.clone().last()?.1?;
+    if format != "zip" { return None; }
+    if !spanned {
+        let tail = parts.next_back()?.1?;
         let directory = tail.zip_directory.as_ref()?;
-        let rest = parts
-            .clone()
-            .filter(|(n, _)| *n > 1)
-            .try_fold(0u64, |sum, (_, a)| {
-                let a = a?;
-                sum.checked_add(if std::ptr::eq(a, tail) {
-                    directory.end.checked_sub(a.structure_offset.unwrap_or(0))?
-                } else {
-                    a.payload_size()
-                })
-            })?;
-        directory
-            .offset
-            .checked_add(directory.size)?
-            .checked_sub(rest)?
-    } else if format == "zip" {
+        let tail_size = directory.end.checked_sub(tail.structure_offset.unwrap_or(0))?;
+        let rest = parts.try_fold(tail_size, |sum, (_, a)| sum.checked_add(a?.payload_size()))?;
+        let total = directory.offset.checked_add(directory.size)?;
+        carrier_end(head, total.checked_sub(rest)?)
+    } else {
         // PKZIP disks have disk-relative offsets, not a total byte length.
         // A consistent intermediate disk size supplies the split geometry;
         // extraction still validates the member CRCs using these extents.
         let lengths = parts
-            .clone()
-            .filter(|(n, a)| *n > 1 && a.is_some_and(|a| !a.has_any(TERMINAL)))
+            .filter(|(_, a)| a.is_some_and(|a| !a.has_any(TERMINAL)))
             .filter_map(|(_, a)| a.map(VolumeAnchor::payload_size));
-        return spanned_carrier_end(head, lengths).map(|end| (head, end));
-    } else {
-        return None;
-    };
-    let end = base.checked_add(length)?;
-    (length > 0 && end <= limit && end <= head.size).then_some((head, end))
+        spanned_carrier_end(head, lengths)
+    }
 }
 
 /// Shared with filename tiers to stop as soon as a complete stronger mapping
@@ -231,7 +221,7 @@ fn mapped_carrier_end<'a>(
 pub(super) fn assignment_status<'a>(
     format: &str,
     spanned: bool,
-    parts: impl Iterator<Item = (u32, Option<&'a VolumeAnchor>)> + Clone,
+    parts: impl Iterator<Item = (u32, Option<&'a VolumeAnchor>)>,
 ) -> (ProposalStatus, Option<RelationFailureReason>) {
     let mut head = None;
     let mut last = None;
@@ -240,7 +230,8 @@ pub(super) fn assignment_status<'a>(
     let mut needs_password = false;
     let mut rar_conflict = false;
     let mut terminal_count = 0;
-    for (number, anchor) in parts.clone() {
+    let mut continuation_bytes = Some(0u64);
+    for (number, anchor) in parts {
         if let Some(anchor) = anchor {
             if anchor.probe_failed() {
                 return (ProposalStatus::Reject, Some(RelationFailureReason::CorruptArchive));
@@ -250,8 +241,15 @@ pub(super) fn assignment_status<'a>(
                 "rar" => rar_conflict |= anchor.format != "rar" || anchor.standalone
                     || anchor.internal_volume_number.is_some_and(|n| n != number),
                 "zip" => terminal_count += usize::from(anchor.has_any(TERMINAL)),
+                "7z" if number != 1 => {
+                    continuation_bytes = continuation_bytes.and_then(|size| {
+                        size.checked_add(anchor.extent_end().checked_sub(anchor.structure_offset.unwrap_or(0))?)
+                    });
+                }
                 _ => {}
             }
+        } else {
+            continuation_bytes = None;
         }
         if number == 1 && head.is_none() {
             head = Some(anchor);
@@ -278,19 +276,14 @@ pub(super) fn assignment_status<'a>(
         }
         "7z" => {
             if let Some(first) = head.filter(|a| a.format == "7z" && a.strong) {
-                let mapped = mapped_carrier_end(format, spanned, parts.clone());
-                let actual = parts.clone().try_fold(0u64, |size, (_, a)| {
-                    a.and_then(|a| {
-                        let end = mapped
-                            .as_ref()
-                            .filter(|(head, _)| std::ptr::eq(*head, a))
-                            .map_or(a.extent_end(), |(_, end)| *end);
-                        size.checked_add(end.checked_sub(a.structure_offset.unwrap_or(0))?)
-                    })
+                let base = first.structure_offset.unwrap_or(0);
+                let expected = first.expected_logical_size.and_then(|end| end.checked_sub(base));
+                let actual = continuation_bytes.and_then(|rest| {
+                    let end = if first.has_unresolved_carrier_extent() {
+                        seven_zip_carrier_end(first, rest)
+                    } else { None };
+                    rest.checked_add(end.unwrap_or_else(|| first.extent_end()).checked_sub(base)?)
                 });
-                let expected = first
-                    .expected_logical_size
-                    .and_then(|end| end.checked_sub(first.structure_offset.unwrap_or(0)));
                 match (expected, actual) {
                     (Some(expected), Some(actual)) if actual == expected => ProposalStatus::Valid,
                     (Some(expected), Some(actual)) if actual > expected => ProposalStatus::Reject,

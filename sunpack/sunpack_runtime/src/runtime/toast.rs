@@ -774,13 +774,16 @@ impl Summary {
         }
         let mut summary = Self::default();
         match result {
-            Ok(outcome) => return Self::for_outcome(outcome, output_cleanup_failed, visible, owner, started),
+            Ok(outcome) => return Self::for_outcome(outcome, output_cleanup_failed, visible,
+                &|path| Some(result_owner(path, owner)), started),
             Err(_) => summary.failed = started.map_or(1, HashSet::len),
         }
         summary.cleanup_failed = usize::from(output_cleanup_failed);
         summary
     }
 
+    // A batch supplies normalized ownership for every path. A single-root
+    // completion needs neither a path per segment nor a grouping table.
     fn for_outcome(
         outcome: &Outcome,
         output_cleanup_failed: bool,
@@ -791,11 +794,35 @@ impl Summary {
         if !visible { return Self::default(); }
         let mut summary = Self::default();
 
-        let roots = completion_roots(outcome, owner);
-        for (root, completion) in &roots {
-            if started.is_some_and(|started| !started.contains(root)) {
-                continue;
-            }
+        let mut single = RootCompletion::default();
+        let mut roots = HashMap::<String, RootCompletion>::new();
+        let was_started = |key: &str| started.is_none_or(|started| started.contains(key));
+        let mut add = |path: &Path, result: RootCompletion| {
+            let root = match owner(path) {
+                Some(key) if was_started(&key) => roots.entry(key).or_default(),
+                Some(_) => return,
+                None => &mut single,
+            };
+            root.accepted |= result.accepted;
+            root.terminal |= result.terminal;
+            root.retry |= result.retry;
+        };
+        let failures = outcome.input_failures();
+        for archive in &outcome.archives {
+            let input = if failures.is_empty() { None } else {
+                failures.get(&crate::path_keys::path_key(&archive.path.to_string_lossy()))
+            };
+            let retry = input.is_some_and(|input| input.retryable());
+            add(&archive.path, RootCompletion {
+                accepted: archive.failure.is_none() || archive.partial,
+                terminal: input.is_some_and(|input| input.failed) && !retry,
+                retry,
+            });
+        }
+        for error in outcome.errors.iter().filter(|error| is_terminal_input_error(error)) {
+            add(&error.path, RootCompletion { terminal: true, ..Default::default() });
+        }
+        for completion in roots.values().chain(std::iter::once(&single)) {
             if completion.terminal {
                 summary.failed += 1;
             } else if !completion.retry && completion.accepted {
@@ -806,16 +833,17 @@ impl Summary {
             let containers = super::watch::completion_output_containers(outcome);
             let outputs = outcome.archives.iter().filter_map(|archive| {
                 let output = archive.output.as_deref()?;
-                let root = result_owner(&archive.path, owner);
-                let accepted = roots.get(&root).is_some_and(|completion| completion.accepted
-                    && !completion.terminal && !completion.retry)
-                    && started.is_none_or(|started| started.contains(&root));
+                let completion = match owner(&archive.path) {
+                    Some(key) => roots.get(&key)?,
+                    None => &single,
+                };
+                let accepted = completion.accepted && !completion.terminal && !completion.retry;
                 accepted.then(|| containers.get(output).copied().unwrap_or(output))
             });
             summary.output = existing_output_target(outputs);
         }
         summary.cleanup_failed = outcome.cleanup_results.iter()
-            .filter(|result| started.is_none_or(|started| started.contains(&result_owner(&result.path, owner)))).count() + usize::from(output_cleanup_failed);
+            .filter(|result| owner(&result.path).as_deref().is_none_or(was_started)).count() + usize::from(output_cleanup_failed);
         summary
     }
 
@@ -856,30 +884,6 @@ struct RootCompletion {
 
 fn result_owner(path: &Path, owner: &impl Fn(&Path) -> Option<String>) -> String {
     owner(path).unwrap_or_else(|| crate::path_keys::path_key(&path.to_string_lossy()))
-}
-
-fn completion_roots(
-    outcome: &Outcome,
-    owner: &impl Fn(&Path) -> Option<String>,
-) -> HashMap<String, RootCompletion> {
-    let failures = outcome.input_failures();
-    let mut roots: HashMap<String, RootCompletion> = HashMap::new();
-    for archive in &outcome.archives {
-        let root = roots.entry(result_owner(&archive.path, owner)).or_default();
-        root.accepted |= archive.failure.is_none() || archive.partial;
-        if !failures.is_empty() {
-            let path_key = crate::path_keys::path_key(&archive.path.to_string_lossy());
-            if let Some(input) = failures.get(&path_key) {
-                let retry = input.retryable();
-                root.retry |= retry;
-                root.terminal |= input.failed && !retry;
-            }
-        }
-    }
-    for error in outcome.errors.iter().filter(|error| is_terminal_input_error(error)) {
-        roots.entry(result_owner(&error.path, owner)).or_default().terminal = true;
-    }
-    roots
 }
 
 fn is_terminal_input_error(error: &InputError) -> bool {
@@ -1102,14 +1106,6 @@ impl Activity {
         }
     }
 
-    pub(super) fn needs_root_report(&self, id: TaskId) -> bool {
-        let state = self.publisher.shared.state.lock().unwrap();
-        !state.stopping && state.group.iter()
-            .filter_map(|group| group.requests.get(&self.request))
-            .filter_map(|request| request.roots.get(&id))
-            .any(|root| root.settlement == RootSettlement::PendingReport)
-    }
-
     pub(super) fn record_root(&self, id: TaskId, path: &Path, outcome: &Outcome) {
         let (group_id, language, report) = {
             let state = self.publisher.shared.state.lock().unwrap();
@@ -1129,30 +1125,32 @@ impl Activity {
         }
     }
 
-    pub(super) fn root_finished(&self, id: TaskId, outcome: &Outcome) {
+    /// Returns whether this settlement owns a pending failure report.
+    pub(super) fn root_finished(&self, id: TaskId, outcome: &Outcome) -> bool {
         let (key, visible) = {
             let state = self.publisher.shared.state.lock().unwrap();
-            if state.stopping { return; }
+            if state.stopping { return false; }
             let Some(request) = state.group.as_ref().and_then(|group| group.requests.get(&self.request))
-                else { return; };
-            let Some(root) = request.roots.get(&id) else { return; };
-            let Some(path) = &root.path else { return; };
+                else { return false; };
+            let Some(root) = request.roots.get(&id) else { return false; };
+            let Some(path) = &root.path else { return false; };
             let key = crate::path_keys::path_key(&path.to_string_lossy());
-            if request.settled.contains(&key) { return; }
+            if request.settled.contains(&key) { return false; }
             (key, root.visible)
         };
         // A root has emitted its terminal task events. Output probes and the
         // outcome walk can run while other roots still publish progress.
-        let summary = Summary::for_outcome(outcome, false, visible, &|_| Some(key.clone()), None);
+        let summary = Summary::for_outcome(outcome, false, visible, &|_| None, None);
+        let needs_report = summary.failed != 0;
         let mut state = self.publisher.shared.state.lock().unwrap();
-        if state.stopping { return; }
-        let Some(group) = state.group.as_mut() else { return; };
-        let Some(request) = group.requests.get_mut(&self.request) else { return; };
-        let Some(root) = request.roots.get_mut(&id) else { return; };
-        if !request.settled.insert(key) { return; }
+        if state.stopping { return false; }
+        let Some(group) = state.group.as_mut() else { return false; };
+        let Some(request) = group.requests.get_mut(&self.request) else { return false; };
+        let Some(root) = request.roots.get_mut(&id) else { return false; };
+        if !request.settled.insert(key) { return false; }
         root.done_bytes = 0;
         if root.visible { group.active_roots -= 1; }
-        root.settlement = if summary.failed != 0 {
+        root.settlement = if needs_report {
             group.pending_completions += 1;
             RootSettlement::PendingReport
         } else {
@@ -1162,6 +1160,7 @@ impl Activity {
         group.generation = group.generation.wrapping_add(1);
         state.dirty = true;
         self.publisher.shared.changed.notify_one();
+        needs_report
     }
 
     pub(super) fn report_finished(&self, id: TaskId, failed: bool) {

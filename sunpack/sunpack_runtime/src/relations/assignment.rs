@@ -639,7 +639,7 @@ fn raw_embedded_zip(
     } else {
         1
     };
-    let numbered_heads: Vec<_> = heads.clone().filter(|i|
+    let mut numbered_heads: Vec<_> = heads.clone().filter(|i|
         features[i].numbers.iter().any(|n| n.value == first_label)).collect();
     let numbered_path = numbered_heads.first().map(|&i| &view.rows[i].path_key)
         .filter(|path| numbered_heads.iter().all(|&i| &view.rows[i].path_key == *path));
@@ -677,7 +677,7 @@ fn raw_embedded_zip(
                 // The first directory record lives on an earlier disk. Keep
                 // the numbered local heads provisional and use the exact raw
                 // length from this EOCD to validate the complete composition.
-                if numbered_path.is_some() { candidates.extend_from_slice(&numbered_heads); }
+                if numbered_path.is_some() { candidates.append(&mut numbered_heads); }
                 continue;
             }
             if tails.len() > 1 {
@@ -686,7 +686,6 @@ fn raw_embedded_zip(
                 if !seen_directories.insert((&tail.path, directory, ranges)) { continue; }
             }
             let Some((mut matches, members)) = validate::raw_zip_directory_heads(&locals, tail, directory, alternatives) else { continue };
-            if matches.is_empty() { continue; }
             if !alternatives && keys.len() > 1 && (tails.len() > 1 || numbered_path.is_none()) {
                 // A directory names its first local record. Heads with the same
                 // key (e.g. AES with no public CRC) must remain alternatives for

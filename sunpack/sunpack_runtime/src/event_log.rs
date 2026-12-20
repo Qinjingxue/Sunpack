@@ -2,6 +2,7 @@
 use crate::collections::SmallOrderedSet;
 use crate::io::display_store::{utc_us, EventField, HistoryRecord, LiveEvent, Store, DAY_US};
 use crate::io::display_wake::Wake;
+use crate::path_keys::path_key as key;
 use crate::watch_store::NativeWatchState;
 use serde_json::{json, Value};
 use serde::ser::SerializeMap;
@@ -35,9 +36,6 @@ const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 type Record = Arc<Vec<u8>>;
 fn encode(value: &Value) -> Record {
     Arc::new(serde_json::to_vec(value).expect("JSON value"))
-}
-fn key(path: &str) -> String {
-    crate::path_keys::path_key(path)
 }
 fn field<'a>(v: &'a Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or("")
@@ -289,14 +287,17 @@ impl Projection {
         }
         Some(task)
     }
-    fn insert(&mut self, id: Arc<str>, task: Task) {
-        self.mark(&id);
-        for owner in &task.owners {
+    fn bind_owners(&mut self, id: &Arc<str>, owners: &HashSet<Arc<str>>) {
+        for owner in owners {
             self.owner_tasks
                 .entry(owner.clone())
                 .or_default()
                 .insert(id.clone());
         }
+    }
+    fn insert(&mut self, id: Arc<str>, task: Task) {
+        self.mark(&id);
+        self.bind_owners(&id, &task.owners);
         for member in &task.members {
             self.aliases.entry(member.clone()).or_default().current = Some(id.clone());
         }
@@ -563,7 +564,7 @@ impl Projection {
             if let Some(group) = value.as_object_mut().filter(|_| blocked).and_then(|fields| fields.remove("group")) {
                 task.members = group_members(&group);
                 task.group = Some(Arc::new(group));
-            } else if task.group.is_none() {
+            } else if !terminal && task.group.is_none() {
                 task.members.insert(physical.into());
             }
             // Snapshot status always addresses its canonical group, even when
@@ -573,12 +574,6 @@ impl Projection {
             if let Some(group) = task.group.as_ref().filter(|_| value.get("group").is_none()) {
                 value["path"] = group["path"].clone();
             }
-            task.stamp = timestamp(value);
-            task.blocked = blocked;
-            if !terminal && !field(value, "owner").is_empty() {
-                task.owner = self.owner_key(field(value, "owner"));
-            }
-            task.order = self.order;
             if terminal {
                 if deduplicated {
                     if let TaskStatus::Published { record, segmented: true } = &task.status {
@@ -609,17 +604,12 @@ impl Projection {
                             None => alias.retiring = Some(SmallOrderedSet::One(id.clone())),
                         }
                     }
-                    for owner in &task.owners {
-                        self.owner_tasks
-                            .entry(owner.clone())
-                            .or_default()
-                            .insert(id.clone());
-                    }
+                    self.bind_owners(&id, &task.owners);
                     self.retiring.insert(
                         id.clone(),
                         Retiring {
                             members,
-                            owners: std::mem::take(&mut task.owners),
+                            owners: task.owners,
                         },
                     );
                 }
@@ -628,6 +618,12 @@ impl Projection {
                 }
                 return true;
             }
+            task.stamp = timestamp(value);
+            task.blocked = blocked;
+            if !field(value, "owner").is_empty() {
+                task.owner = self.owner_key(field(value, "owner"));
+            }
+            task.order = self.order;
             task.status = TaskStatus::publish(value);
             self.insert(id, task);
             return false;

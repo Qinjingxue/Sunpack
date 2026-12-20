@@ -3,6 +3,34 @@ use super::*;
 use crate::analysis_native::volume_anchor::probe_volume_anchor_path_cheap;
 
 #[test]
+fn raw_zip_directory_keeps_repeated_and_conflicting_view_offsets_distinct() {
+    use crate::formats::zip::{RelationDirectory, RelationLocalFields};
+    // One short directory covers duplicate heads, agreeing views and a
+    // conflicting offset. The latter must stay ambiguous on later repeats.
+    let records = [(b'a', 0u32), (b'a', 0), (b'a', 8), (b'a', 8),
+        (b'b', 12), (b'b', 13), (b'b', 12)];
+    let mut bytes = Vec::new();
+    for (name, offset) in records {
+        let mut entry = [0u8; 47];
+        entry[..4].copy_from_slice(b"PK\x01\x02");
+        entry[28] = 1;
+        entry[42..46].copy_from_slice(&offset.to_le_bytes());
+        entry[46] = name;
+        bytes.extend_from_slice(&entry);
+    }
+    let path = crate::test_support::temp_file("raw_zip_views", &bytes);
+    let size = bytes.len() as u64;
+    let entries = records.len() as u64;
+    let tail = VolumeAnchor { path: path.to_string_lossy().into_owned(), size, ..Default::default() };
+    let directory = RelationDirectory { disk: 0, cd_disk: 0, offset: 100, size, entries, disk_entries: entries, end: size };
+    let fields = RelationLocalFields::new(0, 0, 0, 0, 0);
+    let heads = HashMap::from([((b"a".as_slice(), fields), vec![4, 1]), ((b"b".as_slice(), fields), vec![2, 3])]);
+    let result = validate::raw_zip_directory_heads(&heads, &tail, directory, true);
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(result, Some((vec![1, 4], HashMap::from([(1, Some(8)), (4, Some(8)), (2, None), (3, None)]))));
+}
+
+#[test]
 fn retired_regex_generation_lives_only_until_concurrent_parse_finishes() {
     // Filename outcome tests miss retained pools and concurrent retirement.
     // Without this test, old-generation ownership remains unverified.
