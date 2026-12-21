@@ -1471,11 +1471,11 @@ constexpr Message ui_messages[] = {
         "복원 단계 수",
     }},
     {"watchHint", {
-        "监控目录中的直接文件。",
-        "Monitors files directly inside each folder.",
-        "監控各資料夾中直接包含的檔案。",
-        "各フォルダーの直下にあるファイルを監視します。",
-        "각 폴더 바로 아래의 파일을 모니터링합니다.",
+        "监控目录中的直接文件",
+        "Monitors files directly inside each folder",
+        "監控各資料夾中直接包含的檔案",
+        "各フォルダーの直下にあるファイルを監視します",
+        "각 폴더 바로 아래의 파일을 모니터링합니다",
     }},
     {"watchNotificationsUnsupported", {
         "目录不支持文件变化通知",
@@ -1572,11 +1572,11 @@ constexpr Message setting_messages[] = {
         "중첩 압축 파일 선택",
     }},
     {"descriptions/zero_unlimited", {
-        "设为 0 表示无上限。",
-        "Set to 0 for no limit.",
-        "設為 0 表示無上限。",
-        "0 に設定すると無制限になります。",
-        "0으로 설정하면 제한이 없습니다.",
+        "设为 0 表示无上限",
+        "Set to 0 for no limit",
+        "設為 0 表示無上限",
+        "0 に設定すると無制限になります",
+        "0으로 설정하면 제한이 없습니다",
     }},
     {"fields/cli/language/label", {
         "语言",
@@ -1588,9 +1588,9 @@ constexpr Message setting_messages[] = {
     {"fields/embedded_scan/enabled/description", {
         "查找嵌入文件二进制中的压缩包，例如伪装成图片的压缩包",
         "Find archives embedded in file binaries, such as archives disguised as images",
-        "尋找內嵌於檔案二進位內容的壓縮檔，例如藏在圖片中的壓縮檔。",
-        "画像に偽装されたアーカイブなど、ファイルのバイナリに埋め込まれたアーカイブを検索します。",
-        "이미지로 위장한 압축 파일처럼 다른 파일의 바이너리에 내장된 압축 파일을 찾습니다.",
+        "尋找內嵌於檔案二進位內容的壓縮檔，例如藏在圖片中的壓縮檔",
+        "画像に偽装されたアーカイブなど、ファイルのバイナリに埋め込まれたアーカイブを検索します",
+        "이미지로 위장한 압축 파일처럼 다른 파일의 바이너리에 내장된 압축 파일을 찾습니다",
     }},
     {"fields/embedded_scan/enabled/label", {
         "扫描内嵌压缩包",
@@ -1644,7 +1644,7 @@ constexpr Message setting_messages[] = {
     {"fields/filesystem/read_views/description", {
         "选择字节变换方法和对应方法处理层数，plain代表无变换",
         "Choose a byte transformation method and how many layers to process with it. Select plain for no transformation.",
-        "選擇位元組轉換方式及各方式的處理層數，plain 表示不轉換。",
+        "選擇位元組轉換方式及各方式的處理層數，plain 表示不轉換",
         "バイト変換の方式と、方式ごとに処理する層数を選択します。plain は変換なしを意味します。",
         "바이트 변환 방식과 각 방식으로 처리할 계층 수를 선택하세요. plain은 변환하지 않음을 뜻합니다.",
     }},
@@ -1738,9 +1738,9 @@ constexpr Message setting_messages[] = {
     {"fields/filesystem/scan_filters_enabled/description", {
         "禁用后所有扫描筛选均不会生效",
         "Disabling this turns off all scan filters",
-        "停用後，所有掃描篩選器均不會生效。",
-        "無効にすると、すべてのスキャンフィルターが無効になります。",
-        "끄면 모든 검사 필터가 적용되지 않습니다.",
+        "停用後，所有掃描篩選器均不會生效",
+        "無効にすると、すべてのスキャンフィルターが無効になります",
+        "끄면 모든 검사 필터가 적용되지 않습니다",
     }},
     {"fields/filesystem/scan_filters_enabled/label", {
         "扫描筛选",
@@ -1778,9 +1778,9 @@ constexpr Message setting_messages[] = {
         "서비스 유휴 시간 제한(초)",
     }},
     {"fields/performance/worker/space_poll_interval_ms/description", {
-        "仅在等待磁盘空间恢复时复查，范围为 50–60000 毫秒。",
-        "Recheck only while waiting for disk space, between 50 and 60000 ms.",
-        "僅在等待磁碟空間恢復時複查，範圍為 50 至 60000 毫秒。",
+        "仅在等待磁盘空间恢复时复查，范围为 50–60000 毫秒",
+        "Recheck only while waiting for disk space, between 50 and 60000 ms",
+        "僅在等待磁碟空間恢復時複查，範圍為 50 至 60000 毫秒",
         "ディスクの空き容量が確保されるのを待つ間のみ再確認します。範囲は 50～60000 ミリ秒です。",
         "디스크 공간이 확보되기를 기다리는 동안에만 재확인합니다. 범위는 50~60000ms입니다.",
     }},
@@ -1864,9 +1864,9 @@ constexpr Message setting_messages[] = {
     {"fields/recursive_authorization/enabled/description", {
         "根据压缩包占比决定是否递归解压，可避免误解压",
         "Use archive ratios to decide whether to extract recursively and avoid unintended extraction",
-        "依壓縮檔所占比例決定是否遞迴解壓縮，以避免誤解壓縮。",
-        "アーカイブの割合から再帰展開の要否を判断し、意図しない展開を防ぎます。",
-        "압축 파일의 비율로 재귀적으로 풀지 결정하여 의도하지 않은 압축 풀기를 방지합니다.",
+        "依壓縮檔所占比例決定是否遞迴解壓縮，以避免誤解壓縮",
+        "アーカイブの割合から再帰展開の要否を判断し、意図しない展開を防ぎます",
+        "압축 파일의 비율로 재귀적으로 풀지 결정하여 의도하지 않은 압축 풀기를 방지합니다",
     }},
     {"fields/recursive_authorization/enabled/label", {
         "递归筛选",
@@ -1919,10 +1919,10 @@ constexpr Message setting_messages[] = {
     }},
     {"fields/runtime/process_mode/description", {
         "低优先级消耗资源少，但会显著降低处理速度",
-        "Lower priority uses fewer resources but significantly slows down processing.",
-        "較低的優先順序會減少資源使用量，但處理速度會明顯降低。",
-        "優先度を下げるとリソースの使用量を抑えられますが、処理速度が大幅に低下します。",
-        "우선순위를 낮추면 리소스 사용량이 줄어들지만 처리 속도가 크게 떨어집니다.",
+        "Lower priority uses fewer resources but significantly slows down processing",
+        "較低的優先順序會減少資源使用量，但處理速度會明顯降低",
+        "優先度を下げるとリソースの使用量を抑えられますが、処理速度が大幅に低下します",
+        "우선순위를 낮추면 리소스 사용량이 줄어들지만 처리 속도가 크게 떨어집니다",
     }},
     {"fields/runtime/process_mode/label", {
         "进程优先级",
@@ -1955,9 +1955,9 @@ constexpr Message setting_messages[] = {
     {"fields/watch/boundary_confirmation_seconds/description", {
         "再次确认文件已停止写入",
         "Confirm that file writing has stopped",
-        "確認檔案已停止寫入。",
-        "ファイルへの書き込みが終わったことを確認します。",
-        "파일 쓰기가 끝났는지 확인합니다.",
+        "確認檔案已停止寫入",
+        "ファイルへの書き込みが終わったことを確認します",
+        "파일 쓰기가 끝났는지 확인합니다",
     }},
     {"fields/watch/boundary_confirmation_seconds/label", {
         "写入确认间隔（秒）",
@@ -1982,10 +1982,10 @@ constexpr Message setting_messages[] = {
     }},
     {"fields/watch/deduplication/description", {
         "开启后不处理相同文件",
-        "When enabled, identical files are skipped.",
-        "啟用後，不處理相同檔案。",
-        "有効にすると、同一ファイルは処理されません。",
-        "활성화하면 동일한 파일은 처리하지 않습니다.",
+        "When enabled, identical files are skipped",
+        "啟用後，不處理相同檔案",
+        "有効にすると、同一ファイルは処理されません",
+        "활성화하면 동일한 파일은 처리하지 않습니다",
     }},
     {"fields/watch/deduplication/label", {
         "监控去重",
