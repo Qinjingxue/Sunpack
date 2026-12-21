@@ -6,33 +6,36 @@ use std::borrow::Cow;
 
 pub(super) mod report;
 
+#[derive(Clone, serde::Serialize)]
+#[serde(untagged)]
 pub(super) enum MessageParams<'a> {
-    None,
+    None {},
     Read { field: Cow<'static, str>, offset: u64, requested: usize, actual: usize },
     Process { kind: &'a str, message: &'a str },
-    Error(&'a str),
+    Error { error: &'a str },
+    Input {
+        path: &'a std::path::Path,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<&'a str>,
+    },
 }
 
-impl serde::Serialize for MessageParams<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let count = match self { Self::None => 0, Self::Read { .. } => 4, Self::Process { .. } => 2, Self::Error(_) => 1 };
-        let mut map = serializer.serialize_map(Some(count))?;
+impl<'a> MessageParams<'a> {
+    fn render(&self, key: &str, language: Language) -> Cow<'a, str> {
         match self {
-            Self::None => {},
-            Self::Read { field, offset, requested, actual } => {
-                map.serialize_entry("field", field)?;
-                map.serialize_entry("offset", offset)?;
-                map.serialize_entry("requested", requested)?;
-                map.serialize_entry("actual", actual)?;
-            }
-            Self::Process { kind, message } => {
-                map.serialize_entry("kind", kind)?;
-                map.serialize_entry("message", message)?;
-            }
-            Self::Error(error) => map.serialize_entry("error", error)?,
+            Self::None {} => language.lookup(key).map_or_else(|| Cow::Owned(key.to_owned()), Cow::Borrowed),
+            Self::Read { field, offset, requested, actual } => language.translate(key, &[
+                ("field", field), ("offset", &offset.to_string()),
+                ("requested", &requested.to_string()), ("actual", &actual.to_string()),
+            ]).into(),
+            Self::Process { kind, message } => language.translate(key, &[
+                ("kind", kind), ("message", message),
+            ]).into(),
+            Self::Error { error } => language.translate(key, &[("error", error)]).into(),
+            Self::Input { path, error } => language.translate(key, &[
+                ("path", &path.to_string_lossy()), ("error", error.unwrap_or_default()),
+            ]).into(),
         }
-        map.end()
     }
 }
 
@@ -43,23 +46,13 @@ pub(super) struct Message<'a> {
 }
 
 impl<'a> Message<'a> {
-    pub(super) fn key(key: &'static str) -> Self { Self { key, params: MessageParams::None, raw: None } }
+    pub(super) fn key(key: &'static str) -> Self { Self { key, params: MessageParams::None {}, raw: None } }
     pub(super) fn error(key: &'static str, error: &'a str) -> Self {
-        Self { key, params: MessageParams::Error(error), raw: None }
+        Self { key, params: MessageParams::Error { error }, raw: None }
     }
     pub fn render(&self, language: Language) -> Cow<'a, str> {
         if let Some(raw) = self.raw { return raw.into(); }
-        match &self.params {
-            MessageParams::None => language.text(self.key).into(),
-            MessageParams::Read { field, offset, requested, actual } => language.translate(self.key, &[
-                ("field", field), ("offset", &offset.to_string()),
-                ("requested", &requested.to_string()), ("actual", &actual.to_string()),
-            ]).into(),
-            MessageParams::Process { kind, message } => language.translate(self.key, &[
-                ("kind", kind), ("message", message),
-            ]).into(),
-            MessageParams::Error(error) => language.translate(self.key, &[("error", error)]).into(),
-        }
+        self.params.render(self.key, language)
     }
 }
 
@@ -70,6 +63,11 @@ pub(super) fn message(failure: &Failure, language: Language) -> Cow<'_, str> {
 // One key/parameter projection feeds human text and structured CLI reports.
 pub(super) fn original_message_spec(failure: &Failure, language: Language) -> Message<'_> {
     describe(failure, language, false)
+}
+
+fn process_message(failure: &Failure) -> &str {
+    let message = failure.message.trim();
+    if message.is_empty() { "worker failed without a result" } else { message }
 }
 
 fn describe(failure: &Failure, language: Language, warning: bool) -> Message<'_> {
@@ -109,9 +107,7 @@ fn describe(failure: &Failure, language: Language, warning: bool) -> Message<'_>
     if failure.kind == FailureKind::ProcessError {
         return Message { key: "failure.worker_process_failed", raw: None, params: MessageParams::Process {
             kind: reason.filter(|kind| !kind.is_empty()).unwrap_or("process_error"),
-            message: if failure.message.trim().is_empty() {
-                "worker failed without a result"
-            } else { failure.message.trim() },
+            message: process_message(failure),
         } };
     }
     let key = match reason {
@@ -124,7 +120,7 @@ fn describe(failure: &Failure, language: Language, warning: bool) -> Message<'_>
             FailureKind::Unsupported => "failure.unsupported",
             FailureKind::ResourceUnavailable => "failure.out_of_memory",
             FailureKind::Cancelled => "failure.user_interrupted",
-            _ => return Message { key: "", params: MessageParams::None, raw: Some(&failure.message) },
+            _ => return Message { key: "", params: MessageParams::None {}, raw: Some(&failure.message) },
         },
     };
     Message::key(key)

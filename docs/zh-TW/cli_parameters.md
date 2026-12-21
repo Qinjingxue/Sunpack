@@ -49,13 +49,15 @@ sunpack w st
 
 `password show` 只支援 `-j` 以及密碼輸入參數；`config` 支援 `-j`。JSON 結果使用統一外層欄位：`command`、`inputs`、`summary`、`errors`、`items`、`tasks`、`logs`；具體命令按語義填充 `items` 或 `tasks`。
 
+`scan`、`extract`、`watch add` 和 `watch remove` 傳回的 `inputs.paths` 是命令實際使用的絕對路徑。解析路徑前發生錯誤時，`inputs` 可以為空。數字形式的 `-r` 在 `inputs.config_overrides.recursive_extract` 中以十進位字串輸出。
+
 `extract` 和 `scan` 的普通文字寫入 stdout，錯誤寫入 stderr。`[扫描错误]` 表示檔案系統掃描失敗，`[解压失败]` 表示封存檔處理失敗；`[扫描不完整]` 表示部分路徑無法讀取，發現結果可能不完整，其餘可讀取的輸入仍會繼續處理。`-j` 輸出 JSON 結果，不輸出這些文字消息。
 
 JSON 的 `summary.scan_error_count` 統計檔案系統掃描錯誤，包括省略了單獨詳情的錯誤。每份報告最多保留 100 條檔案系統掃描診斷記錄，另加 1 條總省略摘要；單個目錄仍適用原有的 20 條詳情上限。超出報告預算後只累計省略數量，不再保留每條錯誤的路徑或識別資訊。封存檔任務結果獨立於這項診斷預算保留。
 
 `extract -j` 在 `tasks[].failures` 中報告封存檔和輸入失敗。`scan -j` 透過 `items[].error` 和 `items[].error_kind` 報告邏輯封存檔錯誤，不公開內部 worker 證據或復原預覽。scan 按事實稀疏輸出欄位：區間輸入或嵌入區段顯示位元組範圍，實際分卷配置或確認缺卷時才顯示分卷欄位；內部 unknown 完整度不公開，尚未解決的分卷嘗試計劃顯示 `pending`（確認缺卷時為 `missing`）。最終保留的提取輸出列於 `summary.recovered_outputs`。
 
-`extract` 的 `summary.failed_count` 和各輪處理的 `failed_count` 統計封存檔處理失敗；`input_error_count` 單獨統計無效輸入，例如不支援的檔案系統物件，文字中顯示為 `[输入错误]`。各輪處理另有 `scan_error_count` 和 `input_error_count`。受預算限制的檔案系統診斷詳情集中儲存在 `summary.scan_failures`，各輪的 `failures` 儲存封存檔失敗和輸入錯誤。分類依據結構化錯誤類別和目標結果。所有錯誤類別均保留在 `errors` 中，並使退出碼非零，即使其他封存檔處理成功也是如此。
+`extract -j` 的批次計數集中在 `summary`。`failed_count` 統計封存檔處理失敗，`input_error_count` 統計無效輸入（如不支援的檔案系統物件），`scan_error_count` 統計檔案系統掃描錯誤。掃描錯誤詳情在 `summary.scan_failures` 中。三類錯誤都會寫入 `errors` 並使結束代碼非零，即使其他封存檔處理成功也一樣。復原輸出如有 `warning_index`，可用該值從 `tasks[0].failures` 取得對應的警告，索引從 0 開始。
 
 ## extract
 
@@ -142,6 +144,8 @@ sunpack.exe scan D:\Downloads -v
 sunpack.exe watch <add|remove|list|enable|disable|reload|relog|status> [options]
 ```
 
+`watch add -j` 將新增、更新和拒絕的路徑分別寫入 `summary.added`、`summary.updated`、`summary.rejected`。`watch remove -j` 將移除的路徑寫入 `summary.removed`。Watch 執行時，`summary.apply` 包含 `applied` 和 `generation`，未執行時該欄位為 `null`。
+
 監控根目錄儲存在程式資源目錄下的 `sunpack_watch_roots.txt`。格式為 `輸入資料夾 | 輸出根目錄 | deep_detect | initial_scanned | recursive | enabled`。最後一列填 `true` 啟用該目錄，填 `false` 停用。
 
 ```text
@@ -151,7 +155,7 @@ F:\Incoming | . | true | false | true | true
 G:\Incoming | | true | false | false | false
 ```
 
-輸出列留空時，封存檔會解壓縮到封存檔所在資料夾；使用 `-o` 時，相對輸出路徑按該輸入目錄解析並持久化為絕對路徑。輸出根可以跨盤。每個根使用獨立的 `recursive` 旗標，預設 `false`；輸入根需要位於 NTFS 或 ReFS 卷且有可讀取的 USN Journal。
+輸出列留空時，封存檔會解壓縮到封存檔所在資料夾；使用 `-o` 時，相對輸出路徑按該輸入目錄解析並持久化為絕對路徑。輸出根可以跨盤。監控輸入和輸出資料夾都必須位於支援延伸屬性（EA）的 NTFS 或 ReFS 磁碟區上。輸入磁碟區還需要有可讀取的 USN Journal。每個根目錄預設只掃描直屬檔案，可用 `-R` 包含子資料夾。
 
 `deep_detect` 接受 `true` 或 `false`，留空時預設為 `false`。模式綁定輸入目錄；多個輸入目錄可共用輸出根，並分別採用不同模式。巢狀解壓縮、密碼重試和當機復原均保留原始輸入目錄，按該目錄的設定執行。啟用 deep 時，該目錄請求的全部 filesystem 掃描過濾模組失效。修改此列會觸發設定重新載入，也可執行 `watch reload` 應用修改。
 
@@ -240,6 +244,8 @@ sunpack.exe config <show|s|validate|v|edit|e> [-j]
 | `show` / `s` | 打印目前讀取到的有效設定。 |
 | `validate` / `v` | 驗證 JSON、欄位值、偵測規則名和規則設定。 |
 | `edit` / `e` | 以系統預設文字編輯器開啟使用者設定檔。 |
+
+設定載入成功後，`config validate -j` 會將規則驗證結果寫入 `items[0].ok` 和 `items[0].errors`。如果載入失敗，`items` 為空，原因會寫入最上層的 `errors`。
 
 參數：
 

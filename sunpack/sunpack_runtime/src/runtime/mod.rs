@@ -4,6 +4,7 @@ mod cli;
 mod doctor;
 mod diagnostics;
 mod failure;
+pub(crate) use failure::report::Report as FailureReport;
 mod pipe;
 mod toast;
 mod tray;
@@ -60,8 +61,10 @@ pub fn main() -> i32 {
         Some("--persistent-server") => pipe::serve(&cwd, runtime_id).map(|()| 0),
         Some("--persistent-shutdown") => pipe::shutdown(&cwd, runtime_id).map(|()| 0),
         Some("--toast-activated") => windows::activate_toast(&cwd, runtime_id),
+        // Plain command and action help can run locally. Longer requests
+        // go to the launcher intact, including a literal -h after -o.
         Some("watch" | "w" | "daemon" | "d" | "--watch-status-follow")
-            if !(args.iter().any(|arg| arg == "-h") && cli::shows_help(&cwd, &args)) =>
+            if !matches!(&args[1..], [help] | [_, help] if help == "-h") =>
         {
             windows::launch_watch_request(&cwd, &args)
         }
@@ -72,7 +75,7 @@ pub fn main() -> i32 {
             };
             let cancel = crate::pipeline::Cancellation::new();
             let _control = windows::ConsoleControl::install(cancel.clone());
-            cli::run_console(&host, &cwd, args, std::sync::Arc::new(session), cancel)
+            crate::pipeline::block_on(cli::run(&host, &cwd, args, std::sync::Arc::new(session), cancel))
         }
     };
     result.unwrap_or_else(|error| {

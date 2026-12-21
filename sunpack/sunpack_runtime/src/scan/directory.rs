@@ -444,17 +444,20 @@ impl NativeDirectoryScanOptions {
     // Index only eligible anchors. Test short parts in table order, without
     // holding their family strings until the end of a directory scan.
     fn size_filter(&self, rows: &[DirectoryEntryRecord]) -> impl Fn(&DirectoryEntryRecord) -> bool + '_ {
-        use crate::relations::relations_size_filter_split_family_keys as family_keys;
-        let mut accepted = HashSet::new();
-        if self.size_range.is_some() {
+        use crate::relations::size_filter_families;
+        let mut accepted = HashMap::<String, u8>::new();
+        if self.size_range.is_some() && rows.iter().any(|row| !row.is_dir && !self.accepts_size(row.size)) {
             for row in rows {
                 if row.relation_member_eligible && self.accepts_size(row.size) {
-                    accepted.extend(family_keys(&row.path));
+                    for (name, families) in size_filter_families(&row.path) {
+                        *accepted.entry(name).or_default() |= families;
+                    }
                 }
             }
         }
         move |row| self.accepts_size(row.size)
-            || (!accepted.is_empty() && family_keys(&row.path).iter().any(|key| accepted.contains(key)))
+            || (!accepted.is_empty() && size_filter_families(&row.path)
+                .any(|(name, families)| accepted.get(&name).is_some_and(|anchor| anchor & families != 0)))
     }
 
     fn accepts_mtime(&self, mtime: Option<u64>) -> bool {
@@ -471,32 +474,27 @@ impl NativeDirectoryScanOptions {
     }
 
     pub(crate) fn catalog_update(
-        &self,
-
-        state: &NativeWatchCatalog,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-        changed: Option<&str>,
-    ) -> std::io::Result<Vec<DirectoryReadError>> {
-        Ok(update_catalog(self, state, scope, changed, false, false)?.0)
-    }
-
-    pub(crate) fn catalog_refresh(
-        &self,
-
-        state: &NativeWatchCatalog,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-        changed: Option<&str>,
+        &self, state: &NativeWatchCatalog, scope: &NativeDiscoveryScope, changed: Option<&str>,
+        update: CatalogUpdate<'_>,
     ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
-        update_catalog(self, state, scope, changed, true, false)
-    }
-
-    // Adopt the observed content generation without publishing new candidates.
-    // Unlike output publication this keeps ordinary scope/ownership filtering.
-    pub(crate) fn catalog_baseline(
-        &self, state: &NativeWatchCatalog,
-        scope: &crate::scan::scope::NativeDiscoveryScope, changed: Option<&str>,
-    ) -> std::io::Result<Vec<DirectoryReadError>> {
-        Ok(update_catalog(self, state, scope, changed, false, true)?.0)
+        let target = changed.unwrap_or(&scope.root);
+        let scan = || scan_catalog(self, state, scope, target, None);
+        let revision = state.catalogs.lock().unwrap_or_else(|e| e.into_inner()).revision;
+        let prepared = scan();
+        #[cfg(test)]
+        AFTER_CATALOG_SCAN.with(|hook| {
+            if let Some(hook) = hook.take() { hook(); }
+        });
+        let mut tables = state.catalogs.lock().unwrap_or_else(|e| e.into_inner());
+        let prepared = if tables.revision == revision {
+            prepared?
+        } else {
+            // A concurrent edit may have published a previously excluded output
+            // or removed a row. Retry with the original writer ordering, once.
+            drop(prepared);
+            scan()?
+        };
+        apply_catalog_scan(state, scope, changed, update, prepared, tables.edit())
     }
 
     pub(crate) fn catalog_snapshot(
@@ -507,10 +505,14 @@ impl NativeDirectoryScanOptions {
         stem: &str,
         is_target: impl Fn(&str) -> bool + Sync,
     ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
-        state.validate_generated_keys(scope, |table| {
-            table.buckets.get(stem).into_iter().flat_map(|bucket| bucket.iter())
-                .filter(|key| table.generated.contains_key(key.as_ref())).cloned().collect()
-        }, None)?;
+        let baselines = {
+            let tables = state.catalogs.lock().unwrap();
+            tables.scopes.get(scope.key()).filter(|table| !table.generated.is_empty()).map(|table| {
+                table.buckets.get(stem).into_iter().flat_map(|bucket| bucket.iter())
+                    .filter_map(|key| table.generated_baseline(key)).collect()
+            }).unwrap_or_default()
+        };
+        state.validate_generated(scope, baselines, None)?;
         let mut peers = HashMap::new();
         let (filtered, mut raw) = (|| {
             let root = Path::new(&scope.root);
@@ -529,7 +531,7 @@ impl NativeDirectoryScanOptions {
                             if (in_scope || catalog.generated.contains_key(key))
                                 && !crate::watch_store::active_outputs::covers_key(&state.outputs, key)
                             {
-                                let mut record = row.record();
+                                let mut record = row.record(key);
                                 let path = Path::new(&record.path);
                                 let root = if in_scope { root } else { path.parent().unwrap_or(root) };
                                 record.relation_member_eligible = self.accepts_mtime(record.mtime_ns)
@@ -1476,6 +1478,25 @@ pub(crate) struct NativeWatchCatalog {
     error: Mutex<Option<String>>,
 }
 
+pub(crate) type GeneratedBaseline = (Arc<str>, String, FileBaseline);
+
+#[derive(Clone, Copy)]
+pub(crate) enum OutputOrigin<'a> {
+    Foreground,
+    Watch(&'a str),
+    // A delayed directory move may only carry existing dependency receipts.
+    Relocated(&'a str),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogUpdate<'a> {
+    Inventory,
+    Refresh,
+    // Adopt observed generations without admitting changes while paused.
+    Adopt,
+    Publish(OutputOrigin<'a>),
+}
+
 struct CatalogTables {
     scopes: HashMap<String, ScopeCatalog>,
     revision: u64,
@@ -1483,6 +1504,13 @@ struct CatalogTables {
 }
 
 impl CatalogTables {
+    // Observations belong to the closest root, or to the transient table
+    // for an external dependency. Generated baselines have separate owners.
+    fn observation_scope<'a>(&self, key: &'a str) -> &'a str {
+        crate::path_keys::path_ancestors(key)
+            .find(|parent| self.scopes.contains_key(*parent)).unwrap_or("")
+    }
+
     // Inventory changes can invalidate an in-flight enumeration. Cache fills
     // and capacity changes don't change the inventory observed by the scan.
     fn edit(&mut self) -> &mut HashMap<String, ScopeCatalog> {
@@ -1524,8 +1552,8 @@ impl NativeWatchCatalog {
     /// The catalog lock also excludes concurrent scans until all aliases have
     /// baselines and the process-local reservations have been released.
     pub(crate) fn publish_outputs<'a>(
-        &self, paths: &[String], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
-        options: &NativeDirectoryScanOptions, dependency_root: Option<&str>,
+        &self, paths: &[impl AsRef<Path>], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
+        options: &NativeDirectoryScanOptions, origin: OutputOrigin<'_>,
     ) -> std::io::Result<Vec<(String, HashSet<Arc<str>>)>> {
         let (records, roots) = crate::watch_store::active_outputs::records(&self.outputs, paths);
         if records.is_empty() { return Ok(Vec::new()); }
@@ -1534,7 +1562,13 @@ impl NativeWatchCatalog {
         let mut published = Vec::new();
         for scope in scopes {
             let mut covered = HashSet::new();
-            let dependency = dependency_root == Some(scope.key());
+            let dependency = match origin {
+                OutputOrigin::Foreground => false,
+                OutputOrigin::Watch(root) => root == scope.key(),
+                OutputOrigin::Relocated(previous) => catalogs.get(scope.key()).is_some_and(|table| {
+                    !table.generated.is_empty() && table.generated_keys_under(previous.to_owned()).next().is_some()
+                }),
+            };
             for (key, record) in &records {
                 let target_key = match roots.target(scope, key) {
                     Some(target) => target,
@@ -1555,7 +1589,7 @@ impl NativeWatchCatalog {
                     if !dependency || key.as_ref() != crate::path_keys::resolved_path_key(Path::new(path)) { continue; }
                 }
                 let prepared = scan_catalog(options, self, scope, target, Some(scope.output_inventory(target, dependency)))?;
-                let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), false, true, false, prepared, catalogs)?;
+                let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), CatalogUpdate::Publish(origin), prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
                 let target_key = target_key.trim_end_matches('\\');
                 covered.insert(if target_key == key.as_ref() { Arc::clone(key) } else { Arc::from(target_key) });
@@ -1580,8 +1614,8 @@ impl NativeWatchCatalog {
             if targets.len() > 1 && crate::path_keys::path_ancestors(target).skip(1).any(|key| targets.contains(key)) {
                 continue;
             }
-            for (_, row) in table.rows_at_or_under(target) {
-                if !row.is_dir() { stems.insert(catalog_stem(row.name())); }
+            for (key, row) in table.rows_at_or_under(target) {
+                if !row.is_dir() { stems.insert(super::catalog::key_stem(key).to_owned()); }
             }
         }
         stems
@@ -1595,7 +1629,7 @@ impl NativeWatchCatalog {
         paths.extend(catalog.rows_at_or_under(scope.key())
             .filter(|(key, row)| row.persistent() && row.is_dir() == directories
                 && scope.contains_key(key) && !crate::watch_store::active_outputs::covers_key(&self.outputs, key))
-            .map(|(_, row)| row.path()));
+            .map(|(key, row)| row.path(key)));
     }
 
     pub(crate) fn candidate_paths(&self, scope: &NativeDiscoveryScope) -> Vec<String> {
@@ -1634,54 +1668,40 @@ impl NativeWatchCatalog {
         })
     }
 
-    pub(crate) fn generated_under(&self, scope: &crate::scan::scope::NativeDiscoveryScope, path: &str) -> bool {
-        let key = crate::path_keys::path_key(path);
-        self.catalogs.lock().unwrap().scopes.get(scope.key())
-            .is_some_and(|table| !table.generated.is_empty() && table.generated_keys_under(key).next().is_some())
+    pub(crate) fn generated_under_key(&self, scope: &crate::scan::scope::NativeDiscoveryScope, key: &str) -> bool {
+        self.catalogs.lock().unwrap().scopes.get(scope.key()).is_some_and(|table| {
+            if table.generated.is_empty() { return false; }
+            let mut prefix = String::with_capacity(key.len() + 1);
+            prefix.push_str(key);
+            table.generated_keys_under(prefix).next().is_some()
+        })
     }
 
-    pub(crate) fn generated_paths(&self, scope: &crate::scan::scope::NativeDiscoveryScope) -> Vec<String> {
-        self.catalogs.lock().unwrap().scopes.get(scope.key()).into_iter()
-            .flat_map(|table| table.generated.keys().map(|key| table.rows[key].path())).collect()
-    }
-
-    pub(crate) fn validate_generated_paths(
-        &self,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-        paths: Option<&HashSet<PathBuf>>,
-        mut defer: impl FnMut(PromotionCompletion, String),
-    ) -> std::io::Result<Vec<String>> {
-        self.validate_generated_keys(scope, |table| {
-            let Some(paths) = paths else {
-                return table.generated.keys().cloned().collect();
-            };
-            let mut keys = HashSet::new();
-            for path in paths {
-                let key = crate::path_keys::path_key(&path.to_string_lossy());
-                keys.extend(table.generated_keys_under(key).cloned());
-            }
-            keys.into_iter().collect()
-        }, Some(&mut defer))
+    pub(crate) fn generated_baselines(
+        &self, scope: &NativeDiscoveryScope, paths: Option<&HashSet<PathBuf>>,
+    ) -> Vec<GeneratedBaseline> {
+        let tables = self.catalogs.lock().unwrap();
+        let Some(table) = tables.scopes.get(scope.key()) else { return Vec::new(); };
+        if table.generated.is_empty() { return Vec::new(); }
+        let Some(paths) = paths else {
+            return table.generated.iter().map(|(key, baseline)| {
+                (Arc::clone(key), table.rows[key].path(key), *baseline)
+            }).collect();
+        };
+        let mut keys = HashSet::new();
+        for path in paths {
+            let key = crate::path_keys::path_key(&path.to_string_lossy());
+            keys.extend(table.generated_keys_under(key));
+        }
+        keys.into_iter().filter_map(|key| table.generated_baseline(key)).collect()
     }
 
     /// Exact-path receipts never follow a rename. Notifications, startup and
     /// dependency lookup all use this validator, including USN content reasons.
-    fn validate_generated_keys(
-        &self,
-        scope: &crate::scan::scope::NativeDiscoveryScope,
-        select_keys: impl FnOnce(&ScopeCatalog) -> Vec<Arc<str>>,
+    pub(crate) fn validate_generated(
+        &self, scope: &NativeDiscoveryScope, baselines: Vec<GeneratedBaseline>,
         mut defer: Option<&mut dyn FnMut(PromotionCompletion, String)>,
     ) -> std::io::Result<Vec<String>> {
-        let baselines: Vec<_> = {
-            let tables = self.catalogs.lock().unwrap();
-            let Some(table) = tables.scopes.get(scope.key()) else { return Ok(Vec::new()); };
-            if table.generated.is_empty() { return Ok(Vec::new()); }
-            select_keys(table).into_iter().filter_map(|key| {
-                let baseline = table.generated.get(key.as_ref())?.clone();
-                let path = table.rows[&key].path();
-                Some((key, path, baseline))
-            }).collect()
-        };
         let mut stale = Vec::new();
         for (key, path, before) in baselines {
             let invalid = match crate::postprocess::watch_candidate_for_path(Path::new(&path), Some(before.change_usn)) {
@@ -1712,7 +1732,7 @@ impl NativeWatchCatalog {
         for (key, path, before) in stale {
             // File I/O ran outside the catalog lock. Apply the result only
             // to the same path and baseline we observed.
-            if table.generated.get(key.as_ref()) != Some(&before) || !table.rows[&key].matches_path(&path) {
+            if table.generated.get(key.as_ref()) != Some(&before) || !table.rows[&key].matches_path(&key, &path) {
                 continue;
             }
             if scope.contains_key(&key) {
@@ -1749,14 +1769,18 @@ impl NativeWatchCatalog {
         }
         missing
     }
-    pub(crate) fn observation(&self, path: &str) -> Option<NativeWatchObservation> {
-        self.observation_by_key(&crate::path_keys::path_key(path))
-    }
-
     pub(crate) fn observation_by_key(&self, key: &str) -> Option<NativeWatchObservation> {
-        self.catalogs.lock().unwrap().scopes.values().find_map(|table| {
-            table.rows.get(key)?.observation.as_deref().cloned()
-        })
+        let tables = self.catalogs.lock().unwrap();
+        let lookup = |table: &ScopeCatalog| table.rows.get(key)?.observation.as_deref().cloned();
+        if tables.scopes.len() == 1 { return lookup(tables.scopes.values().next()?); }
+        let owner = tables.observation_scope(key);
+        let observation = tables.scopes.get(owner).and_then(lookup);
+        // A dependency may have been observed before its root was indexed.
+        // Never take a stale observation from an enclosing configured root.
+        if observation.is_none() && !owner.is_empty() {
+            return tables.scopes.get("").and_then(lookup);
+        }
+        observation
     }
 
     pub(crate) fn remember_observation(
@@ -1766,23 +1790,28 @@ impl NativeWatchCatalog {
         phase_boundary: bool,
     ) {
         let key = crate::path_keys::path_key(path);
+        self.remember_observation_by_key(None, &key, path, baseline, phase_boundary);
+    }
+
+    pub(crate) fn remember_observation_by_key(
+        &self, root: Option<&str>, key: &str, path: &str, baseline: FileBaseline, phase_boundary: bool,
+    ) {
         let mut tables = self.catalogs.lock().unwrap();
-        // The closest configured ancestor owns the observation. Dependencies
-        // outside every root use the transient table under the empty key.
-        let scope = crate::path_keys::path_ancestors(&key)
-            .find(|parent| tables.scopes.contains_key(*parent)).unwrap_or("");
+        // The first admission can precede the first inventory. Put its
+        // observation in the same row the checkpoint will promote.
+        let scope = root.unwrap_or_else(|| tables.observation_scope(key));
         let table = match tables.scopes.get_mut(scope) {
             Some(table) => table,
-            None => tables.scopes.entry(String::new()).or_default(),
+            None => tables.scopes.entry(scope.to_owned()).or_default(),
         };
-        if let Some(row) = table.rows.get_mut(key.as_str()) {
-            if row.remember_observation(baseline, phase_boundary) {
+        if let Some(row) = table.rows.get_mut(key) {
+            if row.remember_observation(key, baseline, phase_boundary) {
                 tables.mark_changed();
             }
             return;
         }
         table.insert_row(
-            Arc::from(key.as_str()),
+            Arc::from(key),
             DirectoryEntryRecord {
                 path: path.to_owned(),
                 is_dir: false,
@@ -1793,14 +1822,32 @@ impl NativeWatchCatalog {
             },
             CatalogInput::Transient,
         );
-        table.rows.get_mut(key.as_str()).unwrap()
-            .remember_observation(baseline, phase_boundary);
+        table.rows.get_mut(key).unwrap()
+            .remember_observation(key, baseline, phase_boundary);
         tables.mark_changed();
     }
 
-    pub(crate) fn content_changed(&self, key: &str, sealed_empty: bool) {
-        for table in self.catalogs.lock().unwrap().edit().values_mut() {
-            table.invalidate_member(key, sealed_empty);
+    pub(crate) fn content_changed(&self, key: &str, sealed_empty: bool, visible: impl Fn(&str) -> bool) {
+        let mut guard = self.catalogs.lock().unwrap();
+        let tables = guard.edit();
+        let mut removed = Vec::new();
+        for (root, table) in tables.iter_mut() {
+            // Another root may own this pathname as ordinary input. Once the
+            // output generation is gone, no scan will revisit its external row.
+            if table.generated.contains_key(key) && !visible(root) {
+                table.remove(key);
+                removed.push(root.clone());
+            } else {
+                table.invalidate_member(key, sealed_empty);
+            }
+        }
+        if !removed.is_empty() {
+            let keys = [key.to_owned()];
+            for root in removed {
+                self.persist(tables, super::catalog_store::DeltaView {
+                    scope: &root, removed: &keys, rows: Vec::new(), stamp: None,
+                }, false);
+            }
         }
     }
 
@@ -1826,7 +1873,7 @@ impl NativeWatchCatalog {
             tables.scopes.iter().filter_map(|(scope, table)| {
                 let observed = |(key, row): (&Arc<str>, &CatalogRow)| {
                     let before = row.observation.as_deref()?;
-                    Some((Arc::clone(key), row.path(), before.clone()))
+                    Some((Arc::clone(key), row.path(key), before.clone()))
                 };
                 let rows: Vec<_> = if recursive {
                     table.rows_at_or_under(&key).filter_map(observed).collect()
@@ -1850,7 +1897,7 @@ impl NativeWatchCatalog {
             for (key, path, before) in rows {
                 let Some(row) = table.rows.get_mut(key.as_ref()) else { continue; };
                 // A newer observation may have arrived during the metadata read.
-                if row.observation.as_deref() != Some(&before) || !row.matches_path(&path) {
+                if row.observation.as_deref() != Some(&before) || !row.matches_path(&key, &path) {
                     continue;
                 }
                 if row.persistent() {
@@ -1872,9 +1919,8 @@ impl NativeWatchCatalog {
         let saved = store.as_ref()?.stamps.get(scope.key())?;
         (saved.identity == identity
             && saved.depth == scope.max_depth
-            && saved.excluded == Self::catalog_exclusions(scope))
+            && saved.excluded == scope.excluded)
             .then(|| saved.cursor.clone())
-            .flatten()
     }
     pub(crate) fn bucket_ready_revision(&self, scope: &crate::scan::scope::NativeDiscoveryScope, seed: &str) -> u64 {
         self.catalogs.lock().unwrap().scopes.get(scope.key())
@@ -1969,8 +2015,8 @@ impl NativeWatchCatalog {
         let stamp = super::catalog_store::Stamp {
             identity,
             depth: scope.max_depth,
-            excluded: Self::catalog_exclusions(scope),
-            cursor: Some((volume, journal, next_usn)),
+            excluded: scope.excluded.clone(),
+            cursor: (volume, journal, next_usn),
         };
         // A cursor delta commits its own WAL batch without changing the inventory.
         let tables = self.catalogs.lock().unwrap();
@@ -2044,11 +2090,6 @@ impl NativeWatchCatalog {
 }
 
 impl NativeWatchCatalog {
-    fn catalog_exclusions(scope: &crate::scan::scope::NativeDiscoveryScope) -> Vec<String> {
-        let mut excluded = scope.excluded_subtrees();
-        excluded.sort_unstable();
-        excluded
-    }
     fn persist(
         &self,
         tables: &HashMap<String, ScopeCatalog>,
@@ -2076,34 +2117,6 @@ impl NativeWatchCatalog {
             *slot = None;
         }
     }
-}
-
-fn update_catalog(
-    options: &NativeDirectoryScanOptions,
-    state: &NativeWatchCatalog,
-    scope: &crate::scan::scope::NativeDiscoveryScope,
-    changed: Option<&str>,
-    report_changes: bool,
-    adopt_observations: bool,
-) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
-    let target = changed.unwrap_or(&scope.root);
-    let scan = || scan_catalog(options, state, scope, target, None);
-    let revision = state.catalogs.lock().unwrap_or_else(|e| e.into_inner()).revision;
-    let prepared = scan();
-    #[cfg(test)]
-    AFTER_CATALOG_SCAN.with(|hook| {
-        if let Some(hook) = hook.take() { hook(); }
-    });
-    let mut tables = state.catalogs.lock().unwrap_or_else(|e| e.into_inner());
-    let prepared = if tables.revision == revision {
-        prepared?
-    } else {
-        // A concurrent edit may have published a previously excluded output
-        // or removed a row. Retry with the original writer ordering, once.
-        drop(prepared);
-        scan()?
-    };
-    apply_catalog_scan(state, scope, changed, report_changes, false, adopt_observations, prepared, tables.edit())
 }
 
 struct CatalogScan<'a> {
@@ -2201,9 +2214,7 @@ fn apply_catalog_scan(
     state: &NativeWatchCatalog,
     scope: &crate::scan::scope::NativeDiscoveryScope,
     changed: Option<&str>,
-    report_changes: bool,
-    baseline: bool,
-    adopt_observations: bool,
+    update: CatalogUpdate<'_>,
     prepared: Option<CatalogScan<'_>>,
     catalogs: &mut HashMap<String, ScopeCatalog>,
 ) -> std::io::Result<(Vec<DirectoryReadError>, Vec<String>, Vec<String>)> {
@@ -2219,7 +2230,9 @@ fn apply_catalog_scan(
         Some(table) => table,
         None => catalogs.entry(scope_key.to_owned()).or_default(),
     };
+    let baseline = matches!(update, CatalogUpdate::Publish(_));
     let needs_removal = errors.is_empty() && catalog.begin_reconciliation(&target_key);
+    let mut prior_path = String::new();
     let mut changed_paths = Vec::new();
     let mut mutated = false;
     let mut changed_keys = Vec::new();
@@ -2227,22 +2240,43 @@ fn apply_catalog_scan(
     for record in raw {
         crate::path_keys::path_key_into(&record.path, &mut normalized);
         let key = normalized.as_str();
-        if !effective.contains_key(key) || (baseline && record.is_dir && !scope.contains_key(key)) {
-            continue;
-        }
-        let observation = if (baseline || adopt_observations) && !record.is_dir && record.size.is_some_and(|size| size > 0) {
+        if !effective.contains_key(key) { continue; }
+        // Outside ordinary enumeration only generated dependencies are visible.
+        // Directories and empty files cannot acquire a generation. Leaving them
+        // unmarked also retires a previous non-empty member at the same name.
+        let observable = !record.is_dir && record.size.is_some_and(|size| size > 0);
+        let outside = baseline && !scope.contains_key(key);
+        if outside && !observable { continue; }
+        let observation = if !observable || matches!(update, CatalogUpdate::Inventory | CatalogUpdate::Refresh) {
+            None
+        } else if let CatalogUpdate::Publish(OutputOrigin::Relocated(previous)) = update {
+            // A directory ID proves the move but cannot authorize a file
+            // added, rewritten or replaced while the scheduler was stopped.
+            prior_path.clear();
+            prior_path.push_str(previous);
+            prior_path.push_str(&key[target_key.len()..]);
+            let Some(before) = catalog.generated.get(prior_path.as_str()) else { continue; };
+            let Some(current) = crate::postprocess::watch_candidate_for_path(
+                Path::new(&record.path), Some(before.change_usn),
+            )? else { continue; };
+            if before.source_changed(&current) { continue; }
+            Some(current.baseline)
+        } else {
             // Enumeration already supplies size and mtime. Only read the
             // identity/USN once; do not stat every settled output again.
             match crate::filesystem::watch_file_observation(Path::new(&record.path)) {
-                Ok(observation) => Some((record.size.unwrap(), record.mtime_ns.unwrap_or(0) as f64 / 1e9, observation)),
+                Ok(observation) => Some(FileBaseline {
+                    size: record.size.unwrap(), mtime: record.mtime_ns.unwrap_or(0) as f64 / 1e9,
+                    file_id: observation.file_id, change_usn: observation.change_usn,
+                }),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             }
-        } else { None };
+        };
         // Only a successful identity open can protect an observed file
         // from removal. Ordinary scans update same-name rows in place.
-        let report = report_changes && !record.is_dir;
-        if let Some(row) = catalog.rows.get_mut(key).filter(|row| row.same_entry(&record)) {
+        let report = matches!(update, CatalogUpdate::Refresh) && !record.is_dir;
+        if let Some(row) = catalog.rows.get_mut(key).filter(|row| row.same_entry(key, &record)) {
             let updated = row.refresh(&record, CatalogInput::Scan);
             // Unchanged metadata cannot prove the accepted file still exists
             // under this name. Admission checks its saved identity and USN.
@@ -2261,13 +2295,10 @@ fn apply_catalog_scan(
         }
         mutated = true;
         if baseline { catalog.admit_member(key, true, None); }
-        if let Some((size, mtime, observed)) = observation {
-            let observed = FileBaseline { size, mtime, file_id: observed.file_id, change_usn: observed.change_usn };
-            if scope.contains_key(key) {
-                if baseline { catalog.set_generated(key, observed); }
-                catalog.rows.get_mut(key).unwrap().remember_observation(observed, true);
-            } else if baseline {
-                catalog.set_generated(key, observed);
+        if let Some(observed) = observation {
+            if baseline { catalog.set_generated(key, observed); }
+            if !outside {
+                catalog.rows.get_mut(key).unwrap().remember_observation(key, observed, true);
             }
         }
     }
@@ -2304,7 +2335,7 @@ fn apply_catalog_scan(
     }
     // Named removals already have a scheduler event. A full or subtree
     // scan can discover additional departures without an event of their own.
-    let mut removed = removed_keys;
+    let mut removed = if matches!(update, CatalogUpdate::Refresh) { removed_keys } else { Vec::new() };
     if changed.is_some() { removed.retain(|key| key != &target_key); }
     Ok((errors, changed_paths, removed))
 }

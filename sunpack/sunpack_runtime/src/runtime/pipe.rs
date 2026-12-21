@@ -796,14 +796,13 @@ impl Server {
                 }
             }
             let foreground = header.argv.first().is_none_or(|command| command != "--cancel-watch-batch");
-            let mut started = None;
-            if foreground {
-                super::diagnostics::event("foreground_request_started", || {
-                    let now = Instant::now();
-                    started = Some(now);
-                    serde_json::json!({"origin":"foreground","command":header.argv.first(),"queue_ms":now.duration_since(connected).as_secs_f64()*1000.0})
-                });
-            }
+            let started = foreground.then(super::diagnostics::current).flatten().map(|log| {
+                let now = Instant::now();
+                super::diagnostics::event!(@log log, "foreground_request_started",
+                    origin: "foreground", command: header.argv.first(),
+                    queue_ms: now.duration_since(connected).as_secs_f64() * 1000.0);
+                now
+            });
             let session: Arc<dyn Session> = connection.clone();
             served_cli = true;
             let code = match cli::run(&self.host, &header.cwd, header.argv, session, cancel).await {
@@ -816,7 +815,10 @@ impl Server {
                     1
                 }
             };
-            if let Some(started) = started { super::diagnostics::event("foreground_request_finished", || serde_json::json!({"origin":"foreground","exit_code":code,"duration_ms":started.elapsed().as_secs_f64()*1000.0})); }
+            if let Some(started) = started {
+                super::diagnostics::event!("foreground_request_finished", origin: "foreground", exit_code: code,
+                    duration_ms: started.elapsed().as_secs_f64() * 1000.0);
+            }
             connection.exit_status(code).await
         }, control, output).await;
         if shutdown && result.is_ok() {
@@ -905,8 +907,7 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
                     (
                         state.last_completed.zip(policy.exit)
                             .map_or(INFINITE, |(completed, idle)| idle_wait(completed, idle)),
-                        state.last_cache_use.zip(policy.caches)
-                            .map_or(INFINITE, |(used, idle)| idle_wait(used, idle)),
+                        state.last_cache_use.map_or(INFINITE, |used| idle_wait(used, policy.caches)),
                     )
                 } else {
                     (INFINITE, INFINITE)
@@ -947,7 +948,8 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
     } else {
         "idle_timeout"
     };
-    super::diagnostics::event("host_stopping", || serde_json::json!({"foreground_requests":server.activity.lock().unwrap().active,"exit_reason":exit_reason}));
+    let active = server.activity.lock().unwrap().active;
+    super::diagnostics::event!(@log log, "host_stopping", foreground_requests: active, exit_reason: exit_reason);
     server.host.watch.request_shutdown();
     server.shutdown.cancel();
     // Serialize with a start already inside the lifecycle gate, even if its

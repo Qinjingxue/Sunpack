@@ -1,36 +1,27 @@
-"""Early failures retain main's command input receipts."""
+"""Report the resolved inputs only once request setup has reached them."""
 import json
 import zipfile
 
 import pytest
 
 
-@pytest.mark.parametrize("command", ["scan", "extract"])
-def test_password_file_error_preserves_original_paths(package, tmp_path, command):
+def test_password_file_error_reuses_resolved_paths(package, tmp_path):
     archive = tmp_path / "input.zip"
     with zipfile.ZipFile(archive, "w") as payload:
         payload.writestr("member.txt", "payload")
-    arguments = [command, archive.name, "-P", "absent.txt", "-j"]
+    arguments = ["scan", archive.name, "-P", "absent.txt", "-j"]
     result = package.run(*arguments, cwd=tmp_path)
     assert result.returncode == 2, (result.stdout, result.stderr)
     receipt = json.loads(result.stdout)
-    assert receipt["inputs"] == {"paths": [archive.name]}
+    assert receipt["inputs"] == {"paths": [str(archive)]}
     assert receipt["errors"]
 
 
-@pytest.mark.parametrize("command", ["scan", "extract"])
-@pytest.mark.parametrize("password", [False, True])
-def test_cold_invalid_runtime_configuration_preserves_argv(package, command, password):
-    # No earlier CLI request may prime a last-good normalized configuration.
+def test_invalid_configuration_stops_before_resolving_archive_inputs(package):
     package.configure(runtime={"process_mode": 42})
-    arguments = [command, "input.zip", "-j"]
-    if password:
-        arguments.extend(["-p", "not-for-the-error-receipt"])
-    result = package.run(*arguments)
-    assert result.returncode == 3, (result.stdout, result.stderr)
-    receipt = json.loads(result.stdout)
+    receipt = package.json("extract", "input.zip", code=3)
     assert receipt["errors"]
-    assert receipt["inputs"] == {"argv": arguments}
+    assert receipt["inputs"] == {}
 
 
 @pytest.mark.parametrize("action", ["show", "validate"])

@@ -25,11 +25,12 @@ fn runtime_events_are_published_and_drained_without_watch_tasks() {
     let watch = Arc::new(super::super::watch::Watch::new(Arc::new(|| {})));
     let log = Log::open(path.clone(), 7, &watch).unwrap();
     qos(ProcessMode::High, || 0, &Ok(()), &Ok(false));
-    event("watch_control", || json!({"action":"status","result":{"running":false}}));
+    event!("watch_control", action: "status", running: false);
     // Owner calls, not CLI dispatch: these transitions also cover non-CLI
     // callers and must each produce their own ignored lifecycle event.
-    assert_eq!(watch.stop().unwrap()["stopped"], false);
-    assert_eq!(crate::pipeline::block_on(watch.reload_async()).unwrap()["running"], false);
+    watch.stop().unwrap();
+    assert!(!watch.is_running());
+    assert!(!crate::pipeline::block_on(watch.reload_async()).running);
     log.finish("idle");
     let manifest: crate::io::display_store::Manifest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(manifest.runs.iter().map(|run| run.count).sum::<u64>(), 6);

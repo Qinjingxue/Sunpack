@@ -1,3 +1,4 @@
+use serde_json::{json};
 use super::*;
 use crate::postprocess::FileBaseline;
 use crate::io::reader::capture_file_generation;
@@ -91,7 +92,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
     let leaf = output.join("leaf");
     fs::create_dir(&leaf).unwrap();
     let work = root.join("flatten-work");
-    crate::pipeline::block_on(watch.prepare_external_flatten(&output, &work, &leaf, &output)).unwrap();
+    crate::pipeline::block_on(watch.prepare_external_flatten(Flatten::new(&output, &leaf, &output, Some(&work)))).unwrap();
     // A replacement Watch may be attached by a different spelling while the
     // original foreground writer is still running in the physical directory.
     let link = marker.with_extension("junction");
@@ -120,7 +121,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
         let journal = Arc::new(journal::Journal::open_with_outputs(&state_dir, 7,
             Arc::clone(&watch.external.reservations)).unwrap());
         let catalog = Arc::new(NativeWatchCatalog::new(journal.state(), None));
-        options.catalog_update(&catalog, &scope, None).unwrap();
+        options.catalog_update(&catalog, &scope, None, CatalogUpdate::Inventory).unwrap();
         assert!(catalog.is_owned(member.to_str().unwrap()));
         assert!(catalog.candidate_paths(&scope).is_empty());
         *watch.external.current.write().unwrap() = Some(ExternalOutputs {
@@ -145,11 +146,10 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
             let leaf = concurrent.join("inner");
             let work = root.join("other-work");
             fs::create_dir(&leaf).unwrap();
-            crate::pipeline::block_on(watch.prepare_external_flatten(&concurrent, &work, &leaf, &concurrent)).unwrap();
+            let mut plan = Flatten::new(&concurrent, &leaf, &concurrent, Some(&work));
+            crate::pipeline::block_on(watch.prepare_external_flatten(plan)).unwrap();
             assert_eq!(journal.state().runtime_keys("flatten|").len(), 1);
-            fs::rename(&concurrent, &work).unwrap();
-            fs::rename(work.join("inner"), &concurrent).unwrap();
-            fs::remove_dir(&work).unwrap();
+            plan.publish().unwrap();
             finish_flatten(&journal, concurrent.to_str().unwrap()).unwrap();
             let excluded = root.join("excluded");
             crate::pipeline::block_on(watch.register_external_output(&excluded, true)).unwrap();
@@ -157,7 +157,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
             let excluded_leaf = excluded.join("leaf");
             fs::create_dir(&excluded_leaf).unwrap();
             crate::pipeline::block_on(watch.prepare_external_flatten(
-                &excluded, &excluded.join("work"), &excluded_leaf, &excluded)).unwrap();
+                Flatten::new(&excluded, &excluded_leaf, &excluded, Some(&excluded.join("work"))))).unwrap();
             assert!(journal.state().runtime_keys("flatten|").is_empty());
             watch.finish_external_outputs(&[
                 output.to_string_lossy().into_owned(),
@@ -283,8 +283,9 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     fs::write(&peer, b"peer").unwrap();
     let row = watch_candidate_for_path(&peer, None).unwrap().unwrap();
     let mut entry = observed_entry(&row, EntryStatus::SuspendedMissingVolume);
-    entry.failure_payload.insert("source_group".into(), json!({
-        "path":peer,"members":[peer,other,tail],"multipart":true
+    entry.payload_mut().source_group = Some(Arc::new(crate::event_log::TaskGroup {
+        path: row.path.clone(), multipart: true,
+        members: [&peer, &other, &tail].map(|path| path.to_string_lossy().into_owned()).into(),
     }));
     let mut proposal = input.volume_attempts.as_deref().unwrap().clone();
     proposal.sources[0].path = row.path.clone();
@@ -296,14 +297,17 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     let mut ops = NativeWatchOperations::empty();
     ops.put_entry(Arc::new(entry.clone()));
     state.apply(&ops);
-    assert_eq!(entry.failure_payload["source_group"]["members"], json!([peer]));
+    assert_eq!(entry.source_group().unwrap().members, [peer.to_str().unwrap()]);
     assert_eq!(state.volume_entries(&key(&tail), false).len(), 1);
     let mut selection = NativeWatchOperations::empty();
     selection.update_volume_candidates(&state, std::iter::once(key(&tail)), |entry| cache.resolve(entry, false));
     state.apply(&selection);
     cache.resolve(&mut entry, false);
-    assert_eq!(entry.failure_payload["source_group"]["members"], json!([peer, other]));
-    assert_eq!(state.entry(&row.path).unwrap().failure_payload, entry.failure_payload);
+    assert_eq!(entry.source_group().unwrap().members,
+        [peer.to_str().unwrap(), other.to_str().unwrap()]);
+    let updated = state.entry(&row.path).unwrap();
+    assert_eq!(updated.source_group(), entry.source_group());
+    assert!(updated.volume_candidates().is_none());
     assert!(state.volume_entries(&key(&tail), false).is_empty());
     assert_eq!(state.volume_entries(&key(&other), false).len(), 1);
     let mut sibling = entry.clone();
@@ -323,7 +327,9 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     assert!(restored.volume(&generations, false, &input).is_some());
     // A second blocker can carry an independently decoded copy of the same
     // selection while it still has more candidates to resolve.
-    entry.failure_payload.insert("volume_candidates".into(), json!({"slots":1,"members":[other]}));
+    entry.payload_mut().volume_candidates = Some(Box::new(crate::watch_store::VolumeCandidates {
+        slots: 1, members: vec![other.to_string_lossy().into_owned()],
+    }));
     assert!(!restored.live(&entry.selections[0]));
     restored.resolve(&mut entry, false);
     assert!(restored.live(&entry.selections[0]));
@@ -477,7 +483,7 @@ fn configuration_subscriptions_share_directory_and_preserve_live_intersections()
     assert!(observes_files(&[config.clone()], &passwords, &first));
     assert!(!observes_files(&[config.clone()], &passwords, &second));
     let weak = Arc::downgrade(&first[0].directory);
-    let directory_key = key(&first[0].directory.observer.path);
+    let directory_key = key(&first[0].directory.path);
     assert_eq!(first[0].directory.listeners.lock().unwrap().len(), 2);
     drop(first);
     assert!(second[0].alive());
@@ -508,30 +514,17 @@ fn configuration_subscriptions_share_directory_and_preserve_live_intersections()
 }
 
 #[test]
-fn ordinary_observation_diagnostics_preserve_native_event_provenance() {
+fn coalescing_keeps_the_first_native_event_and_its_rename_source() {
     let path = Path::new("destination.zip");
     let mut source = None;
-    let error = io::Error::new(io::ErrorKind::PermissionDenied, "locked");
     for (action, expected) in [(1, "created"), (3, "modified")] {
         let event = CandidateEvent::native(action, path, &mut source).unwrap();
-        let record = CandidateDiagnostics::observation_record("destination.zip", &error, Some(&event));
-        assert_eq!(record["event_type"], expected);
-        assert_eq!(record["src_path"], "");
-        assert_eq!(record["event"], "candidate_ignored");
-        assert_eq!(record["reason"], "observation_error");
-        assert_eq!(record["error"], "PermissionError: locked");
+        assert_eq!(event.kind(), expected);
+        assert!(event.source().is_empty());
     }
     assert_eq!(CandidateEvent::native(4, Path::new("source.zip"), &mut source), None);
     let moved = CandidateEvent::native(5, path, &mut source).unwrap();
-    let record = CandidateDiagnostics::observation_record("destination.zip", &error, Some(&moved));
-    assert_eq!(record["event_type"], "moved");
-    assert_eq!(record["src_path"], "source.zip");
-    assert_eq!(record["path"], "destination.zip");
-    // An unmatched new-name record cannot supply an invented source.
     assert_eq!(CandidateEvent::native(5, path, &mut source), None);
-    let recovery = CandidateDiagnostics::observation_record("destination.zip", &error, None);
-    assert_eq!(recovery["event_type"], "unknown");
-    assert_eq!(recovery["src_path"], "");
     // Coalescing retains the first actual ordinary event, as main's
     // diagnostic throttle would, until this Signals burst is consumed.
     let mut signals = Signals::default();
@@ -638,11 +631,13 @@ fn root_policy_normalizes_only_equivalent_nonrecursive_output_layouts() {
 
 #[test]
 fn root_scopes_route_nested_descendants_and_keep_prefix_siblings() {
-    let mut roots: Vec<_> = [r"C:\", r"C:\watch", r"C:\watch\sub", r"C:\watch\sub\deep", r"C:\watch\sub-old"]
+    let mut roots: Vec<_> = [r"C:\", r"C:\watch", r"C:\watch\sub", r"C:\watch\sub\deep", r"C:\watch\sub-old", r"\\?\D:\"]
         .into_iter().map(|path| Root { enabled: true,
             path: PathBuf::from(path), output: None, recursive: true, deep: false, scanned: false,
         }).collect();
     let scopes = root_scopes(&roots, &[]);
+    assert!(scopes.iter().all(|(id, (_, scope))| id == scope.key()));
+    assert_eq!(scopes["c:"].0.path, Path::new(r"C:\"));
     let root = &scopes[r"c:\watch"].1;
     let child = &scopes[r"c:\watch\sub"].1;
     let grandchild = &scopes[r"c:\watch\sub\deep"].1;
@@ -653,12 +648,13 @@ fn root_scopes_route_nested_descendants_and_keep_prefix_siblings() {
     assert!(!root.contains(nested_archive));
     assert!(!child.contains(nested_archive));
     assert!(grandchild.contains(nested_archive));
-    assert_eq!(root.excluded_subtrees().len(), 2);
+    assert_eq!(root.excluded.as_ref().unwrap().len(), 2);
     for (path, expected) in [
         (nested_archive, r"c:\watch\sub\deep"),
         (r"C:\watch\sub-backup\a.zip", r"c:\watch"),
         (r"C:\watch\sub-old\a.zip", r"c:\watch\sub-old"),
-        (r"C:\outside\a.zip", r"c:\"),
+        (r"C:\outside\a.zip", "c:"),
+        (r"\\?\D:\outside\a.zip", r"\\?\d:"),
     ] {
         let path_key = crate::path_keys::path_key(path);
         assert_eq!(containing_root(&scopes, &path_key).unwrap().0, expected);
@@ -667,7 +663,7 @@ fn root_scopes_route_nested_descendants_and_keep_prefix_siblings() {
     roots[2].enabled = false;
     let disabled = root_scopes(&roots, &[]);
     assert!(root_policy_changed(&scopes, &disabled));
-    assert!(root.same_exclusions(&disabled[r"c:\watch"].1));
+    assert_eq!(root.excluded, disabled[r"c:\watch"].1.excluded);
     assert!(!disabled.contains_key(r"c:\watch\sub"));
     assert!(containing_root(&disabled, &blocked).is_none());
     let nested = crate::path_keys::path_key(nested_archive);
@@ -702,10 +698,13 @@ fn flatten_recovery_keeps_intent_after_local_probe_failure() {
     let record_key = format!("flatten|{}", key(&root));
     journal.commit(true, |_| {
         let mut operations = crate::watch_store::NativeWatchOperations::empty();
-        operations.set_runtime(record_key.clone(), Some(json!({
-            "owner":"owner","root":root,"work":work,"work_paths":[work],
-            "leaf":root.join("leaf"),"destination":root,"old_identity":"old","new_identity":"new",
-        })));
+        operations.set_runtime(record_key.clone(), Some(RuntimeRecord::Flatten(Arc::new(FlattenRecord {
+            owner: "owner".into(), root: root.to_string_lossy().into_owned(),
+            work_paths: vec![work.to_string_lossy().into_owned()],
+            leaf: root.join("leaf").to_string_lossy().into_owned(), destination: root.to_string_lossy().into_owned(),
+            old_identity: "old".into(), new_identity: "new".into(), continuation: None, cleanup_batch: None,
+            outputs_rebased: false,
+        }))));
         Ok(operations)
     }).unwrap();
     assert!(finish_flatten(&journal, root.to_str().unwrap()).is_err());
@@ -747,10 +746,10 @@ fn completion_opens_physical_container_with_one_or_many_retained_segments() {
     let a = Path::new(r"C:\output\carrier\zip");
     let b = Path::new(r"C:\output\carrier\7z");
     let containers = HashMap::from([(a, container), (b, container)]);
-    assert_eq!(completion_output_dirs([a], &containers), vec![container.to_path_buf()]);
-    assert_eq!(completion_output_dirs([b, a], &containers), vec![container.to_path_buf()]);
-    assert_eq!(completion_output_dirs([a], &HashMap::new()), vec![a.to_path_buf()]);
-    assert!(completion_output_dirs([], &containers).is_empty());
+    assert_eq!(completion_output([a], &containers), Some(container.to_path_buf()));
+    assert_eq!(completion_output([b, a], &containers), Some(container.to_path_buf()));
+    assert_eq!(completion_output([a], &HashMap::new()), Some(a.to_path_buf()));
+    assert!(completion_output([], &containers).is_none());
 }
 
 #[test]
@@ -834,7 +833,7 @@ fn native_burst_updates_activity_before_scheduler_drains_its_coalesced_signal() 
     let (candidate, _, _) = activity.probe(&source, None).unwrap();
     assert_eq!(activity.content_deadline(&candidate.unwrap(),
         Instant::now() + Duration::from_secs(60), windows::monotonic_seconds() + 60.0,
-        false, false, None), deadline);
+        false, false, None).0, deadline);
     drop(file);
     drop(observer);
     drop(signals);
@@ -1102,10 +1101,10 @@ fn completion_blockers_follow_reloaded_roots_without_losing_recovery_routes() {
     // Promoted recovery is intentionally allowed outside the ordinary
     // scan scope, but only while its original input root still exists.
     entry.path = r"D:\output\inner.zip".into();
-    entry.failure_payload.insert("source_input_root".into(), json!(root.path));
-    entry.failure_payload.insert("discovery_scope".into(), Value::Object(scope_record(
+    entry.payload_mut().source_input_root = Some(root.path.as_path().into());
+    entry.payload_mut().discovery_scope = Some(Arc::new(scope_record(
         &NativeDiscoveryScope::new(r"D:\output".into(), Some(0), Vec::new()))));
-    entry.failure_payload.insert("password_scope_dir".into(), json!(r"C:\watch"));
+    entry.payload_mut().password_scope_dir = Path::new(r"C:\watch").into();
     let roots = BTreeMap::from([(id, (root, shallow))]);
     assert!(route_blocker(&entry, &roots).unwrap().1.is_some());
     assert!(route_blocker(&entry, &BTreeMap::new()).is_none());
@@ -1132,9 +1131,9 @@ fn retained_regroup_handoff_persists_the_new_current_root() {
         parent: None,
     };
     let mut entry = Arc::new(observed_entry(&candidate, EntryStatus::SuspendedMissingVolume));
-    let payload = &mut Arc::make_mut(&mut entry).failure_payload;
-    payload.insert("discovery_scope".into(), Value::Object(recovery.record()));
-    payload.insert("password_scope_dir".into(), json!(recovery.password_scope));
+    let payload = Arc::make_mut(&mut entry).payload_mut();
+    payload.discovery_scope = Some(Arc::new(recovery.record()));
+    payload.password_scope_dir = recovery.password_scope.as_path().into();
     let mut pending = Pending {
         busy_retry: BusyRetry::default(),
         root: key(r"C:\watch\old"), candidate,
@@ -1166,9 +1165,9 @@ fn retained_regroup_handoff_persists_the_new_current_root() {
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
         let record = journal.state().pending(&pending.candidate.path).unwrap();
-        assert_eq!(key(&record.source_input_root), root_id);
+        assert_eq!(key(record.source_input_root()), root_id);
         assert_eq!(record.baseline.change_usn, 9);
-        assert_eq!(record.password_scope_dir, r"C:\passwords");
+        assert_eq!(record.password_scope_dir(), r"C:\passwords");
         let entry = journal.state().entry(&pending.candidate.path).unwrap();
         let (route, recovery) = route_blocker(&entry, &roots).unwrap();
         assert_eq!(route, root_id);
@@ -1265,8 +1264,7 @@ fn completion_routes_nested_terminal_failures_to_the_canonical_top_level_group()
     let head = Path::new(r"C:\watch\outer.part1.zip");
     let alias = Path::new(r"C:\watch\outer.part2.zip");
     let other = Path::new(r"C:\watch\other.zip");
-    let group = Arc::new(SourceGroup {
-        path: head.into(),
+    let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![head.to_string_lossy().into(), alias.to_string_lossy().into()],
     });
     let groups = HashMap::from([(key(head), Arc::clone(&group)), (key(alias), group)]);
@@ -1297,6 +1295,7 @@ fn completion_routes_nested_terminal_failures_to_the_canonical_top_level_group()
 fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
     use crate::watch_store::{NativeWatchState, NativeWatchOperations};
     let state = NativeWatchState::new();
+    let scope = |path: &str, recovery: Option<&Recovery>| candidate_password_scope(&state, &key(path), path, recovery);
     let a = Path::new(r"C:\watch\A");
     let b = Path::new(r"C:\watch\B");
     // The admitted path, not the eventual family head, fixes all Watch
@@ -1304,8 +1303,8 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
     for filename in ["single.zip", "family.part2.rar", "family.7z.002", "family.z01", "wrapped.enc"] {
         let tail = b.join(filename);
         let head = a.join(filename);
-        assert_eq!(candidate_password_scope(&state, tail.to_str().unwrap(), None), b);
-        assert_eq!(candidate_password_scope(&state, head.to_str().unwrap(), None), a);
+        assert_eq!(scope(tail.to_str().unwrap(), None), b);
+        assert_eq!(scope(head.to_str().unwrap(), None), a);
     }
     let path = r"C:\watch\A\family.part1.rar";
     let candidate = WatchCandidateRow {
@@ -1321,7 +1320,7 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
         let failure = &failures[&crate::path_keys::path_key(path)];
         let entry = make_blocker(&candidate, "blocked", failure,
             &password_signature, None, None, b);
-        assert_eq!(entry.failure_payload["password_scope_dir"], json!(b));
+        assert_eq!(entry.failure_payload.as_ref().unwrap().password_scope_dir, b);
         if failure.password.is_some() {
             assert_eq!(entry.password_signature(), Some(password_signature.as_str()));
         }
@@ -1330,7 +1329,7 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
         state.apply(&operations);
         // A directory-password update must compare B's signature, and
         // the subsequent retry must retain B even though its path is A.
-        assert_eq!(candidate_password_scope(&state, path, None), b);
+        assert_eq!(scope(path, None), b);
     }
     let retained = Recovery {
         max_depth: None,
@@ -1338,22 +1337,22 @@ fn admitted_password_scope_survives_family_head_retry_and_retained_recovery() {
         password_scope: b.to_owned(),
         parent: None,
     };
-    assert_eq!(candidate_password_scope(&state, r"C:\output\nested\inner.zip", Some(&retained)), b);
+    assert_eq!(scope(r"C:\output\nested\inner.zip", Some(&retained)), b);
     let pending_path = r"C:\watch\A\pending.zip";
     let operations = crate::watch_store::NativeWatchOperations::pending_fixture([(
         pending_path.into(), FileBaseline { size: 42, mtime: 1.0, ..Default::default() },
         r"C:\watch".into(), None,
     )], false, b.to_str().unwrap(), false);
     state.apply(&operations);
-    assert_eq!(candidate_password_scope(&state, pending_path, None), b);
+    assert_eq!(scope(pending_path, None), b);
     // An existing retry entry takes precedence over pending, as in main.
     let mut entry = observed_entry(&candidate, EntryStatus::FailedPassword);
     entry.path = pending_path.into();
-    entry.failure_payload.insert("password_scope_dir".into(), json!(a));
+    entry.payload_mut().password_scope_dir = a.into();
     let mut operations = NativeWatchOperations::empty();
     operations.put_entry(Arc::new(entry));
     state.apply(&operations);
-    assert_eq!(candidate_password_scope(&state, pending_path, None), a);
+    assert_eq!(scope(pending_path, None), a);
 }
 
 #[test]
@@ -1439,7 +1438,7 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
             source.to_string_lossy().into_owned(), "zip".into(), "nested".into(),
         );
         serde_json::from_value::<crate::pipeline::InputCheckpoint>(json!({
-            "schema_version":1,"carrier":source,
+            "carrier":source,
             "input":input,
             "sources":[{"path":source,"generation":capture_file_generation(source).unwrap()}],
             "output":output,
@@ -1466,7 +1465,9 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
         let mut blocker = crate::watch_store::EntryRecord {
             path: carrier_text.into(), baseline: FileBaseline { size: 15, mtime: 1.0, ..Default::default() }, status: EntryStatus::FailedPassword, last_error: "blocked".into(),
             failure_kind: Some(FailureKind::WrongPassword),
-            failure_payload: serde_json::Map::from_iter([("password_signature".into(), json!("stale"))]),
+            failure_payload: Some(Box::new(crate::watch_store::FailurePayload {
+                password_signature: Some("stale".into()), ..Default::default()
+            })),
             input_checkpoints: Default::default(),
             layout_checked_at: 0, selections: Box::default(),
             last_attempt_at: 1.0,
@@ -1483,7 +1484,8 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
     {
         let journal = journal::Journal::open(&root, 7).unwrap();
         assert!(journal.state().entry(owner_text).is_none());
-        let retained = input_checkpoints(journal.state().entry(carrier_text).as_deref()).unwrap();
+        let entry = journal.state().entry(carrier_text).unwrap();
+        let retained = entry.input_checkpoints.recovery();
         // The deeper receipt is covered by both output roots and is handed
         // off once, in original checkpoint order.
         assert_eq!(retained.iter().map(|checkpoint| checkpoint.carrier()).collect::<Vec<_>>(),
@@ -1658,14 +1660,14 @@ fn concurrent_stop_keeps_the_draining_generation_visible_to_start() {
     // A missing worker path also proves start never tries to spawn/handshake.
     let start = block_on(watch.start_async(Path::new("."),
         Arc::new(Engine::new(PathBuf::from("unused-worker"))), false)).unwrap();
-    assert_eq!(start, json!({"running":true,"started":false,"generation":4}));
+    assert_eq!(start, (false, 4));
     release.send(()).unwrap();
     completion_seen.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(!watch.is_running());
     finish_epilogue.send(()).unwrap();
-    for response in [block_on(first).unwrap(), block_on(second).unwrap()] {
-        assert_eq!(response, json!({"running":false,"stopped":true,"generation":4}));
-    }
+    block_on(first).unwrap();
+    block_on(second).unwrap();
+    assert_eq!(watch.generation(), 4);
     assert!(!watch.is_running());
 }
 
@@ -1691,7 +1693,8 @@ fn watch_thread_panic_releases_pending_replies_and_wakes_host() {
     assert_ne!(watch.status_revision(), revision);
     assert!(!watch.is_running());
     assert_eq!(block_on(result.wait()).unwrap_err().kind(), io::ErrorKind::Interrupted);
-    assert_eq!(watch.stop().unwrap()["stopped"], false);
+    watch.stop().unwrap();
+    assert!(!watch.is_running());
     assert!(watch.running.lock().unwrap().is_none());
 }
 
@@ -1725,8 +1728,9 @@ fn asynchronous_reload_and_stop_release_the_shared_control_driver() {
     let responsive = progressed.recv_timeout(std::time::Duration::from_secs(5));
     release.send(()).unwrap();
     independent.join().unwrap();
-    assert_eq!(reload.join().unwrap().unwrap()["reloaded"], false);
-    assert_eq!(stop.join().unwrap().unwrap()["stopped"], true);
+    assert!(!reload.join().unwrap().reloaded);
+    stop.join().unwrap().unwrap();
+    assert!(!watch.is_running());
     responsive.expect("Watch lifecycle wait blocked another control request");
 }
 
@@ -1750,11 +1754,13 @@ fn root_apply_ack_accepts_observer_first_noop_but_not_apply_failure() {
     *watch.running.lock().unwrap() = Some(Running { hub, thread: worker });
     // FileObserver already applied the write: explicit reload is a
     // successful no-op, but the changed root command was still applied.
-    assert_eq!(block_on(watch.root_change_status(true, true)).unwrap(), Some((true, 0)));
-    assert_eq!(block_on(watch.reload_async()).unwrap()["reloaded"], false);
-    assert_eq!(block_on(watch.root_change_status(true, true)).unwrap_err().to_string(), "apply failed");
-    assert_eq!(block_on(watch.reload_async()).unwrap()["reloaded"], false);
-    assert_eq!(block_on(watch.root_change_status(true, false)).unwrap(), Some((false, 0)));
+    assert!(matches!(block_on(watch.root_change_status(true, true)).unwrap(),
+        Some(Applied { applied: true, generation: 0 })));
+    assert!(!block_on(watch.reload_async()).reloaded);
+    assert_eq!(block_on(watch.root_change_status(true, true)).err().unwrap().to_string(), "apply failed");
+    assert!(!block_on(watch.reload_async()).reloaded);
+    assert!(matches!(block_on(watch.root_change_status(true, false)).unwrap(),
+        Some(Applied { applied: false, generation: 0 })));
     watch.stop().unwrap();
 }
 
@@ -1783,7 +1789,7 @@ fn stopping_watch_allows_worker_foreground_callbacks() {
 
 #[test]
 fn physical_completion_consumes_claimed_siblings_before_release_reobservation() {
-    let group = Arc::new(SourceGroup { path: "split.001".into(),
+    let group = Arc::new(TaskGroup { multipart: true, path: "split.001".into(),
         members: vec!["split.001".into(), "split.002".into(), "split.003".into()] });
     let groups: HashMap<_, _> = group.members.iter()
         .map(|path| (key(path), Arc::clone(&group))).collect();
@@ -1930,7 +1936,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     let discovered = base.join("not-admitted.002");
     scheduler.hub.claims.lock().unwrap().insert(key(&discovered), SmallOrderedSet::One(Arc::from("first")));
     assert_eq!(scheduler.admission_available(), 0, "discovered physical claims do not consume candidate slots");
-    let group = Arc::new(SourceGroup { path: head.into(),
+    let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![names[0].clone(), names[1].clone(), discovered.to_string_lossy().into_owned()] });
     {
         let mut claimed = scheduler.active["first"].batch.claimed.lock().unwrap();
@@ -2013,7 +2019,7 @@ fn root_completion_wakes_watch_and_drain_before_batch_exit() {
 }
 
 impl SourceGroups {
-    fn insert(&mut self, group: Arc<SourceGroup>) {
+    fn insert(&mut self, group: Arc<TaskGroup>) {
         let keys: Vec<_> = group.members.iter().map(|path| key(path)).collect();
         self.insert_claim(group, &keys);
     }
@@ -2024,7 +2030,7 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     let a = Path::new(r"C:\watch\a.001");
     let b = Path::new(r"C:\watch\b.001");
     let tail = Path::new(r"C:\watch\shared.002");
-    let group = |head: &Path| Arc::new(SourceGroup { path: head.into(),
+    let group = |head: &Path| Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![head.to_string_lossy().into_owned(), tail.to_string_lossy().into_owned()] });
     let mut groups = SourceGroups::default();
     groups.insert(group(a));
@@ -2032,7 +2038,7 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     groups.plan(key(tail), vec![]);
     let completed = groups.take(&key(a));
     assert_eq!(completed.len(), 1);
-    assert_eq!(completed[&key(a)].path, a);
+    assert_eq!(Path::new(&completed[&key(a)].path), a);
     assert!(groups.planned.contains_key(&key(b)));
     assert_eq!(groups.members[&key(tail)], 1);
 
@@ -2048,7 +2054,7 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     assert!(groups.take(&key(tail)).is_empty());
     groups.insert(group(a)); groups.insert(group(b));
     assert!(!groups.take(&key(a)).contains_key(&key(tail)));
-    assert_eq!(groups.take(&key(b))[&key(tail)].path, b);
+    assert_eq!(Path::new(&groups.take(&key(b))[&key(tail)].path), b);
     assert!(groups.roots.is_empty());
     assert!(groups.members.is_empty());
     // Discovery planned B alone. Its retry picked up A's admitted tail.
@@ -2062,8 +2068,8 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     groups.insert(group(a)); groups.insert(group(b));
     let aliases = groups.into_aliases();
     assert!(!aliases.contains_key(&key(tail)));
-    assert_eq!(aliases[&key(a)].path, a);
-    assert_eq!(aliases[&key(b)].path, b);
+    assert_eq!(Path::new(&aliases[&key(a)].path), a);
+    assert_eq!(Path::new(&aliases[&key(b)].path), b);
     let claimed = ClaimedSources {
         candidates: [(key(a), None), (key(b), None), (key(tail), None)].into_iter().collect(),
         ..Default::default()
@@ -2089,7 +2095,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     let output = Path::new(r"C:\watch\a");
     let other_output = Path::new(r"C:\watch\b");
     let retained = Path::new(r"C:\watch\nested.zip");
-    let group = Arc::new(SourceGroup { path: head.into(),
+    let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![head.to_string_lossy().into_owned(), alias.to_string_lossy().into_owned()] });
     let hub = Arc::new(Hub::new());
     let observer = WatchObserver {
@@ -2120,8 +2126,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     let waker = Waker::from(Arc::new(NoWake));
     // Register two heads using the same admitted tail. Finishing one
     // leaves the tail's WAL and output receipts available to aggregate.
-    let other_group = Arc::new(SourceGroup {
-        path: other.into(),
+    let other_group = Arc::new(TaskGroup { multipart: true, path: other.to_string_lossy().into_owned(),
         members: vec![other.to_string_lossy().into_owned(), alias.to_string_lossy().into_owned()],
     });
     observer.roots_planned([
@@ -2160,7 +2165,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     let mut early = Box::pin(observer.root_finished(2, head, outcome, 1));
     assert!(early.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
     let root = hub.wait(None).roots.into_iter().next().unwrap();
-    assert_eq!(root.groups[&key(alias)].path, head);
+    assert_eq!(Path::new(&root.groups[&key(alias)].path), head);
     assert_eq!(root.completed.outputs.len(), 1);
     assert!(observer.batch.claimed.lock().unwrap().finished.contains(&key(alias)));
     let outcome = root.completed.result.unwrap();
@@ -2196,10 +2201,10 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     let root = signals.roots.into_iter().next().unwrap();
     assert_eq!(root.completed.result.as_ref().unwrap().archives.as_ptr(), allocation);
     assert_eq!(root.groups.len(), 1);
-    assert_eq!(root.groups[&key(head)].path, head);
+    assert_eq!(Path::new(&root.groups[&key(head)].path), head);
     assert_eq!(root.completed.outputs.len(), 1);
     assert_eq!(root.completed.outputs[&flattened], head.to_string_lossy());
-    assert_eq!(observer.batch.groups.lock().unwrap().roots[&key(other)].path, other);
+    assert_eq!(Path::new(&observer.batch.groups.lock().unwrap().roots[&key(other)].path), other);
     assert_eq!(observer.outputs.lock().unwrap().paths.len(), 1);
     assert!(!observer.batch.claimed.lock().unwrap().finished.contains(&key(alias)));
     assert!(observer.batch.claimed.lock().unwrap().finished.contains(&key(head)));
@@ -2296,8 +2301,8 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 container.to_str().unwrap().to_owned(), OutputAction::Finish(true))?.unwrap();
             let candidate = watch_candidate_for_path(&source, None)?.unwrap();
             let mut blocker = observed_entry(&candidate, EntryStatus::FailedPassword);
-            blocker.input_checkpoints = crate::pipeline::StoredCheckpoints::Recovery(json!([{
-                "schema_version":1,"carrier":source,
+            blocker.input_checkpoints = crate::pipeline::StoredCheckpoints::Recovery(serde_json::from_value(json!([{
+                "carrier":source,
                 "input":crate::io::archive_state::ArchiveInput::file(
                     source.to_string_lossy().into_owned(), "zip".into(), "logical-input".into(),
                 ),
@@ -2305,7 +2310,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
                 "output":output,
                 "container":container,
                 "files":1,"bytes":9,"encrypted":false,"discovery_source":"embedded",
-            }]).to_string().into_boxed_str());
+            }])).unwrap());
             operations.put_entry(Arc::new(blocker));
             Ok(operations)
         }).unwrap();
@@ -2316,7 +2321,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         let mut outputs = BTreeMap::new();
         let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let mut request = Request::new(Vec::new(), Mode::Extract);
-        restore_checkpoints(journal.state(), &candidate, &mut outputs, &mut request).unwrap();
+        restore_checkpoints(journal.state(), &key(owner), &candidate, &mut outputs, &mut request);
         assert_eq!(request.checkpoints.len(), 1);
         let observer = WatchObserver {
             dedup: None,
@@ -2349,7 +2354,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         crate::pipeline::block_on(observer.register_output(&archive, &nested_output, true)).unwrap();
         assert!(nested_output.is_dir());
         assert_eq!(observer.owner_for_path(&nested_output).as_deref(), Some(owner));
-        assert!(journal.state().pending(owner).unwrap().active_outputs
+        assert!(journal.state().pending(owner).unwrap().outputs().active_outputs
             .values().any(|path| key(Path::new(path)) == key(&nested_output)));
 
         // main retains zero-verified-file payload on disk but retires its
@@ -2363,14 +2368,14 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         crate::pipeline::block_on(observer.after_outputs(std::iter::once((&failed, None)), None)).unwrap();
         assert!(failed_output.join("unverified.zip").is_file());
         let pending = journal.state().pending(owner).unwrap();
-        assert!(!pending.active_outputs.values().any(|path| key(Path::new(path)) == key(&failed_output)));
-        assert!(!pending.committed_roots.contains(failed_output.to_str().unwrap()));
+        assert!(!pending.outputs().active_outputs.values().any(|path| key(Path::new(path)) == key(&failed_output)));
+        assert!(!pending.outputs().committed_roots.contains(failed_output.to_str().unwrap()));
     }
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
         let failed_output = directory.join("failed-output");
         let pending = journal.state().pending(owner).unwrap();
-        assert!(!pending.committed_roots.contains(failed_output.to_str().unwrap()));
+        assert!(!pending.outputs().committed_roots.contains(failed_output.to_str().unwrap()));
         assert!(failed_output.join("unverified.zip").is_file());
     }
     fs::remove_dir_all(directory).unwrap();
@@ -2424,9 +2429,9 @@ fn flatten_recovery_rebases_durable_output_identities() {
                     .unwrap())
             })
             .unwrap();
-        FlattenPlan::new(&root, &work, &leaf, &root).unwrap().prepare(&journal, owner, None, None).unwrap();
+        FlattenPlan::new(Flatten::new(&root, &leaf, &root, Some(&work))).unwrap().prepare(&journal, owner, None, None).unwrap();
         assert_eq!(journal.state().active_output_keys().len(), 4);
-        fs::rename(&root, &work).unwrap();
+        fs::rename(&leaf, &work).unwrap();
         journal.flush().unwrap();
     }
 
@@ -2447,6 +2452,7 @@ fn flatten_recovery_rebases_durable_output_identities() {
         let pending = journal.state().pending(owner).unwrap();
         assert_eq!(
             pending
+                .outputs()
                 .committed_roots
                 .iter()
                 .map(String::as_str)
@@ -2465,18 +2471,16 @@ fn flatten_live_publication_rejects_a_replacement_on_a_stable_volume() {
     let marker = crate::test_support::temp_file("flatten_replaced_destination", b"");
     let base = marker.with_extension("outputs");
     let root = base.join("output");
-    let work = base.join("work");
     let leaf = root.join("inner");
     let destination = base.join("inner");
     let root_text = root.to_str().unwrap();
     fs::create_dir_all(&leaf).unwrap();
     let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
-    FlattenPlan::new(&root, &work, &leaf, &destination).unwrap().prepare(&journal, "", None, None).unwrap();
+    FlattenPlan::new(Flatten::new(&root, &leaf, &destination, None)).unwrap().prepare(&journal, "", None, None).unwrap();
     let flatten_key = format!("flatten|{}", key(&root));
 
-    fs::rename(&root, &work).unwrap();
-    fs::rename(work.join("inner"), &destination).unwrap();
-    fs::remove_dir(&work).unwrap();
+    fs::rename(&leaf, &destination).unwrap();
+    fs::remove_dir(&root).unwrap();
     fs::rename(&destination, base.join("delivered")).unwrap();
     fs::create_dir(&destination).unwrap();
     assert!(finish_flatten(&journal, root_text).is_err());
@@ -2492,18 +2496,17 @@ fn flatten_keeps_physical_work_when_its_literal_junction_disappears() {
     let base = marker.with_extension("outputs");
     let real = base.join("real");
     let alias = base.join("junction");
-    let root = real.join("output");
+    let root = alias.join("output");
     let leaf = root.join("leaf");
-    let work = alias.join("work");
-    let physical_work = real.join("work");
-    fs::create_dir_all(&leaf).unwrap();
+    let destination = real.join("leaf");
+    let physical_work = real.join("output");
+    fs::create_dir_all(physical_work.join("leaf")).unwrap();
     let junction = std::process::Command::new("cmd.exe")
         .args(["/d", "/c", "mklink", "/J"]).arg(&alias).arg(&real).output().unwrap();
     assert!(junction.status.success(), "{}", String::from_utf8_lossy(&junction.stderr));
     let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
-    FlattenPlan::new(&root, &work, &leaf, &root).unwrap().prepare(&journal, "", None, None).unwrap();
-    fs::rename(&root, &work).unwrap();
-    fs::rename(physical_work.join("leaf"), &root).unwrap();
+    FlattenPlan::new(Flatten::new(&root, &leaf, &destination, None)).unwrap().prepare(&journal, "", None, None).unwrap();
+    fs::rename(&leaf, &destination).unwrap();
     fs::remove_dir(alias).unwrap();
     finish_flatten(&journal, root.to_str().unwrap()).unwrap();
     assert_eq!(journal.state().runtime_keys("flatten|").len(), 1);

@@ -1,6 +1,6 @@
 use super::{watch, windows, Session, Stream};
 use super::failure::report as failures;
-use crate::core::config::{self, CleanupMode, Config, ReadMode, Recursion};
+use crate::core::config::{self, CleanupMode, Config, IdlePolicy, ReadMode, Recursion};
 use crate::core::i18n::Language;
 use crate::core::passwords::PasswordList;
 use crate::core::{passwords, resources};
@@ -11,14 +11,14 @@ use crate::pipeline::{
     InputErrorKind, Mode, Observer, Outcome, Request, TaskId, TaskStatus,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use json::{Inputs, Items, Summary};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, BufWriter, Write};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 mod live;
 mod json;
@@ -31,12 +31,6 @@ pub(super) struct Host {
     idle: Mutex<IdlePolicy>,
     pub(super) watch: Arc<watch::Watch>,
     sources: Mutex<VecDeque<Arc<SourceObservers>>>,
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct IdlePolicy {
-    pub(super) exit: Option<Duration>,
-    pub(super) caches: Option<Duration>,
 }
 
 struct SourceObservers {
@@ -77,10 +71,7 @@ impl Host {
             scheduler: OnceLock::new(),
             engine: OnceLock::new(),
             passwords: Arc::default(),
-            idle: Mutex::new(IdlePolicy {
-                exit: Some(Duration::from_secs_f64(config::default_idle_seconds())),
-                caches: Some(Duration::from_secs_f64(config::default_cache_idle_seconds())),
-            }),
+            idle: Mutex::default(),
             watch: Arc::new(watch::Watch::new(Arc::new(wake))),
             sources: Mutex::default(),
         }
@@ -96,11 +87,7 @@ impl Host {
 
     pub(super) fn configure_idle(&self, settings: &Config) {
         super::diagnostics::retention(settings.watch.event_log_retention_days);
-        let mut idle = self.idle.lock().unwrap();
-        if let Some(seconds) = settings.performance.persistent_server_idle_seconds {
-            idle.exit = Duration::try_from_secs_f64(seconds).ok();
-        }
-        idle.caches = Duration::try_from_secs_f64(settings.watch.runtime_cache_cleanup_idle_seconds).ok();
+        *self.idle.lock().unwrap() = settings.performance.idle;
     }
 
     pub(super) fn clear_idle_caches(&self) {
@@ -144,8 +131,7 @@ impl Host {
         Ok((store, snapshot))
     }
 
-    fn generation(&self, cwd: &Path, config_sources: config::ConfigSources, inspect: bool) -> config::ConfigRead {
-        let mode = if inspect { ReadMode::Inspect } else { ReadMode::CheckStamp };
+    fn generation(&self, cwd: &Path, config_sources: config::ConfigSources, mode: ReadMode) -> config::ConfigRead {
         let Ok(data) = resources::writable_data_dir(cwd) else {
             return config::read_generation(cwd, config_sources, mode);
         };
@@ -161,7 +147,8 @@ impl Host {
         if previous.as_ref().is_some_and(|source| source.current()) {
             // Keep the subscription alive through the read, even if another
             // request evicts or replaces the cache entry concurrently.
-            return config::read_generation(cwd, config_sources, if inspect { mode } else { ReadMode::Observe });
+            let mode = if matches!(mode, ReadMode::CheckStamp) { ReadMode::Observe } else { mode };
+            return config::read_generation(cwd, config_sources, mode);
         }
         let passwords = Arc::clone(&self.passwords);
         let changed = Arc::new(AtomicU64::new(0));
@@ -219,12 +206,11 @@ struct Options {
     json: bool,
     verbose: bool,
     help: bool,
-    no_pause: bool,
-    pause: bool,
+    pause: Option<bool>,
     deep: bool,
     recursive: bool,
     flatten: Option<bool>,
-    depth: Option<(Recursion, String)>,
+    depth: Option<Recursion>,
     cleanup: Option<CleanupMode>,
     output: Option<String>,
     password_file: Option<String>,
@@ -354,19 +340,20 @@ fn option_spec(flag: &str, scope: ParserScope<'_>) -> Option<&'static OptionSpec
     OPTION_SPECS.iter().find(|spec| spec.name == flag && spec.scope.accepts(scope.command, scope.action))
 }
 
-fn short_option(letter: u8) -> Option<&'static OptionSpec> {
+fn short_option(letter: u8, scope: ParserScope<'_>) -> Option<&'static OptionSpec> {
     // Both forms of -p take a separate argument.
     OPTION_SPECS.iter().find(|spec| {
         let bytes = spec.name.as_bytes();
         bytes.len() == 2 && bytes[0] == b'-' && bytes[1] == letter
+            && spec.scope.accepts(scope.command, scope.action)
             && !matches!(spec.id, OptionId::Password | OptionId::PasswordScope)
     })
 }
 
 impl Options {
-    fn parse(argv: &[String], load_language: &dyn Fn() -> Language) -> io::Result<Self> {
+    fn parse(argv: Vec<String>, load_language: &dyn Fn() -> Language) -> io::Result<Self> {
         let root = ParserScope { command: "", action: "", load_language };
-        let mut args: VecDeque<_> = argv.iter().map(|arg| Cow::Borrowed(arg.as_str())).collect();
+        let mut args = VecDeque::from(argv);
         let mut unrecognized = Vec::new();
         let command = loop {
             let Some(arg) = args.pop_front() else {
@@ -377,15 +364,17 @@ impl Options {
                 continue;
             }
             if arg == "--" || !looks_like_option(&arg) { break arg; }
-            if arg.starts_with("-h") {
-                validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), root)?;
+            if let Some(tail) = arg.strip_prefix("-h") {
+                if !tail.is_empty() {
+                    return Err(root.explicit_argument("-h", tail.strip_prefix('=').unwrap_or(tail)));
+                }
                 return Ok(Self { help: true, ..Self::default() });
             }
-            unrecognized.push(arg.into_owned());
+            unrecognized.push(arg);
         };
         let command = COMMANDS
             .iter()
-            .find(|(name, alias)| command.as_ref() == *name || command.as_ref() == *alias)
+            .find(|(name, alias)| command == *name || command == *alias)
             .map(|(name, _)| *name)
             .ok_or_else(|| root.invalid_choice("command", &command, &accepted_names(COMMANDS.iter().copied())))?;
         let actions = subcommands(command);
@@ -395,13 +384,10 @@ impl Options {
         };
         let mut positional = false;
         let mut paths_closed = false;
-        let mut parent_flags = (false, false, false);
-        let mut in_cluster = false;
-        // argparse reports unknown arguments only after processing actions;
-        // a later help action may exit successfully first.
-        while let Some(mut arg) = args.pop_front() {
+        let mut parent_pause = None;
+        // An explicit help request takes precedence over earlier unknown arguments.
+        'argv: while let Some(arg) = args.pop_front() {
             let scope = root.with(command, options.action);
-            let from_cluster = std::mem::take(&mut in_cluster);
             if arg == "--" && !positional {
                 // Only a command with positional operands consumes the
                 // separator. A subcommand selector instead sees it as a value.
@@ -418,12 +404,8 @@ impl Options {
             }
             if positional || !looks_like_option(&arg) {
                 if !actions.is_empty() && options.action.is_empty() {
-                    // The action has its own common options. Explicit parent
-                    // flags are restored after parsing the action.
-                    options.json = false;
-                    options.verbose = false;
-                    options.pause = false;
-                    options.no_pause = false;
+                    // The action can override its parent's pause setting.
+                    parent_pause = options.pause.take();
                     positional = false;
                     options.action = actions
                         .iter()
@@ -439,127 +421,72 @@ impl Options {
                         if paths_closed || options.new_password.is_some() {
                             return Err(scope.error("cli.password.add_arity", &[]));
                         }
-                        options.new_password = Some(arg.into_owned());
+                        options.new_password = Some(arg);
                         continue;
                     }
                     if paths_closed {
-                        unrecognized.push(arg.into_owned());
+                        unrecognized.push(arg);
                         continue;
                     }
                     if !matches!(command, "extract" | "scan")
                         && !matches!((command, options.action), ("watch", "add" | "remove") | ("daemon", "startup"))
                     {
-                        unrecognized.push(arg.into_owned());
+                        unrecognized.push(arg);
                         continue;
                     }
                     if command == "daemon" && options.action == "startup" {
-                        if options.paths.is_empty() && !matches!(arg.as_ref(), "enable" | "disable" | "status") {
+                        if options.paths.is_empty() && !matches!(arg.as_str(), "enable" | "disable" | "status") {
                             return Err(scope.invalid_choice("action", &arg, "enable, disable, status"));
                         }
                         if !options.paths.is_empty() {
-                            unrecognized.push(arg.into_owned());
+                            unrecognized.push(arg);
                             continue;
                         }
                     }
-                    options.paths.push(arg.into_owned());
+                    options.paths.push(arg);
                 }
                 continue;
             }
             paths_closed |= !options.paths.is_empty() || options.new_password.is_some();
-            if !validate_short_cluster(&arg, args.front().map(|arg| arg.as_ref()), scope)? {
-                options.help = true;
-                break;
-            }
-            if !from_cluster && !actions.is_empty() && options.action.is_empty() {
-                match arg.as_ref() {
-                    "-j" => parent_flags.0 = true,
-                    "-v" => parent_flags.1 = true,
-                    "-pa" => parent_flags.2 = true,
-                    _ => {}
-                }
-            }
-            if !arg.starts_with("--") && arg.len() > 2 && arg.as_bytes()[1].is_ascii() {
-                let short = short_option(arg.as_bytes()[1]).filter(|spec| spec.scope.accepts(command, options.action));
-                if short.is_some_and(OptionSpec::takes_value) {
-                    if from_cluster || arg.as_bytes()[2] != b'=' {
-                        arg.to_mut().insert(2, '=');
+            // Whole options (-pa, -nf, -p, ...) win over short clusters. Walk
+            // a cluster by borrowing its suffix, never queuing or rescanning it.
+            let (name, inline) = arg.split_once('=').map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            let (mut spec, mut rest) = if let Some(spec) = option_spec(name, scope) {
+                if let Some(value) = inline {
+                    if !spec.takes_value() || matches!(spec.id, OptionId::Password | OptionId::PasswordScope) {
+                        return Err(scope.explicit_argument(name, value));
                     }
-                } else if short.is_some() {
-                    args.push_front(Cow::Owned(format!("-{}", &arg[2..])));
-                    in_cluster = true;
-                    arg = Cow::Owned(arg[..2].to_owned());
                 }
-            }
-            let (flag, inline) = arg
-                .split_once('=')
-                .map_or((arg.as_ref(), None), |(flag, value)| (flag, Some(value)));
-            let Some(spec) = option_spec(flag, scope) else {
-                unrecognized.push(arg.into_owned());
+                (spec, inline)
+            } else if let Some(spec) = short_option(arg.as_bytes()[1], scope) {
+                (spec, arg.get(2..).filter(|tail| !tail.is_empty()))
+            } else {
+                unrecognized.push(arg);
                 continue;
             };
-            if let Some(value) = inline {
-                if !spec.takes_value() || matches!(spec.id, OptionId::Password | OptionId::PasswordScope) {
-                    return Err(scope.explicit_argument(flag, value));
+            loop {
+                // Help still checks the spelling of the rest of its cluster.
+                if !options.help {
+                    let value = if spec.takes_value() {
+                        let Some(value) = rest.take().map(str::to_owned).or_else(|| {
+                            args.pop_front().filter(|value| spec.accepts_separate_value(value))
+                        }) else {
+                            options.help = true;
+                            break 'argv;
+                        };
+                        value
+                    } else {
+                        String::new()
+                    };
+                    options.apply(spec, value, scope)?;
                 }
+                if spec.takes_value() { break; }
+                let Some(tail) = rest else { break; };
+                spec = short_option(tail.as_bytes()[0], scope)
+                    .ok_or_else(|| scope.explicit_argument(spec.name, tail))?;
+                rest = (tail.len() > 1).then(|| &tail[1..]);
             }
-            let value = if spec.takes_value() {
-                let Some(value) = inline.map(Cow::Borrowed).or_else(|| {
-                    args.pop_front().filter(|value| spec.accepts_separate_value(value))
-                }) else {
-                    options.help = true;
-                    break;
-                };
-                value.into_owned()
-            } else {
-                String::new()
-            };
-            match spec.id {
-                OptionId::Help => {
-                    options.help = true;
-                    break;
-                }
-                OptionId::Json => options.json = true,
-                OptionId::Verbose => options.verbose = true,
-                OptionId::Pause => {
-                    if options.no_pause { return Err(scope.conflict("-pa", "-npa")); }
-                    options.pause = true;
-                }
-                OptionId::NoPause => {
-                    if options.pause { return Err(scope.conflict("-npa", "-pa")); }
-                    options.no_pause = true;
-                }
-                OptionId::Recursive => options.recursive = true,
-                OptionId::Deep => options.deep = true,
-                OptionId::Flatten => {
-                    if options.flatten == Some(false) { return Err(scope.conflict("-f", "-nf")); }
-                    options.flatten = Some(true)
-                }
-                OptionId::NoFlatten => {
-                    if options.flatten == Some(true) { return Err(scope.conflict("-nf", "-f")); }
-                    options.flatten = Some(false)
-                }
-                OptionId::Recur => {
-                    let value = value.trim().to_owned();
-                    let depth = Recursion::parse(&value).map_err(|_| scope.argument_error(flag, "cli.parser.invalid_recursion", &[]))?;
-                    options.depth = Some((depth, value));
-                }
-                OptionId::Cleanup => {
-                    let value = value.trim().to_ascii_lowercase();
-                    options.cleanup = Some(CleanupMode::parse(&value)
-                        .map_err(|_| scope.argument_error(flag, "cli.parser.invalid_cleanup_mode", &[]))?);
-                }
-                OptionId::Output => {
-                    // Extract treats an empty destination as absent; watch must
-                    // retain explicit presence for its single-root validation.
-                    options.output = Some(value).filter(|value| command != "extract" || !value.is_empty());
-                }
-                OptionId::PasswordScope => options.password_scopes.push(value),
-                OptionId::Password => options.passwords.push(value.into()),
-                OptionId::PasswordFile => options.password_file = Some(value).filter(|value| !value.is_empty()),
-                OptionId::AskPassword => options.prompt_passwords = true,
-                OptionId::NoTray => options.no_tray = true,
-                OptionId::RuleStdin => options.rule_stdin = true,
-            }
+            if options.help { break; }
         }
         if options.help {
             return Ok(options);
@@ -573,37 +500,55 @@ impl Options {
             (_, "") => !actions.is_empty(),
             _ => false,
         };
-        options.json |= parent_flags.0;
-        options.verbose |= parent_flags.1;
-        options.pause |= parent_flags.2 && !options.no_pause;
+        options.pause = options.pause.or(parent_pause);
         Ok(options)
     }
-}
 
-// argparse validates the arity of an entire short-option cluster before
-// executing any of its actions, including help. A missing value also shows help.
-fn validate_short_cluster(arg: &str, next: Option<&str>, scope: ParserScope<'_>) -> io::Result<bool> {
-    if !arg.starts_with('-') || arg.starts_with("--") || arg.len() <= 2 { return Ok(true); }
-    for index in 1..arg.len() {
-        let flag = arg.as_bytes()[index];
-        let Some(spec) = short_option(flag).filter(|spec| spec.scope.accepts(scope.command, scope.action)) else {
-            if index >= 2 {
-                let previous = arg.as_bytes()[index - 1];
-                return Err(scope.explicit_argument(&format!("-{}", char::from(previous)), &arg[index..]));
+    fn apply(&mut self, spec: &OptionSpec, value: String, scope: ParserScope<'_>) -> io::Result<()> {
+        let flag = spec.name;
+        match spec.id {
+            OptionId::Help => self.help = true,
+            OptionId::Json => self.json = true,
+            OptionId::Verbose => self.verbose = true,
+            OptionId::Pause | OptionId::NoPause => {
+                let pause = spec.id == OptionId::Pause;
+                if self.pause == Some(!pause) {
+                    return Err(scope.conflict(flag, if pause { "-npa" } else { "-pa" }));
+                }
+                self.pause = Some(pause);
             }
-            break;
-        };
-        let takes_value = spec.takes_value();
-        let tail = &arg[index + 1..]; // recognized option letters are ASCII
-        if takes_value {
-            return Ok(!tail.is_empty() || next.is_some_and(|value| spec.accepts_separate_value(value)));
+            OptionId::Recursive => self.recursive = true,
+            OptionId::Deep => self.deep = true,
+            OptionId::Flatten | OptionId::NoFlatten => {
+                let flatten = spec.id == OptionId::Flatten;
+                if self.flatten == Some(!flatten) {
+                    return Err(scope.conflict(flag, if flatten { "-nf" } else { "-f" }));
+                }
+                self.flatten = Some(flatten);
+            }
+            OptionId::Recur => {
+                self.depth = Some(Recursion::parse(&value)
+                    .map_err(|_| scope.argument_error(flag, "cli.parser.invalid_recursion", &[]))?);
+            }
+            OptionId::Cleanup => {
+                let value = value.trim().to_ascii_lowercase();
+                self.cleanup = Some(CleanupMode::parse(&value)
+                    .map_err(|_| scope.argument_error(flag, "cli.parser.invalid_cleanup_mode", &[]))?);
+            }
+            OptionId::Output => {
+                // Extract treats an empty destination as absent; watch must
+                // retain explicit presence for its single-root validation.
+                self.output = Some(value).filter(|value| self.command != "extract" || !value.is_empty());
+            }
+            OptionId::PasswordScope => self.password_scopes.push(value),
+            OptionId::Password => self.passwords.push(value.into()),
+            OptionId::PasswordFile => self.password_file = Some(value).filter(|value| !value.is_empty()),
+            OptionId::AskPassword => self.prompt_passwords = true,
+            OptionId::NoTray => self.no_tray = true,
+            OptionId::RuleStdin => self.rule_stdin = true,
         }
-        if tail.starts_with('=') || tail.starts_with('-') {
-            let value = if index == 1 { tail.strip_prefix('=').unwrap_or(tail) } else { tail };
-            return Err(scope.explicit_argument(&format!("-{}", char::from(flag)), value));
-        }
+        Ok(())
     }
-    Ok(true)
 }
 
 fn looks_like_option(arg: &str) -> bool {
@@ -745,28 +690,18 @@ fn help(options: &Options, language: Language, session: &dyn Session) -> io::Res
 
 struct CommandResult {
     command: &'static str,
-    inputs: Value,
-    summary: Value,
+    inputs: Inputs,
+    summary: Summary,
     errors: Vec<String>,
-    items: Vec<Value>,
-    password_sources: Option<Box<PasswordSources>>,
-    scan_report: Option<Box<json::ScanReport>>,
-    extract: Option<Box<ExtractReport>>,
+    items: Items,
     logs: Vec<String>,
 }
 
 impl CommandResult {
     fn new(command: &'static str) -> Self {
         Self {
-            command,
-            inputs: json!({}),
-            summary: json!({}),
-            errors: Vec::new(),
-            items: Vec::new(),
-            password_sources: None,
-            scan_report: None,
-            extract: None,
-            logs: Vec::new(),
+            command, inputs: Inputs::Empty {}, summary: Summary::Empty {},
+            errors: Vec::new(), items: Items::Empty, logs: Vec::new(),
         }
     }
 
@@ -794,16 +729,6 @@ fn write_json(session: &dyn Session, value: &impl Serialize) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut writer, value)?;
     writer.write_all(b"\n")?;
     writer.flush()
-}
-
-pub(super) fn shows_help(cwd: &Path, args: &[String]) -> bool {
-    Options::parse(args, &|| config::load_language(cwd)).is_ok_and(|options| options.help)
-}
-
-pub(super) fn run_console(
-    host: &Host, cwd: &Path, args: Vec<String>, session: Arc<dyn Session>, cancel: Cancellation,
-) -> io::Result<i32> {
-    crate::pipeline::block_on(run(host, cwd, args, session, cancel))
 }
 
 fn trim_password_retry_recovery(paths: &[PathBuf], checkpoints: &mut Vec<crate::pipeline::InputCheckpoint>,
@@ -837,7 +762,7 @@ pub(super) async fn run(
         let [_, id] = args.as_slice() else { return Ok(2); };
         return Ok(i32::from(!host.watch.cancel_batch_async(id).await));
     }
-    let options = match Options::parse(&args, &|| config::load_language(cwd)) {
+    let mut options = match Options::parse(args, &|| config::load_language(cwd)) {
         Ok(options) => options,
         Err(error) => {
             line(session, Stream::Err, &error.to_string())?;
@@ -854,28 +779,28 @@ pub(super) async fn run(
     if options.json && options.prompt_passwords {
         let language = config::load_language(cwd);
         let mut result = CommandResult::new(options.command);
-        result.inputs = json!({"argv": args});
         result
             .errors
             .push(language.text("cli.json_password_prompt_unavailable").into());
         write_json(session, &result)?;
         return Ok(2);
     }
-    // main's archive dispatch errors retain argv, but config/password handlers
-    // catch their own failures and return an empty command-input envelope.
-    let error_argv = (options.json && matches!(options.command, "scan" | "extract")).then_some(args);
-    let inspection = options.command == "doctor" || (options.command == "config" && !options.rule_stdin);
+    let mode = match (options.command, options.action) {
+        ("config", "show") => ReadMode::Inspect,
+        ("doctor", _) | ("config", "validate") => ReadMode::Refresh,
+        _ => ReadMode::CheckStamp,
+    };
     let needs_config = !matches!((options.command, options.action),
         ("version", _) | ("config", "edit") | ("password", "add" | "edit"));
     let generation = (needs_config && !options.rule_stdin)
-        .then(|| host.generation(cwd, config::resolve_sources(cwd), inspection));
+        .then(|| host.generation(cwd, config::resolve_sources(cwd), mode));
     let language = generation.as_ref().map_or_else(|| config::load_language(cwd), config::ConfigRead::language);
     session.set_language(language);
     let execution = match options.command {
         "scan" | "extract" => match generation.unwrap().normalized(true) {
             Ok(config) => {
                 host.configure_idle(&config);
-                archives(host, cwd, &options, Arc::clone(&owned_session), language, &cancel, config).await
+                archives(host, cwd, &mut options, Arc::clone(&owned_session), language, &cancel, config).await
             }
             Err(error) => Err(error),
         },
@@ -884,16 +809,16 @@ pub(super) async fn run(
         }
         "password" if options.action == "edit" => passwords::editable_path(cwd).and_then(|path| edit_file("password", path)),
         "password" => match generation.unwrap().normalized(true) {
-            Ok(config) => show_passwords(host, cwd, &options, session, language, config).await,
+            Ok(config) => show_passwords(host, cwd, &mut options, session, language, config).await,
             Err(error) => Err(error),
         },
         "config" if options.action == "edit" => config::editable_path(cwd).and_then(|path| edit_file("config", path)),
         "config" if options.rule_stdin => validate_scan_rule(session).await,
         "config" => show_config(generation.unwrap().into_inspection(), &options, session, language),
         "version" => show_version(session),
-        "doctor" => doctor(cwd, generation.unwrap().into_inspection().map(|(path, _, settings)| (path, settings)),
+        "doctor" => doctor(cwd, generation.unwrap().into_inspection(),
             session, options.json, language),
-        "watch" => watch_command(host, cwd, &options, session, language).await,
+        "watch" => watch_command(host, cwd, &mut options, session, language).await,
         "daemon" => daemon_command(host, cwd, &options, session, language).await,
         _ => unreachable!(),
     };
@@ -905,9 +830,6 @@ pub(super) async fn run(
         }
         Err(error) => {
             let mut result = CommandResult::new(options.command);
-            if let Some(argv) = error_argv {
-                result.inputs = json!({"argv": argv});
-            }
             let (code, message) = match options.command {
                 "version" | "scan" | "extract" => (3, "cli.runtime_failure"),
                 "watch" | "daemon" => (1, "cli.operation_failed"),
@@ -926,7 +848,7 @@ pub(super) async fn run(
         for log in &result.logs {
             line(session, Stream::Out, log)?;
         }
-        if options.pause
+        if options.pause == Some(true)
             && code != 130
             && (options.command != "extract" || code != 0)
         {
@@ -940,7 +862,7 @@ fn interrupted(
     options: &Options,
     session: &dyn Session,
     language: Language,
-    inputs: Option<&[PathBuf]>,
+    inputs: Option<Arc<[PathBuf]>>,
     cleanup_errors: Vec<String>,
 ) -> io::Result<(i32, CommandResult)> {
     let clean = cleanup_errors.is_empty();
@@ -955,58 +877,33 @@ fn interrupted(
         for error in &cleanup_errors { line(session, Stream::Err, error)?; }
     }
     let mut result = CommandResult::new(options.command);
-    if let Some(paths) = inputs {
-        result.inputs = json!({"paths": paths});
+    if options.json {
+        if let Some(paths) = inputs { result.inputs = Inputs::Paths { paths }; }
+        result.summary = Summary::Interrupted { interrupted: true, cleanup_complete: clean };
     }
-    result.summary = json!({"interrupted": true, "cleanup_complete": clean});
     result.errors = cleanup_errors;
     Ok((130, result))
 }
 
 pub(super) fn resolve(cwd: &Path, value: &str) -> io::Result<PathBuf> {
-    std::path::absolute(request_path(cwd, value))
-}
-
-// Both execution and Watch receipts use the requesting client's drive/cwd.
-// Only execution normalizes: main echoes the lexical join (including .\).
-fn request_path<'a>(cwd: &Path, value: &'a str) -> Cow<'a, Path> {
     let path = Path::new(value);
     if path.is_absolute() {
-        return Cow::Borrowed(path);
+        return std::path::absolute(path);
     }
+    // Resolve a drive-relative operand against the client, not the daemon.
     let mut components = path.components();
-    let mut base_components = cwd.components();
-    let relative = match (components.next(), base_components.next()) {
+    let relative = match (components.next(), cwd.components().next()) {
         (Some(Component::Prefix(target)), Some(Component::Prefix(base)))
             if matches!((target.kind(), base.kind()),
                 (Prefix::Disk(target), Prefix::Disk(base) | Prefix::VerbatimDisk(base))
-                    if target.eq_ignore_ascii_case(&base)) =>
-        {
-            // ntpath.join keeps an explicitly supplied drive's spelling.
-            if matches!(base.kind(), Prefix::Disk(_)) && target.as_os_str() != base.as_os_str() {
-                let mut joined = PathBuf::from(target.as_os_str());
-                joined.push(base_components.as_path());
-                joined.push(components.as_path());
-                return Cow::Owned(joined);
-            }
-            // A same-drive relative path uses the requesting client's directory.
-            components.as_path()
-        }
+                    if target.eq_ignore_ascii_case(&base)) => components.as_path(),
         _ => path,
     };
-    Cow::Owned(cwd.join(relative))
+    std::path::absolute(cwd.join(relative))
 }
 
-fn watch_targets(cwd: &Path, options: &Options) -> Vec<PathBuf> {
-    options.paths.iter().map(|value| request_path(cwd, value).into_owned()).collect()
-}
-
-fn targets(cwd: &Path, options: &Options) -> io::Result<Vec<PathBuf>> {
-    options
-        .paths
-        .iter()
-        .map(|path| resolve(cwd, path))
-        .collect()
+fn take_targets(cwd: &Path, options: &mut Options) -> io::Result<Arc<[PathBuf]>> {
+    std::mem::take(&mut options.paths).into_iter().map(|path| resolve(cwd, &path)).collect()
 }
 
 async fn prompt_passwords(session: &dyn Session, language: Language) -> io::Result<Vec<Arc<str>>> {
@@ -1024,12 +921,12 @@ async fn prompt_passwords(session: &dyn Session, language: Language) -> io::Resu
 
 async fn cli_passwords(
     cwd: &Path,
-    options: &Options,
+    options: &mut Options,
     session: &dyn Session,
     language: Language,
 ) -> io::Result<Vec<Arc<str>>> {
-    crate::pipeline::Stage::Work.resume(&Cancellation::default()).await?;
-    let mut result = options.passwords.clone();
+    crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
+    let mut result = std::mem::take(&mut options.passwords);
     if let Some(file) = &options.password_file {
         result = crate::password::lists::read_password_file(resolve(cwd, file)?, result)?;
     }
@@ -1099,7 +996,7 @@ impl<K: Eq + std::hash::Hash, V> ReceiptOrder<K, V> {
 
 }
 
-fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResult]) -> Vec<PathBuf> {
+fn record_archive_failures(failed: &mut HashSet<String>, current: &[ArchiveResult]) -> Arc<[PathBuf]> {
     let unsuccessful = |archive: &ArchiveResult| !archive.partial && archive.failure.is_some();
     if !failed.is_empty() {
         for archive in current.iter().filter(|archive| !unsuccessful(archive)) {
@@ -1136,43 +1033,40 @@ fn password_failure(archive: &ArchiveResult) -> bool {
 
 use super::failure::message as failure_message;
 
-// A single extraction round is exposed both as the summary and as the
-// only task. Keep one owned projection until the session writes the envelope.
+// JSON requests complete in one round. Keep the batch totals and the task's
+// failure details disjoint so each recovery report is written exactly once.
 #[derive(Default, Serialize)]
-struct ExtractTotals {
+struct ExtractTotals<'a> {
     success_count: usize,
     failed_count: usize,
     input_error_count: usize,
     scan_error_count: usize,
     processed_count: usize,
     partial_success_count: usize,
-    recovered_outputs: Vec<RecoveredOutput>,
+    recovered_outputs: Vec<RecoveredOutput<'a>>,
+    cleanup_results: &'a [crate::pipeline::CleanupResult],
+    scan_failures: Vec<failures::Report<'a>>,
 }
 
 #[derive(Default, Serialize)]
-struct ExtractReport {
-    #[serde(flatten)]
-    totals: ExtractTotals,
-    failures: Vec<Arc<Value>>,
+struct ExtractTask<'a> {
+    failures: Vec<failures::Report<'a>>,
     wrong_password_failure: bool,
-    #[serde(skip)]
-    cleanup_results: Vec<crate::pipeline::CleanupResult>,
-    #[serde(skip)]
-    scan_failures: Vec<Value>,
 }
 
 #[derive(Serialize)]
-struct RecoveredOutput {
-    archive: PathBuf,
+struct RecoveredOutput<'a> {
+    archive: &'a Path,
     out_dir: PathBuf,
     complete_files: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    warning: Option<Arc<Value>>,
+    warning_index: Option<usize>,
 }
 
 #[derive(Default)]
 struct ArchiveSummary<'a> {
-    report: ExtractReport,
+    totals: ExtractTotals<'a>,
+    task: ExtractTask<'a>,
     nested: usize,
     depth: usize,
     partials: Vec<(&'a Path, u64, bool)>,
@@ -1182,24 +1076,24 @@ struct ArchiveSummary<'a> {
 impl<'a> ArchiveSummary<'a> {
     fn collect(
         archives: impl IntoIterator<Item = &'a ArchiveResult>,
-        errors: &[InputError],
+        errors: &'a [InputError],
         language: Language,
         json: bool,
     ) -> Self {
         let mut summary = Self::default();
-        let report = &mut summary.report;
-        let totals = &mut report.totals;
+        let task = &mut summary.task;
+        let totals = &mut summary.totals;
         // Preserve the public order: scan and embedded errors, invalid inputs,
         // then carrier messages. Structured failures put invalid inputs last.
         for error in errors {
             match error.kind {
                 InputErrorKind::FilesystemScan => {
                     totals.scan_error_count += 1;
-                    if json { report.scan_failures.push(json!(failures::Report::filesystem_scan(error, language))); }
+                    if json { totals.scan_failures.push(failures::Report::filesystem_scan(error, language)); }
                 }
                 InputErrorKind::EmbeddedDiscovery => {
                     totals.failed_count += 1;
-                    if json { report.failures.push(Arc::new(json!(failures::Report::input_error(error, language)))); }
+                    if json { task.failures.push(failures::Report::input_error(error, language)); }
                 }
                 _ => continue,
             }
@@ -1226,14 +1120,12 @@ impl<'a> ArchiveSummary<'a> {
                 totals.success_count += 1;
                 continue;
             }
-            let warning = failure.is_none() && failures::has_recovery_warning(entries);
-            let mut warning_report = None;
+            let mut warning_index = None;
             if json {
-                report.wrong_password_failure |= entries.iter().any(|entry| password_failure(entry));
+                task.wrong_password_failure |= entries.iter().any(|entry| password_failure(entry));
                 if let Some(detail) = failures::archive_report(entries, language) {
-                    let detail = Arc::new(json!(detail));
-                    if warning { warning_report = Some(Arc::clone(&detail)); }
-                    report.failures.push(detail);
+                    if detail.partial_warning() { warning_index = Some(task.failures.len()); }
+                    task.failures.push(detail);
                 }
             }
             if let Some(failure) = failure {
@@ -1271,19 +1163,19 @@ impl<'a> ArchiveSummary<'a> {
                 let path = &entries[0].path;
                 if json {
                     totals.recovered_outputs.push(RecoveredOutput {
-                        archive: path.clone(),
+                        archive: path,
                         out_dir: crate::pipeline::common_ancestor(entries.iter().filter_map(|entry| entry.output.as_deref()))
                             .unwrap_or_default(),
                         complete_files: complete,
-                        warning: warning_report,
+                        warning_index,
                     });
                 } else {
-                    summary.partials.push((path, complete, warning));
+                    summary.partials.push((path, complete, failures::has_recovery_warning(entries)));
                 }
             }
         }
         if json {
-            report.failures.extend(invalid_inputs.map(|error| Arc::new(json!(failures::Report::input_error(error, language)))));
+            task.failures.extend(invalid_inputs.map(|error| failures::Report::input_error(error, language)));
         } else if totals.scan_error_count != 0 {
             summary.errors.push(language.text("report.scan_incomplete").into());
         }
@@ -1512,18 +1404,19 @@ impl Observer for Progress {
         self.watch.register_external_output(output, exclusive).await
     }
 
-    async fn before_flatten(&self, root: &Path, work: &Path, leaf: &Path, destination: &Path,
+    async fn before_flatten(&self, plan: crate::postprocess::Flatten<'_>,
         _: Option<crate::pipeline::cleanup::CleanupReceipt<'_>>) -> io::Result<()> {
-        self.watch.prepare_external_flatten(root, work, leaf, destination).await
+        self.watch.prepare_external_flatten(plan).await
     }
 
-    async fn after_flatten(&self, id: TaskId, root: &Path, old: &Path, output: &Path) -> io::Result<()> {
-        if old != root { self.watch.finish_external_flatten(root).await?; }
+    async fn after_flatten(&self, id: TaskId, plan: crate::postprocess::Flatten<'_>) -> io::Result<()> {
+        if plan.phase == crate::postprocess::FlattenPhase::Published {
+            self.watch.finish_external_flatten(plan.root).await?;
+        }
         if self.visible {
-            // Keep relocation in the same ordered stream as registration and
-            // Finished, so buffered results cannot restore stale output paths.
+            // Order relocation with registration and Finished.
             self.reporting.notify(Event::OutputsRelocated {
-                id, root: root.to_owned(), old: old.to_owned(), new: output.to_owned(),
+                id, root: plan.root.to_owned(), old: plan.leaf.to_owned(), new: plan.payload().to_owned(),
             });
         }
         Ok(())
@@ -1591,10 +1484,11 @@ fn command_error(
 
 fn archive_request_error(
     error: io::Error,
-    inputs: &[PathBuf],
-    command: &'static str,
+    inputs: Arc<[PathBuf]>,
+    options: &Options,
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
+    let command = options.command;
     if error.get_ref().is_some_and(|inner| inner.is::<crate::pipeline::StartupError>()) {
         return Ok(command_error(command, 1, "cli.persistent_request_failed", error, language));
     }
@@ -1610,8 +1504,10 @@ fn archive_request_error(
         ("busy", "cli.archive_busy")
     };
     let mut result = CommandResult::new(command);
-    result.inputs = json!({"paths":inputs});
-    result.summary = json!({"status":status,"conflicts":conflict.paths});
+    if options.json {
+        result.inputs = Inputs::Paths { paths: inputs };
+        result.summary = Summary::Busy { status, conflicts: conflict.paths.clone() };
+    }
     result.errors.push(language.text(key).into());
     Ok((1, result))
 }
@@ -1619,46 +1515,43 @@ fn archive_request_error(
 async fn archives(
     host: &Host,
     cwd: &Path,
-    options: &Options,
+    options: &mut Options,
     owned_session: Arc<dyn Session>,
     language: Language,
     cancel: &Cancellation,
-    mut settings: Config,
+    mut settings: Arc<Config>,
 ) -> io::Result<(i32, CommandResult)> {
     let session = owned_session.as_ref();
-    let inputs = targets(cwd, options)?;
+    let inputs = take_targets(cwd, options)?;
     let engine = match host.engine(cwd) {
         Ok(engine) => engine,
         Err(error) => return Ok(command_error(options.command, 1, "cli.persistent_request_failed", error, language)),
     };
     let reservation = match engine.reserve_foreground_async(&inputs, cancel).await {
         Ok(reservation) => Arc::new(reservation),
-        Err(error) => return archive_request_error(error, &inputs, options.command, language),
+        Err(error) => return archive_request_error(error, inputs, options, language),
     };
     let foreground = windows::Foreground::enter_async(&engine, &host.watch, settings.runtime.process_mode).await;
     let execution = async {
-    if let Some((depth, _)) = &options.depth {
-        settings.recursive_extract = *depth;
+    if let Some(depth) = options.depth {
+        Arc::make_mut(&mut settings).recursive_extract = depth;
     }
     if let Some(cleanup) = options.cleanup {
-        settings.post_extract.archive_cleanup_mode = cleanup;
+        Arc::make_mut(&mut settings).post_extract.archive_cleanup_mode = cleanup;
     }
     if let Some(flatten) = options.flatten {
-        settings.post_extract.flatten_single_directory = flatten;
+        Arc::make_mut(&mut settings).post_extract.flatten_single_directory = flatten;
     }
-    let output = options
-        .output
-        .as_deref()
-        .map(|value| resolve(cwd, value))
-        .transpose()?;
+    let output = options.output.take().map(|value| resolve(cwd, &value)).transpose()?;
     let scan = options.command == "scan";
-    let mut candidate_paths = inputs.clone();
     let mut user = match cli_passwords(cwd, options, session, language).await {
         Ok(passwords) => passwords,
         Err(error) if is_cancellation(&error) => return Err(error),
         Err(error) => {
             let (code, mut result) = command_error(options.command, 2, "cli.operation_failed", error, language);
-            result.inputs = json!({"paths": options.paths});
+            if options.json {
+                result.inputs = Inputs::Paths { paths: inputs };
+            }
             return Ok((code, result));
         }
     };
@@ -1666,7 +1559,7 @@ async fn archives(
     let (store, mut builtin) = host.password_source(cwd)?;
     let clipboard = cli_clipboard(&settings);
     if cancel.cancelled() {
-        return interrupted(options, session, language, Some(&inputs), Vec::new());
+        return interrupted(options, session, language, Some(inputs), Vec::new());
     }
     let common_root = (!scan && (output.is_some() || options.verbose || options.json))
         .then(|| crate::pipeline::common_output_base(&inputs).unwrap_or_else(|| cwd.to_owned()));
@@ -1686,7 +1579,7 @@ async fn archives(
             line(session, Stream::Out, &message)?;
             if let Some(common_root) = common_root.as_ref().filter(|_| options.verbose) {
                 if inputs.len() > 1 {
-                    for path in &inputs {
+                    for path in inputs.iter() {
                         let detail = language.translate(
                             "cli.detail_item_path",
                             &[("path", &path.to_string_lossy())],
@@ -1706,7 +1599,7 @@ async fn archives(
         }
     }
     let max_depth = depth(settings.recursive_extract);
-    let settings = Arc::new(settings);
+    let mut candidate_paths = Arc::clone(&inputs);
     let mut failed_archives = HashSet::new();
     let mut had_input_error = false;
     let mut checkpoints = Vec::new();
@@ -1760,7 +1653,7 @@ async fn archives(
         let cleared = progress.clear_panel();
         let current = match current {
             Ok(outcome) => outcome,
-            Err(error) => return archive_request_error(error, &inputs, options.command, language),
+            Err(error) => return archive_request_error(error, inputs, options, language),
         };
         cleared?;
         if cancel.cancelled() {
@@ -1770,42 +1663,32 @@ async fn archives(
                 .filter(|receipt| receipt.mode == "rollback")
                 .map(|receipt| format!("{}: {}", receipt.path.display(), receipt.message))
                 .collect();
-            return interrupted(options, session, language, Some(&inputs), errors);
+            return interrupted(options, session, language, Some(inputs), errors);
         }
         if scan {
             return report_scan(current, inputs, options, session, language);
         }
         if options.json {
             let mut result = CommandResult::new(options.command);
-            let mut overrides = serde_json::Map::new();
-            if let Some((_, value)) = &options.depth {
-                overrides.insert("recursive_extract".into(), json!(value));
-            }
-            if let Some(cleanup) = options.cleanup {
-                overrides.insert("archive_cleanup_mode".into(), json!(cleanup.option()));
-            }
-            if let Some(flatten) = options.flatten {
-                overrides.insert("flatten_single_directory".into(), json!(flatten));
-            }
-            if let Some(path) = &output {
-                overrides.insert("output_dir".into(), json!(path));
-            }
-            let mut counts = ArchiveSummary::collect(&current.archives, &current.errors, language, true);
-            result.errors = counts.errors;
             let mut cleanup = ReceiptOrder::new();
             for receipt in current.cleanup_results {
                 cleanup.insert(path_key(&receipt.path), receipt);
             }
-            result.inputs = json!({
-                "paths": inputs, "common_root": common_root, "json": true, "verbose": options.verbose,
-                "deep_detect": options.deep, "config_overrides": overrides,
-            });
-            counts.report.cleanup_results = cleanup.values;
-            result.extract = Some(Box::new(counts.report));
-            result.password_sources = Some(Box::new(PasswordSources::new(
-                user, clipboard, store.observed_snapshot(),
-            )));
-            return Ok((i32::from(!result.errors.is_empty()), result));
+            result.inputs = Inputs::Extract(Box::new(json::ExtractInputs {
+                paths: inputs, common_root, verbose: options.verbose, deep_detect: options.deep,
+                config_overrides: json::Overrides {
+                    recursive_extract: options.depth,
+                    archive_cleanup_mode: options.cleanup.map(CleanupMode::option),
+                    flatten_single_directory: options.flatten, output_dir: output,
+                },
+            }));
+            let failed = !current.errors.is_empty()
+                || current.archives.iter().any(|entry| !entry.partial && entry.failure.is_some());
+            result.items = Items::Extract(Box::new(json::Extract {
+                archives: current.archives, errors: current.errors, language, cleanup_results: cleanup.values,
+                passwords: PasswordSources::new(user, clipboard, store.observed_snapshot()),
+            }));
+            return Ok((i32::from(failed), result));
         }
         let output_location = std::mem::take(&mut progress.display.lock().unwrap().output_location);
         report_extract_round(&current, output_location, began.elapsed().as_secs(), session, language)?;
@@ -1829,14 +1712,14 @@ async fn archives(
             language.text("cli.password_retry_prompt"),
         ).await?;
         if cancel.cancelled() {
-            return interrupted(options, session, language, Some(&inputs), Vec::new());
+            return interrupted(options, session, language, Some(inputs), Vec::new());
         }
         if !retry {
             break;
         }
         let additional = prompt_passwords(session, language).await?;
         if cancel.cancelled() {
-            return interrupted(options, session, language, Some(&inputs), Vec::new());
+            return interrupted(options, session, language, Some(inputs), Vec::new());
         }
         if additional.is_empty() {
             line(
@@ -1865,7 +1748,7 @@ fn report_extract_round(
     session: &dyn Session, language: Language,
 ) -> io::Result<()> {
     let counts = ArchiveSummary::collect(&current.archives, &current.errors, language, false);
-    let totals = &counts.report.totals;
+    let totals = &counts.totals;
     line(session, Stream::Out, &format!("\n{}", "-".repeat(54)))?;
     let seconds = (elapsed % 60).to_string();
     let duration = if elapsed >= 60 {
@@ -1961,7 +1844,7 @@ fn report_extract_round(
 
 fn report_scan(
     outcome: Outcome,
-    inputs: Vec<PathBuf>,
+    inputs: Arc<[PathBuf]>,
     options: &Options,
     session: &dyn Session,
     language: Language,
@@ -2028,12 +1911,12 @@ fn report_scan(
     });
     let code = i32::from(!outcome.scan_failures.is_empty() || !result.errors.is_empty());
     if options.json {
-        result.inputs = json!({"paths": inputs, "deep_detect": options.deep});
-        result.summary = json!({
-            "archive_count": rows.len(), "failed_count": failed,
-            "scan_error_count": scan_errors, "input_error_count": input_errors + archive_input_errors,
-        });
-        result.scan_report = Some(Box::new(json::ScanReport {
+        result.inputs = Inputs::Scan { paths: inputs, deep_detect: options.deep };
+        result.summary = Summary::Scan {
+            archive_count: rows.len(), failed_count: failed,
+            scan_error_count: scan_errors, input_error_count: input_errors + archive_input_errors,
+        };
+        result.items = Items::Scan(Box::new(json::ScanReport {
             archives: outcome.archives, rows, language, verbose: options.verbose,
         }));
         return Ok((code, result));
@@ -2395,8 +2278,8 @@ fn edit_file(command: &'static str, path: PathBuf) -> io::Result<(i32, CommandRe
     let path = std::path::absolute(path)?;
     windows::open_editor(&path)?;
     let mut result = CommandResult::new(command);
-    result.inputs = json!({"action": "edit"});
-    result.summary = json!({"path": path, "opened": true});
+    result.inputs = Inputs::Action { action: "edit" };
+    result.summary = Summary::Edit { path, opened: true };
     Ok((0, result))
 }
 
@@ -2412,8 +2295,8 @@ fn append_password(
     let store = passwords::BuiltinStore::shared(cwd)?;
     let added = store.append_password(value, &scopes)?;
     let mut result = CommandResult::new("password");
-    result.inputs = json!({"action": "add"});
-    result.summary = json!({"added": added});
+    result.inputs = Inputs::Action { action: "add" };
+    result.summary = Summary::Saved { added };
     result.logs.push(language.text(if added { "cli.password.added" } else { "cli.password.already_saved" }).into());
     Ok((0, result))
 }
@@ -2421,10 +2304,10 @@ fn append_password(
 async fn show_passwords(
     host: &Host,
     cwd: &Path,
-    options: &Options,
+    options: &mut Options,
     session: &dyn Session,
     language: Language,
-    settings: Config,
+    settings: Arc<Config>,
 ) -> io::Result<(i32, CommandResult)> {
     let user = cli_passwords(cwd, options, session, language).await?;
     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
@@ -2434,13 +2317,13 @@ async fn show_passwords(
     let item = sources.item();
     let mut result = CommandResult::new("password");
     if options.json {
-        result.inputs = json!({"action":"show", "json":true});
-        result.summary = json!({
-            "user_password_count": item.user_passwords.len(), "recent_password_count": item.recent_passwords.len(),
-            "clipboard_password_count": item.clipboard_passwords.len(), "builtin_password_count": item.builtin_passwords.len(),
-            "combined_password_count": item.combined_passwords.len(),
-        });
-        result.password_sources = Some(Box::new(sources));
+        result.inputs = Inputs::Action { action: "show" };
+        result.summary = Summary::Passwords {
+            user_password_count: item.user_passwords.len(), recent_password_count: item.recent_passwords.len(),
+            clipboard_password_count: item.clipboard_passwords.len(), builtin_password_count: item.builtin_passwords.len(),
+            combined_password_count: item.combined_passwords.len(),
+        };
+        result.items = Items::Passwords(Box::new(sources));
         return Ok((0, result));
     }
     line(session, Stream::Out, language.text("cli.passwords.summary"))?;
@@ -2466,48 +2349,49 @@ async fn validate_scan_rule(session: &dyn Session) -> io::Result<(i32, CommandRe
         if session.input_is_terminal() { break; }
     }
     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
-    let mut rule: Value = serde_json::from_str(&input)?;
+    let mut rule: serde_json::Value = serde_json::from_str(&input)?;
     if let Some(object) = rule.as_object_mut() {
-        object.insert("name".into(), json!("blacklist"));
+        object.insert("name".into(), "blacklist".into());
     }
     config::PathRule::parse(&rule)?.compile()?;
     let mut result = CommandResult::new("config");
-    result.inputs = json!({"action": "validate"});
-    result.summary = json!({"valid": true});
+    result.inputs = Inputs::Action { action: "validate" };
+    result.summary = Summary::Rule { valid: true };
     Ok((0, result))
 }
 
 fn show_config(
-    settings: io::Result<(PathBuf, Value, Config)>,
+    settings: io::Result<config::Inspection>,
     options: &Options,
     session: &dyn Session,
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
+    let settings = settings?;
     let mut result = CommandResult::new("config");
-    result.inputs = json!({"action": options.action});
-    let (path, payload, settings) = settings?;
-    result.summary = json!({"config_path": path, "changed": false});
     if options.action == "show" {
+        let payload = settings.raw.expect("show reads raw config");
         if !options.json {
             write_json(session, &payload)?;
+            return Ok((0, result));
         }
-        result.items.push(payload);
-        return Ok((0, result));
-    }
-    let errors = settings.validate_scan_filters();
-    if !errors.is_empty() {
-        result.summary["valid"] = Value::Bool(false);
+        result.items = Items::Config(payload);
+    } else {
+        let errors = settings.config().validate_scan_filters();
         result.errors.extend(errors.iter().map(|error| language.translate(
             "cli.config.validation_error", &[("error", error.as_str())],
         )));
-        result.items.push(json!({"ok": false, "errors": errors, "warnings": []}));
-        return Ok((2, result));
+        if options.json {
+            result.items = Items::Validation(errors);
+        } else if errors.is_empty() {
+            line(session, Stream::Out, language.text("cli.config.valid_config"))?;
+        }
     }
-    if !options.json {
-        line(session, Stream::Out, language.text("cli.config.valid_config"))?;
+    let invalid = !result.errors.is_empty();
+    if options.json {
+        result.inputs = Inputs::Action { action: options.action };
+        result.summary = Summary::Config { config_path: settings.path };
     }
-    result.items.push(json!({"ok": true, "errors": [], "warnings": []}));
-    Ok((0, result))
+    Ok((if invalid { 2 } else { 0 }, result))
 }
 
 fn show_version(session: &dyn Session) -> io::Result<(i32, CommandResult)> {
@@ -2518,88 +2402,52 @@ fn show_version(session: &dyn Session) -> io::Result<(i32, CommandResult)> {
         .find_map(|line| line.strip_prefix("version="))
         .ok_or(io::ErrorKind::InvalidData)?;
     line(session, Stream::Out, version)?;
-    let mut result = CommandResult::new("version");
-    result.summary = json!({"version": version});
-    Ok((0, result))
+    Ok((0, CommandResult::new("version")))
 }
 
 fn doctor(
     cwd: &Path,
-    settings: io::Result<(PathBuf, Config)>,
+    settings: io::Result<config::Inspection>,
     session: &dyn Session,
     json_output: bool,
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
     let mut result = CommandResult::new("doctor");
     let detail_language = if json_output { Language::En } else { language };
-    result.items = super::doctor::checks(cwd, settings, detail_language);
-    let failed = result
-        .items
-        .iter()
-        .filter(|check| check["status"] == "fail")
-        .count();
-    let count = |status: &str| {
-        result
-            .items
-            .iter()
-            .filter(|check| check["status"] == status)
-            .count()
-    };
-    let ok = count("ok");
-    let warnings = count("warn");
-    let skipped = count("skip");
-    if !json_output {
-        for check in &result.items {
-            let name = check["name"].as_str().unwrap_or_default();
-            let mut label = super::doctor::label(name, language);
-            if name == "watch_root" {
-                label.push(' ');
-                label.push_str(check["path"].as_str().unwrap_or_default());
-            }
-            let detail = check["detail"].as_str().filter(|detail| !detail.is_empty());
-            let text = format!(
-                "[{}] {label}{}",
-                check["status"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_ascii_uppercase(),
-                detail.map_or(String::new(), |text| format!(": {text}"))
-            );
-            line(
-                session,
-                if check["status"] == "fail" {
-                    Stream::Err
-                } else {
-                    Stream::Out
-                },
-                &text,
-            )?;
+    let checks = super::doctor::checks(cwd, settings, detail_language);
+    let (mut ok, mut warnings, mut skipped, mut failed) = (0, 0, 0, 0);
+    for check in &checks {
+        match check.status {
+            "ok" => ok += 1,
+            "warn" => warnings += 1,
+            "skip" => skipped += 1,
+            "fail" => failed += 1,
+            _ => unreachable!(),
         }
-        line(
-            session,
-            Stream::Out,
-            &language.translate(
-                "cli.doctor.summary",
-                &[
-                    ("ok", &ok.to_string()),
-                    ("warnings", &warnings.to_string()),
-                    ("skipped", &skipped.to_string()),
-                    ("failed", &failed.to_string()),
-                ],
-            ),
-        )?;
+        if json_output {
+            if check.status == "fail" { result.errors.push(check.detail.to_string()); }
+        } else {
+            let mut text = format!("[{}] {}", check.status.to_ascii_uppercase(), super::doctor::label(check.name, language));
+            if let Some(path) = &check.path {
+                text.push(' ');
+                text.push_str(&path.to_string_lossy());
+            }
+            if !check.detail.is_empty() {
+                text.push_str(": ");
+                text.push_str(&check.detail);
+            }
+            line(session, if check.status == "fail" { Stream::Err } else { Stream::Out }, &text)?;
+        }
     }
-    result.errors = if json_output {
-        result
-            .items
-            .iter()
-            .filter(|check| check["status"] == "fail")
-            .map(|check| check["detail"].as_str().unwrap_or_default().to_owned())
-            .collect()
+    if json_output {
+        result.summary = Summary::Doctor { checks: checks.len(), ok, warnings, skipped, failed };
+        result.items = Items::Checks(checks);
     } else {
-        Vec::new()
-    };
-    result.summary = json!({"checks":result.items.len(),"ok":ok,"warnings":warnings,"skipped":skipped,"failed":failed});
+        line(session, Stream::Out, &language.translate("cli.doctor.summary", &[
+            ("ok", &ok.to_string()), ("warnings", &warnings.to_string()),
+            ("skipped", &skipped.to_string()), ("failed", &failed.to_string()),
+        ]))?;
+    }
     Ok((i32::from(failed != 0), result))
 }
 
@@ -2611,17 +2459,22 @@ async fn daemon_command(
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
     let mut result = CommandResult::new("daemon");
-    result.inputs = json!({"action": options.action});
     match options.action {
-        "start" => result.summary = host.watch.start_async(cwd, host.engine(cwd)?, !options.no_tray).await?,
+        "start" => {
+            let (started, generation) = host.watch.start_async(cwd, host.engine(cwd)?, !options.no_tray).await?;
+            result.inputs = Inputs::Action { action: options.action };
+            result.summary = Summary::Started { running: true, started, generation };
+        }
         // The launcher/pipe handles shutdown before dispatching CLI requests.
         "stop" => return Err(invalid("daemon stop requires the persistent control channel")),
         "startup" => {
             let action = &options.paths[0];
-            result.inputs["startup_action"] = json!(action);
+            if options.json {
+                result.inputs = Inputs::Startup { action: options.action, startup_action: action.clone() };
+            }
             result.summary = match action.as_str() {
-                "enable" => json!({"enabled":true,"command":windows::startup_enable()?}),
-                "disable" => json!({"enabled":false,"changed":windows::startup_disable()?}),
+                "enable" => Summary::Startup { enabled: true, command: windows::startup_enable()? },
+                "disable" => Summary::Disabled { enabled: false, changed: windows::startup_disable()? },
                 _ => {
                     let value = windows::startup_status()?;
                     if !options.json {
@@ -2632,7 +2485,7 @@ async fn daemon_command(
                         };
                         line(session, Stream::Out, language.text(message))?;
                     }
-                    json!({"enabled":value.is_some(),"command":value.unwrap_or_default()})
+                    Summary::Startup { enabled: value.is_some(), command: value.unwrap_or_default() }
                 }
             };
         }
@@ -2644,83 +2497,72 @@ async fn daemon_command(
 async fn watch_command(
     host: &Host,
     cwd: &Path,
-    options: &Options,
+    options: &mut Options,
     session: &dyn Session,
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
     let mut result = CommandResult::new("watch");
-    result.inputs = json!({"action": options.action});
+    let action = options.action;
+    result.inputs = Inputs::Action { action };
     let mut code = 0;
-    match options.action {
-        "enable" | "disable" => result.summary = host.watch.set_enabled_async(cwd, host.engine(cwd)?, options.action == "enable").await?,
-        "reload" => result.summary = host.watch.reload_async().await?,
-        "add" => {
-            let requested = watch_targets(cwd, options);
-            let output = options.output.as_deref();
-            result.inputs = json!({"action": "add", "paths": requested, "output_dir": output});
-            if output.is_some() && requested.len() != 1 {
-                result
-                    .errors
-                    .push(language.text("cli.watch.output_dir_single_path").into());
-                return Ok((2, result));
+    match action {
+        "enable" | "disable" => {
+            host.watch.set_enabled_async(cwd, host.engine(cwd)?, action == "enable").await?;
+            if options.json {
+                result.summary = Summary::Status { status: Box::new(host.watch.status(cwd)?), count: None };
             }
-            result.inputs["deep_detect"] = json!(options.deep.then_some(true));
-            let paths = targets(cwd, options)?;
-            result.summary =
-                host.watch
-                    .add_async(cwd, &paths, output, options.deep, options.recursive).await?;
-            result.items = result.summary["added"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-            if result.items.is_empty()
-                && result.summary["updated"]
-                    .as_array()
-                    .is_some_and(Vec::is_empty)
-            {
-                if let Some(rejected) = result.summary["rejected"]
-                    .as_array()
-                    .filter(|items| !items.is_empty())
-                {
-                    let paths = rejected
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    result.errors.push(
-                        language.translate("cli.watch.add_all_rejected", &[("paths", &paths)]),
-                    );
+        }
+        "reload" => result.summary = Summary::Reload(host.watch.reload_async().await),
+        "add" | "remove" => {
+            let paths = take_targets(cwd, options)?;
+            let output = options.output.as_deref();
+            if output.is_some() && paths.len() != 1 {
+                result.errors.push(language.text("cli.watch.output_dir_single_path").into());
+                code = 2;
+            } else if action == "add" {
+                let change = host.watch.add_async(cwd, &paths, output, options.deep, options.recursive).await?;
+                let added = &change.paths;
+                if added.added.is_empty() && added.updated.is_empty() && !added.rejected.is_empty() {
+                    let paths = added.rejected.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
+                    result.errors.push(language.translate("cli.watch.add_all_rejected", &[("paths", &paths)]));
                     code = 1;
                 }
+                if options.json { result.summary = Summary::Added(Box::new(change)); }
+            } else {
+                let change = host.watch.remove_async(cwd, &paths).await?;
+                if options.json { result.summary = Summary::Removed(Box::new(change)); }
+            }
+            if options.json {
+                result.inputs = if action == "add" {
+                    Inputs::Add {
+                        action, paths, output_dir: options.output.take(),
+                        deep_detect: options.deep, recursive: options.recursive,
+                    }
+                } else {
+                    Inputs::Remove { action, paths }
+                };
             }
         }
-        "remove" => {
-            let paths = targets(cwd, options)?;
-            result.inputs["paths"] = json!(watch_targets(cwd, options));
-            result.summary = host.watch.remove_async(cwd, &paths).await?;
-            result.items = result.summary["removed"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default();
-        }
         "list" | "status" => {
-            let (path, roots) = host.watch.roots(cwd)?;
-            result.items = roots.into_iter().map(|path| json!(path)).collect();
-            result.summary = if options.action == "list" {
-                json!({"roots_path": path, "count": result.items.len()})
+            if options.json {
+                let (path, roots) = watch::Watch::roots(cwd)?;
+                result.summary = if action == "list" {
+                    Summary::Roots { roots_path: path, count: roots.len() }
+                } else {
+                    Summary::Status { status: Box::new(host.watch.status(cwd)?), count: Some(roots.len()) }
+                };
+                result.items = Items::Roots(roots);
+            } else if action == "status" {
+                let message = format!("cli.watch.{}", host.watch.activity(cwd)?.phase);
+                line(session, Stream::Out, language.text(&message))?;
             } else {
-                let mut status = host.watch.status(cwd)?;
-                status["count"] = json!(result.items.len());
-                if !options.json {
-                    let message = format!("cli.watch.{}", status["phase"].as_str().unwrap());
-                    line(session, Stream::Out, language.text(&message))?;
-                }
-                status
-            };
+                let (_, roots) = watch::Watch::roots(cwd)?;
+                for root in roots { line(session, Stream::Out, &root.to_string_lossy())?; }
+            }
         }
         "relog" => {
             let rebuilt = host.watch.rebuild_log_async(cwd).await?;
-            result.summary = json!({"rebuilt": rebuilt});
+            result.summary = Summary::Rebuild { rebuilt };
             let key = if rebuilt {
                 "cli.watch.relog_done"
             } else {

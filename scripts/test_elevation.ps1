@@ -3,7 +3,7 @@
 function ConvertTo-PowerShellSingleQuotedLiteral {
     param([Parameter(Mandatory = $true)][string]$Value)
 
-    return "'" + $Value.Replace("'", "''") + "'"
+    return "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Value) + "'"
 }
 
 function ConvertTo-PowerShellValueLiteral {
@@ -71,6 +71,15 @@ function Invoke-TestScriptElevated {
         "sunpack-elevated-test-{0}-{1}.log" -f $PID, [guid]::NewGuid().ToString("N")
     )
     $diagnosticLiteral = ConvertTo-PowerShellSingleQuotedLiteral -Value $diagnosticPath
+    # RunAs starts with a fresh environment. Keep explicit test selections
+    # without forwarding arbitrary process variables to the elevated host.
+    $testSettings = foreach ($name in @(
+        'SUNPACK_GUI_TEST_BINARY', 'SUNPACK_ACCEPTANCE_DIAGNOSTICS_DIR',
+        'SUNPACK_RUN_GAME_TREE_TEST', 'SUNPACK_GAME_TREE_ROOT', 'SUNPACK_SPACE_TEST_VHD_DIR'
+    )) {
+        $value = [Environment]::GetEnvironmentVariable($name, 'Process')
+        if ($value) { '$env:' + $name + ' = ' + (ConvertTo-PowerShellSingleQuotedLiteral -Value $value) }
+    }
     $scriptCommand = $commandParts -join " "
     $elevatedCommand = @"
 `$ErrorActionPreference = 'Stop'
@@ -89,6 +98,7 @@ function Write-TestDiagnostic(`$message) {
 }
 try {
     `$LASTEXITCODE = 0
+    $($testSettings -join [Environment]::NewLine)
     $scriptCommand *>&1 | ForEach-Object { Write-TestDiagnostic `$_ }
     exit `$LASTEXITCODE
 } catch {

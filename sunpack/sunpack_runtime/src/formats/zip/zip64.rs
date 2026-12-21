@@ -1,5 +1,7 @@
 // Shared, allocation-free ZIP64 field parsing. Callers supply already-read
 // bytes so all analysis views retain their existing read budgets and layouts.
+use super::{extra_fields, u16_le, u32_le, u64_le};
+
 const OFFSET_LIMIT: u64 = 1 << 63;
 
 #[derive(Clone, Copy)]
@@ -20,19 +22,11 @@ pub(crate) struct Locator {
     pub total_disks: u32,
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
-}
-
-fn u64_at(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
-}
-
 pub(crate) fn record_size(bytes: &[u8]) -> Option<u64> {
     if bytes.len() < 12 || !bytes.starts_with(b"PK\x06\x06") {
         return None;
     }
-    let size = u64_at(bytes, 4);
+    let size = u64_le(bytes, 4);
     (44..1 << 62).contains(&size).then_some(size)
 }
 
@@ -42,12 +36,12 @@ pub(crate) fn parse_record(bytes: &[u8]) -> Option<EndRecord> {
     }
     let record = EndRecord {
         record_size: record_size(bytes)?,
-        disk: u32_at(bytes, 16),
-        cd_disk: u32_at(bytes, 20),
-        disk_entries: u64_at(bytes, 24),
-        total_entries: u64_at(bytes, 32),
-        cd_size: u64_at(bytes, 40),
-        cd_offset: u64_at(bytes, 48),
+        disk: u32_le(bytes, 16),
+        cd_disk: u32_le(bytes, 20),
+        disk_entries: u64_le(bytes, 24),
+        total_entries: u64_le(bytes, 32),
+        cd_size: u64_le(bytes, 40),
+        cd_offset: u64_le(bytes, 48),
     };
     if record.cd_size >= OFFSET_LIMIT
         || record.cd_offset >= OFFSET_LIMIT
@@ -66,9 +60,9 @@ pub(crate) fn parse_locator(bytes: &[u8]) -> Result<Locator, &'static str> {
         return Err("zip64_locator_invalid");
     }
     let locator = Locator {
-        record_disk: u32_at(bytes, 4),
-        record_offset: u64_at(bytes, 8),
-        total_disks: u32_at(bytes, 16),
+        record_disk: u32_le(bytes, 4),
+        record_offset: u64_le(bytes, 8),
+        total_disks: u32_le(bytes, 16),
     };
     if locator.record_offset >= OFFSET_LIMIT {
         return Err("zip64_locator_offset_overflow");
@@ -127,7 +121,7 @@ pub(crate) fn locate_record_before<B: AsRef<[u8]>>(
         }
         if offset
             .checked_add(12)
-            .and_then(|start| start.checked_add(u64_at(fixed, 4)))
+            .and_then(|start| start.checked_add(u64_le(fixed, 4)))
             != Some(locator_offset)
         {
             return Ok(None);
@@ -180,29 +174,29 @@ pub(crate) struct CentralValues {
     pub disk: u64,
 }
 
-pub(super) fn extra_field(mut extra: &[u8]) -> Option<&[u8]> {
-    while let Some(header) = extra.first_chunk::<4>() {
-        let id = u16::from_le_bytes([header[0], header[1]]);
-        let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
-        let (field, remaining) = extra[4..].split_at_checked(size)?;
-        if id == 1 {
-            return Some(field);
-        }
-        extra = remaining;
-    }
-    None
+pub(super) fn local_sizes(compressed: u32, uncompressed: u32, extra: &[u8]) -> Option<(u64, u64)> {
+    let values = expand_entry_values(CentralValues {
+        compressed: compressed.into(),
+        uncompressed: uncompressed.into(),
+        local_offset: 0,
+        disk: 0,
+    }, extra)?;
+    Some((values.compressed, values.uncompressed))
 }
 
 pub(crate) fn central_entry_values(header: &[u8], extra: &[u8]) -> Option<CentralValues> {
     if header.len() < 46 {
         return None;
     }
-    let mut values = CentralValues {
-        uncompressed: u32_at(header, 24) as u64,
-        compressed: u32_at(header, 20) as u64,
-        local_offset: u32_at(header, 42) as u64,
-        disk: u16::from_le_bytes(header[34..36].try_into().ok()?) as u64,
-    };
+    expand_entry_values(CentralValues {
+        uncompressed: u32_le(header, 24) as u64,
+        compressed: u32_le(header, 20) as u64,
+        local_offset: u32_le(header, 42) as u64,
+        disk: u16_le(header, 34) as u64,
+    }, extra)
+}
+
+fn expand_entry_values(mut values: CentralValues, extra: &[u8]) -> Option<CentralValues> {
     let sentinels = [
         values.uncompressed == u32::MAX as u64,
         values.compressed == u32::MAX as u64,
@@ -212,7 +206,7 @@ pub(crate) fn central_entry_values(header: &[u8], extra: &[u8]) -> Option<Centra
     if !sentinels.iter().any(|value| *value) {
         return Some(values);
     }
-    let payload = extra_field(extra)?;
+    let payload = extra_fields(extra, 1).next()?;
     let mut at = 0usize;
     for (needed, width, target) in [
         (sentinels[0], 8, &mut values.uncompressed),

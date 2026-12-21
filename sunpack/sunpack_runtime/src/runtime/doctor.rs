@@ -1,45 +1,65 @@
 use super::windows;
-use crate::core::{config::Config, i18n::Language, resources};
+use crate::core::{config::Inspection, i18n::Language, resources};
 use crate::path_keys::path_key;
-use serde_json::{json, Value};
+use serde::Serialize;
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
-fn check(name: &str, status: &str, detail: impl Into<String>) -> Value {
-    let mut row = json!({"name":name,"status":status});
-    let detail = detail.into();
-    if !detail.is_empty() {
-        row["detail"] = json!(detail);
-    }
-    row
+#[derive(Serialize)]
+pub(super) struct Check {
+    pub(super) name: &'static str,
+    pub(super) status: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub(super) detail: Cow<'static, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) path: Option<PathBuf>,
+    #[serde(flatten)]
+    config: Option<Box<ConfigErrors>>,
 }
 
-fn checked(name: &str, result: io::Result<String>) -> Value {
+#[derive(Serialize)]
+struct ConfigErrors {
+    config_path: PathBuf,
+    errors: Vec<String>,
+}
+
+fn check(name: &'static str, status: &'static str, detail: impl Into<Cow<'static, str>>) -> Check {
+    Check {
+        name,
+        status,
+        detail: detail.into(),
+        path: None,
+        config: None,
+    }
+}
+
+fn checked(name: &'static str, result: io::Result<String>) -> Check {
     match result {
         Ok(detail) => check(name, "ok", detail),
         Err(error) => check(name, "fail", error.to_string()),
     }
 }
 
-pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, language: Language) -> Vec<Value> {
-    let config_check = match &settings {
-        Ok((path, settings)) => {
-            let errors = settings.validate_scan_filters();
+pub(super) fn checks(cwd: &Path, settings: io::Result<Inspection>, language: Language) -> Vec<Check> {
+    let (config_check, toast_enabled) = match settings {
+        Ok(inspection) => {
+            let errors = inspection.config().validate_scan_filters();
             if errors.is_empty() {
-                check("config", "ok", path.display().to_string())
+                (check("config", "ok", inspection.path.display().to_string()), Some(inspection.config().watch.toast_enabled))
             } else {
                 let mut row = check("config", "fail", errors.join("; "));
-                row["config_path"] = json!(path);
-                row["errors"] = json!(errors);
-                row
+                row.config = Some(Box::new(ConfigErrors { config_path: inspection.path, errors }));
+                (row, None)
             }
         }
-        Err(error) => check("config", "fail", error.to_string()),
+        Err(error) => (check("config", "fail", error.to_string()), None),
     };
-    let config_valid = config_check["status"] == "ok";
-    let mut checks = vec![
+    let package_root = resources::package_root();
+    let mut checks = Vec::with_capacity(if package_root.is_some() { 9 } else { 4 });
+    checks.extend([
         config_check,
         checked(
             "native",
@@ -49,8 +69,8 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
             "sevenzip_worker",
             resources::worker_path(cwd).map(|path| path.display().to_string()),
         ),
-    ];
-    if let Some(root) = resources::package_root() {
+    ]);
+    if let Some(root) = package_root {
         checks.push(checked("data_dir", data_directory()));
         checks.push(checked("broker_service", broker_service(root, language)));
         checks.push(
@@ -76,12 +96,10 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
             Err(error) => check("startup", "fail", error.to_string()),
         });
     }
-    checks.push(match settings {
-        Ok((_, settings)) if config_valid && settings.watch.toast_enabled => {
-            checked("toast", toast(cwd, language))
-        }
-        _ if config_valid => check("toast", "skip", language.text("cli.doctor.detail.disabled")),
-        _ => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
+    checks.push(match toast_enabled {
+        Some(true) => checked("toast", toast(cwd, language)),
+        Some(false) => check("toast", "skip", language.text("cli.doctor.detail.disabled")),
+        None => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
     });
     match super::watch::diagnostic_roots(cwd) {
         Ok(roots) => {
@@ -92,7 +110,7 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<(PathBuf, Config)>, langua
                     if exists { "ok" } else { "warn" },
                     if exists { "" } else { language.text("cli.doctor.detail.root_missing") },
                 );
-                row["path"] = json!(path);
+                row.path = Some(path);
                 row
             }));
         }
@@ -189,7 +207,7 @@ fn toast(cwd: &Path, language: Language) -> io::Result<String> {
     Ok(String::new())
 }
 
-fn machine_path(root: &Path, language: Language) -> io::Result<Value> {
+fn machine_path(root: &Path, language: Language) -> io::Result<Check> {
     match windows::registry_dword(
         HKEY_LOCAL_MACHINE,
         r"Software\SunPack",
@@ -211,31 +229,33 @@ fn machine_path(root: &Path, language: Language) -> io::Result<Value> {
         "Path",
     )?
     .ok_or_else(|| io::Error::other(language.text("cli.doctor.detail.path_unavailable")))?;
-    let entries: Vec<_> = path.split(';').map(normalized_path).collect();
-    if entries.contains(&normalized_path(&root.to_string_lossy())) {
-        return Ok(check(
-            "machine_path",
-            "fail",
-            language.text("cli.doctor.detail.path_exposes_dlls"),
-        ));
+    let launcher = root.join("bin");
+    let root_key = normalized_path(&root.to_string_lossy());
+    let launcher_key = normalized_path(&launcher.to_string_lossy());
+    let mut found = false;
+    for entry in path.split(';').map(normalized_path) {
+        if entry == root_key {
+            return Ok(check(
+                "machine_path",
+                "fail",
+                language.text("cli.doctor.detail.path_exposes_dlls"),
+            ));
+        }
+        found |= entry == launcher_key;
     }
-    if !entries.contains(&normalized_path(&root.join("bin").to_string_lossy())) {
+    if !found {
         return Ok(check(
             "machine_path",
             "fail",
             language.text("cli.doctor.detail.install_marker_missing_launcher"),
         ));
     }
-    Ok(check(
-        "machine_path",
-        "ok",
-        root.join("bin").display().to_string(),
-    ))
+    Ok(check("machine_path", "ok", launcher.display().to_string()))
 }
 
 // Match the three entry points published by gui/src/context_menu.cpp.
 // A leftover class or a parent without its link is a partial installation.
-fn context_menu(root: &Path, language: Language) -> io::Result<Value> {
+fn context_menu(root: &Path, language: Language) -> io::Result<Check> {
     let menus = [
         (r"Directory", "SunPack.FolderContextMenu", r#""%1\.""#),
         (r"Directory\Background", "SunPack.BackgroundContextMenu", r#""%V\.""#),

@@ -101,7 +101,7 @@ def temporary_watch_broker_service() -> Iterator[None]:
     """Build and expose one isolated Broker service for a watch benchmark run."""
     binary = _ensure_watch_broker_binary()
     run_id = uuid4().hex
-    service_name = f"{TEST_SERVICE_PREFIX}{run_id}"
+    service_name = f"{TEST_SERVICE_PREFIX}{os.getpid()}_{run_id}"
     pipe_name = f"{TEST_PIPE_PREFIX}{run_id}"
     previous = {name: os.environ.get(name) for name in MANAGED_ENVIRONMENT}
     installed = False

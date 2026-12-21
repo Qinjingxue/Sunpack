@@ -32,6 +32,7 @@ pub(crate) fn trim_vec<T>(values: &mut Vec<T>) {
 
 // Reverse-index keys usually belong to one entry. Allocate an ordered set
 // only when the key is shared.
+#[derive(Clone)]
 pub(crate) enum SmallOrderedSet<T> {
     One(T),
     Many(Box<BTreeSet<T>>),

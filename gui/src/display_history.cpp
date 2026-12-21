@@ -3,6 +3,7 @@
 #include "lz4.h"
 #include <array>
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <cmath>
 #include <limits>
@@ -45,8 +46,25 @@ std::string_view indexed_root(const fs::path& path,const RootIndex& index) {
 constexpr size_t EntryBytes=64, IndexBlockRows=256, PageRows=100, PageBytes=8*1024*1024;
 struct Entry { int64_t time; uint64_t offset; uint32_t compressed,raw,kind,reserved; uint64_t bits[4]; };
 static_assert(sizeof(Entry)==EntryBytes);
-// Run names are immutable and owned by the readers for the whole query.
+// The manifest and the caller's cursor own the run names for the whole query.
 using Cursor=std::tuple<int64_t,std::string_view,uint64_t>;
+std::optional<Cursor> parse_cursor(std::string_view text) {
+    const auto first=text.find(':'),last=text.rfind(':');
+    if(first==std::string_view::npos || last<=first+1) return {};
+    const auto* start=text.data();
+    const auto* end=start+text.size();
+    int64_t time;
+    uint64_t position;
+    const auto a=std::from_chars(start,start+first,time), b=std::from_chars(start+last+1,end,position);
+    if(a.ec!=std::errc{} || a.ptr!=start+first || b.ec!=std::errc{} || b.ptr!=end) return {};
+    return Cursor{time,text.substr(first+1,last-first-1),position};
+}
+std::string encode_cursor(const Cursor& key) {
+    const auto& [time,name,position]=key;
+    auto text=std::to_string(time);
+    text+=':'; text+=name; text+=':'; text+=std::to_string(position);
+    return text;
+}
 uint32_t mix(uint32_t value) {
     value^=value>>16; value*=0x7feb352d; value^=value>>15; value*=0x846ca68b; return value^(value>>16);
 }
@@ -74,12 +92,6 @@ void read_at(HANDLE file,uint64_t offset,void* output,size_t bytes) {
 Handle open_reader(const fs::path& path) {
     auto file=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
     if(file==INVALID_HANDLE_VALUE) win_error("opReadEventLog"); return Handle(file);
-}
-std::string_view run_name(const Json& run) {
-    const auto& name=run.at("name").get_ref<const std::string&>();
-    if(name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos)
-        throw std::runtime_error("logRecordTooLarge");
-    return name;
 }
 struct DecodeBuffers {
     std::vector<char> packed,raw;
@@ -114,83 +126,141 @@ struct RecordBuffer : std::streambuf {
         setg(raw,raw,raw+sizes[1]);return traits_type::to_int_type(*gptr());
     }
 };
+struct TaskEvent {
+    std::string event,id,path,head,error,error_kind;
+    std::vector<std::string> members,outputs;
+    double timestamp=std::numeric_limits<double>::quiet_NaN();
+    bool multipart=false;
+    std::string& display_path() { return head.empty()?path:head; }
+};
+// Segment layouts are inline, archive layouts are in group. Ignore nested
+// diagnostics even if they contain fields with the same names as a task.
+struct TaskDecoder : nlohmann::detail::json_sax_acceptor<Json> {
+    TaskEvent task;
+    enum Scope { Ignore,Root,Group,Members,Outputs };
+    std::array<Scope,3> stack{};
+    size_t depth=0;
+    std::string field;
+    Scope scope() const { return depth && depth<=stack.size()?stack[depth-1]:Ignore; }
+    bool enter(Scope next) {
+        if(depth<stack.size()) stack[depth]=next;
+        ++depth; return true;
+    }
+    bool start_object(size_t) {
+        return enter(!depth?Root:scope()==Root && field=="group"?Group:Ignore);
+    }
+    bool start_array(size_t) {
+        if((scope()==Group || scope()==Root) && field=="members") return enter(Members);
+        return enter(scope()==Root && field=="output_dirs"?Outputs:Ignore);
+    }
+    bool end_array() { --depth; return true; }
+    bool end_object() { --depth; return true; }
+    bool key(string_t& name) {
+        if(scope()==Root || scope()==Group) field=std::move(name);
+        return true;
+    }
+    bool string(string_t& text) {
+        switch(scope()) {
+        case Root:
+            if(field=="path") task.path=std::move(text);
+            else if(field=="event") task.event=std::move(text);
+            else if(field=="task_id") task.id=std::move(text);
+            else if(field=="error") task.error=std::move(text);
+            else if(field=="error_kind") task.error_kind=std::move(text);
+            break;
+        case Group: if(field=="path") task.head=std::move(text); break;
+        case Members: if(!text.empty()) task.members.push_back(std::move(text)); break;
+        case Outputs: if(!text.empty()) task.outputs.push_back(std::move(text)); break;
+        default: break;
+        }
+        return true;
+    }
+    bool boolean(bool value) {
+        if((scope()==Group || scope()==Root) && field=="multipart") task.multipart=value;
+        return true;
+    }
+    bool number_integer(number_integer_t value) { return timestamp(double(value)); }
+    bool number_unsigned(number_unsigned_t value) { return timestamp(double(value)); }
+    bool number_float(number_float_t value,const string_t&) { return timestamp(value); }
+    bool timestamp(double value) {
+        if(scope()==Root && field=="ts") task.timestamp=value;
+        return true;
+    }
+};
 struct RunReader {
-    std::string_view name;
+    const EventLog::Run& run;
     const fs::path& folder;
     Handle index;
     std::optional<Handle> data;
-    uint64_t head=0,count=0,revision=0;
+    uint64_t revision;
     int64_t position=-1;
     Entry current{};
     std::vector<Entry> cache;
-    bool unordered=false, filtered=false;
-    std::vector<Entry> selected;
     uint64_t cache_start=0;
-    RunReader(const fs::path& folder,const Json& run,std::string_view name,const std::optional<Cursor>& before,uint64_t revision,bool read_ahead):
-        name(name),folder(folder),index(open_reader(folder/(std::string(name)+".index"))),revision(revision) {
-        head=run.at("head").get<uint64_t>(); count=run.at("count").get<uint64_t>();
-        unordered=run.value("unordered",false);
+    RunReader(const fs::path& folder,const EventLog::Run& run,const std::optional<Cursor>& before,uint64_t revision,bool read_ahead):
+        run(run),folder(folder),index(open_reader(folder/(run.name+".index"))),revision(revision) {
         validate();
         // The timestamp is an inclusive lower bound, including for unordered
         // live slots. Keep the revision check even on pages older than the run.
-        if(before && run.at("first").get<int64_t>()>std::get<0>(*before)) return;
+        if(before && run.first>std::get<0>(*before)) return;
         LARGE_INTEGER size{}; if(!GetFileSizeEx(index,&size)) win_error("opReadEventLog");
-        count=std::min(count,uint64_t(size.QuadPart)/EntryBytes);
-        if(head>=count) return;
+        const auto count=std::min(run.count,uint64_t(size.QuadPart)/EntryBytes);
+        if(run.head>=count) return;
         auto end=count;
-        if(before && !unordered && run.at("last").get<int64_t>()>=std::get<0>(*before)) {
-            uint64_t lo=head,hi=count;
+        if(before && !run.unordered && run.last>=std::get<0>(*before)) {
+            uint64_t lo=run.head,hi=count;
             while(lo<hi) {
                 auto middle=lo+(hi-lo)/2;
                 int64_t time;
                 read_at(index,middle*EntryBytes,&time,sizeof(time));
-                if(Cursor{time,name,middle}<*before) lo=middle+1; else hi=middle;
+                if(Cursor{time,run.name,middle}<*before) lo=middle+1; else hi=middle;
             }
             end=lo;
         }
-        if(end>head) {
+        if(end>run.head) {
             position=int64_t(end-1);
             if(read_ahead) current=at(uint64_t(position));
             else read_at(index,uint64_t(position)*EntryBytes,&current,EntryBytes);
         }
     }
     void validate() const {
-        if(unordered) {
-            if(head!=1) throw std::runtime_error("logRecordTooLarge");
+        if(run.unordered) {
+            if(run.head!=1) throw std::runtime_error("logRecordTooLarge");
             uint64_t committed=0; read_at(index,0,&committed,sizeof(committed));
             if(!committed || committed!=revision) throw WinError(ERROR_SHARING_VIOLATION,"opReadEventLog");
         }
     }
     Entry at(uint64_t pos,size_t entries=IndexBlockRows) {
         if(cache.empty() || pos<cache_start || pos>=cache_start+cache.size()) {
-            cache_start=pos-std::min<uint64_t>(pos-head,entries-1);
+            cache_start=pos-std::min<uint64_t>(pos-run.head,entries-1);
             auto length=pos-cache_start+1;
             cache.resize(size_t(length)); read_at(index,cache_start*EntryBytes,cache.data(),cache.size()*EntryBytes);
         }
         return cache[size_t(pos-cache_start)];
     }
-    Cursor key() const { return {current.time,name,unordered?current.offset:uint64_t(position)}; }
+    Cursor key() const { return {current.time,run.name,run.unordered?current.offset:uint64_t(position)}; }
     void previous() {
-        if(position<=int64_t(filtered?0:head)) position=-1;
+        if(position<=int64_t(run.head)) position=-1;
         else {
             --position;
-            current=filtered?selected[size_t(position)]:at(uint64_t(position),cache.empty()?PageRows:IndexBlockRows);
+            current=at(uint64_t(position),cache.empty()?PageRows:IndexBlockRows);
         }
     }
-    Json value(DecodeBuffers& buffers) {
+    TaskEvent value(DecodeBuffers& buffers) {
         try { return decode_value(buffers); }
         catch(...) {
             validate();
             Entry after{};
-            auto ordinal=unordered?uint64_t(current.reserved):uint64_t(position);
+            auto ordinal=run.unordered?uint64_t(current.reserved):uint64_t(position);
             read_at(index,ordinal*EntryBytes,&after,EntryBytes);
             if(std::memcmp(&after,&current,EntryBytes)!=0)
                 throw WinError(ERROR_SHARING_VIOLATION,"opReadEventLog");
             throw;
         }
     }
-    Json decode_value(DecodeBuffers& buffers) {
-        if(!data) data.emplace(open_reader(folder/(std::string(name)+".data")));
+    TaskEvent decode_value(DecodeBuffers& buffers) {
+        TaskDecoder decoder;
+        if(!data) data.emplace(open_reader(folder/(run.name+".data")));
         if(!current.raw && !current.compressed) {
             std::array<char,24> header{};read_at(*data,current.offset,header.data(),header.size());
             uint64_t size=0,raw_size=0;std::memcpy(&size,header.data()+8,8);std::memcpy(&raw_size,header.data()+16,8);
@@ -199,53 +269,38 @@ struct RunReader {
                 throw std::runtime_error("logRecordTooLarge");
             RecordBuffer buffer(*data,current.offset+24,size-24,raw_size,buffers);std::istream stream(&buffer);
             stream.exceptions(std::ios::badbit);
-            return Json::from_msgpack(stream);
+            if(!Json::sax_parse(stream,&decoder,Json::input_format_t::msgpack))
+                throw std::runtime_error("logRecordTooLarge");
+            return std::move(decoder.task);
         }
         if(!current.raw || !current.compressed || current.raw>uint32_t(INT_MAX) || current.compressed>uint32_t(LZ4_compressBound(int(current.raw))))
             throw std::runtime_error("logRecordTooLarge");
         buffers.read(*data,current.offset,current.compressed,current.raw);
-        return Json::from_msgpack(buffers.raw.data(),buffers.raw.data()+current.raw);
+        if(!Json::sax_parse(buffers.raw.data(),buffers.raw.data()+current.raw,&decoder,Json::input_format_t::msgpack))
+            throw std::runtime_error("logRecordTooLarge");
+        return std::move(decoder.task);
     }
 };
-const Json& task_layout(const Json& value) {
-    const auto group=value.find("group");
-    return group!=value.end() && group->is_object()?*group:value;
-}
-bool matches(const Json& value,const std::wstring& query,const std::string& time_query) {
+bool matches(const TaskEvent& task,const std::wstring& query,const std::string& time_query) {
     if(query.empty()) return true;
-    // Use the same path spelling as the search bits in display_store.rs.
-    // Historical names need no absolute path resolution against today's cwd.
-    auto path_text=[](const Json& record) -> std::string_view {
-        const auto path=record.find("path");
-        if(path==record.end() || !path->is_string()) return {};
-        return path->get_ref<const std::string&>();
-    };
+    // Match the path spelling used by display_store.rs without resolving
+    // historical paths against today's working directory.
     auto contains=[&](std::string_view text) {
         return !text.empty() && fold_path(wide(text)).find(query)!=std::wstring::npos;
     };
-    const auto path=path_text(value);
-    if(contains(path)) return true;
-    auto ts=value.find("ts");
-    if(!time_query.empty() && ts!=value.end() && ts->is_number() && task_time(ts->get<double>()).find(time_query)!=std::string::npos) return true;
-    const auto& layout=task_layout(value);
-    const auto head=&layout==&value?path:path_text(layout);
-    if(head!=path && contains(head)) return true;
-    const auto members=layout.find("members");
-    if(members!=layout.end() && members->is_array()) for(const auto& member:*members) {
-        if(!member.is_string()) continue;
-        const auto& text=member.get_ref<const std::string&>();
-        if(text!=path && text!=head && contains(text)) return true;
-    }
+    if(contains(task.path)) return true;
+    if(!time_query.empty() && task_time(task.timestamp).find(time_query)!=std::string::npos) return true;
+    if(task.head!=task.path && contains(task.head)) return true;
+    for(const auto& text:task.members)
+        if(text!=task.path && text!=task.head && contains(text)) return true;
     return false;
 }
 struct TaskRow { Json value; double timestamp=0; };
-TaskRow project_task(const Json& value,const RootIndex& roots,std::string_view filtered_root,const std::string& language,
+TaskRow project_task(TaskEvent& task,const RootIndex& roots,std::string_view filtered_root,const std::string& language,
     std::unordered_map<std::string,std::string>& labels,std::unordered_set<std::string>& ids) {
-    auto input=value.find("path"), event_name=value.find("event");
-    if(input==value.end() || !input->is_string() || event_name==value.end() || !event_name->is_string()) return {};
-    const auto& path=input->get_ref<const std::string&>();
+    const auto& path=task.path;
     if(path.empty()) return {};
-    const auto& event=event_name->get_ref<const std::string&>();
+    const auto& event=task.event;
     const char* tone;
     const char* label;
     bool failed=false;
@@ -258,10 +313,10 @@ TaskRow project_task(const Json& value,const RootIndex& roots,std::string_view f
         label="taskDeduplicated"; tone="success";
     } else if(event=="done") {
         label="taskSucceeded"; tone="success";
-    } else if(event=="failed_terminal" || event=="partial_rejected") {
+    } else if(event=="failed_terminal") {
         label="taskFailed"; tone="failure"; failed=true;
     } else return {};
-    auto id=value.value("task_id",std::string());
+    auto& id=task.id;
     if(id.empty()) id=utf8(path_key(wide(path)));
     if(!ids.insert(id).second) return {};
     auto translate=[&](const std::string& key) -> const std::string& {
@@ -270,78 +325,73 @@ TaskRow project_task(const Json& value,const RootIndex& roots,std::string_view f
         return at->second;
     };
 
-    const auto& layout=task_layout(value);
-    auto display_path=layout.value("path",path);
+    auto& display_path=task.display_path();
     const fs::path source=wide(display_path);
-    const auto root=!filtered_root.empty() && display_path==path?filtered_root:indexed_root(source,roots);
+    const auto root=!filtered_root.empty()?filtered_root:indexed_root(source,roots);
     auto parts=Json::array();
-    const bool require_parts=event=="suspended_missing_volume" || layout.value("multipart",false);
-    const auto members=layout.find("members");
-    if(members!=layout.end() && members->is_array() && (require_parts || members->size()>1)) {
+    const bool require_parts=event=="suspended_missing_volume" || task.multipart;
+    if(require_parts || task.members.size()>1) {
         std::unordered_set<std::wstring> seen;
-        for(const auto& member:*members) if(member.is_string() && !member.get_ref<const std::string&>().empty()) {
-            const fs::path part=wide(member.get_ref<const std::string&>());
+        for(const auto& member:task.members) {
+            const fs::path part=wide(member);
             if(seen.insert(path_key(part)).second) parts.push_back(utf8(part.filename().wstring()));
         }
     }
     if(require_parts && parts.empty()) parts.push_back(utf8(fs::path(wide(path)).filename().wstring()));
     else if(!require_parts && parts.size()==1) parts.clear();
 
-    std::string error,error_type;
-    if(failed) {
-        auto text=value.find("error"), kind=value.find("error_kind");
-        if(text!=value.end() && text->is_string()) error=text->get<std::string>();
-        if(kind!=value.end() && kind->is_string()) error_type=kind->get<std::string>();
-        if(!error.empty() || !error_type.empty()) {
-            const auto key="taskError_"+(error_type.empty()?std::string("unknown"):error_type);
-            const auto& translated=translate(key);
-            error_type=translated==key?translate("taskError_unknown"):translated;
-        }
+    std::string error_type;
+    if(failed && (!task.error.empty() || !task.error_kind.empty())) {
+        const auto key="taskError_"+(task.error_kind.empty()?std::string("unknown"):task.error_kind);
+        const auto& translated=translate(key);
+        error_type=translated==key?translate("taskError_unknown"):translated;
     }
-    auto outputs=Json::array();
-    if(value.contains("output_dirs") && value["output_dirs"].is_array())
-        for(const auto& output:value["output_dirs"])
-            if(output.is_string() && !output.get_ref<const std::string&>().empty()) outputs.push_back(output);
-    const auto ts=value.find("ts");
-    const auto timestamp=ts!=value.end() && ts->is_number()?ts->get<double>():std::numeric_limits<double>::quiet_NaN();
+    Json::array_t outputs;
+    outputs.reserve(task.outputs.size());
+    for(auto& output:task.outputs) outputs.emplace_back(std::move(output));
+    const auto timestamp=task.timestamp;
     return {{{"id",std::move(id)},{"name",utf8(source.filename().wstring())},{"directory",utf8(source.parent_path().wstring())},
         {"path",std::move(display_path)},{"root",root},
         {"statusText",translate(label)},{"time",task_time(timestamp)},{"statusTone",tone},{"parts",std::move(parts)},
-        {"error",std::move(error)},{"errorType",std::move(error_type)},{"outputs",std::move(outputs)}},
+        {"error",failed?std::move(task.error):std::string()},{"errorType",std::move(error_type)},{"outputs",std::move(outputs)}},
         std::isfinite(timestamp)?timestamp:0.0};
 }
 
 }
-Json EventLog::query(const WatchRoots& roots,const View& view,const std::string& language) const {
-    if(manifest.is_null()) return {{"rows",Json::array()},{"hasMore",false},{"next",""}};
+bool EventLog::has_cursor(std::string_view text) const {
+    if(text.empty() || !manifest) return true;
+    const auto cursor=parse_cursor(text);
+    if(!cursor) return false;
+    const auto name=std::get<1>(*cursor);
+    if(manifest->live && manifest->live->name==name) return true;
+    for(const auto& run:manifest->runs) if(run.name==name) return std::get<2>(*cursor)>=run.head;
+    return false;
+}
+Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::string& language,
+                     std::string_view cursor_text) const {
+    if(!manifest) return {{"rows",Json::array()},{"hasMore",false},{"next",""}};
     const auto root_index=index_roots(roots);
     auto folder=path().parent_path()/(path().filename().wstring()+L".store");
-    std::string before_name;
-    std::optional<Cursor> before;
-    if(!view.task_cursor.empty()) {
-        auto cursor=Json::parse(view.task_cursor);
-        before_name=cursor.at(1).get<std::string>();
-        before=Cursor{cursor.at(0).get<int64_t>(),before_name,cursor.at(2).get<uint64_t>()};
-    }
-    auto revision=manifest.value("task_revision",uint64_t(0));
-    const auto& historical=manifest.at("runs");
+    const auto before=parse_cursor(cursor_text);
+    const auto revision=manifest->revision;
+    const auto& historical=manifest->runs;
     struct HistoryHead {
         Cursor key;
-        const Json* run;
+        const Run* run;
         std::unique_ptr<RunReader> reader;
     };
     const auto earlier=[](const HistoryHead& a,const HistoryHead& b) { return a.key<b.key; };
     std::vector<HistoryHead> history;
     history.reserve(historical.size());
     for(const auto& run:historical) {
-        if(before && !run.value("unordered",false) && run.at("first").get<int64_t>()>std::get<0>(*before)) continue;
+        if(before && !run.unordered && run.first>std::get<0>(*before)) continue;
         // Use the manifest's upper bound until this run can contribute a row.
         // The name view remains valid after an exhausted reader is destroyed.
-        auto key=Cursor{run.at("last").get<int64_t>(),run_name(run),UINT64_MAX};
+        auto key=Cursor{run.last,run.name,UINT64_MAX};
         history.push_back({before?std::min(key,*before):key,&run,{}});
     }
     std::make_heap(history.begin(),history.end(),earlier);
-    const auto query=fold_path(wide(view.task_query)); const auto bits=filter(query);
+    const auto query=fold_path(wide(view.query)); const auto bits=filter(query);
     // UTC microseconds are already indexed, including in old stores. Check
     // local display time before rejecting the path bloom, decode candidates
     // only, and reuse formatting across records within the same second.
@@ -355,40 +405,45 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         }
         return time_match;
     };
-    const auto root_bits=filter(fold_path(wide(view.task_root)));
+    const bool by_root=!view.root.empty() && view.root!="@other";
+    const auto root_bits=filter(by_root?fold_path(wide(view.root)):std::wstring{});
     std::vector<TaskRow> projected;
     projected.reserve(PageRows);
     std::unordered_set<std::string> ids;
     std::unordered_map<std::string,std::string> labels;
     double previous_timestamp=std::numeric_limits<double>::infinity();
     bool needs_sort=false;
-    auto matches_root=[&](const Json& value) {
-        if(view.task_root.empty()) return true;
-        const auto path=value.find("path");
-        return path!=value.end() && path->is_string() &&
-            indexed_root(wide(path->get_ref<const std::string&>()),root_index)==view.task_root;
-    };
     std::optional<Cursor> last;
     DecodeBuffers buffers;
     size_t bytes=0,scanned=0;
     bool more=false;
-    const uint32_t desired=view.task_status=="taskSucceeded"?4:view.task_status=="taskFailed"?5:view.task_status=="taskProcessing"?1:0;
-    const bool waiting=view.task_status=="taskWaiting";
+    const uint32_t desired=view.status=="taskSucceeded"?4:view.status=="taskFailed"?5:view.status=="taskProcessing"?1:0;
+    const bool waiting=view.status=="taskWaiting";
     auto matches_entry=[&](const Entry& row) {
         return row.kind && (!desired || row.kind==desired) && (!waiting || row.kind==2 || row.kind==3) &&
-            includes(row,root_bits) && (includes(row,bits) || matches_time(row));
+            (!by_root || includes(row,root_bits)) && (query.empty() || includes(row,bits) || matches_time(row));
     };
-    auto matches_value=[&](const Json& value) {
-        return matches(value,query,time_query) && matches_root(value);
+    auto matches_value=[&](TaskEvent& task) {
+        return matches(task,query,time_query) &&
+            (view.root.empty() || indexed_root(wide(task.display_path()),root_index)==view.root);
     };
-    const bool filter_values=!query.empty() || !view.task_root.empty();
+    const bool filter_values=!query.empty() || !view.root.empty();
+    struct Candidate {
+        Entry row;
+        std::unique_ptr<TaskEvent> task;
+        size_t retained() const {
+            return task?row.raw+sizeof(std::string)*(task->members.capacity()+task->outputs.capacity()):0;
+        }
+        auto key() const { return std::tie(row.time,row.offset); }
+    };
+    std::vector<Candidate> candidates;
     std::optional<RunReader> live_reader;
     std::optional<Cursor> live_upper;
-    if(manifest.contains("live") && manifest["live"].is_object()) {
-        const auto& run=manifest["live"];
-        auto& live=live_reader.emplace(folder,run,run_name(run),before,revision,true);
-        if(live.unordered && live.position>=0) {
-            auto upper=Cursor{run.at("last").get<int64_t>(),live.name,UINT64_MAX};
+    if(manifest->live) {
+        const auto& run=*manifest->live;
+        auto& live=live_reader.emplace(folder,run,before,revision,true);
+        if(run.unordered && live.position>=0) {
+            auto upper=Cursor{run.last,run.name,UINT64_MAX};
             live_upper=before?std::min(upper,*before):upper;
         }
     }
@@ -398,29 +453,35 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
         // Defer that scan until the run can contribute ahead of history.
         if(live_upper && (history.empty() || history.front().key<=*live_upper)) {
             auto& live=*live_reader;
-            // Keep at most one page of live candidates. Only filters on record
-            // contents need decoding before the merge with historical runs.
-            auto newer=[](const Entry& a,const Entry& b) { return std::tie(a.time,a.offset)>std::tie(b.time,b.offset); };
-            live.selected.reserve(PageRows+1);
-            while(live.position>=0) {
+            // Keep one page plus a lookahead. Reuse matching decoded tasks
+            // within a page's byte budget. Larger records still stream on demand.
+            auto newer=[](const Candidate& a,const Candidate& b) { return a.key()>b.key(); };
+            size_t retained=0;
+            candidates.reserve(PageRows+1);
+            for(;live.position>=0;live.previous()) {
                 if((++scanned&63)==0 && cancelled && cancelled()) return Json();
-                auto key=live.key(); auto row=live.current;
-                if((!before || key<*before) && (live.selected.size()<PageRows+1 || newer(row,live.selected.front())) && matches_entry(row)) {
-                    if(!filter_values || matches_value(live.value(buffers))) {
-                        if(live.selected.size()==PageRows+1) {
-                            std::pop_heap(live.selected.begin(),live.selected.end(),newer);
-                            live.selected.pop_back();
-                        }
-                        live.selected.push_back(row);
-                        std::push_heap(live.selected.begin(),live.selected.end(),newer);
-                    }
+                if((before && live.key()>=*before) || !matches_entry(live.current)) continue;
+                Candidate next{live.current,{}};
+                const bool full=candidates.size()==PageRows+1;
+                if(full && !newer(next,candidates.front())) continue;
+                if(filter_values) {
+                    auto task=live.value(buffers);
+                    if(!matches_value(task)) continue;
+                    if(next.row.raw) next.task=std::make_unique<TaskEvent>(std::move(task));
                 }
-                live.previous();
+                if(full) {
+                    std::pop_heap(candidates.begin(),candidates.end(),newer);
+                    retained-=candidates.back().retained();
+                    candidates.pop_back();
+                }
+                if(next.retained()>PageBytes-retained) next.task.reset();
+                retained+=next.retained();
+                candidates.push_back(std::move(next));
+                std::push_heap(candidates.begin(),candidates.end(),newer);
             }
-            std::sort_heap(live.selected.begin(),live.selected.end(),newer);
-            std::reverse(live.selected.begin(),live.selected.end());
-            live.filtered=true; live.position=int64_t(live.selected.size())-1;
-            if(live.position>=0) live.current=live.selected.back();
+            std::sort(candidates.begin(),candidates.end(),[](const Candidate& a,const Candidate& b){return a.key()<b.key();});
+            live.position=int64_t(candidates.size())-1;
+            if(!candidates.empty()) live.current=candidates.back().row;
             live_upper.reset();
             if(history.empty() && live.position<0) break;
         }
@@ -432,33 +493,37 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
             std::pop_heap(history.begin(),history.end(),earlier);
             auto& head=history.back();
             if(!head.reader) {
-                head.reader=std::make_unique<RunReader>(folder,*head.run,run_name(*head.run),before,revision,historical.size()==1);
+                head.reader=std::make_unique<RunReader>(folder,*head.run,before,revision,historical.size()==1);
                 if(head.reader->position<0) history.pop_back();
                 else { head.key=head.reader->key(); std::push_heap(history.begin(),history.end(),earlier); }
                 continue;
             }
             selected=head.reader.get();
         }
+        const bool prefiltered=take_live && selected->run.unordered;
         const auto advance=[&] {
+            if(prefiltered) {
+                candidates.pop_back(); --selected->position;
+                if(!candidates.empty()) selected->current=candidates.back().row;
+                return;
+            }
             selected->previous();
             if(take_live) return;
             if(selected->position<0) history.pop_back();
             else { history.back().key=selected->key(); std::push_heap(history.begin(),history.end(),earlier); }
         };
         auto cursor=selected->key(); auto record=selected->current;
-        // The unordered live run already applied both filters in its bounded
-        // selection. Decode again only when the row fits on the page.
-        if(!selected->filtered && !matches_entry(record)) { advance(); continue; }
-        const bool check_value=filter_values && !selected->filtered;
-        Json value;
-        if(check_value) {
-            value=selected->value(buffers);
-            if(!matches_value(value)) { advance(); continue; }
+        if(!prefiltered && !matches_entry(record)) { advance(); continue; }
+        std::optional<TaskEvent> decoded;
+        TaskEvent* value=prefiltered?candidates.back().task.get():nullptr;
+        if(filter_values && !prefiltered) {
+            value=&decoded.emplace(selected->value(buffers));
+            if(!matches_value(*value)) { advance(); continue; }
         }
         if(projected.size()>=PageRows || (bytes+(record.raw?record.raw:PageBytes)>PageBytes && !projected.empty())) { more=true; break; }
         // These are independent snapshots. Keep the first card for each ID.
-        if(!check_value) value=selected->value(buffers);
-        auto row=project_task(value,root_index,view.task_root,language,labels,ids);
+        if(!value) value=&decoded.emplace(selected->value(buffers));
+        auto row=project_task(*value,root_index,view.root,language,labels,ids);
         if(!row.value.is_null()) {
             needs_sort|=row.timestamp>previous_timestamp;
             previous_timestamp=row.timestamp;
@@ -479,6 +544,6 @@ Json EventLog::query(const WatchRoots& roots,const View& view,const std::string&
     rows.reserve(projected.size());
     for(auto& row:projected) rows.push_back(std::move(row.value));
     return {{"rows",std::move(rows)},{"hasMore",more},
-        {"next",more && last?Json({std::get<0>(*last),std::get<1>(*last),std::get<2>(*last)}).dump():std::string()}};
+        {"next",more && last?encode_cursor(*last):std::string()}};
 }
 }

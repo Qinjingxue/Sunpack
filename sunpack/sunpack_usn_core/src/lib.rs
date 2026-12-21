@@ -20,3 +20,16 @@ pub const SERVICE_NAME_ENV: &str = "SUNPACK_WATCH_BROKER_SERVICE_NAME";
 pub const PIPE_NAME_ENV: &str = "SUNPACK_WATCH_BROKER_PIPE_NAME";
 pub const TEST_SERVICE_NAME_PREFIX: &str = "SunPackWatchBrokerTest_";
 pub const TEST_PIPE_NAME_PREFIX: &str = r"\\.\pipe\SunPack.WatchBroker.Test.";
+
+// Both built-in service names and validated volume GUIDs are fixed ASCII.
+#[cfg(any(feature = "client", feature = "journal"))]
+const fn wide_ascii<const N: usize>(value: &str) -> [u16; N] {
+    assert!(value.len() + 1 == N);
+    let mut output = [0; N];
+    let mut index = 0;
+    while index < value.len() {
+        output[index] = value.as_bytes()[index] as u16;
+        index += 1;
+    }
+    output
+}

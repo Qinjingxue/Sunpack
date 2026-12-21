@@ -23,8 +23,29 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     let shared_input = Arc::new(input.clone());
     let mut checkpoint = InputCheckpoint::create(&source, Arc::clone(&shared_input), &result, &generations, None).unwrap();
     assert!(Arc::ptr_eq(&shared_input, &checkpoint.retained_input(input.clone())));
-    checkpoint.install_report(state.clone());
-    let checkpoint: InputCheckpoint = serde_json::from_slice(&serde_json::to_vec(&checkpoint).unwrap()).unwrap();
+    checkpoint.install_report(state);
+    let stored = StoredCheckpoints::for_retry(std::slice::from_ref(&checkpoint));
+    assert!(Arc::ptr_eq(&stored.recovery()[0].input, &shared_input));
+    // Exercise both storage boundaries. Optional fields before the reported
+    // failure must not shift the remaining fields when the journal is packed.
+    use crate::watch_store::{EntryRecord, EntryStatus, NativeWatchOperations, NativeWatchState};
+    use crate::wal::{self, Kind};
+    let dir = crate::test_support::Directory::new("recovery-receipt");
+    let journal = dir.0.join("receipt.wal");
+    let snapshot = dir.0.join("receipt.snapshot");
+    let mut entry = EntryRecord::fixture(&input.entry_path, EntryStatus::FailedTerminal, 7);
+    entry.input_checkpoints = stored;
+    let mut ops = NativeWatchOperations::empty();
+    ops.put_entry(Arc::new(entry));
+    let mut bytes = wal::file_header(Kind::TaskWal).to_vec();
+    wal::append_frame(&mut bytes, &mut Vec::new(), 1, |out| ops.encode(out)).unwrap();
+    fs::write(&journal, bytes).unwrap();
+    let replay = NativeWatchState::new();
+    replay.replay_segment(&journal, 0, 1).unwrap();
+    replay.capture(1).write(&snapshot).unwrap();
+    let restored = NativeWatchState::new();
+    restored.load_snapshot(&snapshot).unwrap();
+    let checkpoint = restored.entry(&input.entry_path).unwrap().input_checkpoints.recovery()[0].clone();
     let mut resumed = input.clone(); resumed.logical_name = "changed display".into();
     let state = InputCheckpoint::report_state(&resumed, &result, Some(&output), Some(&checkpoint), 1, 7).unwrap();
     assert_eq!(state.position, 4);
@@ -49,9 +70,7 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     let mut bytes = Vec::new();
     serde_json::to_writer(&mut bytes, &view).unwrap();
     assert_eq!(visits.get(), 1);
-    let streamed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    let report = recovery.report(render);
-    assert_eq!(streamed, report);
+    let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(report["inputs"][0]["position"], 4);
     assert_eq!(report["inputs"][0]["files_written"], 3);
     assert_eq!(report["inputs"][0]["bytes_written"], 17);
@@ -63,13 +82,13 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     let mut hinted = checkpoint.clone();
     let facts = &mut Arc::make_mut(&mut hinted.input).analysis;
     facts.missing_volume_evidence = Some("seven_zip_start_header_length".into());
-    let hinted_report = InputRecovery::capture(&[hinted.clone()], &source, None, None, 1, false, true)
-        .unwrap().report(render);
+    let report_json = |recovery: &InputRecovery| serde_json::to_value(recovery.report_view(render)).unwrap();
+    let hinted_report = report_json(&InputRecovery::capture(
+        std::slice::from_ref(&hinted), &source, None, None, 1, false, true).unwrap());
     assert_eq!(hinted_report["inputs"][0]["blockers"], serde_json::json!([]));
     let facts = &mut Arc::make_mut(&mut hinted.input).analysis;
     facts.origin = crate::io::archive_state::AnalysisOrigin::Relations;
-    let confirmed_report = InputRecovery::capture(&[hinted], &source, None, None, 1, false, true)
-        .unwrap().report(render);
+    let confirmed_report = report_json(&InputRecovery::capture(&[hinted], &source, None, None, 1, false, true).unwrap());
     assert_eq!(confirmed_report["inputs"][0]["blockers"], serde_json::json!(["missing_volume"]));
     // Same-request replacement keeps the first checkpoint until a result
     // with the same logical ID overwrites it. Name/mode changes alone do
@@ -92,7 +111,7 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
         super::super::TaskStatus::Failed);
     let changed_id = InputRecovery::capture(&[checkpoint.clone(), replaced],
         &source, None, None, 1, true, true).unwrap();
-    let changed_report = changed_id.report(render);
+    let changed_report = report_json(&changed_id);
     assert_eq!(changed_report["input_count"], 1);
     assert_eq!(changed_report["inputs"].as_array().unwrap().len(), 2);
     assert_eq!(changed_report["inputs"][0]["complete"], false);
@@ -101,7 +120,7 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     let mut relocated = recovery.as_ref().clone();
     let parent = output.parent().unwrap();
     relocated.relocate_flatten(parent, &output, parent);
-    let relocated_report = relocated.report(render);
+    let relocated_report = report_json(&relocated);
     let relocated_output = relocated_report["inputs"][0]["output_dir"].as_str().unwrap();
     assert_eq!(Path::new(relocated_output), parent);
     assert_eq!(relocated_report["inputs"][0]["archive_input"]["entry_path"], input.entry_path);
@@ -111,9 +130,10 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     cleared.output.clear();
     let cleared = InputRecovery::capture(&[cleared], &source, None, Some(&output), 7, true, true).unwrap();
     assert!(cleared.retry_output().is_none());
-    assert_eq!(cleared.report(render)["output_dir"], "");
-    assert_eq!(cleared.report(render)["inputs"][0]["files_written"], 3);
-    assert_eq!(cleared.report(render)["inputs"][0]["recovered_complete_files"], 0);
+    let cleared = report_json(&cleared);
+    assert_eq!(cleared["output_dir"], "");
+    assert_eq!(cleared["inputs"][0]["files_written"], 3);
+    assert_eq!(cleared["inputs"][0]["recovered_complete_files"], 0);
     fs::remove_file(source).unwrap();
 }
 
@@ -142,7 +162,6 @@ fn partial_retry_requires_fixed_mapping_and_facts_but_complete_admits_alternativ
         (key.clone(), capture_file_generation(&source).unwrap()),
     ]);
     let complete = InputCheckpoint {
-        schema_version: SCHEMA_VERSION,
         carrier: source.clone(),
         input: Arc::new(input.clone()), report: None,
         sources: vec![SourceGeneration {

@@ -34,7 +34,7 @@ fn only_ready_peer_set_or_content_changes_advance_the_layout_revision() {
     assert!(!table.admit_member(middle, true, None));
     let baseline = FileBaseline { size: 42, mtime: 10.0, file_id: FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 };
     table.set_generated(middle, baseline);
-    table.rows.get_mut(middle).unwrap().remember_observation(baseline, true);
+    table.rows.get_mut(middle).unwrap().remember_observation(middle, baseline, true);
     table.insert_row(middle.into(), DirectoryEntryRecord { is_dir: true, ..file(middle) }, CatalogInput::Scan);
     assert!(table.buckets["beta"].ready_revision > updated);
     assert!(table.rows[middle].observation.is_none());
@@ -52,13 +52,13 @@ fn unchanged_close_still_ends_saved_phase_without_relearning_cadence() {
     observation.quiet.tentative = 4.0;
     observation.quiet.last = Some(10.0);
     let mut row = CatalogRow {
-        parent: Arc::from("C:\\watch"), name: "input.zip".into(),
+        parent: Arc::from("C:\\watch"), spelling: None,
         size: 42, mtime_ns: 0, flags: HAS_SIZE | HAS_MTIME,
         cheap_anchor: None, observation: Some(Box::new(observation)),
     };
     // Main skips activity learning for unchanged forced retries, but its
     // ordinary observation publication still honors an explicit CLOSE.
-    assert!(!row.remember_observation(baseline, true));
+    assert!(!row.remember_observation(r"c:\watch\input.zip", baseline, true));
     let saved = row.observation.as_ref().unwrap();
     assert_eq!((saved.quiet.seconds, saved.quiet.cadence), (2.0, 1.0));
     assert_eq!(saved.quiet.last, None);

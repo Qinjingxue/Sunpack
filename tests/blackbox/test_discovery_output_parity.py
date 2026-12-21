@@ -12,6 +12,7 @@ import zipfile
 import pytest
 
 from tests.helpers.package import wait_for
+from tests.helpers.real_archives import zip_bytes
 
 
 def test_deep_rejects_unproven_streams(package, tmp_path):
@@ -131,18 +132,22 @@ def test_flat_output_with_long_name_does_not_need_flatten_work_path(package, tmp
     assert (output / source.stem / "item.txt").read_bytes() == b"payload"
 
 
-def test_extract_uses_deepest_flattened_directory_name_from_config(package, tmp_path):
-    # Exercise the real CLI config-to-publish path with an ordinary ZIP.
-    source = tmp_path / "Archive.zip"
-    with zipfile.ZipFile(source, "w") as archive:
-        archive.writestr("Wrapper/项目名/asset.txt", b"payload")
+@pytest.mark.parametrize("naming", ["inner", "outer"])
+def test_extract_flattens_plain_and_recursive_outputs_with_configured_name(package, tmp_path, naming):
+    # The original stem fits NTFS but appending the work suffix would not.
+    source = tmp_path / ("a" * 248 + ".zip")
+    source.write_bytes(zip_bytes({"Wrapper/项目名/asset.txt": b"payload"}))
+    nested = tmp_path / "Nested.zip"
+    nested.write_bytes(zip_bytes({"Wrap/child.zip": zip_bytes({"Leaf/data.txt": b"nested"})}))
 
-    package.configure(post_extract={"flatten_directory_name": "inner"})
+    package.configure(post_extract={"flatten_directory_name": naming})
     output = tmp_path / "out"
-    report = package.json("extract", "-r", "1", "-o", output, source)
+    report = package.json("extract", "-r", "*", "-o", output, source, nested)
     assert report["summary"]["cleanup_results"] == []
-    assert {path.name for path in output.iterdir()} == {"项目名"}
-    assert (output / "项目名" / "asset.txt").read_bytes() == b"payload"
+    plain_name, nested_name = ("项目名", "Leaf") if naming == "inner" else (source.stem, nested.stem)
+    assert {path.name for path in output.iterdir()} == {plain_name, nested_name}
+    assert (output / plain_name / "asset.txt").read_bytes() == b"payload"
+    assert (output / nested_name / "data.txt").read_bytes() == b"nested"
 
 
 def test_carrier_retains_both_branches_while_nested_password_is_missing(package, tmp_path):

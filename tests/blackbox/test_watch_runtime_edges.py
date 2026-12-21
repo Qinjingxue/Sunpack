@@ -25,20 +25,32 @@ def test_rootless_watch_restores_foreground_process_priority(package, tmp_path):
     assert package.runtime_owner().nice() == psutil.NORMAL_PRIORITY_CLASS
 
 
-def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_path):
+@pytest.mark.parametrize("naming", ["inner", "outer"])
+def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_path, naming):
     watched = tmp_path / "input"
     watched.mkdir()
     archive = watched / "carrier.zip"
     output = tmp_path / "out"
-    delivery = output / "carrier"
-    first = delivery / "wrapper/inner/file000.proof"
+    delivery = output / ("inner" if naming == "inner" else "carrier")
+    first = output / "carrier/wrapper/inner/file000.proof"
     expected = {f"file{i:03}.proof": str(i).encode() for i in range(800)}
+    # Raw tails published before the blocked move must survive the parent
+    # rename. A same-byte replacement while stopped must lose that permission.
+    heads = []
+    for name in ("intact", "replaced"):
+        payload = tmp_path / f"{name}.payload"
+        payload.write_bytes(name.encode() * 600)
+        subprocess.run([str(package.tools / "7z.exe"), "a", "-t7z", "-mx=0", "-v3k",
+                        str(tmp_path / f"{name}.7z"), str(payload)], check=True, capture_output=True)
+        head, tail = sorted(tmp_path.glob(f"{name}.7z.*"))
+        heads.append(head)
+        expected[tail.name] = tail.read_bytes()
     with zipfile.ZipFile(archive, "w") as writer:
         for name, content in expected.items():
             writer.writestr(f"wrapper/inner/{name}", content)
     package.configure(
         recursive_extract=1,
-        post_extract={"archive_cleanup_mode": "d", "flatten_single_directory": True, "flatten_directory_name": "outer"},
+        post_extract={"archive_cleanup_mode": "d", "flatten_single_directory": True, "flatten_directory_name": naming},
     )
     package.json("watch", "add", watched, "-o", output)
 
@@ -59,10 +71,21 @@ def test_watch_recovers_blocked_flatten_after_all_readers_close(package, tmp_pat
         with package.watch_session():
             assert first.is_file() and archive.exists()
 
+    replaced = first.parent / "replaced.7z.002"
+    replaced.rename(tmp_path / "original-tail")
+    replaced.write_bytes(expected[replaced.name])
     with package.watch_session():
         wait_for(lambda: not archive.exists(), "recovered layout and source retirement", timeout=20)
-    assert (delivery / first.name).stat().st_ino == file_id
-    assert {path.name: path.read_bytes() for path in delivery.iterdir()} == expected
+        assert list(output.iterdir()) == [delivery]
+        assert (delivery / first.name).stat().st_ino == file_id
+        assert {path.name: path.read_bytes() for path in delivery.iterdir()} == expected
+        for head in heads:
+            head.rename(watched / head.name)
+        package.await_watch_event("suspended_missing_volume", path=heads[1].name)
+        wait_for(lambda: any(output.rglob("intact.payload")), "recovered generated tail")
+    assert [p.read_bytes() for p in output.rglob("intact.payload")] == [(tmp_path / "intact.payload").read_bytes()]
+    assert not list(output.rglob("replaced.payload"))
+    assert (delivery / replaced.name).read_bytes() == expected[replaced.name]
 
 
 def test_watch_rearms_the_root_object_after_rename_and_recreation(package, tmp_path):

@@ -31,7 +31,11 @@ sunpack.exe <command> [options] [paths...]
 
 `extract` と `scan` では通常メッセージを標準出力、エラーを標準エラー出力に書きます。`-j` はテキストメッセージの代わりに `command`、`inputs`、`summary`、`errors`、`items`、`tasks`、`logs` を持つ JSON を出力します。スキャンエラーが発生しても、読み取れる入力の処理は続きます。
 
+`scan`、`extract`、`watch add`、`watch remove` の `inputs.paths` には、実際に使用した絶対パスが入ります。パスの解決前にエラーが発生すると、`inputs` が空になることがあります。数値の `-r` は `inputs.config_overrides.recursive_extract` に十進文字列として出力します。
+
 アーカイブ処理の失敗は `failed_count`、無効な入力は `input_error_count`、ファイルシステムのスキャンエラーは `scan_error_count` に集計されます。スキャン診断の詳細はレポートあたり最大 100 件（ディレクトリあたり最大 20 件）で、超過分は件数だけを報告します。タスク結果はこの上限と独立しています。`extract -j` は `tasks[].failures` に処理と入力の失敗を、`scan -j` は `items[].error` と `items[].error_kind` に論理アーカイブのエラーを出力します。保持した部分出力は `summary.recovered_outputs` に列挙されます。
+
+`extract -j` の集計値は `summary` に、スキャンエラーの詳細は `summary.scan_failures` に出力します。復旧した出力の `warning_index` は、対応する警告を `tasks[0].failures` 内の 0 から始まる位置で示します。
 
 前景の `extract`・`scan` は高いプロセス優先度で動作します。最後の前景処理が終わると、Watch の稼働中はそのアイドル期限まで優先度を維持し、それ以外は即時に `runtime.process_mode` に戻ります。
 
@@ -86,6 +90,8 @@ sunpack.exe watch list
 sunpack.exe daemon start
 ```
 
+`watch add -j` は追加、更新、拒否したパスをそれぞれ `summary.added`、`summary.updated`、`summary.rejected` に出力します。`watch remove -j` は削除したパスを `summary.removed` に出力します。監視プロセスの実行中は `summary.apply` に `applied` と `generation` が入り、停止中は `null` になります。
+
 監視フォルダーはデータディレクトリの `sunpack_watch_roots.txt` に保存します。列の順序は `入力フォルダー | 出力ルート | deep_detect | initial_scanned | recursive | enabled` です。
 
 ```text
@@ -95,7 +101,7 @@ F:\Incoming | . | true | false | true | true
 G:\Incoming | | true | false | false | false
 ```
 
-出力列を空にするとアーカイブの隣に展開します。相対出力は対応する入力フォルダーを基準に絶対パスとして保存します。監視ルートは NTFS または読み取り可能な USN Journal のある ReFS を使います（NTFS にも読み取り可能な USN Journal が必要です）。`deep_detect` と `recursive` の既定は `false`。深度検出を選んだルートではファイルシステムのスキャンフィルターを無効にし、再帰展開・パスワード再試行・復旧にもそのルートの設定を適用します。
+出力列を空にするとアーカイブの隣に展開します。相対出力は対応する入力フォルダーを基準に絶対パスとして保存します。監視の入力と出力の両方に、拡張属性（EA）をサポートする NTFS または ReFS ボリュームが必要です。入力ボリュームには読み取り可能な USN Journal も必要です。`deep_detect` と `recursive` の既定は `false`。深度検出を選んだルートではファイルシステムのスキャンフィルターを無効にし、再帰展開・パスワード再試行・復旧にもそのルートの設定を適用します。
 
 `initial_scanned` が空または `false` のフォルダーは初回スキャンの候補をキューに入れた後で `true` に更新します。入力の変更でリセットし、出力先や深度検出設定だけの変更では保持します。スキャン済みルートの停止中の変化は USN で復旧します。 `enabled=false` は該当フォルダーの監視を停止します。
 
@@ -147,6 +153,8 @@ sunpack.exe config edit
 既定のテキストエディターでユーザー設定を開きます。
 
 `show` は有効な設定を出力し、`validate` は JSON、フィールド値、検出ルール名とその設定を確認します。 `-j` で JSON を出力します。[設定ガイド](configuration.md) も参照してください。
+
+設定を読み込むと、`config validate -j` はルールの検証結果を `items[0].ok` と `items[0].errors` に出力します。読み込みに失敗した場合は `items` が空になり、最上位の `errors` に原因が入ります。
 
 ## doctor
 

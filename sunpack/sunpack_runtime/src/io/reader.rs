@@ -5,7 +5,6 @@ use crate::io::resource_lifecycle::{ResourceRoots, TrackedFile};
 use crate::password::attempts::AttemptCache;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::hash::{Hash, Hasher};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Deref;
 use std::path::Path;
@@ -301,7 +300,7 @@ struct ReaderCounters {
 }
 
 impl ManagedReader {
-    pub(super) fn validate_cached_range(&self, offset: u64, len: usize) -> io::Result<()> {
+    pub(crate) fn validate_cached_range(&self, offset: u64, len: usize) -> io::Result<()> {
         self.source.validate_cached_range(offset, len)
     }
     pub(crate) fn read_view(&self) -> Option<&Arc<super::view::ReadView>> { self.source.read_view() }
@@ -674,28 +673,19 @@ struct FileSource {
 
 impl Drop for FileSource {
     fn drop(&mut self) {
-        let manager = manager();
-        if let Ok(mut handles) = manager.handles.lock() {
+        if *self.closed.get_mut() {
+            return;
+        }
+        if let Ok(mut handles) = manager().handles.lock() {
             let path = self.identity.path.as_ref();
-            if handles.get(path).is_some_and(|source| std::ptr::eq(source.as_ptr(), self)) {
-                handles.remove(path);
-                if handles.capacity() > 256 {
-                    crate::collections::trim_map(&mut handles);
-                }
+            if handles.current.get(path).is_some_and(|source| std::ptr::eq(source.as_ptr(), self)) {
+                handles.remove_current(path);
+            } else if handles.detached.remove(&self.identity.source_id).is_some() {
+                crate::collections::trim_map(&mut handles.detached);
             }
         }
-        // Blocks are keyed by this source's generation, so no future reader
-        // can reuse them once the last in-flight reader is gone.
-        let mut shards = *self.cached_shards.get_mut();
-        while shards != 0 {
-            let index = shards.trailing_zeros() as usize;
-            shards &= shards - 1;
-            if let Ok(mut shard) = manager.cache_shards[index].lock() {
-                if shard.remove_source(self.identity.source_id) {
-                    shard.compact_stale_orders(false);
-                }
-            }
-        }
+        let shards = *self.cached_shards.get_mut();
+        let _ = self.release_blocks(shards, false);
     }
 }
 
@@ -803,16 +793,32 @@ impl FileSource {
         operation(file)
     }
 
-    fn close(&self) -> io::Result<bool> {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return Ok(false);
-        }
-        let mut file = self
-            .file
+    // The manager has already unlinked this generation. A load publishes
+    // both its shard bit and the block while holding the file read lock.
+    fn close(&self) -> io::Result<()> {
+        self.closed.store(true, Ordering::Release);
+        let file = self.file
             .write()
-            .map_err(|_| io::Error::other("reader file lock poisoned"))?;
-        let closed = file.take().is_some();
-        Ok(closed)
+            .map_err(|_| io::Error::other("reader file lock poisoned"))?
+            .take();
+        drop(file);
+        self.release_blocks(self.cached_shards.load(Ordering::Relaxed), true)
+    }
+
+    fn release_blocks(&self, mut shards: u64, release_small: bool) -> io::Result<()> {
+        let mut result = Ok(());
+        while shards != 0 {
+            let index = shards.trailing_zeros() as usize;
+            shards &= shards - 1;
+            if let Ok(mut shard) = manager().cache_shards[index].lock() {
+                if shard.remove_source(self.identity.source_id) {
+                    shard.compact_stale_orders(release_small);
+                }
+            } else {
+                result = Err(io::Error::other("shared reader cache shard poisoned"));
+            }
+        }
+        result
     }
 }
 
@@ -940,13 +946,13 @@ struct CacheEntry {
 }
 
 // Small or empty blocks also own metadata. Charge the cleanup index per
-// block even when several blocks share its canonical path and set.
+// block even when several blocks share its index set.
 const CACHE_BLOCK_METADATA_BYTES: usize = size_of::<CacheEntry>()
     + size_of::<Vec<u8>>()
     + 2 * size_of::<usize>() // Arc reference counts
     + size_of::<BlockKey>()
     + size_of::<(BlockKey, u64)>()
-    + size_of::<(u64, CachedSource)>()
+    + size_of::<(u64, SmallOrderedSet<u64>)>()
     + size_of::<u64>();
 
 struct CacheQueue {
@@ -976,22 +982,39 @@ struct CacheShard {
     entries: HashMap<BlockKey, CacheEntry>,
     // A key reserves the read. Only concurrent readers need a rendezvous.
     loads: HashMap<BlockKey, Option<Arc<BlockLoad>>>,
-    by_source: HashMap<u64, CachedSource>,
+    by_source: HashMap<u64, SmallOrderedSet<u64>>,
     hot: CacheQueue,
     general: CacheQueue,
     generation: u64,
 }
 
-struct CachedSource {
-    path: Arc<Path>,
-    // A short file usually has only one block in any given shard.
-    indices: SmallOrderedSet<u64>,
+#[derive(Default)]
+struct ReaderHandles {
+    // Only borrowers own handles. A Watch event or replacement stops sharing
+    // an old generation, but promotion must still be able to close it.
+    current: HashMap<Arc<Path>, Weak<FileSource>>,
+    detached: HashMap<u64, (Arc<Path>, Weak<FileSource>)>,
+}
+
+impl ReaderHandles {
+    fn remove_current(&mut self, path: &Path) -> Option<Weak<FileSource>> {
+        let source = self.current.remove(path)?;
+        if self.current.capacity() > 256 {
+            crate::collections::trim_map(&mut self.current);
+        }
+        Some(source)
+    }
+
+    fn detach(&mut self, source: &Arc<FileSource>) {
+        self.detached.insert(
+            source.identity.source_id,
+            (Arc::clone(&source.identity.path), Arc::downgrade(source)),
+        );
+    }
 }
 
 struct ReaderManager {
-    // Only active borrowers own a handle. The table allows concurrent readers
-    // to share one source without extending the life of a completed probe.
-    handles: Mutex<HashMap<Arc<Path>, Weak<FileSource>>>,
+    handles: Mutex<ReaderHandles>,
     cache_shards: Box<[Mutex<CacheShard>]>,
 }
 
@@ -1041,7 +1064,6 @@ impl CacheShard {
     fn insert(
         &mut self,
         key: BlockKey,
-        path: &Arc<Path>,
         data: Arc<Vec<u8>>,
         tier: CacheTier,
     ) -> Arc<Vec<u8>> {
@@ -1051,11 +1073,8 @@ impl CacheShard {
         let generation = self.generation;
         self.by_source
             .entry(key.source_id)
-            .and_modify(|source| source.indices.insert(key.index))
-            .or_insert_with(|| CachedSource {
-                path: Arc::clone(path),
-                indices: SmallOrderedSet::One(key.index),
-            });
+            .and_modify(|indices| indices.insert(key.index))
+            .or_insert(SmallOrderedSet::One(key.index));
         self.entries.insert(
             key,
             CacheEntry {
@@ -1086,18 +1105,18 @@ impl CacheShard {
         queue.stale += usize::from(source_removed);
 
         if !source_removed {
-            let source = self.by_source.get_mut(&key.source_id).expect("tracked cache source");
-            if source.indices.remove(&key.index) {
+            let indices = self.by_source.get_mut(&key.source_id).expect("tracked cache source");
+            if indices.remove(&key.index) {
                 self.by_source.remove(&key.source_id);
             }
         }
     }
 
     fn remove_source(&mut self, source_id: u64) -> bool {
-        let Some(source) = self.by_source.remove(&source_id) else {
+        let Some(indices) = self.by_source.remove(&source_id) else {
             return false;
         };
-        for &index in source.indices.iter() {
+        for &index in indices.iter() {
             let key = BlockKey { source_id, index };
             self.remove_entry(&key, true);
         }
@@ -1145,36 +1164,27 @@ impl ReaderManager {
             .handles
             .lock()
             .map_err(|_| io::Error::other("reader manager handle lock poisoned"))?;
-        let sources: Vec<_> = handles
+        let mut sources: Vec<_> = handles.current
             .extract_if(|path, _| roots.covers(path))
             .filter_map(|(_, source)| source.upgrade())
             .collect();
-        // Detached sources no longer have a table entry to retire on drop.
-        if handles.capacity() > 256 {
-            crate::collections::trim_map(&mut handles);
+        sources.extend(handles.detached
+            .extract_if(|_, (path, _)| roots.covers(path))
+            .filter_map(|(_, (_, source))| source.upgrade()));
+        if handles.current.capacity() > 256 {
+            crate::collections::trim_map(&mut handles.current);
         }
+        crate::collections::trim_map(&mut handles.detached);
         drop(handles);
-        for source in &sources {
-            source.close()?;
-        }
-        for shard in &self.cache_shards {
-            let mut shard = shard
-                .lock()
-                .map_err(|_| io::Error::other("shared reader cache shard poisoned"))?;
-            let source_ids = shard
-                .by_source
-                .iter()
-                .filter_map(|(&id, source)| roots.covers(&source.path).then_some(id))
-                .collect::<Vec<_>>();
-            if source_ids.is_empty() {
-                continue;
+
+        // Never close a tracked file or drop a live borrower under the table lock.
+        let mut result = Ok(());
+        for source in sources {
+            if let Err(error) = source.close() {
+                result = Err(error);
             }
-            for source_id in source_ids {
-                shard.remove_source(source_id);
-            }
-            shard.compact_stale_orders(true);
         }
-        Ok(())
+        result
     }
 
     fn open_file(&self, path: &Path) -> io::Result<Arc<FileSource>> {
@@ -1191,13 +1201,18 @@ impl ReaderManager {
             .handles
             .lock()
             .map_err(|_| io::Error::other("reader manager handle lock poisoned"))?;
-        let existing = match handles.get(canonical.as_path()).and_then(Weak::upgrade) {
+        let existing = handles.current.get(canonical.as_path()).and_then(Weak::upgrade);
+        let path = match existing {
             Some(source) if source.physical == physical => return Ok(source),
-            other => other,
+            Some(ref source) => {
+                handles.detach(source);
+                Arc::clone(&source.identity.path)
+            }
+            None => Arc::from(canonical),
         };
         let source = Arc::new(FileSource {
             identity: FileIdentity {
-                path: Arc::from(canonical),
+                path,
                 source_id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
             },
             physical,
@@ -1206,7 +1221,7 @@ impl ReaderManager {
             closed: AtomicBool::new(false),
             attempts: OnceLock::new(),
         });
-        handles.insert(Arc::clone(&source.identity.path), Arc::downgrade(&source));
+        handles.current.insert(Arc::clone(&source.identity.path), Arc::downgrade(&source));
         drop(handles);
         // The overlapping generation may have ended while we opened this
         // file. Drop the borrowed reference after unlocking the table.
@@ -1246,12 +1261,7 @@ impl ReaderManager {
                         source
                             .cached_shards
                             .fetch_or(1 << shard_index, Ordering::Relaxed);
-                        let block = cache.insert(
-                            key,
-                            &source.identity.path,
-                            Arc::new(data),
-                            cache_tier(source, index),
-                        );
+                        let block = cache.insert(key, Arc::new(data), cache_tier(source, index));
                         waiters = cache.retire_block_load(&key);
                         Ok(block)
                     });
@@ -1292,15 +1302,17 @@ impl ReaderManager {
         source
             .cached_shards
             .fetch_or(1 << shard_index, Ordering::Relaxed);
-        Ok(shard.insert(key, &source.identity.path, data, tier))
+        Ok(shard.insert(key, data, tier))
     }
 
 }
 
 fn cache_shard_index(key: &BlockKey) -> usize {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    key.hash(&mut hasher);
-    hasher.finish() as usize & (CACHE_SHARDS - 1)
+    // Stripe consecutive blocks and first reads of consecutive files evenly.
+    // A multiplicative offset keeps power-of-two strides from hitting one lock.
+    let group = key.index / CACHE_SHARDS as u64;
+    let skew = group.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - CACHE_SHARDS.ilog2());
+    (key.source_id ^ key.index ^ skew) as usize & (CACHE_SHARDS - 1)
 }
 
 fn cache_tier(source: &FileSource, index: u64) -> CacheTier {
@@ -1336,9 +1348,8 @@ pub(crate) fn clear_idle_reader_bookkeeping() {
     // Source and load teardown already removes the entries. Only release the
     // small tables kept for reuse, leaving concurrent readers untouched.
     if let Ok(mut handles) = manager.handles.lock() {
-        if handles.is_empty() {
-            handles.shrink_to_fit();
-        }
+        crate::collections::trim_map(&mut handles.current);
+        crate::collections::trim_map(&mut handles.detached);
     }
     for shard in &manager.cache_shards {
         if let Ok(mut shard) = shard.lock() {
@@ -1354,15 +1365,18 @@ pub(crate) fn invalidate_reader_path<P: AsRef<Path>>(path: impl FnOnce() -> P) {
     let Some(manager) = MANAGER.get() else { return };
     // A catalog replay can visit every file while no reader is active.
     // Only registered sources can be detached. Resolve aliases outside the lock.
-    if manager.handles.lock().unwrap_or_else(|e| e.into_inner()).is_empty() { return; }
+    if manager.handles.lock().unwrap_or_else(|e| e.into_inner()).current.is_empty() { return; }
     let path = path();
     let path = std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf());
     let mut handles = manager.handles.lock().unwrap_or_else(|e| e.into_inner());
     // Do not close a source used by an older request. Its late block loads
     // carry its source id and cannot repopulate the new source's cache.
-    if handles.remove(path.as_path()).is_some() && handles.capacity() > 256 {
-        crate::collections::trim_map(&mut handles);
+    let previous = handles.remove_current(&path).and_then(|source| source.upgrade());
+    if let Some(source) = &previous {
+        handles.detach(source);
     }
+    drop(handles);
+    drop(previous);
 }
 
 fn manager() -> &'static ReaderManager {

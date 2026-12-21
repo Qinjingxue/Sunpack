@@ -121,7 +121,7 @@ pub(crate) fn owned_roots(state: &OutputReservations, under: &str) -> Vec<String
         }).collect()
 }
 
-pub(crate) fn records(state: &OutputReservations, paths: &[String]) -> (ReservationMap, Arc<OutputRoots>) {
+pub(crate) fn records(state: &OutputReservations, paths: &[impl AsRef<Path>]) -> (ReservationMap, Arc<OutputRoots>) {
     // Registration stores output_path_aliases, whose keys omit the verbatim prefix.
     let keys: Vec<_> = paths.iter().map(|path| {
         crate::path_keys::normalize_windows_extended_prefix(watch_path_key(path))
@@ -157,13 +157,13 @@ pub(crate) enum Registration {
 
 // A nested create shares its ancestor's lifetime. A relocation replaces the
 // old reservation even if one of its aliases is already present.
-pub(crate) fn register(
+pub(crate) fn register<'a>(
     outputs: &OutputReservations,
-    paths: &[String],
+    paths: impl IntoIterator<Item = &'a String>,
     identities: &[&str],
     mode: Registration,
 ) -> bool {
-    let aliases: Box<[_]> = paths.iter().map(|path| {
+    let aliases: Box<[_]> = paths.into_iter().map(|path| {
         let key = watch_path_key(path);
         let spelling = (*path != key).then(|| Box::from(path.as_str()));
         OutputAlias { key: Arc::from(key), spelling }

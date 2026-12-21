@@ -165,8 +165,10 @@ void contracts() {
             // A fresh process proves persistence is not retained UI/global state.
             // Do not use the CLI launch helper: its SW_HIDE startup contract is
             // intentional for CLI tools but suppresses a GUI's first ShowWindow.
-            assert(_wspawnv(_P_WAIT,executable.c_str(),args)==0);
-            assert(saved_theme()==DWORD(choices.second));
+            // Unwind the redirected registry and temporary directory if
+            // the child fails before its own window can be presented.
+            if(_wspawnv(_P_WAIT,executable.c_str(),args)!=0 || saved_theme()!=DWORD(choices.second))
+                throw std::runtime_error("Theme session failed to persist its selection");
         }
         fs::remove_all(dir);
     } catch(...) { std::error_code error; fs::remove_all(dir,error); throw; }

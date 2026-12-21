@@ -114,9 +114,11 @@ cargo test --manifest-path sunpack/Cargo.toml --locked --workspace --profile ci
 .\run_acceptance_tests.ps1 -NoWait
 ```
 
-完整验收需从管理员 PowerShell 启动：普通测试和 Cargo 通过 Python 降权助手运行；真实满盘用例单独保留管理员令牌并串行执行。该必跑步骤没有执行用例、出现任何跳过或无法读取 JUnit 报告都记为失败，不能以全跳过冒充通过。本地 CI 不包含 VHD 验证。
+完整验收会按需提权安装临时 Watch Broker。普通测试和 Cargo 仍以交互用户身份运行，真实满盘组保留管理员令牌，最多使用 3 个并行进程。只有选择盘符、挂载和卸载镜像时需要互斥。该组没有执行用例、发生跳过或无法读取 JUnit 报告都记为失败。本地 CI 不包含 VHD 验证。
 
-在管理员 PowerShell 中运行 `.\.venv\Scripts\python.exe -m pytest tests/integration/test_disk_full_pause_resume.py` 可单独验证真实满盘。用例只写自己创建并核对卷标的 32 MiB NTFS VHDX，不占满宿主卷；结束后卸载并删除镜像。可用 `SUNPACK_SPACE_TEST_VHD_DIR` 选择镜像所在目录。测试等待实际满盘事件后才释放空间、断开客户端或关闭常驻进程，覆盖双卷独立恢复和满盘时的输出回收。
+各 pytest 会话独立管理自己的临时目录，显式指定 `--basetemp` 时沿用调用方选择。设置 `SUNPACK_GUI_TEST_BINARY` 后，验收会同时检查运行中密码库更新，以及加密分卷跨重启时的 GUI 任务状态。独立运行 `tests/gui/test_integration.py` 时还需设置 `SUNPACK_GUI_WRITER_TEST_BINARY`，指向预先构建的 Rust 测试程序，用于核对 Rust 写入与 C++ 查询。
+
+在管理员 PowerShell 中运行 `.\.venv\Scripts\python.exe -m pytest tests/integration/test_disk_full_pause_resume.py` 可单独验证真实满盘。测试创建 32 MiB 的 NTFS 或 exFAT 镜像、64 MiB 的 FAT32 镜像，核对卷标后再写入。满盘场景只填充自建的 NTFS 虚拟盘，验证双卷独立恢复和取消后清理。exFAT 和 FAT32 用于验证 CLI 输出及目录整理不依赖 USN。镜像默认位于 `.cache/test-vhd`，可用 `SUNPACK_SPACE_TEST_VHD_DIR` 指定目录。用例结束后会卸载并删除自己的镜像。验收启动时只回收所属进程已退出的测试服务和镜像。
 
 验收脚本可向 pytest 传入 `--diagnostics-dir` 保存各 worker 的测试进度。真实结构语料通过独立工具生成，pytest 不临时构建 Rust/C++ 工具。性能测量在 [benchmarks](../benchmarks/README.md)，不作为 pytest 的行为断言。
 

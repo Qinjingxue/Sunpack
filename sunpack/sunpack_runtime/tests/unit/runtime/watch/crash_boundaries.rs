@@ -72,8 +72,10 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         let base = PathBuf::from(base);
         let owner = base.join("carrier.bin");
         let root = base.join("output");
-        let destination = base.join("inner(1)");
+        let phase = std::env::var(PHASE).unwrap();
+        let outer = phase.starts_with("outer_");
         let work = base.join("work");
+        let destination = if outer { root.clone() } else { base.join("inner(1)") };
         let leaf = root.join("wrapper/inner");
         let nested = leaf.join("nested.zip");
         let settled_child = leaf.join("settled.zip");
@@ -113,37 +115,43 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             Ok(operations)
         }).unwrap();
         let deletes = [CleanupSource { recycle: false, path: owner.clone(), generation: capture_file_generation(&owner).unwrap() }];
-        FlattenPlan::new(&root, &work, &leaf, &destination).unwrap().prepare(&journal, owner_text, None,
+        let plan = Flatten::new(&root, &leaf, &destination, outer.then_some(work.as_path()));
+        FlattenPlan::new(plan).unwrap().prepare(&journal, owner_text, None,
             Some(("crashed", Some(CleanupReceipt { id: 1, sources: &deletes })))).unwrap();
-        let phase = std::env::var(PHASE).unwrap();
-        if phase == "prepared" {
+        if phase.ends_with("prepared") {
             // Windows rejects a parent-directory rename while any descendant
             // file is open, even with delete sharing. Finishing the intact
             // output must leave both recovery intent and its source intact.
             let _reader = fs::File::open(&nested).unwrap();
-            assert!(crate::io::atomic_file::rename_no_replace(&root, &work).is_err());
+            assert!(crate::io::atomic_file::rename_no_replace(&leaf, plan.staging.unwrap_or(&destination)).is_err());
             finish_flatten(&journal, root.to_str().unwrap()).unwrap();
             recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")), SOURCE_DELETE_PREFIX,
-                std::iter::once(base.as_path()), |_, _| true).unwrap();
+                std::iter::once(base.as_path()), |_, _| true);
             assert!(owner.exists());
             assert!(journal.state().runtime_record(&format!("flatten|{}", key(&root))).is_some());
+        } else if outer {
+            crate::io::atomic_file::rename_no_replace(&leaf, &work).unwrap();
+            if phase != "outer_staged" {
+                fs::remove_dir(leaf.parent().unwrap()).unwrap();
+                fs::remove_dir(&root).unwrap();
+            }
+            if phase == "outer_published" {
+                crate::io::atomic_file::rename_no_replace(&work, &destination).unwrap();
+            }
         } else {
-            crate::io::atomic_file::rename_no_replace(&root, &work).unwrap();
-        }
-        if matches!(phase.as_str(), "published" | "rebased") {
-            crate::io::atomic_file::rename_no_replace(&work.join("wrapper/inner"), &destination).unwrap();
+            crate::io::atomic_file::rename_no_replace(&leaf, &destination).unwrap();
         }
         if phase == "rebased" {
             // The wrappers are still present, so the durable intent remains
             // with outputs_rebased=true until the recovery cleanup completes.
             finish_flatten(&journal, root.to_str().unwrap()).unwrap();
             let record = journal.state().runtime_record(&format!("flatten|{}", key(&root))).unwrap();
-            assert_eq!(record["outputs_rebased"], true);
+            assert!(matches!(record, RuntimeRecord::Flatten(row) if row.outputs_rebased));
         }
         wait_for_test_process_death();
     }
 
-    for phase in ["prepared", "root_moved", "published", "rebased"] {
+    for phase in ["prepared", "published", "rebased", "outer_prepared", "outer_staged", "outer_vacated", "outer_published"] {
         let fixture = crate::test_support::Directory::new("flatten_hard_death");
         let base = &fixture.0;
         kill_test_journal_owner(module_path!(), "hard_death_recovers_flatten_publication_and_rebase_boundaries", |command| {
@@ -151,14 +159,14 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         });
         let owner = base.join("carrier.bin");
         let root = base.join("output");
-        let destination = base.join("inner(1)");
+        let destination = if phase.starts_with("outer_") { root.clone() } else { base.join("inner(1)") };
         let work = base.join("work");
         let leaf = root.join("wrapper/inner");
         for reopen in 0..2 {
             let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
             recover_flattens(&journal, journal.state().runtime_keys("flatten|"), |_| true, |_, _| {}).unwrap();
             recover_source_cleanup(&journal, &Engine::new(base.join("unused-worker.exe")), SOURCE_DELETE_PREFIX,
-                std::iter::once(base.as_path()), |_, _| true).unwrap();
+                std::iter::once(base.as_path()), |_, _| true);
             assert!(!owner.exists(), "{phase}/{reopen}: committed carrier was not cleaned up");
             assert!(!leaf.join("settled.zip").exists() && !destination.join("settled.zip").exists(),
                 "{phase}/{reopen}: pending child cleanup did not follow its output");
@@ -170,18 +178,21 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             assert_eq!(fs::read(destination.join("empty-file")).unwrap(), b"");
             assert!(fs::read_dir(destination.join("empty-dir")).unwrap().next().is_none());
             assert_eq!(fs::read(base.join("inner/alias")).unwrap(), b"pre-existing user file");
-            assert!(!root.exists());
+            assert_eq!(root.exists(), destination == root);
             assert_eq!(output_identity(destination.join("nested").to_str().unwrap()).unwrap(),
                 fs::read_to_string(base.join("identity")).unwrap());
             assert!(!work.exists(), "{phase}/{reopen}");
             assert!(journal.state().runtime_keys("flatten|").is_empty());
             let pending = journal.state().pending(owner.to_str().unwrap()).unwrap();
             assert!(recovery_output_matches(&pending, destination.to_str().unwrap()));
-            assert!(pending.active_outputs.iter().any(|(task, output)|
+            assert!(pending.outputs().active_outputs.iter().any(|(task, output)|
                 Path::new(task) == base.join("segment.bin") && Path::new(output) == destination));
-            assert!(pending.active_outputs.iter().any(|(task, output)|
+            assert!(pending.outputs().active_outputs.iter().any(|(task, output)|
                 Path::new(task) == destination.join("nested.zip") && Path::new(output) == destination.join("nested")));
-            assert!(!journal.state().owns_path(root.to_str().unwrap()));
+            // Only the recovering process reserves the live output. The
+            // second cold open reads the committed receipt without replay.
+            assert_eq!(journal.state().owns_path(destination.to_str().unwrap()), reopen == 0, "{phase}/{reopen}");
+            if destination != root { assert!(!journal.state().owns_path(root.to_str().unwrap())); }
             assert!(!journal.state().owns_path(work.to_str().unwrap()));
         }
     }
@@ -274,7 +285,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         {
             let journal = journal::Journal::open(&state_dir, 7).unwrap();
             let before = journal.frontier_seq_for_test();
-            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true).unwrap();
+            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true);
             assert_eq!(journal.frontier_seq_for_test(), before, "{case}: replay appended a WAL record");
             assert_eq!(journal.state().runtime_record(&id).is_none(), held.is_none(), "{case}: incorrect receipt status");
             if held.is_some() { assert!(source.exists()); }
@@ -291,7 +302,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         }
         {
             let journal = journal::Journal::open(&state_dir, 7).unwrap();
-            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true).unwrap();
+            recover_source_cleanup(&journal, &engine, SOURCE_DELETE_PREFIX, std::iter::once(base.as_path()), |_, _| true);
             assert!(journal.state().runtime_record(&id).is_none(), "{case}: did not settle the original receipt");
             if case != "replace_output" {
                 assert_eq!(output_identity(output.to_str().unwrap()).unwrap(),
@@ -368,7 +379,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         interrupted.put_entry(Arc::new(observed_entry(&old, EntryStatus::Interrupted)));
         scheduler.journal.commit(true, |_| Ok(interrupted)).unwrap();
         fs::write(&source, b"replacement generation with a different size").unwrap();
-        let group = Arc::new(SourceGroup { path: source.clone(),
+        let group = Arc::new(TaskGroup { multipart: true, path: source.to_string_lossy().into_owned(),
             members: vec![old.path.clone(), same.path.clone()] });
         let groups: HashMap<_, _> = group.members.iter().map(|path| (key(path), Arc::clone(&group))).collect();
         scheduler.hub.claims.lock().unwrap().extend(groups.keys().map(|path| (path.clone(), SmallOrderedSet::One(Arc::<str>::from("owner")))));
@@ -400,7 +411,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 fs::write(&tail, b"complete tail").unwrap();
             }
             let candidate = watch_candidate_for_path(&head, None).unwrap().unwrap();
-            let group = Arc::new(SourceGroup { path: head.clone(),
+            let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
                 members: vec![candidate.path.clone(), tail.to_string_lossy().into_owned()] });
             let mut claimed = ClaimedSources::default();
             claimed.capture(&group.members, Vec::new()).unwrap();
@@ -420,7 +431,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             if kind.is_some() {
                 let now = Instant::now();
                 let heads = scheduler.pending[&key(&tail)].quiet.admit(now, now).unwrap().unwrap();
-                assert_eq!(heads.as_slice(), [head]);
+                assert!(heads.iter().eq([&head]));
             }
             assert_eq!(scheduler.catalog.observation(tail.to_str().unwrap()).unwrap().baseline.size, 13);
         }

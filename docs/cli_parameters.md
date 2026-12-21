@@ -49,13 +49,15 @@ These options apply to `extract` and `scan`:
 
 `password show` supports only `-j` plus the password input options; `config` supports `-j`. JSON results use a unified outer set of fields: `command`, `inputs`, `summary`, `errors`, `items`, `tasks`, `logs`; each command fills `items` or `tasks` according to its own semantics.
 
+When `scan`, `extract`, `watch add` or `watch remove` returns `inputs.paths`, these are the resolved paths used by the command. If setup fails before resolving the paths, `inputs` can be empty. Numeric `-r` overrides in `inputs.config_overrides.recursive_extract` use decimal strings.
+
 For `extract` and `scan`, normal text goes to stdout and errors go to stderr. `[Scan error]` identifies filesystem scan failures; `[Extraction failed]` identifies archive processing failures. `[Scan incomplete]` means some paths could not be read and the discovered results may be incomplete. Readable inputs are still processed. `-j` emits the JSON result without these text messages.
 
 JSON `summary.scan_error_count` counts distinct filesystem scan failures in the report. Each diagnostic records the affected path, filesystem operation, and error detail.
 
 `extract -j` reports archive and input failures in `tasks[].failures`. `scan -j` reports a logical archive error as `items[].error` and `items[].error_kind`; it does not expose the internal worker evidence or recovery preview. Scan fields are sparse: byte ranges appear for range inputs or embedded extents, and volume fields only for actual volume layouts or confirmed missing volumes. Internal unknown completeness is omitted; unresolved volume attempt plans use `pending` (or `missing` when confirmed). Retained extraction outputs are listed in `summary.recovered_outputs`.
 
-For `extract`, `summary.failed_count` and each attempt's `failed_count` count archive processing failures. `input_error_count` separately counts invalid inputs, such as an unsupported filesystem object. These use `[Input error]` in text output. Attempts also include `scan_error_count` and `input_error_count`. Filesystem diagnostic details are stored once in `summary.scan_failures`. Each attempt's `failures` contains archive and input failures. Classification uses structured failure kinds and target results. All error categories remain in `errors` and cause a nonzero exit code, even when other archives succeed.
+For `extract -j`, `summary` holds all batch counts. `failed_count` counts failed archives, `input_error_count` counts invalid inputs such as unsupported filesystem objects, and `scan_error_count` counts filesystem scan errors. Text output labels invalid inputs with `[Input error]`. Scan details appear in `summary.scan_failures`. All three error categories appear in `errors` and cause a nonzero exit code even when other archives succeed. A recovered output with a `warning_index` points to the corresponding entry in `tasks[0].failures`, counting from zero.
 
 ## extract
 
@@ -142,6 +144,8 @@ Usage:
 sunpack.exe watch <add|remove|list|enable|disable|reload|relog|status> [options]
 ```
 
+`watch add -j` reports paths in `summary.added`, `summary.updated` and `summary.rejected`. `watch remove -j` uses `summary.removed`. When Watch is running, `summary.apply` contains `applied` and `generation`. Otherwise it is `null`.
+
 Monitored roots are stored in `sunpack_watch_roots.txt` inside the program resource directory. The format is `input directory | output root | deep_detect | initial_scanned | recursive | enabled`. Set the final column to `true` to monitor the folder or `false` to keep it disabled.
 
 ```text
@@ -151,7 +155,7 @@ F:\Incoming | . | true | false | true | true
 G:\Incoming | | true | false | false | false
 ```
 
-With an empty output column, extraction writes beside each archive. With `-o`, a relative output path is resolved against that input directory and persisted as an absolute path. The output root may be on a different drive. `watch` only observes the direct files of each root and does not recursively watch subdirectories; the input root must be on an NTFS or ReFS volume with a readable USN Journal.
+With an empty output column, extraction writes beside each archive. With `-o`, a relative output path is resolved against that input directory and persisted as an absolute path. The output root may be on a different drive. Both input and output folders must be on NTFS or ReFS volumes with extended attributes (EA). Input volumes also need a readable USN Journal. Each root defaults to scanning its direct files. Use `-R` to include subdirectories.
 
 `deep_detect` accepts `true` or `false`; an empty value defaults to `false`. This mode belongs to the input directory. Different input roots may share an output root and use different modes. Nested extraction, password retries, and crash recovery retain the original input root and use its configured mode. Deep mode disables all filesystem scan filters for that root's requests. Editing the column triggers configuration reload; `watch reload` also applies it.
 
@@ -240,6 +244,8 @@ sunpack.exe config <show|s|validate|v|edit|e> [-j]
 | `show` / `s` | Print the effective configuration currently loaded. |
 | `validate` / `v` | Validate the JSON, field values, detection rule names, and rule configuration. |
 | `edit` / `e` | Use the default text editor to open the ordinary user configuration. |
+
+After loading the configuration, `config validate -j` reports rule validation in `items[0].ok` and `items[0].errors`. If the file could not be loaded, `items` is empty and the top-level `errors` explains why.
 
 Options:
 

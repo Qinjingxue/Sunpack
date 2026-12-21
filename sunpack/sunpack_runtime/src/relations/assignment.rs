@@ -940,15 +940,12 @@ fn competing_zip_directories(
                 let id = directory_id.get_or_init(|| {
                     distinguish.then(|| {
                         directory_identity(terminal).unwrap_or_else(|| {
-                            use crate::io::view::ViewMethod;
-                            // Preserve directory IDs already stored in Watch checkpoints.
-                            let view = match &terminal.view {
-                                None => "0".to_owned(),
-                                Some(v) if v.method == ViewMethod::Apate => v.depth.to_string(),
-                                Some(v) => format!("{}:{}", v.method, v.depth),
-                            };
-                            format!("{}|{}|{}", rows[tails[0]].path_key, view,
-                                terminal.zip_eocd_offset.unwrap_or(terminal.size))
+                            let path = &rows[tails[0]].path_key;
+                            let end = terminal.zip_eocd_offset.unwrap_or(terminal.size);
+                            match &terminal.view {
+                                None => format!("{path}|0|{end}"),
+                                Some(view) => format!("{path}|{}:{}|{end}", view.method, view.depth),
+                            }
                         }).into()
                     })
                 });

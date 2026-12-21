@@ -1,3 +1,9 @@
+impl super::NativeWatchCatalog {
+    pub(crate) fn observation(&self, path: &str) -> Option<super::NativeWatchObservation> {
+        self.observation_by_key(&crate::path_keys::path_key(path))
+    }
+}
+
 #[test]
 fn dedup_baseline_cutover_excludes_a_late_hard_link() {
     use super::*;
@@ -15,13 +21,13 @@ fn dedup_baseline_cutover_excludes_a_late_hard_link() {
     let state = crate::watch_store::NativeWatchState::new();
     let catalog = NativeWatchCatalog::new(&state, None);
     let options = NativeDirectoryScanOptions::default();
-    assert!(options.catalog_refresh(&catalog, &scope, None).unwrap().0.is_empty());
+    assert!(options.catalog_update(&catalog, &scope, None, CatalogUpdate::Refresh).unwrap().0.is_empty());
     let frozen = catalog.dedup_baseline_paths(std::iter::once(&scope));
 
     fs::hard_link(&original, &arrival).unwrap();
     fs::write(&fresh, b"new archive bytes").unwrap();
     fs::hard_link(&fresh, &fresh_alias).unwrap();
-    assert!(options.catalog_refresh(&catalog, &scope, None).unwrap().0.is_empty());
+    assert!(options.catalog_update(&catalog, &scope, None, CatalogUpdate::Refresh).unwrap().0.is_empty());
     let existing = crate::path_keys::path_key(original.to_str().unwrap());
     let refreshed = catalog.dedup_baseline_paths(std::iter::once(&scope));
     assert!(frozen.contains(existing.as_str()));
@@ -34,7 +40,7 @@ fn dedup_baseline_cutover_excludes_a_late_hard_link() {
     }
     // Reconcile the removals without sweeping the unchanged sibling or
     // confusing the newly removed hard link with its original.
-    let (errors, arrivals, removed) = options.catalog_refresh(&catalog, &scope, None).unwrap();
+    let (errors, arrivals, removed) = options.catalog_update(&catalog, &scope, None, CatalogUpdate::Refresh).unwrap();
     assert!(errors.is_empty() && arrivals.is_empty());
     assert_eq!(removed.len(), 3);
     assert_eq!(catalog.candidate_paths(&scope), [original.to_str().unwrap()]);
@@ -141,14 +147,14 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || {
         assert!(during.catalogs.try_lock().is_ok());
         assert!(during.candidate_paths(&publish_scope).is_empty());
-        let published = during.publish_outputs(&[publish_path], std::slice::from_ref(&publish_scope), &publish_options, None).unwrap();
+        let published = during.publish_outputs(&[publish_path], std::slice::from_ref(&publish_scope), &publish_options, OutputOrigin::Foreground).unwrap();
         assert_eq!(published.len(), 1);
         let targets = &published[0].1;
         assert_eq!(targets.len(), 1);
         assert_eq!(during.published_stems(&publish_scope, targets), HashSet::from([String::from("result")]));
     }))));
 
-    let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, None).unwrap();
+    let (errors, arrivals, _) = options.catalog_update(&catalog, &scope, None, CatalogUpdate::Refresh).unwrap();
     assert!(errors.is_empty());
     // Published output retains its identity baseline for ordinary admission;
     // returning it for observation does not make it a new arrival.
@@ -161,7 +167,9 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     assert!(catalog.candidate_paths(&limited_scope).is_empty());
 
     catalog.commit(false);
-    catalog.set_cursor(&scope, "root-id".into(), "volume".into(), 42, 99);
+    let mut policy = scope.clone();
+    policy.exclude_roots(["ignored", "cache"].map(|name| root.join(name).to_string_lossy().into_owned()).into_iter());
+    catalog.set_cursor(&policy, "root-id".into(), "volume".into(), 42, 99);
     let file_path = file.to_str().unwrap();
     let observation = catalog.observation(file_path).unwrap();
     catalog.remember_observation(file_path, observation.baseline, true);
@@ -170,17 +178,28 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     catalog.close();
     assert!(catalog.error().is_none());
     let reopened = NativeWatchCatalog::new(&state, Some(cache_path.to_owned()));
-    assert_eq!(reopened.cursor(&scope, "root-id"), Some(("volume".into(), 42, 99)));
-    assert!(reopened.generated_under(&scope, &path.to_ascii_uppercase()));
-    assert!(reopened.generated_under(&scope, file.to_str().unwrap()));
-    assert!(!reopened.generated_under(&scope, root.join("out").to_str().unwrap()));
+    let mut reordered = scope.clone();
+    reordered.exclude_roots(["CACHE", "ignored"].map(|name| root.join(name).to_string_lossy().into_owned()).into_iter());
+    assert_eq!(reopened.cursor(&reordered, "root-id"), Some(("volume".into(), 42, 99)));
+    assert_eq!(reopened.cursor(&scope, "root-id"), None);
+    let output_key = crate::path_keys::path_key(&path.to_ascii_uppercase());
+    assert!(reopened.generated_under_key(&scope, &output_key));
+    assert!(reopened.generated_under_key(&scope, &crate::path_keys::path_key(file_path)));
+    assert!(!reopened.generated_under_key(&scope, &crate::path_keys::path_key(root.join("out").to_str().unwrap())));
+
+    // A newly configured nested root owns its own observation. Its parent's
+    // generated baseline still matters to the original archive's retries.
+    let nested = NativeDiscoveryScope::new(path.to_owned(), None, Vec::new());
+    reopened.retain_roots(&[scope.clone(), nested]);
+    assert!(reopened.observation(file_path).is_none());
+    assert!(reopened.generated_observation(file_path).is_some());
 
     fs::remove_file(&file).unwrap();
     reopened.retire_consumed(std::iter::once(file.as_path()));
     reopened.flush().unwrap();
     drop(reopened);
     let reopened = NativeWatchCatalog::new(&state, Some(cache_path.to_owned()));
-    assert!(!reopened.generated_under(&scope, path));
+    assert!(!reopened.generated_under_key(&scope, &output_key));
     assert_eq!(reopened.path_is_directory(&scope, path), Some(true));
     drop(reopened);
     fs::remove_dir_all(cache).unwrap();
@@ -202,10 +221,10 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     let state = crate::watch_store::NativeWatchState::new();
     let catalog = NativeWatchCatalog::new(&state, None);
     let options = NativeDirectoryScanOptions::default();
-    options.catalog_baseline(&catalog, &scope, None).unwrap();
+    options.catalog_update(&catalog, &scope, None, CatalogUpdate::Adopt).unwrap();
     let original = catalog.observation(file.to_str().unwrap()).unwrap().baseline;
     fs::write(&file, b"changed while explicitly paused").unwrap();
-    options.catalog_baseline(&catalog, &scope, file.to_str()).unwrap();
+    options.catalog_update(&catalog, &scope, file.to_str(), CatalogUpdate::Adopt).unwrap();
     let adopted = catalog.observation(file.to_str().unwrap()).unwrap().baseline;
     assert_ne!(adopted.size, original.size);
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();
@@ -213,7 +232,7 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     assert!(!catalog.is_owned(file.to_str().unwrap()));
     assert!(catalog.generated_observation(file.to_str().unwrap()).is_none());
     fs::write(&file, b"a later active edit remains eligible").unwrap();
-    let (errors, arrivals, _) = options.catalog_refresh(&catalog, &scope, file.to_str()).unwrap();
+    let (errors, arrivals, _) = options.catalog_update(&catalog, &scope, file.to_str(), CatalogUpdate::Refresh).unwrap();
     assert!(errors.is_empty());
     assert_eq!(arrivals, vec![file.to_str().unwrap().to_owned()]);
     let current = crate::postprocess::watch_candidate_for_path(&file, Some(adopted.change_usn)).unwrap().unwrap();
@@ -222,7 +241,7 @@ fn paused_catalog_baseline_adopts_content_without_claiming_generated_output() {
     // earlier observation, even if the enumerated size and mtime match.
     let departing = file.clone();
     AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || fs::remove_file(departing).unwrap()))));
-    options.catalog_baseline(&catalog, &scope, None).unwrap();
+    options.catalog_update(&catalog, &scope, None, CatalogUpdate::Adopt).unwrap();
     assert!(catalog.observation(file.to_str().unwrap()).is_none());
     assert!(catalog.candidate_paths(&scope).is_empty());
     fs::remove_dir(&root).unwrap();
@@ -313,10 +332,14 @@ fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
     use super::*;
     let files = [
         ("sub/same.7z.001", 100, 1), ("sub/same.7z.002", 1, 2), ("sub/old", 1, 1),
+        ("keep.zip", 100, 2), ("keep.Z01", 1, 2), ("keep.zip.0000", 1, 2),
+        ("keep.zip.001", 1, 2), ("keep.r01", 1, 2),
+        ("good.7z", 100, 2), ("good.7z.1", 1, 2),
     ].map(|(name, size, time)| OutputFileRecord {
         path: name.into(), size, status: 1, mtime_ns: Some(time), magic: Box::default(),
     });
-    let inventory = NativeWorkerManifest::from_parts(files.into(), true, 102)
+    let total = files.iter().map(|file| file.size).sum();
+    let inventory = NativeWorkerManifest::from_parts(files.into(), true, total)
         .into_output_stats(r"C:\out", true).unwrap().inventory.unwrap();
     let (filtered, raw) = inventory.build_directory_snapshots(&NativeDirectoryScanOptions {
         probe_plain: false,
@@ -324,7 +347,10 @@ fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
         mtime_range: Some(NumericBounds { min: 2, max: 2 }),
         ..Default::default()
     }).unwrap();
-    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0]); // retain the directory
+    // Keep the directory, all three ZIP numbering schemes and the short
+    // 7z part. A RAR part with the same stem has no matching anchor.
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5, 6, 7, 9, 10]);
     assert!(raw.table.is_dir(0));
-    assert_eq!(raw.rows().filter(|&i| raw.table.relation_member_eligible(i)).collect::<Vec<_>>(), [2]);
+    assert_eq!(raw.rows().filter(|&i| raw.table.relation_member_eligible(i)).collect::<Vec<_>>(),
+        [2, 4, 5, 6, 7, 8, 9, 10]);
 }

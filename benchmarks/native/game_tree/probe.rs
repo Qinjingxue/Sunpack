@@ -13,13 +13,13 @@ use std::time::Instant;
 #[test]
 #[ignore = "run through benchmarks scan game-tree"]
 fn scan() -> Result<(), Box<dyn std::error::Error>> {
-    let roots: Vec<PathBuf> = serde_json::from_reader(BufReader::new(io::stdin().lock()))?;
+    let roots: Arc<[PathBuf]> = serde_json::from_reader(BufReader::new(io::stdin().lock()))?;
     let config = config::load(&std::env::current_dir()?)?;
     let policy = config.recursive_authorization;
     if !policy.enabled {
         return Err("recursive authorization must be enabled for this benchmark".into());
     }
-    let mut request = Request::with_config(roots, Mode::Extract, Arc::new(config), Arc::default(), Default::default());
+    let mut request = Request::with_config(roots, Mode::Extract, config, Arc::default(), Default::default());
     request.recursive = true;
     request.max_depth = 2;
 

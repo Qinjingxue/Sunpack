@@ -1,4 +1,5 @@
 //! Completion counters must survive the real event writer, per physical root.
+use serde_json::{json, Value};
 use super::*;
 use super::tests::completion_archive;
 use std::fs;
@@ -65,8 +66,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     for path in paths { fs::write(path, b"archive").unwrap(); }
     let inputs = tests::admitted_inputs(paths.into_iter().map(|path|
         watch_candidate_for_path(path, None).unwrap().unwrap()));
-    let group = |head: &Path, tail: &Path| Arc::new(SourceGroup {
-        path: head.into(),
+    let group = |head: &Path, tail: &Path| Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![head.to_string_lossy().into(), tail.to_string_lossy().into()],
     });
     let outer = group(head, tail);
@@ -75,7 +75,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     // as a live blocker. Both segments still belong in history exactly once.
     scheduler.journal.commit(false, |_| {
         let mut old = observed_entry(&inputs[&key(&peer)].candidate, EntryStatus::SuspendedMissingVolume);
-        old.failure_payload.insert("source_group".into(), json!(carrier.record()));
+        old.payload_mut().source_group = Some(Arc::clone(&carrier));
         let mut changes = crate::watch_store::NativeWatchOperations::empty();
         changes.put_entry(Arc::new(old));
         Ok(changes)
@@ -176,8 +176,7 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     for path in [&carrier, &primary, &tail, &other] {
         fs::write(path, b"source").unwrap();
     }
-    let group = Arc::new(SourceGroup {
-        path: primary.clone(),
+    let group = Arc::new(TaskGroup { multipart: true, path: primary.to_string_lossy().into_owned(),
         members: [&carrier, &primary, &tail, &other].map(|path| path.to_string_lossy().into_owned()).into(),
     });
     let groups = [&carrier, &primary, &tail, &other].into_iter()
@@ -203,12 +202,14 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     };
     let (blocked, retryable) = segments(&outcome);
     assert!(retryable);
-    let layouts: Vec<_> = blocked.as_array().unwrap().iter().map(|row|
-        json!({"path":row["path"],"members":row["members"],"multipart":row["multipart"]})).collect();
+    let layouts = blocked.iter().map(|row| TaskSegment {
+        group: row.group.clone(), ..Default::default()
+    }).collect();
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
-    let mut claim = json!(group.record());
-    claim["segments"] = json!(layouts);
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"batch","group":claim})).unwrap();
+    log.shared().submit(TaskEvent {
+        owner: Some("batch".into()), segments: Some(layouts),
+        ..TaskEvent::processing(Arc::clone(&group))
+    }).unwrap();
     log.flush().unwrap();
     let query = |name, status| project(&binary, &path, name, "", "", status)["rows"].as_array().unwrap().clone();
     let processing = query("", "taskProcessing");
@@ -219,8 +220,8 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     let watch = NativeWatchState::new();
     let candidate = watch_candidate_for_path(&primary, None).unwrap().unwrap();
     let mut entry = observed_entry(&candidate, EntryStatus::SuspendedMissingVolume);
-    entry.failure_payload.insert("source_group".into(), json!(group.record()));
-    entry.failure_payload.insert("segments".into(), blocked);
+    entry.payload_mut().source_group = Some(Arc::clone(&group));
+    entry.payload_mut().segments = Some(blocked);
     let mut changes = NativeWatchOperations::empty();
     changes.put_entry(Arc::new(entry));
     watch.apply(&changes);
@@ -232,7 +233,7 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     assert_eq!(query("", "").len(), 3);
 
     fs::remove_file(&tail).unwrap();
-    log.write(json!({"event":"candidate_departed","path":tail})).unwrap();
+    log.shared().departed(&tail.to_string_lossy(), false);
     log.flush().unwrap();
     assert_eq!(query("", "taskWaiting")[0]["parts"], json!(["carrier.bin"]));
     log.recover(&watch);
@@ -248,7 +249,10 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     ].into();
     let (finished, retryable) = segments(&outcome);
     assert!(!retryable);
-    log.write(json!({"event":"failed_terminal","path":primary,"segments":finished})).unwrap();
+    log.shared().submit(TaskEvent {
+        segments: Some(finished),
+        ..TaskEvent::fixture(TaskKind::FailedTerminal, "", &primary)
+    }).unwrap();
     log.flush().unwrap();
     drop(log);
     assert_eq!(query("", "").len(), 3);

@@ -1,5 +1,4 @@
 #include "platform.hpp"
-#include "presentation.hpp"
 #include <shobjidl.h>
 #include <shlobj.h>
 #include <xxhash.h>
@@ -36,7 +35,7 @@ std::wstring wide(std::string_view s) {
 }
 void win_error(const char* op) {
     DWORD code = GetLastError();
-    throw WinError(code,error_text("windowsFailure",{{"operation",{{"source",op}}},{"code",code}}));
+    throw WinError(code,op);
 }
 namespace {
 constexpr wchar_t GuiPreferencesKey[] = L"Software\\SunPack\\GUI";

@@ -48,7 +48,7 @@ int startup_failure_contract() {
         try { app.run(); }
         catch(const std::exception& error) {
             for(const char* language:{"en","zh"}) {
-                auto message=translated_error(error.what(),language);
+                auto message=translated_error(error,language);
                 assert(message.find(tr("stageRenderer",language))!=std::string::npos);
                 assert(message.find(tr("firstFrameFailed",language))!=std::string::npos);
             }

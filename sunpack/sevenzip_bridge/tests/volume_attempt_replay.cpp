@@ -759,9 +759,15 @@ void member_crc_rejects_a_bad_volume(const std::filesystem::path& carrier) {
     failed_plan.domains[1] = {3, 4};
     auto conflict_prefix = wire::key("discarded_volume_prefixes") + wire::array();
     append_volume_selection(conflict_prefix, 0, {0, 3});
+    // A known gap and exhaustion can both qualify the failure. SPBF maps
+    // must retain the evidence while emitting only the final classification.
+    scan.archive_input.missing_volume_number = 2;
     const auto mixed = run_fixture_request(scan);
+    const auto failure = wire::key("failure_kind");
     require(mixed.code == 1 && mixed.response.find(conflict_prefix) != std::string::npos &&
-        mixed.response.find(wire::key("failure_kind") + wire::text("password_or_volume_inconclusive")) != std::string::npos,
+        mixed.response.find(wire::key("missing_volume_evidence") + wire::text("structured_volume_gap")) != std::string::npos &&
+        mixed.response.find(failure) == mixed.response.rfind(failure) &&
+        mixed.response.find(failure + wire::text("password_or_volume_inconclusive")) != std::string::npos,
         "an inconclusive scan restored a proven ZIP contradiction or discarded a password alternative");
 
     // Place the second local record away from both Open's head read and the

@@ -5,6 +5,36 @@
 const configIndexes=new WeakMap();
 const passwordIndexes=new WeakMap();
 const historyDraftIndexes=new WeakMap();
+// Scope names are strings, while the terminal key is the enabled flag
+// (undefined for a history row). Index the full ordered scope list once.
+function passwordRecords() {
+  const root=new Map();
+  function values(record,create) {
+    let node=root;
+    if(record.scopes) for(let scope of record.scopes) {
+      if(!node.has(scope)) { if(!create) return; node.set(scope,new Map()); }
+      node=node.get(scope);
+    }
+    if(create&&!node.has(record.enabled)) node.set(record.enabled,new Map());
+    return node.get(record.enabled);
+  }
+  return {
+    get(record) { if(record) return values(record,false)?.get(record.value); },
+    set(record,value) { values(record,true).set(record.value,value); }
+  };
+}
+function samePassword(a,b) {
+  return a===b||!!(a&&b&&a.value===b.value&&a.enabled===b.enabled&&
+    (a.scopes===b.scopes||a.scopes&&b.scopes&&a.scopes.length===b.scopes.length&&a.scopes.every((s,i)=>s===b.scopes[i])));
+}
+function originalPassword(row) {
+  if(row.original!==undefined) return row.original;
+  const {id,...record}=row;
+  return record;
+}
+function sameRoot(a,b) {
+  return a.input===b.input&&a.output===b.output&&a.deep===b.deep&&a.recursive===b.recursive&&a.enabled===b.enabled;
+}
 export default {
   data() { return {
     tab:'tasks',theme:'system',themeChoice:0,appearance:'light',language:'en',texts:{},dispatch:false,requests:[],ready:false,cliBusy:false,contextMenuBusy:false,
@@ -181,14 +211,15 @@ export default {
         if(this.passwordHistory) { originals.push(p.value); continue; }
         let d=this.passwordDraft(p);
         if(d.pending) { this.deleteListedPassword(p); continue; }
-        if(!d.original) discard.push(p.id);
-        else originals.push(d.original);
+        let original=originalPassword(d);
+        if(!original) discard.push(p.id);
+        else originals.push(original);
       }
       this.discardRows('password',discard);
       if(!originals.length) return;
       let edit={scope:this.passwordHistory?this.passwords.scope:this.directorySelection,originals:originals};
       this.collectionPending=true;
-      this.send('saveRecord',{kind:'collection',key:'collection',edit:edit});
+      this.send('deletePasswords',edit);
     },
     deleteCheckedPasswords() { this.deletePasswordRows(this.shownPasswords.filter(p=>this.passwordChecked[p.id])); },
     rememberCellPointer(id,part,event) { this.cellPointer=event.button===0?{id:id,part:part,x:event.offsetX}:null; },
@@ -207,29 +238,17 @@ export default {
     searchDirectory(value) { this.directoryQuery=value; this.send('scrollTop',{id:'directoryItems'}); },
     searchConfig(value) { this.configQuery=value; this.send('scrollTop',{id:'configBlocks'}); },
     searchTasks(value) { this.taskQuery=value; this.filterTasks(); },
-    applyPasswordDelta(patch) {
-      if(patch.scope!==this.passwordScope) return;
-      // The writer already committed a verified replacement. Keep the rest of
-      // the saved-password list (and its mounted virtual rows) intact.
-      let i=this.passwords.rows.findIndex(row=>row.original===patch.original);
-      if(i<0) { this.filterPasswords(); return; } // Recover from stale UI state.
-      let rows=this.passwords.rows.slice();
-      let replacement=patch.row;
-      replacement.id=rows[i].id;
-      rows[i]=replacement;
-      this.passwords={rows:rows,scope:patch.scope};
-    },
     applyPasswords(snapshot) {
       if(snapshot.scope!==this.passwordScope) return;
       // Own save receipts rebase drafts before snapshots arrive. Preserve the
       // mounted row/input, including focus and measured height, across renames.
-      let ids=new Map(),reserved=new Set();
+      let ids=passwordRecords(),reserved=new Set();
       let remember=(original,id)=>{ let group=ids.get(original); if(!group) { group={ids:[],next:0}; ids.set(original,group); } group.ids.push(id); };
       for(let id of Object.keys(this.passwordDrafts)) { let d=this.passwordDrafts[id]; if(d.original&&d.scope===this.directorySelection) { remember(d.original,id); reserved.add(id); } }
       let history=this.isPasswordHistory(snapshot.scope);
-      if(this.passwords.scope===snapshot.scope) for(let p of this.passwords.rows) if((history||p.original)&&!reserved.has(p.id)) remember(history?p.value:p.original,p.id);
-      for(let p of snapshot.rows) if(history||p.original) {
-        let group=ids.get(history?p.value:p.original);
+      if(this.passwords.scope===snapshot.scope) for(let p of this.passwords.rows) if(!reserved.has(p.id)) remember(p,p.id);
+      for(let p of snapshot.rows) {
+        let group=ids.get(p);
         p.id=group&&group.next<group.ids.length?group.ids[group.next++]:'saved-'+(++this.passwordNext);
       }
       if(!history) {
@@ -240,7 +259,7 @@ export default {
         for(let previousRows of [this.passwordNew,this.passwords.rows])
           for(let previous of previousRows) if(byId.has(previous.id)) {
             let current=byId.get(previous.id); byId.delete(previous.id);
-            rows.push(current.original&&current.original===previous.original?previous:current);
+            rows.push(previous.original===undefined&&samePassword(current,previous)?previous:current);
           }
         for(let current of byId.values()) rows.push(current);
         snapshot.rows=rows;
@@ -352,7 +371,7 @@ export default {
     setSaveError(key,message) { let errors=Object.assign({},this.saveErrors); if(message) errors[key]=message; else delete errors[key]; this.saveErrors=errors; },
     rootDraft(r) { return this.rootDrafts[r.id]||r; },
     rootValue(d) { return {input:d.input,output:d.output,deep:d.deep,recursive:d.recursive,enabled:d.enabled}; },
-    rootDraftState(r) { return Object.assign({},r,{expected:r.original?{output:r.output,deep:r.deep,recursive:r.recursive,enabled:r.enabled}:null,baseline:JSON.stringify(this.rootValue(r)),pending:false,submitted:''}); },
+    rootDraftState(r) { return Object.assign({},r,{baseline:this.rootValue(r),pending:false,submitted:null}); },
     putRootDraft(d) { this.rootDrafts=Object.assign({},this.rootDrafts,{[d.id]:d}); },
     ensureRootDraft(r) {
       let d=this.rootDrafts[r.id];
@@ -417,7 +436,7 @@ export default {
       return rows;
     },
     commitRoots(rows,remove) {
-      let edits=[],snapshot=[],drafts=Object.assign({},this.rootDrafts),discard=[];
+      let edits=[],drafts=Object.assign({},this.rootDrafts),discard=[];
       for(let row of rows) {
         let d=Object.assign({},row.baseline===undefined?this.rootDraftState(row):row);
         d.input=d.input.trim(); d.output=d.output.trim();
@@ -427,16 +446,16 @@ export default {
           else drafts[d.id]=d;
           continue;
         }
-        let value=this.rootValue(d),sent=JSON.stringify({value:value,remove:deleting});
-        if(d.pending&&d.submitted===sent) continue;
-        if(!deleting&&d.original&&!d.pending&&JSON.stringify(value)===d.baseline) { drafts[d.id]=d; continue; }
-        drafts[d.id]=Object.assign({},d,{pending:true,submitted:sent});
-        snapshot.push({id:d.id,value:value,remove:deleting});
-        edits.push({row:d.id,operation:deleting?'delete':d.original?'save':'addMany',original:d.original,input:d.input||d.original,inputs:[d.input],output:d.output,deep:d.deep,recursive:d.recursive,enabled:d.enabled,expected:d.expected});
+        if(d.pending&&d.submitted?.remove===deleting&&sameRoot(d,d.submitted)) continue;
+        if(!deleting&&d.original&&!d.pending&&sameRoot(d,d.baseline)) { drafts[d.id]=d; continue; }
+        let edit=Object.assign(this.rootValue(d),{id:d.id,remove:deleting});
+        if(d.original) edit.expected=Object.assign({},d.baseline,{input:d.original});
+        drafts[d.id]=Object.assign({},d,{pending:true,submitted:edit});
+        edits.push(edit);
       }
       this.rootDrafts=drafts;
       this.discardRows('root',discard);
-      if(edits.length) this.send('saveRecord',{kind:'roots',key:edits[0].row,edits:edits,snapshot:snapshot});
+      if(edits.length) this.send('saveRoots',edits);
       this.pruneRootDrafts();
     },
     finishRootCell() {
@@ -480,57 +499,64 @@ export default {
     rebaseRootRequests(records) {
       let index=new Map(records.map(r=>[r.id,r]));
       this.requests=this.requests.map(request=>{
-        if(request.op!=='saveRecord'||request.payload.kind!=='roots') return request;
-        let edits=request.payload.edits.map(edit=>{
-          let r=index.get(edit.row); if(!r) return edit;
-          return Object.assign({},edit,{original:r.remove?'':r.input,input:edit.operation==='delete'?r.input:edit.input,expected:r.remove?null:{output:r.output,deep:r.deep,recursive:r.recursive,enabled:r.enabled},operation:edit.operation==='delete'?'delete':r.remove?'addMany':'save'});
+        if(request.op!=='saveRoots') return request;
+        let edits=request.payload.map(edit=>{
+          let r=index.get(edit.id); if(!r) return edit;
+          return Object.assign({},edit,{expected:r.remove?null:this.rootValue(r)});
         });
-        return Object.assign({},request,{payload:Object.assign({},request.payload,{edits:edits})});
+        return Object.assign({},request,{payload:edits});
       });
     },
     rootSaved(ack) {
       if(ack.ok&&ack.removedPasswordScopes.length) {
-        let removed=new Set(ack.removedPasswordScopes),rebased=new Map(),drafts=Object.assign({},this.passwordDrafts);
-        for(let group of ack.passwordRebases||[]) for(let previous of group.originals) rebased.set(previous,group.record?JSON.stringify(group.record):'');
+        let removed=new Set(ack.removedPasswordScopes),rebased=passwordRecords(),drafts=Object.assign({},this.passwordDrafts);
+        for(let group of ack.passwordRebases||[]) for(let previous of group.originals) rebased.set(previous,group.record);
         for(let id of Object.keys(drafts)) {
           let d=drafts[id];
           if(removed.has(d.scope)) { delete drafts[id]; if(this.passwordCell===id) this.passwordCell=''; }
-          else if(rebased.has(d.original)) drafts[id]=Object.assign({},d,{original:rebased.get(d.original)});
+          else {
+            let original=rebased.get(d.original);
+            if(original!==undefined) drafts[id]=Object.assign({},d,{original:original});
+          }
         }
         this.passwordDrafts=drafts;
         this.passwordNew=this.passwordNew.filter(p=>!removed.has(p.scope));
-        this.requests=this.requests.filter(r=>r.op!=='saveRecord'||r.payload.kind!=='passwords'||!removed.has(r.payload.edit.scope)).map(r=>{
-          if(r.op!=='saveRecord'||r.payload.kind!=='passwords'||!rebased.has(r.payload.edit.original)) return r;
-          return Object.assign({},r,{payload:Object.assign({},r.payload,{edit:Object.assign({},r.payload.edit,{original:rebased.get(r.payload.edit.original)})})});
+        this.requests=this.requests.filter(r=>r.op!=='savePassword'||!removed.has(r.payload.scope)).map(r=>{
+          if(r.op!=='savePassword') return r;
+          let original=rebased.get(r.payload.original);
+          if(original===undefined) return r;
+          return Object.assign({},r,{payload:Object.assign({},r.payload,{original:original})});
         });
       }
       if(ack.ok) this.rebaseRootRequests(ack.records);
-      let claimed=new Map(this.rootRows.map(r=>[r.identity,r.id])),records=new Map(ack.records.map(r=>[r.id,r]));
+      let claimed=new Map(this.rootRows.map(r=>[r.identity,r.id]));
       let drafts=Object.assign({},this.rootDrafts),removed=new Set(),renamed=new Map(),pendingIds=new Set(ack.pending);
-      for(let request of this.requests) if(request.op==='saveRecord'&&request.payload.kind==='roots') for(let edit of request.payload.edits) pendingIds.add(edit.row);
-      for(let sent of ack.snapshot) {
-        let d=drafts[sent.id]; if(!d) continue;
-        let current=this.rootValue(d),pending=pendingIds.has(d.id);
+      for(let request of this.requests) if(request.op==='saveRoots') for(let edit of request.payload) pendingIds.add(edit.id);
+      for(let record of ack.records) {
+        let d=drafts[record.id]; if(!d) continue;
+        let pending=pendingIds.has(d.id);
         d=Object.assign({},d,{pending:pending});
+        if(!pending) d.submitted=null;
         if(ack.ok) {
-          // Native round trips can change the payload's property order.
-          let record=records.get(d.id),submitted=this.rootValue(sent.value),same=JSON.stringify(current)===JSON.stringify(submitted);
+          let submitted=this.rootValue(record);
+          if(record.submittedInput!==undefined) submitted.input=record.submittedInput;
+          let same=sameRoot(d,submitted);
           if(record.remove) {
             removed.add(d.id);
             if(!pending&&this.rootCell!==d.id&&same) { delete drafts[d.id]; continue; }
-            d.original=''; d.expected=null;
+            d.original='';
           } else {
             let previous=d.original;
             if(d.identity!==record.identity&&claimed.get(d.identity)===d.id) claimed.delete(d.identity);
             let duplicate=claimed.has(record.identity)&&claimed.get(record.identity)!==d.id;
             if(duplicate&&!pending&&this.rootCell!==d.id&&same) { removed.add(d.id); delete drafts[d.id]; continue; }
             claimed.set(record.identity,d.id);
-            d.original=record.input; d.identity=record.identity; d.expected={output:record.output,deep:record.deep,recursive:record.recursive,enabled:record.enabled};
+            d.original=record.input; d.identity=record.identity;
             renamed.set(d.id,{original:record.input,identity:record.identity});
             if(this.directorySelection===previous&&previous!==record.input) this.selectDirectory(record.input);
             if(same&&this.rootCell!==d.id) Object.assign(d,{input:record.input,output:record.output,deep:record.deep,recursive:record.recursive,enabled:record.enabled});
           }
-          d.baseline=JSON.stringify(same?this.rootValue(d):submitted); d.submitted='';
+          d.baseline=same?this.rootValue(d):submitted;
         }
         drafts[d.id]=d;
       }
@@ -541,7 +567,7 @@ export default {
     pruneRootDrafts() {
       let ids,drafts;
       for(let d of Object.values(this.rootDrafts)) {
-        if(!d.original||d.pending||this.rootCell===d.id||JSON.stringify(this.rootValue(d))!==d.baseline) continue;
+        if(!d.original||d.pending||this.rootCell===d.id||!sameRoot(d,d.baseline)) continue;
         if(!ids) ids=new Set(this.rootRows.map(r=>r.id));
         if(!ids.has(d.id)) continue;
         if(!drafts) drafts=Object.assign({},this.rootDrafts);
@@ -594,11 +620,7 @@ export default {
           [f.id]:{lowerUnit:range.lowerUnit,upperUnit:range.upperUnit}
         });
       }
-      let text=JSON.stringify(range);
-      this.changeField(f,text);
-      // Preserve incomplete/invalid input and selected units until save succeeds.
-      let d=this.drafts[f.id]||{original:f.original,text:text,boolean:f.boolean,baselineText:f.text,baselineBoolean:f.boolean};
-      this.drafts=Object.assign({},this.drafts,{[f.id]:Object.assign({},d,{range:range})});
+      this.changeField(f,range);
       // Selecting a unit before typing a number changes only local editing state.
       let emptyUnit=(key==='lowerUnit' && !String(range.lower).trim()) ||
                     (key==='upperUnit' && !String(range.upper).trim());
@@ -615,13 +637,16 @@ export default {
     },
     changeField(f,value) {
       f=this.configField(f.id)||f;
-      let text=this.isRuleList(f)?f.original:f.text;
-      let d=this.drafts[f.id]||{original:f.original,text:text,boolean:f.boolean,choice:f.choice,baselineText:text,baselineBoolean:f.boolean};
-      if(this.saveErrors[f.id]&&this.pendingFields.indexOf(f.id)<0) { d.original=f.original; d.baselineText=text; d.baselineBoolean=f.boolean; }
-      d.text=value;
-      delete d.range;
-      let next=Object.assign({},this.drafts);
-      if(d.text===d.baselineText&&this.pendingFields.indexOf(f.id)<0) delete next[f.id]; else next[f.id]=d;
+      let pending=this.pendingFields.indexOf(f.id)>=0,next=Object.assign({},this.drafts);
+      let d=next[f.id];
+      if(!d||this.saveErrors[f.id]&&!pending) d={original:f.original};
+      if(this.isRange(f)) next[f.id]=Object.assign({},d,{range:value});
+      else if(this.isRuleList(f)) next[f.id]=Object.assign({},d,{items:value});
+      else {
+        if(d.baselineText===undefined) Object.assign(d,{baselineText:f.text,choice:f.choice});
+        if(value===d.baselineText&&!pending) delete next[f.id];
+        else next[f.id]=Object.assign({},d,{text:value});
+      }
       this.drafts=next; this.setSaveError(f.id,'');
       if(this.configQuery) this.send('refreshSearch');
     },
@@ -630,12 +655,12 @@ export default {
     putPasswordDraft(d) { this.passwordDrafts=Object.assign({},this.passwordDrafts,{[d.id]:d}); },
     ensurePasswordDraft(p) {
       let d=this.passwordDrafts[p.id];
-      if(!d) { d={id:p.id,original:p.original,value:p.value,enabled:p.enabled,scope:this.directorySelection,pending:false,error:'',submitted:''}; this.putPasswordDraft(d); }
+      if(!d) { d={id:p.id,original:originalPassword(p),value:p.value,enabled:p.enabled,scope:this.directorySelection,pending:false,error:'',submitted:null}; this.putPasswordDraft(d); }
       return d;
     },
     addPassword() {
       this.finishPasswordCell();
-      let row={id:'new-'+(++this.passwordNext),original:'',value:'',enabled:true,scope:this.directorySelection};
+      let row={id:'new-'+(++this.passwordNext),original:null,value:'',enabled:true,scope:this.directorySelection};
       this.passwordHistory=false; this.passwordHistoryTarget=''; this.passwordQuery=''; this.filterPasswords();
       this.passwordNew=this.passwordNew.concat([row]); this.ensurePasswordDraft(row);
       this.passwordCell=row.id; this.send('focusPassword',{id:row.id,part:'value',top:true});
@@ -655,7 +680,7 @@ export default {
     },
     saveHistory(p) {
       let d=this.historyDraft(p); if(d.pending) return;
-      if(!d.id) d={id:'history-'+(++this.passwordNext),original:'',value:p.value,enabled:true,historyValue:p.value,scope:this.directorySelection,pending:false,error:'',submitted:''};
+      if(!d.id) d={id:'history-'+(++this.passwordNext),original:null,value:p.value,enabled:true,historyValue:p.value,scope:this.directorySelection,pending:false,error:'',submitted:null};
       this.commitPassword(d);
     },
     beginPassword(p) {
@@ -670,20 +695,19 @@ export default {
       if(this.passwordQuery) this.send('refreshSearch');
     },
     commitPassword(d,operation) {
-      let values=d.batch?d.value.split(/\r\n|\r|\n/).filter(v=>v.length>0):[d.value];
-      if(!operation&&(!d.value.length||!values.length)) {
+      if(!operation&&(!d.value.length||(d.batch&&!/[^\r\n]/.test(d.value)))) {
         if(!d.original&&!d.pending) { this.send('discardPassword',{id:d.id}); return; }
         operation='delete';
       }
-      let scopes=d.scope?[d.scope]:[],snapshot=JSON.stringify({value:d.value,enabled:d.enabled,scopes:scopes,operation:operation||'save'});
-      if(d.pending&&d.submitted===snapshot) return;
-      if(operation!=='delete'&&d.original&&!d.pending&&!d.error) {
-        let baseline=JSON.parse(d.original);
-        if(baseline.value===d.value&&baseline.enabled===d.enabled) { this.discardPassword(d.id); return; }
+      let remove=operation==='delete';
+      if(d.pending&&d.submitted&&d.submitted.remove===remove&&d.submitted.value===d.value&&d.submitted.enabled===d.enabled) return;
+      if(!remove&&d.original&&!d.pending&&!d.error&&d.original.value===d.value&&d.original.enabled===d.enabled) {
+        this.discardPassword(d.id); return;
       }
-      d=Object.assign({},d,{pending:true,error:'',submitted:snapshot}); this.putPasswordDraft(d);
-      this.send('saveRecord',{kind:'passwords',key:d.id,snapshot:snapshot,
-        edit:{operation:operation==='delete'?(d.scope?'removeScope':'delete'):d.original?'replace':'addMany',scope:d.scope,original:d.original,value:values[0]||'',values:values,scopes:scopes,enabled:d.enabled}});
+      let submitted={value:d.value,enabled:d.enabled,remove:remove};
+      d=Object.assign({},d,{pending:true,error:'',submitted:submitted}); this.putPasswordDraft(d);
+      this.send('savePassword',{id:d.id,value:d.value,scope:d.scope,original:d.original,
+        batch:!!d.batch,remove:remove,enabled:d.enabled});
     },
     finishPasswordCell() {
       let id=this.passwordCell; if(!id) return;
@@ -707,46 +731,55 @@ export default {
     rebasePasswordRequests(id,previous,original,removed,sent) {
       let pending=false,requests=[];
       for(let r of this.requests) {
-        if(r.op!=='saveRecord'||r.payload.kind!=='passwords'||r.payload.key!==id||r.payload.edit.original!==previous) { requests.push(r); continue; }
-        if(removed&&(r.payload.edit.operation==='delete'||r.payload.edit.operation==='removeScope')) continue;
+        if(r.op!=='savePassword'||r.payload.id!==id||!samePassword(r.payload.original,previous)) { requests.push(r); continue; }
+        if(removed&&r.payload.remove) continue;
         pending=true;
-        let edit=Object.assign({},r.payload.edit,{original:original});
-        if(removed) edit.operation='addMany';
-        else if(edit.operation==='addMany') edit.operation='replace';
-        if(!removed&&sent===JSON.parse(r.payload.snapshot).value&&/[\r\n]/.test(sent)) edit.values=[JSON.parse(original).value];
-        requests.push(Object.assign({},r,{payload:Object.assign({},r.payload,{edit:edit})}));
+        let edit=Object.assign({},r.payload,{original:original});
+        if(!removed&&sent===edit.value&&edit.batch&&/[\r\n]/.test(sent)) { edit.value=original.value; edit.batch=false; }
+        requests.push(Object.assign({},r,{payload:edit}));
       }
       this.requests=requests; return pending;
     },
     passwordSaved(ack) {
-      let identities=new Map();
-      for(let r of ack.rowRebases) for(let previous of r.originals) identities.set(previous,r.original);
-      if(identities.size&&this.passwords.scope===this.passwordScope) {
+      if(ack.delta&&this.passwordScope==='@all') {
+        // Same committed record, same mounted row. A stale view needs a full snapshot.
+        let previous=this.passwordDrafts[ack.key]?.original;
+        let i=this.passwords.rows.findIndex(row=>row.id===ack.key&&samePassword(row,previous));
+        if(i<0) this.filterPasswords();
+        else {
+          let rows=this.passwords.rows.slice();
+          rows[i]=Object.assign({},ack.original,{id:ack.key});
+          this.passwords={rows:rows,scope:'@all'};
+        }
+      }
+      if(ack.rowRebases.length&&this.passwords.scope===this.passwordScope) {
+        let identities=passwordRecords();
+        for(let group of ack.rowRebases) for(let previous of group.originals) identities.set(previous,group.record);
         let changed=false,rows=this.passwords.rows.map(row=>{
-          let original=identities.get(row.original); if(!original) return row;
-          changed=true; return Object.assign({},row,JSON.parse(original),{original:original});
+          let original=identities.get(row); if(!original) return row;
+          changed=true; return Object.assign({},original,{id:row.id});
         });
         if(changed) this.passwords=Object.assign({},this.passwords,{rows:rows});
       }
       for(let rebase of ack.rebases) {
-        let draft=this.passwordDrafts[rebase.key]; if(!draft||draft.original!==rebase.previous) continue;
+        let draft=this.passwordDrafts[rebase.key]; if(!draft||!samePassword(draft.original,rebase.previous)) continue;
         let pending=this.rebasePasswordRequests(draft.id,draft.original,rebase.original,rebase.removed)||rebase.pending;
         let d=Object.assign({},draft,{original:rebase.original,pending:pending});
-        if(rebase.removed&&!pending&&this.passwordCell!==d.id&&d.value===JSON.parse(rebase.previous).value) this.discardPassword(d.id);
+        if(rebase.removed&&!pending&&this.passwordCell!==d.id&&d.value===rebase.previous.value) this.discardPassword(d.id);
         else this.putPasswordDraft(d);
       }
       let d=this.passwordDrafts[ack.key]; if(!d) return;
       d=Object.assign({},d,{pending:ack.pending,error:ack.ok?'':ack.error});
       if(ack.ok) {
-        let previous=d.original,sent=JSON.parse(ack.snapshot);
+        let previous=d.original;
         // A completion can arrive before the UI's posted dispatch message.
         // Rebase those requests too, not just the native pending-save queue.
-        d.pending=this.rebasePasswordRequests(d.id,previous,ack.original,ack.removed,sent.value)||d.pending;
+        d.pending=this.rebasePasswordRequests(d.id,previous,ack.original,ack.removed,ack.sent)||d.pending;
         d.original=ack.original;
-        if(ack.removed&&!d.pending&&this.passwordCell!==d.id&&d.value===sent.value) { this.discardPassword(d.id); return; }
-        if(!ack.removed&&d.value===sent.value) { d.value=JSON.parse(ack.original).value; d.batch=false; }
-        if(d.submitted===ack.snapshot) d.submitted='';
+        if(ack.removed&&!d.pending&&this.passwordCell!==d.id&&d.value===ack.sent) { this.discardPassword(d.id); return; }
+        if(!ack.removed&&d.value===ack.sent) { d.value=ack.original.value; d.batch=false; }
       }
+      if(!d.pending) d.submitted=null;
       this.putPasswordDraft(d);
     },
     prunePasswordDrafts() {
@@ -756,8 +789,7 @@ export default {
       for(let d of Object.values(this.passwordDrafts)) {
         let id=d.id;
         if(id===this.passwordCell||d.pending||d.error||!d.original) continue;
-        let baseline=JSON.parse(d.original);
-        if(d.value===baseline.value&&d.enabled===baseline.enabled) {
+        if(d.value===d.original.value&&d.enabled===d.original.enabled) {
           if(!drafts) drafts=Object.assign({},this.passwordDrafts);
           delete drafts[id];
         }
@@ -768,11 +800,10 @@ export default {
     entryLabel(value) { return value.split(String.fromCharCode(13)).join('␍').split(String.fromCharCode(10)).join('↵'); },
     isRuleList(f) { return f.editor==='rule_list'||f.editor==='view_list'; },
     viewMethod(f) { return f.options[this.tagModes[f.id]||0].value; },
-    tagValues(f) { f=this.configField(f.id)||f; return this.drafts[f.id]?JSON.parse(this.drafts[f.id].text):f.items; },
+    tagValues(f) { return this.drafts[f.id]?.items||(this.configField(f.id)||f).items; },
     changeTagInput(f,value) { this.tagInputs=Object.assign({},this.tagInputs,{[f.id]:value}); if(this.configQuery) this.send('refreshSearch'); },
     saveTags(f,values) {
-      // Save writes this JSON token directly into the single-line filter module.
-      this.changeField(f,JSON.stringify(values));
+      this.changeField(f,values);
       this.send('syncTags',{id:f.id}); this.commitField(f);
     },
     changeTagMode(f,value) {

@@ -1,5 +1,4 @@
 #include "tag_collection.hpp"
-#include "model.hpp"
 #include <ui/event.h>
 #include <algorithm>
 #include <cmath>
@@ -12,16 +11,18 @@ const std::wstring& TagCollection::label(const Tag& tag,std::wstring& scratch) c
     for(auto& c:scratch) { if(c==L'\r') c=L'␍'; else if(c==L'\n') c=L'↵'; }
     return scratch;
 }
-void TagCollection::SetItems(const std::string& source) {
-    if(source_==source) return;
-    auto values=parse_json(source);
+void TagCollection::SetItems(const std::string& source,const Json* draft) {
+    if(!draft && source_==source) return;
+    const auto original=draft?Json():parse_json(source);
+    const auto& values=draft?*draft:original;
     std::vector<Tag> next; next.reserve(values.size());
     for(const auto& value:values) {
         if(value.is_string()) next.push_back({wide(value.get_ref<const std::string&>()), false});
         else next.push_back({wide(value.at("value").get_ref<const std::string&>()),value.at("regex").get<bool>()});
     }
     tags_=std::move(next); width_=-1;
-    if(source_.capacity()/4>source.size()) source_=std::string(source);
+    if(draft) source_.clear();
+    else if(source_.capacity()/4>source.size()) source_=std::string(source);
     else source_=source;
     SetHighlights({},-1);
     hovered_=pressed_=-1;

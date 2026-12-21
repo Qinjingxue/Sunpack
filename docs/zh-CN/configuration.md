@@ -137,11 +137,13 @@ Windows 错误窗口按 `cli.language` 列出已移除的规则和文件系统�
 
 归档发现一次生成执行计划。旧 Direct-file 二次规划、流报告缓存及 `analysis.modules` 开关已删除。Deep 在每个解压轮次通过完整文件 Embedded 扫描发现归档，普通模式保留快速发现链路；两者复用现有密码与分卷解析。共享分析缓存仍为 64 MiB，worker 单任务缓冲预算仍为 32 MiB，独立读取保留既有缓存同步和资源生命周期保护。已删除的 `input_planning`、`analysis.shared_cache_mb`、`analysis.max_concurrent_reads` 和 `performance.worker.job_buffer_budget_bytes` 参数仍不保留运行时兼容路径。
 
-原生 worker 和 Python 阶段线程容量始终采用现有自动策略。队列上限固定为内部参数 4096，保留原有背压。内存预留自动计算为 128 MiB 加上每个名义 CPU 配额 16 MiB。磁盘空间不足暂停/恢复及空闲缓存维护始终开启；`watch.runtime_cache_cleanup_idle_seconds` 仍可配置，默认 10 秒，继续按事件和截止时间唤醒，不新增空闲轮询。写入线程由原生 worker 内部管理，默认每卷 4 个。
+SunPack 自动调整 worker 和 Rust 线程池的并发度，队列上限为 4096 个任务。内存预留为 128 MiB 加上每个名义 CPU 配额 16 MiB。每个卷默认使用 4 个写入线程。磁盘空间不足时自动暂停，空间恢复后继续。
+
+Watch 未运行时，CLI 进程默认空闲 15 秒后退出。`performance.persistent_server_idle_seconds` 可设为秒数，`0` 表示工作结束后立即退出，`null` 表示保持常驻。缺失或格式错误时恢复默认值。`watch.runtime_cache_cleanup_idle_seconds` 控制 CLI 和 Watch 的空闲缓存清理，默认 10 秒。秒数使用不带引号的 JSON 数字。
 
 两个剪贴板开关和历史上限已复制到普通配置，高级模板中也保留。这两个开关独立：关闭当前剪贴板密码使用不等于关闭 Watch 历史采集；两者都关闭也不会删除已保存历史。历史以明文保存在 `builtin_passwords.json`。
 
-失败报告仅按 `watch.toast_report_retention_days` 保留，数量上限、字节预算及详情截断均已移除。批次详情由原生代码流式写盘，使用固定缓冲和惰性失败视图，不拼接大错误文本、不复制整棵失败树，也不生成完整转义 JSON 大字符串。报告任务复用现有工作调度，编码和 I/O 时释放 GIL，写盘不持有通知状态锁；取消会等待写入退出并清理未完成文件。这里约束的是报告编码的额外内存，不是解压流程已经持有的诊断和原生清单；遍历仍需要与嵌套深度成正比的空间。新报告写入时清理过期报告和遗留临时报告，不新增定时器。
+运行时按需读取已有的失败记录，用固定缓冲区将报告流式写入磁盘。写入期间不持有通知状态锁，取消时会等待写入退出并清理未完成文件。遍历栈占用随嵌套深度增加。写入新报告时，SunPack 按 `watch.toast_report_retention_days` 清理过期报告和遗留临时文件。
 
 状态固定放在可写数据目录下的 `.sunpack_watch`，安装版即 `%ProgramData%\SunPack\.sunpack_watch`，CLI、Watch、GUI 共用。不再提供状态目录配置或运行时切换机制。
 

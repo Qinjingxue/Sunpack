@@ -14,11 +14,8 @@ use std::{
     sync::Arc,
 };
 
-const SCHEMA_VERSION: u8 = 1;
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InputCheckpoint {
-    schema_version: u8,
     carrier: PathBuf,
     input: Arc<ArchiveInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,7 +77,7 @@ struct RecoveryReceipt {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct SourceGeneration {
+pub(crate) struct SourceGeneration {
     path: PathBuf,
     generation: PhysicalFileGeneration,
 }
@@ -92,7 +89,7 @@ pub(crate) enum StoredCheckpoints {
     #[default]
     Empty,
     Ranges(Arc<StoredCarrier>),
-    Recovery(Box<str>),
+    Recovery(Arc<[InputCheckpoint]>),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -152,7 +149,7 @@ impl super::Request {
 impl StoredCheckpoints {
     pub(crate) fn is_empty(&self) -> bool { matches!(self, Self::Empty) }
 
-    pub(crate) fn pack(baseline: &FileBaseline, rows: &[impl std::borrow::Borrow<InputCheckpoint> + Serialize]) -> Self {
+    pub(crate) fn pack(baseline: &FileBaseline, rows: &[impl std::borrow::Borrow<InputCheckpoint>]) -> Self {
         let checkpoints = rows.iter().map(std::borrow::Borrow::borrow);
         let Some(first) = checkpoints.clone().next() else { return Self::Empty; };
         // Failures and multi-source layouts need full retry facts. Test the
@@ -198,15 +195,15 @@ impl StoredCheckpoints {
         Self::for_retry(rows)
     }
 
-    pub(crate) fn for_retry(checkpoints: &[impl Serialize]) -> Self {
+    pub(crate) fn for_retry(checkpoints: &[impl std::borrow::Borrow<InputCheckpoint>]) -> Self {
         if checkpoints.is_empty() { return Self::Empty; }
-        Self::Recovery(serde_json::to_string(checkpoints).expect("serializable input checkpoints").into_boxed_str())
+        Self::Recovery(checkpoints.iter().map(std::borrow::Borrow::borrow).cloned().collect())
     }
 
-    pub(crate) fn recovery(&self) -> std::io::Result<Vec<InputCheckpoint>> {
+    pub(crate) fn recovery(&self) -> &[InputCheckpoint] {
         match self {
-            Self::Recovery(data) => serde_json::from_str(data).map_err(std::io::Error::other),
-            _ => Ok(Vec::new()),
+            Self::Recovery(rows) => rows,
+            _ => &[],
         }
     }
 
@@ -220,18 +217,19 @@ impl StoredCheckpoints {
     /// Only called after the journal proves a pure append. The old size and
     /// file ID live in the Watch baseline. Bind the new generation once.
     pub(crate) fn on_append(&self, owner: &str, baseline: &FileBaseline, generation: &PhysicalFileGeneration)
-        -> std::io::Result<Vec<InputCheckpoint>>
+        -> Vec<InputCheckpoint>
     {
         let Self::Ranges(stored) = self else {
-            let mut checkpoints = self.recovery()?;
-            checkpoints.retain_mut(|c| c.rebase_append(Path::new(owner), baseline.size, generation));
-            return Ok(checkpoints);
+            let carrier = Path::new(owner);
+            return self.recovery().iter().filter(|c| c.bound_segment(carrier))
+                .cloned().filter_map(|mut c| c.rebase_append(carrier, baseline.size, generation).then_some(c))
+                .collect();
         };
         let StoredCarrier { volume, container, ranges, views } = stored.as_ref();
-        if generation.object_id() != (*volume, baseline.file_id.bytes) { return Ok(Vec::new()); }
+        if generation.object_id() != (*volume, baseline.file_id.bytes) { return Vec::new(); }
         let name = crate::scan::directory::filesystem_logical_name(owner);
-        let sources: Arc<[SourceGeneration]> = Arc::new([SourceGeneration { path: owner.into(), generation: generation.clone() }]);
-        Ok(ranges.iter().filter_map(|r| {
+        let sources: Arc<[SourceGeneration]> = Arc::new([SourceGeneration::from_generation(Path::new(owner), generation)]);
+        ranges.iter().filter_map(|r| {
             let view = match r.view {
                 Some(id) => Some(views.get(id.get() as usize - 1)?),
                 None => None,
@@ -241,36 +239,31 @@ impl StoredCheckpoints {
             super::discovery::set_embedded_facts(&mut input, true, r.zip_eocd, r.password_required);
             let container = container.as_ref().filter(|_| r.output.is_relative());
             Some(InputCheckpoint {
-                schema_version: SCHEMA_VERSION, carrier: owner.into(), input: Arc::new(input), sources: Arc::clone(&sources),
+                carrier: owner.into(), input: Arc::new(input), sources: Arc::clone(&sources),
                 report: None, planned_output: None, failure: None, output_id: Some(r.output_id.clone()),
                 output: container.map_or_else(|| r.output.to_path_buf(), |root| root.join(&r.output)),
                 container: container.cloned(),
                 files: r.files, bytes: r.bytes, encrypted: r.encrypted, discovery_source: DiscoverySource::Embedded,
             })
-        }).collect())
+        }).collect()
     }
 }
 
-/// A generated source generation, retained at its original path for a later retry.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct GeneratedSource(SourceGeneration);
-
-impl GeneratedSource {
+impl SourceGeneration {
     pub(crate) fn from_generation(path: &Path, generation: &PhysicalFileGeneration) -> Self {
-        Self(SourceGeneration {
+        Self {
             path: path.to_path_buf(),
             generation: generation.clone(),
-        })
+        }
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0.path
+        &self.path
     }
 
     pub(crate) fn matches(&self, generation: &PhysicalFileGeneration) -> bool {
-        generation == &self.0.generation
+        generation == &self.generation
     }
-
 }
 
 impl InputCheckpoint {
@@ -306,25 +299,22 @@ impl InputCheckpoint {
         {
             return None;
         }
-        let mut sources = Vec::with_capacity(result.source_paths.len());
-        for path in &result.source_paths {
-            let Some(generation) = generations.get(&path_key(&path.to_string_lossy())) else {
-                return None;
-            };
-            sources.push(SourceGeneration {
-                path: path.clone(),
-                generation: generation.clone(),
-            });
-        }
-        if sources.is_empty() {
-            return None;
-        }
+        let source = |path: &PathBuf| generations.get(&path_key(&path.to_string_lossy()))
+            .map(|generation| SourceGeneration::from_generation(path, generation));
+        let sources: Arc<[SourceGeneration]> = match result.source_paths.as_slice() {
+            [] => return None,
+            [path] => Arc::new([source(path)?]),
+            paths => {
+                let mut sources = Vec::with_capacity(paths.len());
+                for path in paths { sources.push(source(path)?); }
+                sources.into()
+            }
+        };
         Some(Self {
-            schema_version: SCHEMA_VERSION,
             carrier: carrier.to_path_buf(),
             input,
             report: None,
-            sources: sources.into(),
+            sources,
             output: result.output.clone().unwrap_or_default(),
             output_id: None,
             planned_output: None,
@@ -435,10 +425,9 @@ impl InputCheckpoint {
         input: &ArchiveInput,
         generations: &HashMap<String, PhysicalFileGeneration>,
     ) -> bool {
-        self.schema_version == SCHEMA_VERSION
-            // A worker or output device failure says nothing about this input. Keep
-            // its output slot and sibling receipts, but run the input again.
-            && self.failure.as_ref().is_none_or(|receipt| !receipt.failure.worker_lost() && !receipt.failure.output_filesystem_error()
+        // A worker or output device failure says nothing about this input. Keep
+        // its output slot and sibling receipts, but run the input again.
+        self.failure.as_ref().is_none_or(|receipt| !receipt.failure.worker_lost() && !receipt.failure.output_filesystem_error()
                     // A discarded extraction can keep its planned slot only.
                     && (self.has_output() || self.report.as_ref().is_none_or(|state| state.files == 0))
                     && self.input.logical_name == input.logical_name
@@ -470,8 +459,7 @@ impl InputCheckpoint {
     pub(super) fn output_slot_for(&self, input: &ArchiveInput, container: &Path) -> bool {
         // The caller has selected this logical identity (including a unique
         // source-anchor match). Generation changes do not revoke its old slot.
-        self.schema_version == SCHEMA_VERSION
-            && self.container() == Some(container)
+        self.container() == Some(container)
             && self.output_slot().is_some_and(|output| output.strip_prefix(container)
                 .is_ok_and(|relative| !relative.as_os_str().is_empty()))
             && self.input.format_hint == input.format_hint
@@ -622,7 +610,6 @@ impl InputCheckpoint {
     }
 
     fn rebase_append(&mut self, carrier: &Path, size: u64, current: &PhysicalFileGeneration) -> bool {
-        if !self.bound_segment(carrier) { return false; }
         let Some(source) = Arc::make_mut(&mut self.sources).iter_mut().find(|s| s.path == carrier) else { return false; };
         if source.generation.len != size || current.len <= size || source.generation.object_id() != current.object_id()
         { return false; }
@@ -738,11 +725,6 @@ impl InputRecovery {
         &'a self, failure: impl Fn(&'a Failure) -> T + 'a,
     ) -> impl Serialize + 'a {
         RecoveryReport { recovery: self, failure }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn report(&self, failure: impl Fn(&Failure) -> serde_json::Value) -> serde_json::Value {
-        serde_json::to_value(self.report_view(failure)).expect("recovery report serializes")
     }
 
     pub(super) fn relocate_flatten(&mut self, root: &Path, leaf: &Path, destination: &Path) {

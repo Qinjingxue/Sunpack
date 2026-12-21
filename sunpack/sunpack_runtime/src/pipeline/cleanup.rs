@@ -2,7 +2,7 @@ use std::{io, path::{Path, PathBuf}};
 
 use crate::io::reader::PhysicalFileGeneration;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CleanupSource {
     pub(crate) path: PathBuf,
     pub(crate) generation: PhysicalFileGeneration,

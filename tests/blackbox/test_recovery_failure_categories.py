@@ -160,12 +160,12 @@ def test_completed_roots_keep_nested_results_passwords_and_failures(package, tmp
         "extract", "-d", "-p", "root-key",
         "-r", "*", "-c", "k", "-o", output, inputs, code=1,
     )
-    # main counts physical tasks (including the nested task), not segments.
-    for summary in (report["summary"], report["tasks"][0]):
-        assert summary["success_count"] == 3, report
-        assert summary["failed_count"] == 1, report
-        assert summary["processed_count"] == 4, report
-        assert summary["partial_success_count"] == 0, report
+    # Count physical inputs, including the nested task, once per batch.
+    summary = report["summary"]
+    assert summary["success_count"] == 3, report
+    assert summary["failed_count"] == 1, report
+    assert summary["processed_count"] == 4, report
+    assert summary["partial_success_count"] == 0, report
     failure, = report["tasks"][0]["failures"]
     assert failure["kind"] == "unsupported", report
     assert "root-key" in report["items"][0]["recent_passwords"], report

@@ -49,13 +49,15 @@ sunpack w st
 
 `password show` 只支持 `-j` 以及密码输入参数；`config` 支持 `-j`。JSON 结果使用统一外层字段：`command`、`inputs`、`summary`、`errors`、`items`、`tasks`、`logs`；具体命令按语义填充 `items` 或 `tasks`。
 
+`scan`、`extract`、`watch add` 和 `watch remove` 返回的 `inputs.paths` 是命令实际使用的绝对路径。路径解析前发生错误时，`inputs` 可以为空。数字形式的 `-r` 在 `inputs.config_overrides.recursive_extract` 中按十进制字符串输出。
+
 `extract` 和 `scan` 的普通文本写入 stdout，错误写入 stderr。`[扫描错误]` 表示文件系统扫描失败，`[解压失败]` 表示归档处理失败；`[扫描不完整]` 表示部分路径无法读取，发现结果可能不完整，其余可读取的输入仍会继续处理。`-j` 输出 JSON 结果，不输出这些文本消息。
 
 JSON 的 `summary.scan_error_count` 统计文件系统扫描错误，包括省略了单独详情的错误。每份报告最多保留 100 条文件系统扫描诊断记录，另加 1 条总省略摘要；单个目录仍适用原有的 20 条详情上限。超出报告预算后只累计省略数量，不再保留每条错误的路径或身份。归档任务结果独立于这项诊断预算保留。
 
 `extract -j` 在 `tasks[].failures` 中报告归档和输入失败。`scan -j` 通过 `items[].error` 和 `items[].error_kind` 报告逻辑归档错误，不公开内部 worker 证据或恢复预览。scan 按事实稀疏输出字段：区间输入或嵌入区段显示字节范围，实际分卷布局或确认缺卷时才显示分卷字段；内部 unknown 完整度不公开，尚未解决的分卷尝试计划显示 `pending`（确认缺卷时为 `missing`）。最终保留的提取输出列于 `summary.recovered_outputs`。
 
-`extract` 的 `summary.failed_count` 和各轮处理的 `failed_count` 统计归档处理失败；`input_error_count` 单独统计无效输入，例如不支持的文件系统对象，文本中显示为 `[输入错误]`。各轮处理另有 `scan_error_count` 和 `input_error_count`。受预算限制的文件系统诊断详情集中保存在 `summary.scan_failures`，各轮的 `failures` 保存归档失败和输入错误。分类依据结构化错误类别和目标结果。所有错误类别均保留在 `errors` 中，并使退出码非零，即使其他归档处理成功也是如此。
+`extract -j` 的批次计数集中在 `summary`。`failed_count` 统计归档处理失败，`input_error_count` 统计无效输入（如不支持的文件系统对象），`scan_error_count` 统计文件系统扫描错误。文本模式用 `[输入错误]` 标记无效输入。扫描错误详情在 `summary.scan_failures` 中。三类错误都会写入 `errors` 并使退出码非零，即使其他归档处理成功也一样。恢复输出如有 `warning_index`，可用该值从 `tasks[0].failures` 取回对应的警告，索引从 0 开始。
 
 ## extract
 
@@ -142,6 +144,8 @@ sunpack.exe scan D:\Downloads -v
 sunpack.exe watch <add|remove|list|enable|disable|reload|relog|status> [options]
 ```
 
+`watch add -j` 将新增、更新和拒绝的路径分别写入 `summary.added`、`summary.updated`、`summary.rejected`。`watch remove -j` 将移除的路径写入 `summary.removed`。Watch 运行时，`summary.apply` 包含 `applied` 和 `generation`，未运行时该字段为 `null`。
+
 监控根目录保存在程序资源目录下的 `sunpack_watch_roots.txt`。格式为 `输入目录 | 输出根 | deep_detect | initial_scanned | recursive | enabled`。最后一列填 `true` 启用该目录，填 `false` 停用。
 
 ```text
@@ -151,7 +155,7 @@ F:\Incoming | . | true | false | true | true
 G:\Incoming | | true | false | false | false
 ```
 
-输出列留空时，归档会解压到归档所在文件夹；使用 `-o` 时，相对输出路径按该输入目录解析并持久化为绝对路径。输出根可以跨盘。每个根使用独立的 `recursive` 标志，默认 `false`；输入根需要位于 NTFS 或 ReFS 卷且有可读取的 USN Journal。
+输出列留空时，归档会解压到归档所在文件夹；使用 `-o` 时，相对输出路径按该输入目录解析并持久化为绝对路径。输出根可以跨盘。监控输入和输出目录都必须位于支持扩展属性（EA）的 NTFS 或 ReFS 卷上。输入卷还需要有可读取的 USN Journal。每个根默认只扫描直接子文件，可用 `-R` 包含子目录。
 
 `deep_detect` 接受 `true` 或 `false`，留空时默认为 `false`。模式绑定输入目录；多个输入目录可共用输出根，并分别采用不同模式。嵌套解压、密码重试和崩溃恢复均保留原始输入目录，按该目录的配置执行。启用 deep 时，该目录请求的全部 filesystem 扫描过滤模块失效。修改此列会触发配置重载，也可执行 `watch reload` 应用修改。
 
@@ -240,6 +244,8 @@ sunpack.exe config <show|s|validate|v|edit|e> [-j]
 | `show` / `s` | 打印当前读取到的有效配置。 |
 | `validate` / `v` | 校验 JSON、字段值、检测规则名和规则配置。 |
 | `edit` / `e` | 用系统默认文本编辑器打开用户配置文件。 |
+
+配置加载成功后，`config validate -j` 用 `items[0].ok` 和 `items[0].errors` 报告规则校验结果。如果配置加载失败，`items` 为空，原因写入顶层 `errors`。
 
 参数：
 

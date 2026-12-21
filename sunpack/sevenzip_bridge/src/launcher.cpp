@@ -11,7 +11,6 @@
 #include <fstream>
 #include <filesystem>
 #include <memory>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <optional>
@@ -102,9 +101,9 @@ std::string runtime_binary_stamp(const std::wstring& path) {
     const std::uint64_t unix_nanoseconds = windows_ticks >= unix_epoch_ticks
         ? (windows_ticks - unix_epoch_ticks) * 100ULL
         : 0;
-    std::ostringstream value;
-    value << std::hex << size << '-' << unix_nanoseconds;
-    return value.str();
+    char value[34]; // Two 64-bit hex numbers, separator and terminator.
+    std::snprintf(value, sizeof(value), "%llx-%llx", size, unix_nanoseconds);
+    return value;
 }
 
 bool file_exists(const std::wstring& path);
@@ -119,13 +118,14 @@ struct InstallContext {
 
 InstallContext install_context(const std::wstring& executable) {
     namespace fs = std::filesystem;
-    fs::path directory = fs::path(executable).parent_path();
+    const fs::path launcher(executable);
+    fs::path directory = launcher.parent_path();
     if (directory.filename() == L"bin") directory = directory.parent_path();
     fs::path runtime = directory / L"sunpack-runtime.exe";
     fs::path data_dir = program_data_dir();
     // Official source builds keep the launcher and Rust artifacts in their
     // native build directories. Do not stage a fake package beside the runtime.
-    if (!file_exists(runtime.wstring()) && fs::path(executable).stem() == L"sunpack_launcher") {
+    if (launcher.stem() == L"sunpack_launcher" && !file_exists(runtime.native())) {
         const auto component = directory.parent_path();
         const auto profile = component.parent_path();
         const auto arch = profile.parent_path();
@@ -155,104 +155,71 @@ bool file_exists(const std::wstring& path) {
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-std::string read_text_file(const std::wstring& path) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) return {};
-    std::ostringstream buffer;
-    buffer << stream.rdbuf();
-    return buffer.str();
-}
-
-// Minimal JSON string helpers, mirroring the same helpers in worker.cpp.
-std::size_t skip_ws(const std::string& json, std::size_t pos) {
-    while (pos < json.size() && static_cast<unsigned char>(json[pos]) <= 0x20) {
-        ++pos;
-    }
-    return pos;
-}
-
-std::string parse_json_string_at(const std::string& json, std::size_t quote_pos, std::size_t* out_next = nullptr) {
-    std::string out;
-    if (quote_pos >= json.size() || json[quote_pos] != '"') {
-        return out;
-    }
-    for (std::size_t i = quote_pos + 1; i < json.size(); ++i) {
-        const char ch = json[i];
-        if (ch == '"') {
-            if (out_next) {
-                *out_next = i + 1;
-            }
-            return out;
-        }
-        if (ch == '\\' && i + 1 < json.size()) {
-            const char escaped = json[++i];
-            switch (escaped) {
-            case 'n': out.push_back('\n'); break;
-            case 'r': out.push_back('\r'); break;
-            case 't': out.push_back('\t'); break;
-            case '"': out.push_back('"'); break;
-            case '\\': out.push_back('\\'); break;
-            default: out.push_back(escaped); break;
-            }
-            continue;
-        }
-        out.push_back(ch);
-    }
-    return out;
-}
-
-// Reads the string value of field_key inside the object_key object. This avoids
-// matching an unrelated "language" field elsewhere in the config document.
-std::string json_string_field_in_object(const std::string& json, const std::string& object_key,
-                                        const std::string& field_key) {
-    const std::string object_needle = "\"" + object_key + "\"";
-    const std::size_t object_pos = json.find(object_needle);
-    if (object_pos == std::string::npos) return {};
-    const std::size_t object_colon = json.find(':', object_pos + object_needle.size());
-    if (object_colon == std::string::npos) return {};
-    const std::size_t open_brace = skip_ws(json, object_colon + 1);
-    if (open_brace >= json.size() || json[open_brace] != '{') return {};
-
-    const std::string field_needle = "\"" + field_key + "\"";
-    std::size_t depth = 1;
-    std::size_t index = open_brace + 1;
-    while (index < json.size() && depth != 0) {
-        const char ch = json[index];
-        if (depth != 0 && json.compare(index, field_needle.size(), field_needle) == 0) {
-            std::size_t before = index;
-            while (before > 0 && (json[before - 1] == ' ' || json[before - 1] == '\t' ||
-                                  json[before - 1] == '\r' || json[before - 1] == '\n')) {
-                --before;
-            }
-            const bool is_key = before > 0 && (json[before - 1] == '{' || json[before - 1] == ',');
-            if (is_key) {
-                const std::size_t colon = json.find(':', index + field_needle.size());
-                if (colon != std::string::npos) {
-                    const std::size_t quote = skip_ws(json, colon + 1);
-                    return parse_json_string_at(json, quote);
-                }
-            }
-        }
-        if (ch == '"') {
-            std::size_t next = 0;
-            parse_json_string_at(json, index, &next);
-            if (next == 0) return {};
-            index = next;
-            continue;
-        }
-        if (ch == '{') {
-            ++depth;
-        } else if (ch == '}') {
-            --depth;
-            if (depth == 0) break;
-        }
-        ++index;
-    }
-    return {};
-}
-
+// The launcher needs just cli.language, and only when it owns the
+// diagnostic or prompt. Stop at that field without copying the document
+// or retaining unrelated strings (including the password list).
 std::string config_language(const std::wstring& path) {
-    return json_string_field_in_object(read_text_file(path), "cli", "language");
+    std::ifstream file(path, std::ios::binary);
+    if (!file) return {};
+    auto& input = *file.rdbuf();
+    const auto peek = [&] {
+        int ch = input.sgetc();
+        while (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ch = input.snextc();
+        return ch;
+    };
+    // Called after the opening quote. The supported tags and both keys
+    // are ASCII. An escaped non-ASCII code unit cannot match either.
+    const auto token = [&](std::string_view expected, std::string* value = nullptr) {
+        bool matches = true;
+        for (;;) {
+            int ch = input.sbumpc();
+            if (ch < 0x20) return false;
+            if (ch == '"') return matches && expected.empty();
+            if (ch == '\\') {
+                ch = input.sbumpc();
+                if (ch == 'u') {
+                    char digits[4];
+                    unsigned code = 0;
+                    if (input.sgetn(digits, 4) != 4 ||
+                        std::from_chars(digits, digits + 4, code, 16).ptr != digits + 4) return false;
+                    ch = code < 128 ? static_cast<int>(code) : 127;
+                } else if (ch == 'r') ch = '\r';
+                else if (ch == 'n') ch = '\n';
+                else if (ch == 't') ch = '\t';
+                else if (ch == 'b') ch = '\b';
+                else if (ch == 'f') ch = '\f';
+                else if (ch != '"' && ch != '\\' && ch != '/') return false;
+            }
+            if (value) value->push_back(static_cast<char>(ch));
+            else if (!expected.empty() && expected.front() == ch) expected.remove_prefix(1);
+            else matches = false;
+        }
+    };
+    const auto member = [&](std::string_view key) {
+        if (peek() != '{') return false;
+        input.sbumpc();
+        std::size_t depth = 1;
+        while (depth) {
+            const int ch = input.sbumpc();
+            if (ch == EOF) break;
+            if (ch == '{' || ch == '[') ++depth;
+            else if (ch == '}' || ch == ']') --depth;
+            else if (ch == '"' && token(key) && depth == 1 && peek() == ':') {
+                input.sbumpc();
+                return true;
+            }
+        }
+        return false;
+    };
+    if (input.sgetc() == 0xef) {
+        char bom[3];
+        if (input.sgetn(bom, 3) != 3 || std::memcmp(bom, "\xef\xbb\xbf", 3)) return {};
+    }
+    if (!member("cli") || !member("language") || peek() != '"') return {};
+    input.sbumpc();
+    std::string value;
+    if (!token({}, &value)) return {};
+    return value;
 }
 
 std::wstring join_config_path(const std::wstring& directory, const wchar_t* filename) {
@@ -261,7 +228,7 @@ std::wstring join_config_path(const std::wstring& directory, const wchar_t* file
 }
 
 std::wstring program_data_dir() {
-    std::array<wchar_t, 32768> program_data{};
+    std::array<wchar_t, 32768> program_data;
     const DWORD length = GetEnvironmentVariableW(L"PROGRAMDATA", program_data.data(), static_cast<DWORD>(program_data.size()));
     if (length == 0 || length >= program_data.size()) return {};
     return std::wstring(program_data.data(), length) + L"\\SunPack";
@@ -270,8 +237,8 @@ std::wstring program_data_dir() {
 enum class Language { En, Zh, ZhTw, Ja, Ko };
 
 Language normalize_language(const std::string& raw) {
-    const std::size_t begin = raw.find_first_not_of(" \t\r\n");
-    const std::size_t end = raw.find_last_not_of(" \t\r\n");
+    const std::size_t begin = raw.find_first_not_of(" \t\r\n\f\v");
+    const std::size_t end = raw.find_last_not_of(" \t\r\n\f\v");
     std::string value = begin == std::string::npos ? std::string() : raw.substr(begin, end - begin + 1);
     for (char& ch : value) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));

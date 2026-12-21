@@ -6,7 +6,7 @@ use std::fs;
 use std::io;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{mpsc, Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::task::{Poll, Waker};
 use std::thread;
 
@@ -14,44 +14,16 @@ const WRITER_BATCH_MAX_RECORDS: usize = 64;
 
 #[derive(Clone, Copy, Debug)]
 enum TicketGoal {
-    Written,
+    // A later ordinary write can follow a durable publication in one scope.
+    Written { durable_through: u64 },
     Durable,
     Sealed,
 }
 
 pub(crate) struct NativeJournalTicket {
-    shared: Arc<Shared>,
     stream: Arc<StreamId>,
     seq: u64,
     goal: TicketGoal,
-}
-
-impl NativeJournalTicket {
-    fn new(shared: Arc<Shared>, stream: Arc<StreamId>, seq: u64, goal: TicketGoal) -> Self {
-        Self {
-            shared,
-            stream,
-            seq,
-            goal,
-        }
-    }
-
-    fn wait_for(&self, goal: TicketGoal) -> Result<u64, String> {
-        self.shared.wait_for(&self.stream, self.seq, goal)
-    }
-}
-
-impl Shared {
-    fn wait_for(&self, id: &Arc<StreamId>, seq: u64, goal: TicketGoal) -> Result<u64, String> {
-        let mut state = lock_state(self);
-        loop {
-            if let Poll::Ready(result) = state.progress(id, seq, goal) { return result; }
-            state = id
-                .progress
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-        }
-    }
 }
 
 impl RuntimeState {
@@ -61,11 +33,12 @@ impl RuntimeState {
             .ok_or("Watch journal stream is unavailable")?;
         if let Some(error) = &frontier.error { return Poll::Ready(Err(error.clone())); }
         let reached = match goal {
-            TicketGoal::Written => frontier.written_seq,
-            TicketGoal::Durable => frontier.durable_seq,
-            TicketGoal::Sealed => frontier.sealed_seq,
+            TicketGoal::Written { durable_through } =>
+                frontier.written_seq >= seq && frontier.durable_seq >= durable_through,
+            TicketGoal::Durable => frontier.durable_seq >= seq,
+            TicketGoal::Sealed => frontier.sealed_seq >= seq,
         };
-        if reached >= seq {
+        if reached {
             Poll::Ready(Ok(frontier.written_bytes))
         } else if live.is_none() {
             Poll::Ready(Err("Watch journal stream closed before the requested frontier".into()))
@@ -93,7 +66,6 @@ struct StreamId {
 /// A store owns a stream until drain/checkpoint completion. Dropping a store
 /// also submits release through the existing writer, without blocking the caller.
 pub(crate) struct NativeJournalStream {
-    runtime: Arc<JournalRuntime>,
     stream: Option<Arc<StreamId>>,
 }
 
@@ -104,10 +76,13 @@ pub(crate) struct JournalSegment {
 }
 
 impl NativeJournalStream {
-    pub(crate) fn open_seeded(stream: String, seq: u64) -> Result<Self, String> {
-        let handle = runtime().open(stream)?;
-        handle.runtime.seed(&handle.id().key, seq)?;
-        Ok(handle)
+    pub(crate) fn open(key: String, seq: u64) -> io::Result<Self> {
+        // Initialize the recovered frontier in writer order, before admitting
+        // any other opener or append for this incarnation.
+        let (tx, rx) = mpsc::channel();
+        WriterCommand::Open { key: key.into(), seq, done: tx }.send()?;
+        let stream = rx.recv().map_err(|_| io::Error::other("native Watch journal open barrier failed"))??;
+        Ok(Self { stream: Some(stream) })
     }
 
     fn id(&self) -> &Arc<StreamId> {
@@ -125,15 +100,18 @@ impl NativeJournalStream {
         operations: Arc<NativeWatchOperations>,
         durable: bool,
     ) -> io::Result<NativeJournalTicket> {
-        self.runtime
-            .submit_append(
-                self.id(),
-                segment,
-                seq,
-                JournalPayload::Task(operations),
-                durable,
-            )
-            .map_err(io::Error::other)
+        self.submit_append(segment, seq, JournalPayload::Task(operations), durable)
+    }
+
+    fn submit_append(
+        &self, segment: Arc<JournalSegment>, seq: u64, operations: JournalPayload, durable: bool,
+    ) -> io::Result<NativeJournalTicket> {
+        let stream = self.id();
+        WriterCommand::Append(AppendWorkItem {
+            stream: Arc::clone(stream), segment, seq, operations, durable,
+        }).send()?;
+        let goal = if durable { TicketGoal::Durable } else { TicketGoal::Written { durable_through: 0 } };
+        Ok(NativeJournalTicket { stream: Arc::clone(stream), seq, goal })
     }
 
     pub(crate) fn submit_seal(
@@ -141,15 +119,21 @@ impl NativeJournalStream {
         segment: Arc<JournalSegment>,
         boundary: u64,
     ) -> io::Result<NativeJournalTicket> {
-        self.runtime
-            .submit_seal(self.id(), segment, boundary)
-            .map_err(io::Error::other)
+        let stream = self.id();
+        WriterCommand::Seal { stream: Arc::clone(stream), segment, boundary }.send()?;
+        Ok(NativeJournalTicket { stream: Arc::clone(stream), seq: boundary, goal: TicketGoal::Sealed })
     }
 
     pub(crate) fn request_flush(&self, seq: u64) -> io::Result<NativeJournalTicket> {
-        self.runtime
-            .request_flush(self.id(), seq)
-            .map_err(io::Error::other)
+        let stream = self.id();
+        let mut state = lock_state(&SHARED);
+        let RuntimeState { streams, flush_queue } = &mut *state;
+        let current = streams.get_mut(&stream.key).filter(|current| Arc::ptr_eq(&current.id, stream))
+            .ok_or_else(|| io::Error::other("Watch journal stream is unavailable"))?;
+        if seq > current.requested_seq {
+            current.request_flush(flush_queue, &SHARED, seq);
+        }
+        Ok(NativeJournalTicket { stream: Arc::clone(stream), seq, goal: TicketGoal::Durable })
     }
 
     pub(crate) fn append_catalog(
@@ -159,61 +143,67 @@ impl NativeJournalStream {
         value: crate::io::scratch::Blob,
     ) -> io::Result<u64> {
         let bytes = wal::framed_payload_bytes(value.len());
-        self.runtime
-            .submit_append(
-                self.id(),
-                segment,
-                seq,
-                JournalPayload::Catalog(value),
-                false,
-            )
-            .map_err(io::Error::other)?
-            .wait()?;
+        self.submit_append(segment, seq, JournalPayload::Catalog(value), false)?.wait()?;
         Ok(bytes)
     }
 
-    pub(crate) fn close(mut self) -> Result<(), String> {
-        self.runtime
-            .release(self.stream.take().expect("open Watch journal stream"))
+    pub(crate) fn close(mut self) -> io::Result<()> {
+        let stream = self.stream.take().expect("open Watch journal stream");
+        let (tx, rx) = mpsc::channel();
+        WriterCommand::Release { stream: Arc::clone(&stream), done: Some(tx) }.send()?;
+        let seq = rx.recv().map_err(|_| io::Error::other("native Watch journal release barrier failed"))?;
+        // The final owner's retirement and durable frontier are published together.
+        NativeJournalTicket { stream, seq, goal: TicketGoal::Durable }.wait().map(|_| ())
     }
 }
 
 impl Drop for NativeJournalStream {
     fn drop(&mut self) {
         if let Some(stream) = self.stream.take() {
-            let _ = self
-                .runtime
-                .writer_tx
-                .send(WriterCommand::Release { stream, done: None });
+            let _ = WriterCommand::Release { stream, done: None }.send();
         }
     }
 }
 
 impl NativeJournalTicket {
-    pub(crate) fn wait(&self) -> std::io::Result<()> {
-        self.wait_for(self.goal).map(|_| ()).map_err(io::Error::other)
-    }
-
-    pub(crate) fn requires_durability(&self) -> bool {
-        matches!(self.goal, TicketGoal::Durable)
-    }
-
-    pub(crate) fn wait_append(&self, durable: Option<&Self>) -> io::Result<u64> {
-        if !self.requires_durability() {
-            if let Some(durable) = durable { durable.wait()?; }
+    pub(crate) fn durable_through(&self) -> u64 {
+        match self.goal {
+            TicketGoal::Written { durable_through } => durable_through,
+            TicketGoal::Durable | TicketGoal::Sealed => self.seq,
         }
-        self.wait_for(self.goal).map_err(io::Error::other)
+    }
+
+    pub(crate) fn defer(self, pending: &mut Option<Self>) {
+        let mut next = self;
+        if let (TicketGoal::Written { durable_through }, Some(previous)) = (&mut next.goal, pending.as_ref()) {
+            // Suspension drains the old stream. Never transfer its sequence
+            // numbers to a new stream that happens to have the same path.
+            if Arc::ptr_eq(&previous.stream, &next.stream) {
+                *durable_through = previous.durable_through();
+            }
+        }
+        *pending = Some(next);
+    }
+
+    pub(crate) fn wait(&self) -> io::Result<u64> {
+        let mut state = lock_state(&SHARED);
+        loop {
+            if let Poll::Ready(result) = state.progress(&self.stream, self.seq, self.goal) {
+                return result.map_err(io::Error::other);
+            }
+            state = self.stream.progress.wait(state).unwrap_or_else(|error| error.into_inner());
+        }
     }
 
     // Each submitted append owns a distinct sequence. Only its owner may
     // register the async acknowledgement, including across a stream restart.
     pub(crate) async fn wait_durable_append(&mut self) -> io::Result<u64> {
-        debug_assert!(self.requires_durability());
+        debug_assert!(matches!(self.goal, TicketGoal::Durable));
         let mut wait = DurableAppendWait { ticket: self, registered: false };
         std::future::poll_fn(|cx| {
             let ticket = &wait.ticket;
-            let mut state = lock_state(&ticket.shared);
-            let progress = state.progress(&ticket.stream, ticket.seq, TicketGoal::Durable);
+            let mut state = lock_state(&SHARED);
+            let progress = state.progress(&ticket.stream, ticket.seq, ticket.goal);
             if progress.is_pending() {
                 let stream = state.streams.get_mut(&ticket.stream.key).unwrap();
                 stream.durable_waiters.entry(ticket.seq)
@@ -235,7 +225,7 @@ struct DurableAppendWait<'a> {
 impl Drop for DurableAppendWait<'_> {
     fn drop(&mut self) {
         if self.registered {
-            let mut state = lock_state(&self.ticket.shared);
+            let mut state = lock_state(&SHARED);
             if let Some(stream) = state.streams.get_mut(&self.ticket.stream.key)
                 .filter(|stream| Arc::ptr_eq(&stream.id, &self.ticket.stream)) {
                 stream.durable_waiters.remove(&self.ticket.seq);
@@ -260,7 +250,7 @@ struct StreamState {
     durable_waiters: BTreeMap<u64, Waker>,
     segments: BTreeMap<u64, SegmentState>,
     #[cfg(test)]
-    write_calls: u64,
+    write_batches: u64,
     #[cfg(test)]
     flush_calls: u64,
 }
@@ -280,7 +270,7 @@ impl StreamState {
             durable_waiters: BTreeMap::new(),
             segments: BTreeMap::new(),
             #[cfg(test)]
-            write_calls: 0,
+            write_batches: 0,
             #[cfg(test)]
             flush_calls: 0,
         }
@@ -310,24 +300,21 @@ struct RuntimeState {
     flush_queue: VecDeque<Weak<StreamId>>,
 }
 
+#[derive(Default)]
 struct Shared {
     state: Mutex<RuntimeState>,
     flush_ready: Condvar,
 }
 
-impl Shared {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(RuntimeState::default()),
-            flush_ready: Condvar::new(),
-        }
-    }
-}
+// All journal streams use one process-wide writer and flusher. The stream
+// identity is enough to resolve a ticket, even after the last owner closes.
+static SHARED: LazyLock<Shared> = LazyLock::new(Shared::default);
 
 enum WriterCommand {
     Open {
         key: Arc<str>,
-        done: mpsc::Sender<Arc<StreamId>>,
+        seq: u64,
+        done: mpsc::Sender<io::Result<Arc<StreamId>>>,
     },
     Release {
         stream: Arc<StreamId>,
@@ -341,167 +328,22 @@ enum WriterCommand {
     },
 }
 
-struct JournalRuntime {
-    shared: Arc<Shared>,
-    writer_tx: mpsc::Sender<WriterCommand>,
-}
-
-impl JournalRuntime {
-    fn open(self: &Arc<Self>, stream: String) -> Result<NativeJournalStream, String> {
-        // Ownership admission shares the writer's ordering with Release. A
-        // queued GC release cannot retire a newly opened incarnation, and a
-        // failed old stream's queued appends are drained before reopening.
-        let (tx, rx) = mpsc::channel();
-        self.writer_tx
-            .send(WriterCommand::Open {
-                key: stream.into(),
-                done: tx,
-            })
-            .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
-        let stream = rx
-            .recv()
-            .map_err(|_| "native Watch journal open barrier failed".to_string())?;
-        Ok(NativeJournalStream {
-            runtime: self.clone(),
-            stream: Some(stream),
-        })
-    }
-
-    fn release(&self, stream: Arc<StreamId>) -> Result<(), String> {
-        let (tx, rx) = mpsc::channel();
-        self.writer_tx
-            .send(WriterCommand::Release {
-                stream: stream.clone(),
-                done: Some(tx),
-            })
-            .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
-        let target = rx
-            .recv()
-            .map_err(|_| "native Watch journal release barrier failed".to_string())?;
-        // The flusher retires the last owner's stream under the same state
-        // lock that publishes durability, so this also waits for retirement.
-        self.shared.wait_for(&stream, target, TicketGoal::Durable).map(|_| ())
-    }
-
-    fn start() -> Arc<Self> {
-        let shared = Arc::new(Shared::new());
-        let (writer_tx, writer_rx) = mpsc::channel();
-        let runtime = Arc::new(Self {
-            shared: shared.clone(),
-            writer_tx,
+impl WriterCommand {
+    fn send(self) -> io::Result<()> {
+        static WRITER: LazyLock<mpsc::Sender<WriterCommand>> = LazyLock::new(|| {
+            let (tx, rx) = mpsc::channel();
+            thread::Builder::new()
+                .name("sunpack-watch-journal-writer".to_string())
+                .spawn(move || writer_loop(&SHARED, rx))
+                .expect("failed to start native Watch journal writer");
+            thread::Builder::new()
+                .name("sunpack-watch-journal-flusher".to_string())
+                .spawn(|| flusher_loop(&SHARED))
+                .expect("failed to start native Watch journal flusher");
+            tx
         });
-
-        let writer_shared = shared.clone();
-        thread::Builder::new()
-            .name("sunpack-watch-journal-writer".to_string())
-            .spawn(move || writer_loop(writer_shared, writer_rx))
-            .expect("failed to start native Watch journal writer");
-
-        thread::Builder::new()
-            .name("sunpack-watch-journal-flusher".to_string())
-            .spawn(move || flusher_loop(shared))
-            .expect("failed to start native Watch journal flusher");
-
-        runtime
+        WRITER.send(self).map_err(|_| io::Error::other("native Watch journal writer is unavailable"))
     }
-
-    fn submit_append(
-        &self,
-        stream: &Arc<StreamId>,
-        segment: Arc<JournalSegment>,
-        seq: u64,
-        operations: JournalPayload,
-        durable: bool,
-    ) -> Result<NativeJournalTicket, String> {
-        let goal = if durable {
-            TicketGoal::Durable
-        } else {
-            TicketGoal::Written
-        };
-        let ticket = NativeJournalTicket::new(self.shared.clone(), stream.clone(), seq, goal);
-        self.writer_tx
-            .send(WriterCommand::Append(AppendWorkItem {
-                stream: stream.clone(),
-                segment,
-                seq,
-                operations,
-                durable,
-            }))
-            .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
-        Ok(ticket)
-    }
-
-    fn submit_seal(
-        &self,
-        stream: &Arc<StreamId>,
-        segment: Arc<JournalSegment>,
-        boundary: u64,
-    ) -> Result<NativeJournalTicket, String> {
-        let ticket = NativeJournalTicket::new(
-            self.shared.clone(),
-            stream.clone(),
-            boundary,
-            TicketGoal::Sealed,
-        );
-        self.writer_tx
-            .send(WriterCommand::Seal {
-                stream: stream.clone(),
-                segment,
-                boundary,
-            })
-            .map_err(|_| "native Watch journal writer is unavailable".to_string())?;
-        Ok(ticket)
-    }
-
-    fn request_flush(
-        &self,
-        stream: &Arc<StreamId>,
-        target_seq: u64,
-    ) -> Result<NativeJournalTicket, String> {
-        let mut state = lock_state(&self.shared);
-        let RuntimeState { streams, flush_queue } = &mut *state;
-        let stream_state = streams
-            .get_mut(stream.key.as_ref())
-            .filter(|state| Arc::ptr_eq(&state.id, stream))
-            .ok_or("Watch journal stream is unavailable")?;
-        if target_seq > stream_state.requested_seq {
-            stream_state.request_flush(flush_queue, &self.shared, target_seq);
-        }
-        Ok(NativeJournalTicket::new(
-            self.shared.clone(),
-            stream.clone(),
-            target_seq,
-            TicketGoal::Durable,
-        ))
-    }
-
-    fn seed(&self, stream: &str, seq: u64) -> Result<(), String> {
-        let mut state = lock_state(&self.shared);
-        let stream_state = state
-            .streams
-            .get_mut(stream)
-            .filter(|stream| stream.owners != 0)
-            .ok_or("Watch journal stream is unavailable")?;
-        if stream_state.frontier.written_bytes == 0 && stream_state.segments.is_empty() {
-            stream_state.frontier.written_seq = stream_state.frontier.written_seq.max(seq);
-            stream_state.frontier.durable_seq = stream_state.frontier.durable_seq.max(seq);
-            stream_state.requested_seq = stream_state.requested_seq.max(stream_state.frontier.durable_seq);
-        } else if seq > stream_state.frontier.written_seq {
-            return Err(format!(
-                "cannot seed active Watch journal stream to {seq} past written frontier {}",
-                stream_state.frontier.written_seq
-            ));
-        }
-        publish_frontier(state, stream);
-        Ok(())
-    }
-
-}
-
-static JOURNAL_RUNTIME: OnceLock<Arc<JournalRuntime>> = OnceLock::new();
-
-fn runtime() -> &'static Arc<JournalRuntime> {
-    JOURNAL_RUNTIME.get_or_init(JournalRuntime::start)
 }
 
 fn lock_state(shared: &Shared) -> MutexGuard<'_, RuntimeState> {
@@ -643,8 +485,10 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
         }
         stream.frontier.written_seq
     };
-    let mut payload = crate::io::scratch::Spool::default();
-    let mut frame_buffer = Vec::new();
+    let file = segment_file(shared, &first.stream.key, &first.segment, first.operations.kind())?;
+    let mut output = &**file;
+    let mut buffer = Vec::new();
+    let mut writer = wal::FrameWriter::new(&mut output, &mut buffer);
     let mut requested = 0;
     for item in batch {
         if previous.checked_add(1) != Some(item.seq) {
@@ -659,26 +503,17 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
         if item.operations.kind() != first.operations.kind() {
             return Err(wal::invalid("mixed WAL types"));
         }
-        match &item.operations {
-            JournalPayload::Task(ops) => wal::append_frame(&mut payload, &mut frame_buffer, item.seq, |out| {
-                rmp_serde::encode::write(out, ops.as_ref()).map_err(wal::invalid)
-            })?,
-            JournalPayload::Catalog(bytes) => wal::append_payload(&mut payload, item.seq, bytes)?,
-        }
+        writer.append(item.seq, |out| match &item.operations {
+            JournalPayload::Task(ops) => ops.encode(out),
+            JournalPayload::Catalog(bytes) => out.write_all(bytes),
+        })?;
         if item.durable {
             requested = item.seq;
         }
         previous = item.seq;
     }
 
-    let file = segment_file(
-        shared,
-        &first.stream.key,
-        &first.segment,
-        first.operations.kind(),
-    )?;
-    let written_bytes = payload.len();
-    file.write_shared(&payload.finish()?)?;
+    let written_bytes = writer.finish()?;
 
     let mut state = lock_state(shared);
     let RuntimeState { streams, flush_queue } = &mut *state;
@@ -699,7 +534,7 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     stream_state.frontier.written_bytes = stream_state.frontier.written_bytes.saturating_add(written_bytes);
     #[cfg(test)]
     {
-        stream_state.write_calls += 1;
+        stream_state.write_batches += 1;
     }
     // A flush request may have arrived before its append was written.
     stream_state.request_flush(flush_queue, shared, requested);
@@ -707,7 +542,7 @@ fn write_append_batch(shared: &Shared, batch: &[AppendWorkItem]) -> io::Result<(
     Ok(())
 }
 
-fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
+fn writer_loop(shared: &Shared, rx: mpsc::Receiver<WriterCommand>) {
     let mut pending: Option<WriterCommand> = None;
     let mut batch = Vec::new();
     loop {
@@ -719,24 +554,36 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
             },
         };
         match command {
-            WriterCommand::Open { key, done } => {
-                let mut state = lock_state(&shared);
-                let entry = state
-                    .streams
-                    .entry(key.clone())
-                    .or_insert_with(|| StreamState::new(key));
+            WriterCommand::Open { key, seq, done } => {
+                let mut state = lock_state(shared);
+                let entry = state.streams.entry(Arc::clone(&key)).or_insert_with(|| StreamState::new(key));
+                let written = entry.frontier.written_seq;
+                if seq > written && (entry.frontier.written_bytes != 0 || !entry.segments.is_empty()) {
+                    drop(state);
+                    let _ = done.send(Err(io::Error::other(format!(
+                        "cannot seed active Watch journal stream to {seq} past written frontier {written}"
+                    ))));
+                    continue;
+                }
                 entry.owners += 1;
-                let id = entry.id.clone();
-                drop(state);
-                let _ = done.send(id);
+                let id = Arc::clone(&entry.id);
+                if seq > written {
+                    entry.frontier.written_seq = seq;
+                    entry.frontier.durable_seq = seq;
+                    entry.requested_seq = entry.requested_seq.max(seq);
+                    publish_frontier(state, &id.key);
+                } else {
+                    drop(state);
+                }
+                let _ = done.send(Ok(id));
             }
             WriterCommand::Release { stream, done } => {
-                let mut state = lock_state(&shared);
+                let mut state = lock_state(shared);
                 let mut target = 0;
                 let RuntimeState { streams, flush_queue } = &mut *state;
                 if let Some(entry) = streams.get_mut(stream.key.as_ref()) {
                     target = entry.frontier.written_seq;
-                    entry.request_flush(flush_queue, &shared, target);
+                    entry.request_flush(flush_queue, shared, target);
                     entry.owners = entry.owners.saturating_sub(1);
                 }
                 publish_frontier(state, &stream.key);
@@ -767,9 +614,9 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                 }
 
                 let batch_stream = &batch[0].stream.key;
-                if let Err(error) = write_append_batch(&shared, &batch) {
+                if let Err(error) = write_append_batch(shared, &batch) {
                     fail_stream(
-                        &shared,
+                        shared,
                         batch_stream,
                         format!("native Watch journal append failed: {error}"),
                     );
@@ -781,7 +628,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                 segment: sealed,
                 boundary,
             } => {
-                let mut state = lock_state(&shared);
+                let mut state = lock_state(shared);
                 let RuntimeState { streams, flush_queue } = &mut *state;
                 let Some(stream_state) = streams
                     .get_mut(stream.key.as_ref())
@@ -794,7 +641,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                     if segment.segment != sealed {
                         drop(state);
                         fail_stream(
-                            &shared,
+                            shared,
                             &stream.key,
                             "native Watch journal seal path did not match active segment",
                         );
@@ -806,7 +653,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                         stream_state.segments.remove(&sealed.start);
                         frontier.sealed_seq = frontier.sealed_seq.max(boundary);
                     } else {
-                        stream_state.request_flush(flush_queue, &shared, required);
+                        stream_state.request_flush(flush_queue, shared, required);
                         continue;
                     }
                 } else if frontier.durable_seq >= boundary {
@@ -816,7 +663,7 @@ fn writer_loop(shared: Arc<Shared>, rx: mpsc::Receiver<WriterCommand>) {
                 } else {
                     drop(state);
                     fail_stream(
-                        &shared,
+                        shared,
                         &stream.key,
                         format!(
                             "cannot seal unknown non-durable Watch journal segment through {boundary}"
@@ -885,17 +732,17 @@ fn next_flush_work(shared: &Shared, files: &mut Vec<Arc<TrackedFile>>) -> (Arc<S
     }
 }
 
-fn flusher_loop(shared: Arc<Shared>) {
+fn flusher_loop(shared: &Shared) {
     let mut files = Vec::new();
     loop {
-        let (stream, target) = next_flush_work(&shared, &mut files);
+        let (stream, target) = next_flush_work(shared, &mut files);
         #[cfg(test)]
         let flush_calls = files.len() as u64;
         // Drop every file before publishing durability, including on a failed sync.
         let result = files.drain(..).try_for_each(|file| file.sync_all());
         if files.capacity() > 256 { crate::collections::trim_vec(&mut files); }
 
-        let mut state = lock_state(&shared);
+        let mut state = lock_state(shared);
         let Some(stream_state) = state.streams.get_mut(stream.key.as_ref()) else {
             continue;
         };

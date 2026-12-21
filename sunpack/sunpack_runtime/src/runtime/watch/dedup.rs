@@ -760,11 +760,17 @@ impl Index {
         let mut file = File::create(&temp)?; file.write_all(&wal::file_header(Kind::DedupWal))?;
         let begin = self.begin_record();
         let mut seq = 0;
-        let mut write = |d: &Delta<'_>| -> io::Result<()> { seq += 1; wal::append_frame(&mut file, &mut self.buffer, seq, |out| rmp_serde::encode::write(out, d).map_err(wal::invalid)) };
+        let mut buffer = Vec::new();
+        let mut writer = wal::FrameWriter::new(&mut file, &mut buffer);
+        let mut write = |d: &Delta<'_>| {
+            seq += 1;
+            writer.append(seq, |out| rmp_serde::encode::write(out, d).map_err(wal::invalid))
+        };
         write(&begin)?;
         write(&Delta::Journals(Cow::Owned(self.journals.iter().map(|(scope, (volume, id))| (scope.to_string(), volume.clone(), *id)).collect())))?;
         for r in self.records.values() { write(&Delta::Put(Cow::Borrowed(r)))?; }
         if self.ready { write(&Delta::Ready)?; }
+        writer.finish()?;
         file.sync_all()?;
         drop(file);
         match crate::io::atomic_file::replace_once(&temp, &self.path) {

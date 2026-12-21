@@ -1,7 +1,7 @@
 //! Shared binary persistence envelope. No text formats or format migration.
 use crate::io::scratch::{Blob, Spool};
 use crc32fast::Hasher;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::de::DeserializeOwned;
 use std::io::{self, BufRead, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 pub(crate) const FILE_HEADER_BYTES: u64 = 16;
@@ -27,9 +27,9 @@ pub(crate) fn file_header(kind: Kind) -> [u8; 16] {
     let mut header = [0; 16];
     header[..4].copy_from_slice(b"SPWL");
     let version: u16 = match kind {
-        // Task and catalog records share the binary file baseline.
-        Kind::TaskWal | Kind::TaskSnapshot => 3,
-        Kind::CatalogWal | Kind::CatalogSnapshot => 2,
+        // Check the whole file once before decoding positional records.
+        Kind::TaskWal | Kind::TaskSnapshot => 4,
+        Kind::CatalogWal | Kind::CatalogSnapshot => 3,
         // Dedup stores native Windows timestamps and physical identities.
         Kind::DedupWal => 6,
     };
@@ -55,33 +55,72 @@ fn fragment_header(seq: u64, bytes: &[u8], more: bool) -> [u8; FRAME_HEADER_BYTE
     header
 }
 
-struct Fragments<'a, W> {
+/// Encode directly into a batch of complete frames. The current fragment
+/// always has its own length and CRC, even when earlier frames share the write.
+pub(crate) struct FrameWriter<'a, W> {
     output: &'a mut W,
-    seq: u64,
     buffer: &'a mut Vec<u8>,
+    start: usize,
+    seq: u64,
+    written: u64,
 }
-impl<W: Write> Fragments<'_, W> {
+
+impl<'a, W: Write> FrameWriter<'a, W> {
+    pub(crate) fn new(output: &'a mut W, buffer: &'a mut Vec<u8>) -> Self {
+        buffer.clear();
+        Self { output, buffer, start: 0, seq: 0, written: 0 }
+    }
+
+    fn begin_fragment(&mut self) {
+        self.start = self.buffer.len();
+        self.buffer.resize(self.start + FRAME_HEADER_BYTES, 0);
+    }
+
     fn emit(&mut self, more: bool) -> io::Result<()> {
-        let (header, bytes) = self.buffer.split_at_mut(FRAME_HEADER_BYTES);
+        let (header, bytes) = self.buffer[self.start..].split_at_mut(FRAME_HEADER_BYTES);
         if bytes.is_empty() {
             return Err(invalid("empty WAL transaction"));
         }
-        // Reserve the prefix once and fill it in place. Direct file appenders
-        // can now write an entire fragment in one call, even for tiny records.
         header.copy_from_slice(&fragment_header(self.seq, bytes, more));
-        self.output.write_all(self.buffer)?;
-        self.buffer.truncate(FRAME_HEADER_BYTES);
+        // Keep fragment boundaries independent of batching. At most a
+        // partial batch plus the current fragment can be resident.
+        if more || self.buffer.len() >= BUFFER_BYTES {
+            self.drain()?;
+        }
         Ok(())
     }
+
+    fn drain(&mut self) -> io::Result<()> {
+        self.output.write_all(self.buffer)?;
+        self.written += self.buffer.len() as u64;
+        self.buffer.clear();
+        Ok(())
+    }
+
+    pub(crate) fn append(
+        &mut self, seq: u64, encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.seq = seq;
+        self.begin_fragment();
+        encode(self)?;
+        self.emit(false)
+    }
+
+    pub(crate) fn finish(mut self) -> io::Result<u64> {
+        if !self.buffer.is_empty() { self.drain()?; }
+        Ok(self.written)
+    }
 }
-impl<W: Write> Write for Fragments<'_, W> {
+
+impl<W: Write> Write for FrameWriter<'_, W> {
     fn write(&mut self, mut bytes: &[u8]) -> io::Result<usize> {
         let length = bytes.len();
         while !bytes.is_empty() {
-            if self.buffer.len() == BUFFER_BYTES {
+            if self.buffer.len() - self.start == BUFFER_BYTES {
                 self.emit(true)?;
+                self.begin_fragment();
             }
-            let take = bytes.len().min(BUFFER_BYTES - self.buffer.len());
+            let take = bytes.len().min(self.start + BUFFER_BYTES - self.buffer.len());
             self.buffer.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
         }
@@ -91,33 +130,20 @@ impl<W: Write> Write for Fragments<'_, W> {
         Ok(())
     }
 }
+
 pub(crate) fn append_frame<W: Write>(
     output: &mut W,
     buffer: &mut Vec<u8>,
     seq: u64,
     encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
-    buffer.resize(FRAME_HEADER_BYTES, 0);
-    let mut writer = Fragments { output, seq, buffer };
-    encode(&mut writer)?;
-    writer.emit(false)
+    let mut writer = FrameWriter::new(output, buffer);
+    writer.append(seq, encode)?;
+    writer.finish().map(|_| ())
 }
 
 pub(crate) fn framed_payload_bytes(bytes: usize) -> u64 {
     bytes as u64 + bytes.div_ceil(WRITE_FRAME_BYTES) as u64 * FRAME_HEADER_BYTES as u64
-}
-
-/// Frame an already serialized payload directly from its resident or mapped storage.
-pub(crate) fn append_payload(output: &mut impl Write, seq: u64, bytes: &[u8]) -> io::Result<()> {
-    if bytes.is_empty() {
-        return Err(invalid("empty WAL transaction"));
-    }
-    let mut fragments = bytes.chunks(WRITE_FRAME_BYTES);
-    while let Some(fragment) = fragments.next() {
-        output.write_all(&fragment_header(seq, fragment, fragments.len() != 0))?;
-        output.write_all(fragment)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
@@ -275,11 +301,11 @@ impl<R: Read> Read for Checked<R> {
 }
 
 /// Snapshot payload streams directly from/to native state; no whole-file byte copy.
-pub(crate) fn write_snapshot<W: Write + Seek, T: Serialize>(
+pub(crate) fn write_snapshot<W: Write + Seek>(
     file: &mut W,
     kind: Kind,
     seq: u64,
-    value: &T,
+    encode: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<u64> {
     file.write_all(&file_header(kind))?;
     file.write_all(&[0; 24])?;
@@ -291,7 +317,7 @@ pub(crate) fn write_snapshot<W: Write + Seek, T: Serialize>(
     {
         // Hash buffer-sized writes, not every MessagePack scalar.
         let mut output = BufWriter::with_capacity(BUFFER_BYTES, &mut checked);
-        rmp_serde::encode::write(&mut output, value).map_err(invalid)?;
+        encode(&mut output)?;
         output.flush()?;
     }
     let len = checked.bytes;

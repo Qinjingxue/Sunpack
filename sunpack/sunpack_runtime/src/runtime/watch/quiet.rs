@@ -1,3 +1,4 @@
+use crate::collections::SmallOrderedSet;
 use crate::postprocess::{FileBaseline, WatchCandidateRow};
 use crate::scan::catalog::{NativeWatchObservation, QuietSummary};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,7 @@ struct ActivityState {
     observed: Option<Instant>,
     // A writer can reopen during discovery, before a source claim exists.
     // Keep its heads through pending -> active -> dirty, never in the catalog.
-    retry_heads: Option<Arc<Vec<PathBuf>>>,
+    retry_heads: Option<Arc<SmallOrderedSet<PathBuf>>>,
 }
 
 impl Drop for ActivityInner {
@@ -120,18 +121,18 @@ impl Activity {
     }
 
     pub(super) fn content_deadline(&self, candidate: &WatchCandidateRow, now: Instant,
-        at: f64, reset: bool, retry_unchanged: bool, forced_content_change: Option<bool>) -> Instant {
+        at: f64, reset: bool, retry_unchanged: bool, forced_content_change: Option<bool>) -> (Instant, f64) {
         let mut state = self.0.state.lock().unwrap();
         if retry_unchanged {
-            if state.observed.is_some_and(|previous| previous > now) {
-                return state.due.unwrap_or(now);
+            if state.observed.is_none_or(|previous| previous <= now) {
+                state.due = Some(now);
             }
-            state.due = Some(now);
-            return now;
+        } else {
+            // A native capture may already have timed this generation.
+            state.record(candidate, now, at, reset, forced_content_change);
         }
-        // A native capture may already have timed this generation.
-        state.record(candidate, now, at, reset, forced_content_change);
-        state.due.unwrap_or(now)
+        // Report this sample without waiting on the next probe under the log lock.
+        (state.due.unwrap_or(now), state.quiet.summary.seconds)
     }
 
     pub(super) fn observation(
@@ -152,16 +153,16 @@ impl Activity {
     pub(super) fn retry_head(&self, member_id: &str, head: &Path) {
         if member_id == super::key(head) { return; }
         let mut state = self.0.state.lock().unwrap();
-        let heads = state.retry_heads.get_or_insert_with(Default::default);
-        if !heads.iter().any(|path| path == head) {
-            Arc::make_mut(heads).push(head.to_owned());
+        match &mut state.retry_heads {
+            Some(heads) => Arc::make_mut(heads).insert(head.to_owned()),
+            None => state.retry_heads = Some(Arc::new(SmallOrderedSet::One(head.to_owned()))),
         }
     }
 
     // Linearize admission with native captures, after the readability check.
     // Reuse the probe timestamp: even a replacement with identical metadata
     // must not admit observations published after that probe.
-    pub(super) fn admit(&self, probed: Instant, now: Instant) -> Result<Option<Arc<Vec<PathBuf>>>, Instant> {
+    pub(super) fn admit(&self, probed: Instant, now: Instant) -> Result<Option<Arc<SmallOrderedSet<PathBuf>>>, Instant> {
         let state = self.0.state.lock().unwrap();
         if state.observed.is_some_and(|observed| observed > probed) {
             Err(state.due.unwrap_or(now).max(now))

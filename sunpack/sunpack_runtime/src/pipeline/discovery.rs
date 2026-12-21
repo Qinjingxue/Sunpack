@@ -359,7 +359,7 @@ pub(super) fn discover_ready(
     }
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
-    for input in &request.inputs {
+    for input in request.inputs.iter() {
         let path = std::path::absolute(input)?.to_string_lossy().into_owned();
         if request
             .discovery_scope

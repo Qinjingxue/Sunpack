@@ -23,6 +23,7 @@ const ALL_USN_REASONS: u32 = 0xffff_ffff;
 const USN_REASON_CLOSE: u32 = 0x8000_0000;
 const JOURNAL_BUFFER_BYTES: usize = 64 * 1024;
 const SMALL_JOURNAL_BYTES: usize = 1024;
+const VOLUME_GUID_LEN: usize = 48;
 
 pub struct DirectoryChangesPage {
     pub payload: Vec<u8>,
@@ -32,6 +33,7 @@ pub struct DirectoryChangesPage {
 
 #[derive(Default)]
 pub struct DirectoryParents {
+    single: Option<[u8; FILE_ID_BYTES]>,
     short: HashMap<[u8; 8], u16>,
     wide: HashMap<[u8; FILE_ID_BYTES], u16>,
 }
@@ -42,6 +44,11 @@ impl DirectoryParents {
     pub fn insert_fragment(&mut self, ids: &[[u8; FILE_ID_BYTES]], start: usize, total: usize) {
         let Some(first) = ids.first() else { return };
         if start == 0 {
+            // A single root needs only an ID comparison per journal record.
+            if total == 1 {
+                self.single = Some(*first);
+                return;
+            }
             // Sample a fixed prefix before allocating. Dense queries get one
             // initial allocation, recurring IDs grow only as keys arrive.
             let short = short_directory_id(first).is_some();
@@ -81,14 +88,18 @@ impl DirectoryParents {
     }
 
     pub fn len(&self) -> usize {
-        self.short.len() + self.wide.len()
+        usize::from(self.single.is_some()) + self.short.len() + self.wide.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.short.is_empty() && self.wide.is_empty()
+        self.len() == 0
     }
 
     pub fn get(&self, id: &[u8]) -> Option<u16> {
+        if let Some(single) = &self.single {
+            return (id == single || (id.len() == 8 && short_directory_id(single).is_some_and(|short| id == short)))
+                .then_some(0);
+        }
         if let Ok(short) = <&[u8; 8]>::try_from(id) {
             return self.short.get(short).copied();
         }
@@ -269,7 +280,7 @@ impl JournalReader {
 
 fn validate_volume_guid(value: &str) -> io::Result<()> {
     let bytes = value.as_bytes();
-    let valid = bytes.len() == 48
+    let valid = bytes.len() == VOLUME_GUID_LEN
         && value
             .get(..11)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\Volume{"))
@@ -292,10 +303,7 @@ fn validate_volume_guid(value: &str) -> io::Result<()> {
 }
 
 fn open_volume(volume_guid: &str, access: u32) -> io::Result<OwnedHandle> {
-    let wide: Vec<u16> = volume_guid
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = crate::wide_ascii::<{ VOLUME_GUID_LEN + 1 }>(volume_guid);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -343,22 +351,13 @@ fn create_journal(volume_guid: &str) -> io::Result<()> {
     // on this rare first-use path. Values match a 32 MiB / 8 MiB USN journal.
     let volume = open_volume(volume_guid, GENERIC_WRITE)?;
     let sizes = [32_u64 * 1024 * 1024, 8_u64 * 1024 * 1024];
-    let mut returned = 0;
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.raw(),
-            FSCTL_CREATE_USN_JOURNAL,
-            sizes.as_ptr() as *const c_void,
-            std::mem::size_of_val(&sizes) as u32,
-            null_mut(),
-            0,
-            &mut returned,
-            null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    device_io_control(
+        volume.raw(),
+        FSCTL_CREATE_USN_JOURNAL,
+        sizes.as_ptr().cast(),
+        std::mem::size_of_val(&sizes) as u32,
+        &mut [],
+    )?;
     Ok(())
 }
 
@@ -706,7 +705,7 @@ fn device_io_control(
             code,
             input_buffer,
             input_buffer_size,
-            output.as_mut_ptr() as *mut c_void,
+            if output.is_empty() { null_mut() } else { output.as_mut_ptr().cast() },
             output.len() as u32,
             &mut bytes_returned,
             null_mut(),

@@ -96,101 +96,91 @@ void native_context_menu_entrypoint(Fixture& fixture) {
     }
 }
 
-void require_save(const Json& result) {
-    if(result["error"]!="") throw std::runtime_error(result["error"].get<std::string>());
-}
 void save_config_field(const fs::path& path,const std::string& pointer,const std::string& original,
-    const std::string& type,const std::string& text,bool boolean) {
-    Json edit={{"pointer",pointer},{"original",original},{"type",type},{"text",text},{"boolean",boolean}};
-    require_save(save_changes(path.parent_path(),edit,Json::array(),Json::array()));
+    const std::string& type,const Json& value) {
+    save_setting(path.parent_path(),{pointer,original,type,value});
 }
-void save_password_edit(const fs::path& path,Json edit,PasswordSaveSnapshot* snapshot=nullptr) {
-    require_save(save_changes(path.parent_path(),Json(),Json::array({std::move(edit)}),Json::array(),snapshot));
-}
-void edit_root(const fs::path& path,const std::string& op,const std::string& original,
-    const std::string& input,const std::string& output,bool deep) {
-    Json edit={{"operation",op},{"original",original},{"input",input},{"output",output},{"deep",deep}};
-    require_save(save_changes(path.parent_path(),Json(),Json::array(),Json::array({edit})));
-}
-std::string event(const std::string& type,const fs::path& p,int ts) {
-    return Json({{"event",type},{"path",utf8(p.wstring())},{"ts",ts}}).dump()+"\n";
+Json event(const std::string& type,const fs::path& p,int ts) {
+    return {{"event",type},{"path",utf8(p.wstring())},{"ts",ts}};
 }
 // These coarse scenarios cover independent contracts: projection/reset, coordinated edits,
 // Windows identity/root policy. No benchmark assertions or implementation-mirroring tests.
 void projection(Fixture& f) {
     auto p=f.dir/"events.json", source=f.dir/L"伪装.bin.001";
-    std::array<std::string,3> history;
+    std::array<std::vector<Json>,3> history;
     constexpr int records=420;
     for(int i=0;i<records;++i) {
         // Interleave the runs, with the oldest page entirely before the live window.
         auto run=i>=records/4 && i%2==0?2:i<records/2?0:1;
-        history[run]+=event("done",f.dir/("carrier-"+std::to_string(i)+".001"),i+1);
+        history[run].push_back(event("done",f.dir/("carrier-"+std::to_string(i)+".001"),i+1));
     }
-    publish_events(p,history[0]);
-    publish_events(p,history[1],read_json(p).at("runs"));
-    publish_events(p,history[2],read_json(p).at("runs"),true);
+    publish_events(p,std::move(history[0]));
+    publish_events(p,std::move(history[1]),read_json(p).at("runs"));
+    publish_events(p,std::move(history[2]),read_json(p).at("runs"),true);
     EventLog log; log.set_path(p); assert(log.refresh()); assert(!log.refresh());
-    const auto cold_name=log.manifest["runs"][0]["name"].get<std::string>();
+    const auto cold_name=log.manifest->runs[0].name;
     const auto cold_index=p.parent_path()/L"events.json.store"/(cold_name+".index");
     auto moved_index=cold_index; moved_index+=L".away";
     // An older run outside the newest page must not block that page's query.
     fs::rename(cold_index,moved_index);
-    View view; int next=records-1; size_t pages=0;
+    TaskFilter view; std::string cursor; int next=records-1; size_t pages=0;
     for(;;) {
-        auto result=log.query({},view);
+        auto result=log.query({},view,"zh",cursor);
         if(!pages) fs::rename(moved_index,cold_index);
         assert(result["rows"].size()<=100);
         for(auto& row:result["rows"]) assert(row["name"]=="carrier-"+std::to_string(next--)+".001");
         ++pages;
         if(!result["hasMore"].get<bool>()) break;
-        view.task_cursor=result["next"].get<std::string>();
+        cursor=result["next"].get<std::string>();
+        assert(log.has_cursor(cursor));
     }
     assert(next==-1 && pages==5);
-    view.task_cursor.clear(); view.task_query="carrier-1.001";
+    auto old_cursor=std::move(cursor);
+    view.query="carrier-1.001";
     auto matched=log.query({},view);
-    assert(matched["rows"].size()==1 && matched["rows"][0]["name"]==view.task_query);
-    log.cancelled=[]{return true;}; view.task_query="not-present";
+    assert(matched["rows"].size()==1 && matched["rows"][0]["name"]==view.query);
+    log.cancelled=[]{return true;}; view.query="not-present";
     assert(log.query({},view).is_null()); log.cancelled={};
     // A filtered page newer than the live run must not depend on its data.
     // A page that can contain the live row still needs to find it.
-    publish_events(p,event("done",f.dir/"deferred-carrier.001",2),log.manifest.at("runs"),true);
+    publish_events(p,{event("done",f.dir/"deferred-carrier.001",2)},read_json(p).at("runs"),true);
     assert(log.refresh());
-    const auto live_data=cold_index.parent_path()/(log.manifest["live"]["name"].get<std::string>()+".data");
+    const auto live_data=cold_index.parent_path()/(log.manifest->live->name+".data");
     auto moved_data=live_data; moved_data+=L".away";
     fs::rename(live_data,moved_data);
-    view.task_query="carrier";
+    view.query="carrier";
     assert(log.query({},view)["rows"].size()==100);
     fs::rename(moved_data,live_data);
-    view.task_query="deferred-carrier.001";
-    assert(log.query({},view)["rows"].at(0)["name"]==view.task_query);
+    view.query="deferred-carrier.001";
+    assert(log.query({},view)["rows"].at(0)["name"]==view.query);
     // A background rebuild can reuse the revision. Ordinary appends cannot
     // detect stale cards in that case; reuse this disk fixture at negligible cost.
-    auto before=log.manifest;
-    publish_events(p,event("done",source,1));
+    const auto before=log.manifest->revision;
+    publish_events(p,{event("done",source,1)});
     auto replaced=read_json(p);
-    replaced["task_revision"]=before["task_revision"];
+    replaced["task_revision"]=before;
     atomic_write(p,replaced.dump());
-    assert(log.refresh());
-    view.task_query.clear();
+    assert(log.refresh() && !log.has_cursor(old_cursor));
+    view.query.clear();
     assert(log.query({},view)["rows"][0]["name"]==utf8(source.filename().wstring()));
     // Live storage replacement has the same contract even when runs stay fixed.
     replaced["live"]=replaced["runs"][0]; replaced["runs"]=Json::array();
     atomic_write(p,replaced.dump()); assert(log.refresh());
-    publish_events(p,"");
+    publish_events(p,{});
     auto empty=read_json(p); replaced["live"]=empty["runs"][0];
     atomic_write(p,replaced.dump()); assert(log.refresh());
     assert(log.query({},view)["rows"].empty());
     // A writer starting after the initial read used to produce an apparently
     // valid empty/partial page. Pre-read conflict tests cannot catch removal
     // of the final revision check; reuse this single-row disk fixture.
-    publish_events(p,event("failed_password",source,1),Json::array(),true);
+    publish_events(p,{event("failed_password",source,1)},Json::array(),true);
     assert(log.refresh());
     auto stable=log.query({},view);
-    auto revision=log.manifest["task_revision"].get<uint64_t>();
-    auto index=p.parent_path()/(p.filename().wstring()+L".store")/(log.manifest["live"]["name"].get<std::string>()+".index");
+    auto revision=log.manifest->revision;
+    auto index=p.parent_path()/(p.filename().wstring()+L".store")/(log.manifest->live->name+".index");
     auto mark=[&](uint64_t value) { std::fstream file(index,std::ios::binary|std::ios::in|std::ios::out); file.write(reinterpret_cast<const char*>(&value),sizeof(value)); assert(file); };
     for(const auto& query:{"","not-present"}) {
-        view.task_query=query;
+        view.query=query;
         log.cancelled=[&]{mark(0); return false;};
         bool conflict=false;
         try { log.query({},view); }
@@ -198,17 +188,27 @@ void projection(Fixture& f) {
         assert(conflict);
         log.cancelled={}; mark(revision);
     }
-    view.task_query.clear(); assert(log.query({},view)==stable);
+    view.query.clear(); assert(log.query({},view)==stable);
+    auto manifest=read_json(p);
+    const auto live_count=manifest["live"]["count"];
+    // An unchanged revision can still replace the bounds. An invalid
+    // publication must leave the last complete snapshot available.
+    manifest["live"]["count"]=manifest["live"]["head"];
+    atomic_write(p,manifest.dump()); assert(!log.refresh() && log.query({},view)["rows"].empty());
+    manifest["live"]["count"]=live_count;
+    atomic_write(p,manifest.dump()); assert(!log.refresh() && log.query({},view)==stable);
+    manifest["live"]["name"]="../invalid";
+    atomic_write(p,manifest.dump()); fails([&]{log.refresh();}); assert(log.query({},view)==stable);
     fs::remove(p); fails([&]{log.refresh();}); assert(log.query({},view)==stable);
     // Numeric UTC epochs display in local wall time. TZ is process-only.
-    auto publish=[&](const Json& value) { publish_events(p,value.dump()+"\n"); assert(log.refresh()); };
+    auto publish=[&](const Json& value) { publish_events(p,{value}); assert(log.refresh()); };
     char* previous=nullptr; size_t count=0; _dupenv_s(&previous,&count,"TZ");
     std::string old_zone=previous?previous:""; std::free(previous);
     _putenv_s("TZ","UTC-8"); _tzset();
     publish(Json{{"event","done"},{"path",utf8(source.wstring())},{"ts",1792401342.731112}});
     auto time_row=log.query({},{}).at("rows").at(0);
     assert(time_row["time"]=="2026-10-19 17:15:42");
-    View time_view;time_view.task_query="2026-10-19 17:15";
+    TaskFilter time_view;time_view.query="2026-10-19 17:15";
     assert(log.query({},time_view)["rows"].size()==1);
     assert(!time_row.contains("details"));
     for(auto value:{Json(),Json("invalid")}) {
@@ -222,19 +222,20 @@ void projection(Fixture& f) {
     // Deduplication belongs to the successful GUI filter, but is visibly
     // distinct from extraction success and carries no invented output.
     publish(Json{{"event","watch_deduplicated"},{"path",utf8(source.wstring())},{"ts",1}});
-    View dedup_view; dedup_view.task_status="taskSucceeded";
+    TaskFilter dedup_view; dedup_view.status="taskSucceeded";
     auto dedup_row=log.query({},dedup_view,"zh").at("rows").at(0);
     assert(dedup_row["statusTone"]=="success");
     assert(dedup_row["statusText"]=="去重跳过" && dedup_row["outputs"].empty());
     assert(log.query({},dedup_view,"en").at("rows").at(0).at("statusText")=="Duplicate skipped");
-    dedup_view.task_status="taskFailed";
+    dedup_view.status="taskFailed";
     assert(log.query({},dedup_view).at("rows").empty());
 
 
     // Password failures retain their existing title and supplied message when
     // projected from the unified public failure kind.
     publish(Json{{"event","failed_terminal"},{"path",utf8(source.wstring())},{"ts",1},
-        {"error_kind","wrong_password"},{"error","密码未在密码表中"}});
+        {"error_kind","wrong_password"},{"error","密码未在密码表中"},
+        {"failures",Json::array({Json{{"path","diagnostic"},{"event","done"},{"error","do not project"}}})}});
     auto password_row=log.query({},dedup_view,"zh").at("rows").at(0);
     assert(password_row["statusTone"]=="failure");
     assert(password_row["errorType"]=="密码错误" && password_row["error"]=="密码未在密码表中");
@@ -246,25 +247,27 @@ void projection(Fixture& f) {
     fs::create_directories(nested); fs::create_directory(output);
     auto file=nested/L"已删除的载体.001";
     auto sibling=f.dir/"Data2";
-    WatchRoots roots={{f.dir,"",false},{monitor,"",false},{sibling,"",false}};
+    WatchRoots roots={{f.dir},{monitor},{sibling}};
     auto file_text=utf8(file.wstring());
-    auto history_rows=Json{{"event","done"},{"path",file_text},{"ts",4},
+    auto grouped=Json{{"event","done"},{"path",file_text},{"ts",4},
         {"group",{{"path",file_text},{"members",{file_text}}}},
-        {"output_dirs",{utf8((f.dir/L"missing").wstring()),utf8(output.wstring())}}}.dump()+"\n";
+        {"output_dirs",{utf8((f.dir/L"missing").wstring()),utf8(output.wstring())}}};
+    auto segment=event("done",sibling/"part.zip",3);
+    segment["members"]={utf8((sibling/"part.z01").wstring())};
+    segment["multipart"]=true;
     // Exercise component-prefix matching through the projected rows.
-    history_rows+=event("done",sibling/"part.zip",3);
-    history_rows+=event("done",f.dir/"Data20"/"part.zip",2);
-    history_rows+=event("done",f.dir.parent_path()/"untracked.zip",1);
-    publish_events(p,history_rows); assert(log.refresh());
+    publish_events(p,{grouped,segment,event("done",f.dir/"Data20"/"part.zip",2),
+        event("done",f.dir.parent_path()/"untracked.zip",1)}); assert(log.refresh());
     auto rows=log.query(roots,{}).at("rows");
     auto row=rows.at(0);
     assert(row["root"]==utf8(monitor.wstring()));
     assert(rows.at(1)["root"]==utf8(sibling.wstring()));
     assert(rows.at(2)["root"]==utf8(f.dir.wstring()));
     assert(rows.at(3)["root"]=="@other");
-    View scoped;
-    scoped.task_root=utf8(sibling.wstring());
-    scoped.task_query="DATA2/PART.zip";
+    TaskFilter scoped;
+    scoped.root=utf8(sibling.wstring());
+    assert(rows.at(1)["parts"]==Json::array({"part.z01"}));
+    scoped.query="DATA2/PART.z01";
     assert(log.query(roots,scoped).at("rows")==Json::array({rows.at(1)}));
     assert(row["directory"]==utf8(nested.wstring()) && row["parts"].empty());
     assert(task_directory(row)==output);
@@ -282,83 +285,83 @@ void editing(Fixture& f) {
     auto p=f.dir/"builtin_passwords.json";
     Json original={{"value","  #中文 密码  "},{"enabled",true},{"scopes",{"C:/A","D:/B"}}};
     atomic_write(p,Json({{"passwords",{original}},{"clipboard_history",{"后台密码"}},{"recent_success_history",Json::array()}}).dump());
-    save_password_edit(p,{{"operation","removeScope"},{"original",original.dump()},{"scope","c:\\a"}});
+    save_password(f.dir,{"","c:\\a",original,true,false,true});
     auto j=read_json(p); assert(j["passwords"][0]["scopes"]==Json::array({"D:/B"}));
     assert(j["clipboard_history"][0]=="后台密码");
-    save_password_edit(p,{{"operation","removeScope"},{"original",j["passwords"][0].dump()},{"scope","d:\\b"}});
+    save_password(f.dir,{"","d:\\b",j["passwords"][0],true,false,true});
     assert(read_json(p)["passwords"].empty());
-    save_password_edit(p,{{"operation","add"},{"value"," p # "}}); assert(read_json(p)["passwords"][0]["value"]==" p # ");
-    fails([&]{save_password_edit(p,{{"operation","replace"},{"original",original.dump()},{"value","wrong record"}});});
+    save_password(f.dir,{" p # "}); assert(read_json(p)["passwords"][0]["value"]==" p # ");
+    fails([&]{save_password(f.dir,{"wrong record","C:/A",original});});
     for(auto raw:{"{\"passwords\":[{\"value\":\"a\",\"scopes\":[]}],\"recent_success_history\":[]}","{\"passwords\":[],\"recent_success_history\":[],\"unknown\":1}","{\"passwords\":[{\"value\":\"a\",\"unknown\":1}],\"recent_success_history\":[]}","{\"passwords\":[],\"passwords\":[]}"})
         fails([&]{validate_passwords(parse_json(raw));});
     validate_passwords(parse_json(R"({"passwords":[{"value":"#","enabled":true,"scopes":["\\\\server\\share","C:/中文"]}],"clipboard_history":[],"recent_success_history":[]})"));
     // Coordinate with a second writer using the exact production lock.
     std::thread writer([&]{ FileMutex lock(p); auto current=read_json(p); current["clipboard_history"].push_back("latest"); atomic_write(p,current.dump()); }); writer.join();
-    save_password_edit(p,{{"operation","add"},{"value","after history"}}); assert(read_json(p)["clipboard_history"].back()=="latest");
+    save_password(f.dir,{"after history"}); assert(read_json(p)["clipboard_history"].back()=="latest");
     auto before=read_file(p);
-    fails([&]{save_password_edit(p,{{"operation","addMany"},{"values",{"valid",42}}});});
+    fails([&]{save_password(f.dir,{std::string("valid\nbad\0",10),"",{},true,true});});
     assert(read_file(p)==before); // A bad record cannot commit a partial batch.
-    save_password_edit(p,{{"operation","addMany"},{"values",{" # batch "," # batch ","other"}}});
+    save_password(f.dir,{" # batch \n # batch \nother","",{},true,true});
     assert(read_json(p)["passwords"].size()==4 && read_json(p)["clipboard_history"].back()=="latest");
     // Each exact scope keeps its own setting, including global and child scopes.
     Json scope_a={{"value","same"},{"enabled",true},{"scopes",{"C:/A"}}},scope_b={{"value","same"},{"enabled",true},{"scopes",{"D:/B"}}};
     Json document={{"passwords",{scope_a,scope_b}},{"clipboard_history",{"retained"}},{"recent_success_history",Json::array()}},retained,rebases;
     atomic_write(p,document.dump());
-    auto apply_edit=[&](Json edit) {
-        PasswordSaveSnapshot snapshot;
-        save_password_edit(p,std::move(edit),&snapshot);
+    auto apply=[&](const PasswordEdit& edit) {
+        auto snapshot=save_password(f.dir,edit);
         document=std::move(snapshot.document);
         retained=std::move(snapshot.record);
         rebases=std::move(snapshot.rebases);
     };
-    auto apply=[&](const char* operation,const Json& old,const char* value,Json scopes) {
-        apply_edit({{"operation",operation},{"original",old.is_null()?"":old.dump()},{"value",value},{"values",{value}},{"scopes",std::move(scopes)}});
-    };
-    apply("addMany",Json(),"same",{"c:\\a\\child"});
+    apply({"same","c:\\a\\child"});
     assert(retained["scopes"]==Json::array({"C:/A","c:\\a\\child","D:/B"}));
     auto combined=document["passwords"][0];
-    apply_edit({{"operation","replace"},{"original",combined.dump()},{"scope","D:/B"},{"value","same"},{"scopes",{"C:/A"}}});
+    apply({"","D:/B",combined,true,false,true});
     auto parent_and_child=scope_a;
     parent_and_child["scopes"].push_back("c:\\a\\child");
     assert(document["passwords"]==Json::array({parent_and_child}) && retained.is_null());
     const Json global={{"value","same"},{"enabled",true}};
-    apply("addMany",Json(),"same",Json::array());
+    apply({"same"});
     assert(document["passwords"]==Json::array({parent_and_child,global}) && retained==global);
-    apply("addMany",Json(),"same",{"D:/B"});
+    apply({"same","D:/B"});
     assert(document["passwords"]==Json::array({combined,global}) && retained==combined);
-    assert(rebases==Json::array({Json{{"originals",Json::array({parent_and_child.dump()})},{"record",combined}}}));
-    apply_edit({{"operation","replace"},{"original",combined.dump()},{"scope","D:/B"},{"value","same"},{"scopes",{"D:/B"}},{"enabled",false}});
+    assert(rebases==Json::array({Json{{"originals",Json::array({parent_and_child})},{"record",combined}}}));
+    apply({"same","D:/B",combined,false});
     auto disabled=scope_b;
     disabled["enabled"]=false;
     assert(document["passwords"]==Json::array({disabled,global,parent_and_child}) && retained==disabled);
-    apply("addMany",Json(),"different",{"D:/B"});
-    apply("replace",document["passwords"].back(),"same",{"D:/B"});
+    apply({"different","D:/B"});
+    apply({"same","D:/B",document["passwords"].back()});
     assert(document["passwords"]==Json::array({disabled,global,parent_and_child}) && retained.is_null() && document["clipboard_history"][0]=="retained");
     Json earlier={{"value","earlier"},{"enabled",true}},existing={{"value","same"},{"enabled",true}};
     document["passwords"]=Json::array({earlier,existing});
     atomic_write(p,document.dump());
-    apply("replace",earlier,"same",Json::array());
+    apply({"same","",earlier});
     assert(document["passwords"]==Json::array({existing}) && retained.is_null());
     // A multi-scope legacy record is edited/deleted only in the selected
     // directory; other associations survive the same atomic transaction.
     Json multi={{"value","old"},{"enabled",true},{"scopes",{"C:/A","D:/B"}}};
     atomic_write(p,Json{{"passwords",{multi}},{"recent_success_history",Json::array()}}.dump());
-    apply_edit({{"operation","replace"},{"original",multi.dump()},{"scope","c:\\a"},{"value","new"},{"scopes",{"C:/A"}}});
+    apply({"new\r\nextra\rnew\n\nextra","C:/A",multi,true,true});
     assert(retained==Json({{"value","new"},{"enabled",true},{"scopes",{"C:/A"}}}));
-    assert(document["passwords"].size()==2 && document["passwords"][1]==Json({{"value","old"},{"enabled",true},{"scopes",{"D:/B"}}}));
-    auto selected=document["passwords"][0];
-    apply_edit({{"operation","removeScope"},{"original",selected.dump()},{"scope","C:/A"}});
+    assert(document["passwords"].size()==3 && document["passwords"][1]==Json({{"value","old"},{"enabled",true},{"scopes",{"D:/B"}}}));
+    assert(document["passwords"][2]==Json({{"value","extra"},{"enabled",true},{"scopes",{"C:/A"}}}));
+    const auto selected=document["passwords"][0];
+    // A stale duplicate selection must not consume an unrelated scope.
+    fails([&]{delete_passwords(f.dir,{"C:/A",{selected,selected}});});
+    document=delete_passwords(f.dir,{"C:/A",{selected,document["passwords"][2]}}).document;
     assert(document["passwords"]==Json::array({Json{{"value","old"},{"enabled",true},{"scopes",{"D:/B"}}}}));
-    save_password_edit(p,{{"operation","add"},{"value","shared stored"},{"scopes",{"C:/A"}}});
-    save_password_edit(p,{{"operation","add"},{"value","shared stored"},{"scopes",{"D:/B","c:\\a\\"}}});
+    save_password(f.dir,{"shared stored","C:/A"});
+    save_password(f.dir,{"shared stored","D:/B"});
+    save_password(f.dir,{"shared stored","c:\\a\\"});
     auto stored=read_json(p)["passwords"];
     assert(std::count_if(stored.begin(),stored.end(),[](const Json& row){return row["value"]=="shared stored";})==1);
     auto shared=std::find_if(stored.begin(),stored.end(),[](const Json& row){return row["value"]=="shared stored";});
     assert((*shared)["scopes"]==Json::array({"C:/A","D:/B"}));
     auto c=f.dir/"sunpack_config.json";
-    auto source=std::string(R"({"filters":[{"name":"x","rules":["x]}","y\"[{",3]}], "recursive_extract" : "*","unknown":{"label":"中文","large":9007199254740993,"huge":123456789012345678901234567890}})");
+    auto source=std::string(R"({"filters":[{"name":"x","rules":["x]}","y\"[{",3]}], "recur\u0073ive_extract" : "*","unknown":{"label":"中文","large":9007199254740993,"huge":123456789012345678901234567890}})");
     atomic_write(c,source);
-    save_config_field(c,"/recursive_extract","\"*\"","string","12",false);
+    save_config_field(c,"/recursive_extract","\"*\"","string","12");
     source.replace(source.find("\"*\""),3,"\"12\"");
     assert(read_file(c)==source);
     auto conf=read_json(c); assert(conf["unknown"]["large"].dump()=="9007199254740993");
@@ -367,15 +370,15 @@ void editing(Fixture& f) {
     auto huge=std::find_if(fields.begin(),fields.end(),[](const Json& field){return field["id"]=="/unknown/huge";});
     assert((*huge)["text"]=="123456789012345678901234567890");
     assert(conf["filters"][0]["rules"]==Json::array({"x]}","y\"[{",3}));
-    fails([&]{save_config_field(c,"/recursive_extract","\"*\"","string","13",false);});
+    fails([&]{save_config_field(c,"/recursive_extract","\"*\"","string","13");});
     fails([&]{validate_setting("/runtime/process_mode",Json("typo"));});
     const auto flatten="/post_extract/flatten_directory_name";
     auto flatten_settings=describe_setting(flatten,"","zh");
     assert(flatten_settings["known"]==true && flatten_settings["options"].size()==2);
     atomic_write(c,R"({"post_extract":{"flatten_directory_name":"outer"}})");
-    save_config_field(c,flatten,"\"outer\"","string","inner",false);
+    save_config_field(c,flatten,"\"outer\"","string","inner");
     assert(read_json(c)["post_extract"]["flatten_directory_name"]=="inner");
-    fails([&]{save_config_field(c,flatten,"\"inner\"","string","unknown",false);});
+    fails([&]{save_config_field(c,flatten,"\"inner\"","string","unknown");});
     const std::string views="/filesystem/read_views";
     const auto methods=describe_setting(views,"","en")["options"];
     assert(methods.size()>1 && methods[0]["value"]=="plain");
@@ -398,7 +401,9 @@ void editing(Fixture& f) {
         fails([&]{validate_setting(pointer,Json(upper+1));});
     }
     fails([&]{validate_setting("/embedded_scan/recursive_candidate_ratio",Json(1.5));});
-    validate_setting("/recursive_extract",Json("12"));
+    validate_setting("/recursive_extract",Json(12u));
+    fails([&]{validate_setting("/recursive_extract",Json(12.0));});
+    fails([&]{validate_setting("/recursive_extract",Json(-1));});
     fails([&]{validate_setting("/recursive_extract",Json("0"));});
     for(auto language:{"zh","en"}) {
         const std::string source=R"({"watch":{"custom":["keep"]}})";
@@ -445,10 +450,10 @@ void range_editing(Fixture& fixture) {
     atomic_write(path,source); auto rows=config_fields(parse_json(source),source); assert(rows.size()==3);
     auto field=rows[0]; assert(field["type"]=="object" && field["range"]["lower"]=="1");
     auto replacement=range_configuration(size,false);
-    save_config_field(path,field["id"],field["original"],"object",replacement.dump(),false);
+    save_config_field(path,field["id"],field["original"],"object",replacement);
     assert(read_json(path)["filesystem"]["scan_filters"][0]==replacement);
-    fails([&]{save_config_field(path,field["id"],field["original"],"object",sizeModule.dump(),false);});
-    fails([&]{save_config_field(path,field["id"].get<std::string>()+"/enabled","true","boolean","",false);});
+    fails([&]{save_config_field(path,field["id"],field["original"],"object",sizeModule);});
+    fails([&]{save_config_field(path,field["id"].get<std::string>()+"/enabled","true","boolean",false);});
     assert(read_file(path).find("123456789012345678901234567890")!=std::string::npos);
     sizeModule["range"]="r > 0"; fails([&]{range_editor(sizeModule);});
 }
@@ -457,7 +462,7 @@ void localization(Fixture& fixture) {
         try { action(); assert(false); }
         catch(const std::exception& error) {
             assert(std::string(error.what())==expected);
-            auto zh=translated_error(error.what(),"zh"), en=translated_error(error.what(),"en");
+            auto zh=translated_error(error,"zh"), en=translated_error(error,"en");
             assert(zh==tr(expected,"zh") && en==tr(expected,"en") && zh!=en && en!=expected);
         }
     };
@@ -466,20 +471,21 @@ void localization(Fixture& fixture) {
     rejected([]{parse_roots("C:/input | out | maybe",{});},"deepDetectInvalid");
     try { parse_json("{invalid}"); assert(false); }
     catch(const std::exception& error) {
-        assert(translated_error(error.what(),"en").find("Invalid JSON near byte ")==0);
-        assert(translated_error(error.what(),"zh").find("JSON 格式无效")==0);
+        assert(translated_error(error,"en").find("Invalid JSON near byte ")==0);
+        assert(translated_error(error,"zh").find("JSON 格式无效")==0);
     }
     try { read_file(fixture.dir/"missing-file"); assert(false); }
     catch(const WinError& error) {
         assert(error.code==ERROR_FILE_NOT_FOUND);
-        auto en=translated_error(error.what(),"en"), zh=translated_error(error.what(),"zh");
+        auto en=translated_error(error,"en"), zh=translated_error(error,"zh");
         assert(en.find("Read file failed (Windows error 2): ")==0 && en.find("opReadFile")==std::string::npos);
         assert(zh.find("读取文件失败（Windows 错误 2）")==0 && en!=zh);
-        auto startup=error_text("startupFailure",{{"stage",{{"source","stageLayout"}}},{"detail",{{"source",error.what()}}}});
+        StartupFailure startup("stageLayout",Diagnostic::from(error));
         assert(translated_error(startup,"en").find("Startup failed (Load layout): Read file failed")==0);
     }
-    auto literal=error_text("cliFailureOutput",{{"failure",{{"source","pathMissing"}}},{"output","taskFailed {code}"}});
-    assert(translated_error(literal,"en")=="The path does not currently exist.\ntaskFailed {code}");
+    Diagnostic literal{Diagnostic::Cli,"taskFailed {code}",7};
+    auto cli=literal.display("en");
+    assert(cli["source"]=="taskFailed {code}" && cli["text"]=="The command failed (exit code 7).\ntaskFailed {code}");
     auto data=fixture.dir/"locale"; fs::create_directory(data);
     assert(startup_language(data)=="en");
     struct LocaleCase { const char* input; const char* code; const char* title; const char* label; const char* menu; const wchar_t* locale; };
@@ -509,31 +515,30 @@ void localization(Fixture& fixture) {
 void roots(Fixture& f) {
     auto p=f.dir/"sunpack_watch_roots.txt";
     atomic_write(p,"# 保留注释\n"+utf8(f.dir.wstring())+" | relative | false | false | false | true\n"+utf8(f.dir.wstring())+" | 末条 | TRUE | false | false | true\n");
-    auto roots=read_roots(p); assert(roots.size()==1 && roots[0].deep && roots[0].output=="末条");
+    auto roots=read_roots(p); assert(roots.size()==1 && roots[0].settings.deep && roots[0].settings.output=="末条");
     auto nested=f.dir/"Data"; fs::create_directory(nested);
     // A runtime-only fourth column must survive GUI edits of other settings;
     // changing the input path must make the replacement eligible for scanning.
     atomic_write(p,"# 保留注释\n"+utf8(f.dir.wstring())+" | 末条 | true | true | false | true\n");
-    edit_root(p,"save",utf8(f.dir.wstring()),utf8(f.dir.wstring()),"末条",true);
+    const RootDraft base{utf8(f.dir.wstring()),{"末条",true}}, child{utf8(nested.wstring()),{}};
+    const RootDraft renamed{child.input,{"changed"}};
+    save_roots(f.dir,{{base,base}});
     assert(read_roots(p)[0].initial_scanned);
-    edit_root(p,"save",utf8(f.dir.wstring()),utf8(nested.wstring()),"changed",false);
+    save_roots(f.dir,{{renamed,base}});
     assert(!read_roots(p)[0].initial_scanned);
-    edit_root(p,"save",utf8(nested.wstring()),utf8(f.dir.wstring()),"末条",true);
-    edit_root(p,"save","",utf8(nested.wstring()),"",false);
+    save_roots(f.dir,{{base,renamed},{child}});
     auto all=read_roots(p); assert(all.size()==2);
     auto duplicate_before=read_file(p);
-    edit_root(p,"save","",utf8(nested.wstring()),"",false);
+    save_roots(f.dir,{{child}});
     assert(read_file(p)==duplicate_before);
-    fails([&]{edit_root(p,"save","",utf8(nested.wstring()),"different-output",false);});
-    edit_root(p,"save",utf8(nested.wstring()),utf8(f.dir.wstring()),"末条",true);
-    auto merged_root=read_roots(p); assert(merged_root.size()==1 && merged_root[0].deep && merged_root[0].output=="末条");
-    edit_root(p,"save","",utf8(nested.wstring()),"",false);
-    edit_root(p,"delete",utf8(nested.wstring()),utf8(nested.wstring()),"",false);
+    fails([&]{save_roots(f.dir,{{renamed}});});
+    auto merged=save_roots(f.dir,{{base,child}});
+    assert(merged.roots.size()==1 && merged.roots[0].settings==base.settings);
     assert(read_file(p).find("# 保留注释")!=std::string::npos);
     assert(path_key(L"C:/İ/中文/../A")==path_key(L"c:\\İ\\a"));
     assert(path_key(L"C:/Data/")==path_key(L"c:\\data"));
     assert(!is_under(path_key(L"C:/Data2/a"),path_key(L"C:/Data")));
-    for(int i=0;i<501;++i) all.push_back({f.dir/std::to_wstring(i),"",false});
+    for(int i=0;i<501;++i) all.push_back({f.dir/std::to_wstring(i)});
     assert(directory_rows(all).size()==503);
 }
 void batch_editing(Fixture& fixture) {
@@ -543,41 +548,20 @@ void batch_editing(Fixture& fixture) {
     Json old={{"value","old"},{"enabled",true},{"scopes",{utf8(dir.wstring())}}};
     atomic_write(passwords,Json{{"passwords",{old}},{"clipboard_history",{"latest background history"}},{"recent_success_history",Json::array()}}.dump());
     atomic_write(roots,"# retained\n"+utf8(dir.wstring())+" | | false | false | false | true\n");
-    Json field={{"pointer","/watch/toast_enabled"},{"original","true"},{"type","boolean"},{"text",""},{"boolean",false}};
-    Json pwd=Json::array({Json{{"operation","replace"},{"original",old.dump()},{"value","changed"},{"scopes",{utf8(dir.wstring())}}}});
-    Json root=Json::array({Json{{"operation","save"},{"original",utf8(dir.wstring())},{"input",utf8(dir.wstring())},{"output","new"},{"deep",true},{"expected",{{"output",""},{"deep",false}}}}});
+    const auto scope=utf8(dir.wstring());
+    RootEdits root={RootEdit{{scope,{"new",true}},RootDraft{scope,{}}}};
     auto before_config=read_file(config), before_passwords=read_file(passwords), before_roots=read_file(roots);
-    Json invalid={{"pointer","/watch/clipboard_builtin_max_entries"},{"original","1"},{"type","number"},{"text","0"},{"boolean",false}};
-    auto rejected=save_changes(dir,invalid,pwd,root);
-    assert(rejected["saved"].empty() && rejected["error"]!="");
-    assert(read_file(config)==before_config && read_file(passwords)==before_passwords && read_file(roots)==before_roots);
+    fails([&]{save_setting(dir,{"/watch/clipboard_builtin_max_entries","1","number","0"});});
+    assert(read_file(config)==before_config);
+    assert(save_setting(dir,{"/watch/toast_enabled","true","boolean",false})=="false");
     atomic_write(roots,utf8(dir.wstring())+" | external | false | false | false | true\n");
-    rejected=save_changes(dir,field,pwd,root); assert(rejected["saved"].empty() && rejected["error"]=="rootConflict");
-    assert(read_file(config)==before_config && read_file(passwords)==before_passwords);
+    try { save_roots(dir,root); assert(false); }
+    catch(const std::runtime_error& error) { assert(std::string_view(error.what())=="rootConflict"); }
     atomic_write(roots,before_roots);
-    {
-        // Preflight can read this file, but Windows denies its replacement.
-        Handle held(CreateFileW(roots.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
-        assert(held.value!=INVALID_HANDLE_VALUE);
-        auto partial=save_changes(dir,field,pwd,root);
-        assert(partial["saved"]==Json::array({"config","passwords"}) && partial["error"]!="");
-        assert(read_file(roots)==before_roots);
-    }
-    auto retry=save_changes(dir,Json(),Json::array(),root);
-    assert(retry["error"]=="" && retry["saved"]==Json::array({"roots"}));
-    // Successful commits expose their already-validated on-disk snapshot.
-    // A failed preflight must never report a committed snapshot.
-    PasswordSaveSnapshot failed_snapshot;
-    Json bad_password=Json::array({Json{{"operation","replace"},{"original","{\"value\":\"not found\"}"},{"value","bad"},{"scopes",Json::array()}}});
-    auto rejected_password=save_changes(dir,Json(),bad_password,Json::array(),&failed_snapshot);
-    assert(rejected_password["saved"].empty() && failed_snapshot.document.is_null());
-    PasswordSaveSnapshot snapshot;
-    Json updated_password=Json::array({Json{{"operation","replace"},
-        {"original",Json{{"value","changed"},{"enabled",true},{"scopes",{utf8(dir.wstring())}}}.dump()},
-        {"value","fast-delta"},{"scopes",{utf8(dir.wstring())}}}});
-    // Equal row count cannot make an older file snapshot a valid delta base.
-    auto committed=save_changes(dir,Json(),updated_password,Json::array(),&snapshot,before_passwords);
-    assert(committed["error"]=="" && committed["saved"]==Json::array({"passwords"}));
+    save_roots(dir,root);
+    // A changed file with an equal row count cannot serve as a delta base.
+    auto changed=save_password(dir,{"changed",scope,old});
+    auto snapshot=save_password(dir,{"fast-delta",scope,changed.record},before_passwords);
     assert(!snapshot.delta_base_matches);
     assert(snapshot.document==read_json(passwords) && snapshot.file_text==read_file(passwords));
     assert(snapshot.document["passwords"][0]["value"]=="fast-delta");
@@ -585,36 +569,38 @@ void batch_editing(Fixture& fixture) {
     assert(read_json(config)["watch"]["toast_enabled"]==false);
     assert(read_json(passwords)["passwords"][0]["value"]=="fast-delta");
     assert(read_json(passwords)["clipboard_history"][0]=="latest background history");
-    assert(read_roots(roots)[0].deep && read_file(roots).find("# retained")!=std::string::npos);
-    PasswordSaveSnapshot joined;
-    auto previous_record=snapshot.record.dump(),joined_scope=utf8((dir.parent_path()/L"joined-scope").wstring());
-    auto joined_result=save_changes(dir,Json(),Json::array({Json{{"operation","addMany"},{"values",{"fast-delta"}},{"scopes",{joined_scope}}}}),Json::array(),&joined,snapshot.file_text);
-    assert(joined_result["error"]=="" && joined.delta_base_matches);
+    assert(read_roots(roots)[0].settings.deep && read_file(roots).find("# retained")!=std::string::npos);
+    const auto& previous_record=snapshot.record;
+    auto joined_scope=utf8((dir.parent_path()/L"joined-scope").wstring());
+    auto joined=save_password(dir,{"fast-delta",joined_scope},snapshot.file_text);
+    assert(joined.delta_base_matches);
     assert(joined.document["passwords"].size()==1 && joined.record["scopes"].size()==2);
     assert(joined.rebases.size()==1 && joined.rebases[0]["originals"]==Json::array({previous_record}) && joined.rebases[0]["record"]==joined.record);
     assert(password_matches_scope(joined.record,utf8(dir.wstring())) && password_matches_scope(joined.record,joined_scope));
     // Batch folder additions preflight together and ignore identical duplicates.
     auto first=dir/"first", second=dir/"second"; fs::create_directory(first); fs::create_directory(second);
-    Json batch=Json::array({Json{{"operation","addMany"},{"inputs",{utf8(first.wstring()),"invalid|root"}},{"output",""},{"deep",true}}});
+    const auto add=[](const std::string& input) { return RootEdit{{input,{"",true}}}; };
+    RootEdits batch={add("batch/first"),add("invalid|root")};
     auto before=read_file(roots);
-    auto bad=save_changes(dir,Json(),Json::array(),batch);
-    assert(!bad["error"].get<std::string>().empty() && read_file(roots)==before);
-    batch[0]["inputs"]=Json::array({utf8(first.wstring()),utf8(second.wstring()),utf8(first.wstring())});
-    assert(save_changes(dir,Json(),Json::array(),batch)["error"]=="");
-    auto saved_roots=read_roots(roots);
-    assert(saved_roots.size()==3 && saved_roots.back().deep);
-    View view;
+    fails([&]{save_roots(dir,batch,dir.parent_path());});
+    assert(read_file(roots)==before);
+    batch[1]=add(utf8(second.wstring())); batch.push_back(add("batch/./FIRST"));
+    auto added=save_roots(dir,batch,dir.parent_path());
+    assert(added.roots.size()==3 && added.roots.back().settings.deep);
+    assert(added.receipts.front().input==utf8(first.wstring()) && added.receipts.back().input==added.receipts.front().input);
+    assert(added.file_text==read_file(roots));
+    PasswordFilter view;
     auto saved=read_json(passwords);
     saved["passwords"].push_back({{"value","everywhere"},{"enabled",true}});
     auto global=password_rows(saved,view);
     assert(global["rows"].size()==1 && global["rows"][0]["value"]=="everywhere");
-    view.password_scope=utf8(dir.wstring());
+    view.scope=utf8(dir.wstring());
     auto matches=password_rows(saved,view); assert(matches["rows"].size()==1 && matches["rows"][0]["value"]=="fast-delta");
-    view.password_scope=utf8((dir/"child").wstring()); assert(password_rows(saved,view)["rows"].empty());
+    view.scope=utf8((dir/"child").wstring()); assert(password_rows(saved,view)["rows"].empty());
     // GUI deletion removes exactly the deleted scope, preserving shared/global
     // entries, separately monitored children, similar prefixes and history.
     auto child=first/"child"; fs::create_directory(child);
-    edit_root(roots,"save","",utf8(child.wstring()),"",false);
+    save_roots(dir,{{RootDraft{utf8(child.wstring()),{}}}});
     auto alias=first.wstring(); CharUpperBuffW(alias.data(),DWORD(alias.size())); alias+=L"/";
     Json cleanup={{"passwords",Json::array({
         Json{{"value","only"},{"enabled",true},{"scopes",{utf8(alias),utf8(first.wstring())}}},
@@ -623,21 +609,25 @@ void batch_editing(Fixture& fixture) {
         Json{{"value","sibling-prefix"},{"enabled",true},{"scopes",{utf8((dir/"first2").wstring())}}}
     })},{"clipboard_history",{"only","background update"}},{"recent_success_history",Json::array()}};
     atomic_write(passwords,cleanup.dump());
-    Json deletion=Json::array({Json{{"operation","delete"},{"original",utf8(first.wstring())},{"input",utf8(first.wstring())},{"output",""},{"deep",false}}});
+    RootEdits deletion={RootEdit{{},RootDraft{utf8(first.wstring()),{}},true}};
     auto roots_before=read_file(roots), passwords_before=read_file(passwords);
+    fails([&]{save_roots(dir,deletion);});
+    assert(read_file(roots)==roots_before && read_file(passwords)==passwords_before);
+    deletion[0].expected->settings.deep=true;
+    auto readded=save_roots(dir,{deletion.front(),add("first")});
+    assert(!readded.receipts[0].cleared_scope && readded.passwords.document.is_null());
+    assert(read_file(passwords)==passwords_before);
+    roots_before=read_file(roots);
     {
         Handle held(CreateFileW(roots.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr));
-        PasswordSaveSnapshot rolled_back;
-        auto failure=save_changes(dir,Json(),Json::array(),deletion,&rolled_back);
-        assert(failure["error"]!="" && failure["saved"].empty() && rolled_back.document.is_null());
+        assert(held.value!=INVALID_HANDLE_VALUE);
+        fails([&]{save_roots(dir,deletion);});
         assert(read_file(roots)==roots_before && read_file(passwords)==passwords_before);
     }
-    PasswordSaveSnapshot cleaned;
-    auto removed=save_changes(dir,Json(),Json::array(),deletion,&cleaned);
+    auto cleaned=save_roots(dir,deletion);
     cleanup["passwords"].erase(cleanup["passwords"].begin());
     cleanup["passwords"][0]["scopes"]=Json::array({utf8(second.wstring())});
-    assert(removed["error"]=="" && removed["saved"]==Json::array({"passwords","roots"}));
-    assert(read_json(passwords)==cleanup && cleaned.document==cleanup && cleaned.rebases.size()==2);
+    assert(cleaned.receipts[0].cleared_scope && read_json(passwords)==cleanup && cleaned.passwords.document==cleanup && cleaned.passwords.rebases.size()==2);
     assert(read_roots(roots).size()==3 && fs::is_directory(first));
 }
 }
@@ -681,13 +671,13 @@ int wmain(int argc,wchar_t** argv) {
     if(argc>=3 && std::wstring(argv[1])==L"--project") {
         try {
             EventLog log; log.set_path(argv[2]); log.refresh();
-            View view;
-            if(argc>3) view.task_query=utf8(argv[3]);
-            if(argc>4) view.task_cursor=utf8(argv[4]);
+            TaskFilter view;
+            if(argc>3) view.query=utf8(argv[3]);
+            const auto cursor=argc>4?utf8(argv[4]):std::string{};
             WatchRoots roots;
-            if(argc>5 && *argv[5]) { view.task_root=utf8(argv[5]); roots.push_back({fs::path(argv[5]),"",false}); }
-            if(argc>6) view.task_status=utf8(argv[6]);
-            std::cout<<Json{{"tasks",log.query(roots,view)}}.dump(); return 0;
+            if(argc>5 && *argv[5]) { view.root=utf8(argv[5]); roots.push_back({fs::path(argv[5]),"",false}); }
+            if(argc>6) view.status=utf8(argv[6]);
+            std::cout<<Json{{"tasks",log.query(roots,view,"zh",cursor)}}.dump(); return 0;
         } catch(const WinError& error) { std::cerr<<error.what()<<"\n"; return int(error.code); }
     }
     if(argc==2 && std::wstring(argv[1])==L"--watch-status-follow") {
@@ -701,7 +691,7 @@ int wmain(int argc,wchar_t** argv) {
     }
     if(argc==3 && std::wstring(argv[1])==L"--mutex") { std::cout<<utf8(mutex_name(argv[2]))<<"\n"<<utf8(mutex_name(argv[2],L"SunPackWatchRoots"))<<"\n"; return 0; }
     if(argc>=2 && std::wstring(argv[1])==L"--echo") { Json args=Json::array(); for(int i=2;i<argc;++i) args.push_back(utf8(argv[i])); std::cout<<args.dump(); return 7; }
-    if(argc==4 && std::wstring(argv[1])==L"--password-add") { save_password_edit(argv[2],{{"operation","add"},{"value",utf8(argv[3])}}); return 0; }
+    if(argc==4 && std::wstring(argv[1])==L"--password-add") { save_password(fs::path(argv[2]).parent_path(),{utf8(argv[3])}); return 0; }
     if(argc==4 && std::wstring(argv[1])==L"--context-menu-commands") {
         RegistryFixture registry;
         change_context_menu({argv[2],{}, {},argv[3]},ContextMenuAction::Enable,"en");

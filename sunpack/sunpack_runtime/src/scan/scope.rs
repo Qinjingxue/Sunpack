@@ -1,23 +1,53 @@
 //! The filesystem boundary shared by discovery, relation recovery and Watch.
 use crate::path_keys::path_key;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Normalized subtree keys shared by discovery, cursor validation and recovery.
+pub(crate) type ExcludedSubtrees = Option<Arc<HashSet<String>>>;
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeRecord {
+    pub root: String,
+    pub max_depth: Option<usize>,
+    #[serde(serialize_with = "serialize_exclusions")]
+    excluded_subtrees: ExcludedSubtrees,
+}
+
+fn serialize_exclusions<S: serde::Serializer>(keys: &ExcludedSubtrees, serializer: S) -> Result<S::Ok, S::Error> {
+    if !serializer.is_human_readable() { return keys.serialize(serializer); }
+    // User reports require a stable order. Watch compares sets, including
+    // after replay, and can write the shared keys directly into the WAL.
+    let mut paths: Vec<_> = keys.as_deref().into_iter().flatten().collect();
+    paths.sort_unstable();
+    paths.serialize(serializer)
+}
+
+impl From<&NativeDiscoveryScope> for ScopeRecord {
+    fn from(scope: &NativeDiscoveryScope) -> Self {
+        Self { root: scope.root.clone(), max_depth: scope.max_depth, excluded_subtrees: scope.excluded.clone() }
+    }
+}
+
+impl From<&ScopeRecord> for NativeDiscoveryScope {
+    fn from(record: &ScopeRecord) -> Self {
+        Self::with_excluded_keys(record.root.clone(), record.max_depth, record.excluded_subtrees.clone())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct NativeDiscoveryScope {
     pub root: String,
     pub max_depth: Option<usize>,
     key: String,
-    excluded: Option<Arc<HashSet<String>>>,
+    pub(crate) excluded: ExcludedSubtrees,
 }
 
 impl NativeDiscoveryScope {
     pub(crate) fn has_exclusions(&self) -> bool {
         self.excluded.is_some()
-    }
-
-    pub(crate) fn same_exclusions(&self, other: &Self) -> bool {
-        self.excluded == other.excluded
     }
 
     pub(crate) fn key(&self) -> &str {
@@ -50,9 +80,7 @@ impl NativeDiscoveryScope {
     /// Explicit dependencies can live outside this scope. Ordinary output
     /// inventory must respect disabled roots and independently watched children.
     pub(crate) fn output_inventory(&self, target: &str, dependency: bool) -> Self {
-        let mut view = Self::new(target.to_owned(), None, Vec::new());
-        if !dependency { view.excluded.clone_from(&self.excluded); }
-        view
+        Self::with_excluded_keys(target.to_owned(), None, if dependency { None } else { self.excluded.clone() })
     }
 
     fn excludes_key(&self, key: &str) -> bool {
@@ -95,20 +123,14 @@ impl NativeDiscoveryScope {
 
 impl NativeDiscoveryScope {
     pub fn new(root: String, max_depth: Option<usize>, excluded_subtrees: Vec<String>) -> Self {
-        let key = subtree_key(&root);
         let excluded = (!excluded_subtrees.is_empty()).then(|| {
             Arc::new(excluded_subtrees.into_iter().map(|path| subtree_key(&path)).collect())
         });
-        Self {
-            root,
-            max_depth,
-            key,
-            excluded,
-        }
+        Self::with_excluded_keys(root, max_depth, excluded)
     }
 
-    pub(crate) fn excluded_subtrees(&self) -> Vec<String> {
-        self.excluded.iter().flat_map(|excluded| excluded.iter().cloned()).collect()
+    fn with_excluded_keys(root: String, max_depth: Option<usize>, excluded: ExcludedSubtrees) -> Self {
+        Self { key: subtree_key(&root), root, max_depth, excluded }
     }
 
     pub fn contains(&self, path: &str) -> bool {

@@ -78,8 +78,7 @@ bool write_same_file_concurrently(const std::filesystem::path& directory) {
         expected[index] = static_cast<unsigned char>((index * 37U + index / 257U) & 0xFFU);
     }
 
-    // This test asserts actual parallel Data WorkItem execution, so it must not
-    // inherit the user's production writer-thread setting from the environment.
+    // Require real overlap between writes to the same file.
     AsyncWriterConfig config;
     config.threads_per_volume = 4;
     config.buffer_count = 8;
@@ -323,7 +322,7 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     AsyncFileWriter writer(config);
     const auto job = writer.make_job();
     const auto first = writer.make_file(job, first_path, 0);
-    const auto queued = writer.make_file(job, (directory / L"queue-close.bin").wstring(), 1);
+    auto queued = writer.make_file(job, (directory / L"queue-close.bin").wstring(), 1);
     const auto output = writer.make_file(job, output_path.wstring(), 2);
     writer.set_open_probe_for_test([&](const std::wstring& path) {
         if (path == first_path) {
@@ -334,7 +333,12 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
 
     writer.close_file(first);
     const bool began = entering.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-    writer.close_file(queued); // The only queue slot is still occupied.
+    // While the sole IOCP thread is occupied, only the active-file index
+    // keeps this close alive. Posting it should not need a second queue node.
+    reject_cleanup_allocations = true;
+    writer.close_file(queued);
+    queued.reset();
+    reject_cleanup_allocations = false;
     UInt32 processed = 0;
     const auto staged = writer.write(output, payload.data(), static_cast<UInt32>(payload.size()), &processed);
     release.set_value();
@@ -351,7 +355,8 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     }
     writer.close_file(output);
     const auto result = writer.finish_job(job);
-    if (!began || staged != S_OK || processed != payload.size() || !resumed || result != S_OK) {
+    if (!began || staged != S_OK || processed != payload.size() || !resumed || result != S_OK ||
+        !std::filesystem::is_regular_file(directory / L"queue-close.bin")) {
         std::cerr << "queue saturation lost a fully staged buffer or prevented its publication\n";
         return false;
     }

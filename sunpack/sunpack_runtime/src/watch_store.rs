@@ -4,16 +4,18 @@
 //! share one durable representation with the Watch scheduler.
 
 use crate::collections::trim_map;
+use crate::event_log::TaskEvent;
 use crate::postprocess::FileBaseline;
 use crate::io::resource_lifecycle::TrackedFile;
 use crate::path_keys::descendant_key_range;
-use crate::pipeline::FailureKind;
+use crate::pipeline::{FailureKind, GeneratedSource};
 use crate::wal::{self, Kind};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+pub(crate) mod runtime_records;
+use runtime_records::{read_runtime, RuntimeKey, RuntimeRecord};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Bound::{Included, Unbounded};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(crate) mod active_outputs;
@@ -176,14 +178,28 @@ enum OutputChange {
         destination: String,
         identity: String,
     },
-    Protect {
-        sources: [String; 1],
-    },
+    Protect { source: String },
     ExcludeRecovery { paths: Vec<String> },
 }
 
-impl PendingRecord {
-    fn change_output(&mut self, change: &OutputChange) {
+// Queued input files have no outputs yet. Allocate these four maps together
+// only while there are reservations or receipts to recover.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PendingOutputs {
+    pub(crate) active_outputs: ActiveOutputs,
+    pub(crate) committed_roots: PathSet,
+    pub(crate) completed_sources: PathSet,
+    pub(crate) output_identities: BTreeMap<String, String>,
+}
+
+impl PendingOutputs {
+    fn is_empty(&self) -> bool {
+        self.active_outputs.is_empty() && self.committed_roots.0.is_empty()
+            && self.completed_sources.0.is_empty() && self.output_identities.is_empty()
+    }
+
+    fn change_output(&mut self, owner: &str, change: &OutputChange) {
         match change {
             OutputChange::Start {
                 task,
@@ -204,8 +220,8 @@ impl PendingRecord {
                 let output_key = watch_path_key(output);
                 let removed = if *keep {
                     let remaining = self.active_outputs.0.get(task);
-                    if remaining.is_none() && task != &self.path
-                        && watch_path_key(task) != watch_path_key(&self.path)
+                    if remaining.is_none() && task != owner
+                        && watch_path_key(task) != watch_path_key(owner)
                     {
                         self.completed_sources.insert(task.clone());
                     }
@@ -245,10 +261,7 @@ impl PendingRecord {
             OutputChange::ExcludeRecovery { paths } => {
                 for path in paths { self.completed_sources.insert(path.clone()); }
             }
-            OutputChange::Protect {
-                sources: [source],
-            } => {
-                self.durable_owner = true;
+            OutputChange::Protect { source } => {
                 let source = watch_path_key(source);
                 for output in self.active_outputs.values() {
                     let root = watch_path_key(output);
@@ -311,26 +324,84 @@ impl PendingRecord {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ContinuationParent {
+    pub(crate) id: String,
+    pub(crate) depth: usize,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StoredScope {
+    pub(crate) discovery: crate::scan::scope::ScopeRecord,
+    pub(crate) extract_depth: Option<usize>,
+    pub(crate) parent: Option<ContinuationParent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
     pub(crate) path: String,
     pub(crate) baseline: FileBaseline,
     pub(crate) force: bool,
-    pub(crate) password_scope_dir: String,
-    pub(crate) source_input_root: String,
+    password_scope_dir: Box<str>,
+    source_input_root: Box<str>,
     pub(crate) internal_recovery: bool,
-    pub(crate) discovery_scope: Arc<Map<String, Value>>,
-    pub(crate) durable_owner: bool,
-    pub(crate) active_outputs: ActiveOutputs,
-    pub(crate) committed_roots: PathSet,
-    pub(crate) completed_sources: PathSet,
-    pub(crate) output_identities: BTreeMap<String, String>,
+    pub(crate) discovery_scope: Option<Arc<StoredScope>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    outputs: Option<Box<PendingOutputs>>,
 }
 
 impl PendingRecord {
+    // A new observation replaces candidate metadata, never prior output
+    // claims or recovery information omitted by a normal directory scan.
+    fn refresh(&mut self, observed: &Self) {
+        if !observed.password_scope_dir.is_empty() {
+            self.password_scope_dir.clone_from(&observed.password_scope_dir);
+        }
+        if !observed.source_input_root.is_empty() || observed.discovery_scope.is_some() {
+            self.source_input_root.clone_from(&observed.source_input_root);
+        }
+        if let Some(scope) = &observed.discovery_scope {
+            self.discovery_scope = Some(Arc::clone(scope));
+        }
+        self.path.clone_from(&observed.path);
+        self.baseline = observed.baseline;
+        self.force = observed.force;
+        self.internal_recovery |= observed.internal_recovery;
+    }
+
+    pub(crate) fn outputs(&self) -> &PendingOutputs {
+        static EMPTY: PendingOutputs = PendingOutputs {
+            active_outputs: ActiveOutputs(BTreeMap::new()),
+            committed_roots: PathSet(BTreeMap::new()),
+            completed_sources: PathSet(BTreeMap::new()),
+            output_identities: BTreeMap::new(),
+        };
+        self.outputs.as_deref().unwrap_or(&EMPTY)
+    }
+
+    fn change_output(&mut self, change: &OutputChange) {
+        let outputs = self.outputs.get_or_insert_with(Box::default);
+        outputs.change_output(&self.path, change);
+        if outputs.is_empty() { self.outputs = None; }
+    }
+
+    // Ordinary candidates inherit both directories. Recovery can instead
+    // belong to another watched root or use the original admission's folder.
+    pub(crate) fn source_input_root(&self) -> &str {
+        if !self.source_input_root.is_empty() { return &self.source_input_root; }
+        self.discovery_scope.as_ref().map_or("", |scope| &scope.discovery.root)
+    }
+
+    pub(crate) fn password_scope_dir(&self) -> &str {
+        if !self.password_scope_dir.is_empty() { return &self.password_scope_dir; }
+        Path::new(&self.path).parent().and_then(Path::to_str).unwrap_or_default()
+    }
+
     pub(crate) fn has_output_work(&self) -> bool {
-        !self.active_outputs.is_empty() || !self.committed_roots.0.is_empty()
+        self.outputs.as_ref().is_some_and(|outputs|
+            !outputs.active_outputs.is_empty() || !outputs.committed_roots.0.is_empty())
     }
 }
 
@@ -345,6 +416,25 @@ pub(crate) enum EntryStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct VolumeCandidates {
+    pub(crate) slots: usize,
+    pub(crate) members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FailurePayload {
+    pub(crate) source_group: Option<Arc<crate::event_log::TaskGroup>>,
+    pub(crate) segments: Option<Arc<[crate::event_log::TaskSegment]>>,
+    pub(crate) volume_candidates: Option<Box<VolumeCandidates>>,
+    pub(crate) discovery_scope: Option<Arc<StoredScope>>,
+    pub(crate) source_input_root: Option<Box<Path>>,
+    pub(crate) generated_sources: Option<Arc<[GeneratedSource]>>,
+    pub(crate) password_scope_dir: PathBuf,
+    pub(crate) password_signature: Option<Box<str>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct EntryRecord {
     pub(crate) path: String,
@@ -352,7 +442,8 @@ pub(crate) struct EntryRecord {
     pub(crate) status: EntryStatus,
     pub(crate) last_error: String,
     pub(crate) failure_kind: Option<FailureKind>,
-    pub(crate) failure_payload: Map<String, Value>,
+    // Successful range receipts and interrupted admissions need no blocker data.
+    pub(crate) failure_payload: Option<Box<FailurePayload>>,
     pub(crate) input_checkpoints: crate::pipeline::StoredCheckpoints,
     pub(crate) last_attempt_at: f64,
     // Catalog revisions belong to the running process. Reconcile restored entries against the new catalog.
@@ -365,13 +456,29 @@ pub(crate) struct EntryRecord {
 }
 
 impl EntryRecord {
+    pub(crate) fn source_group(&self) -> Option<&Arc<crate::event_log::TaskGroup>> {
+        self.failure_payload.as_ref()?.source_group.as_ref()
+    }
+
+    pub(crate) fn segments(&self) -> Option<&Arc<[crate::event_log::TaskSegment]>> {
+        self.failure_payload.as_ref()?.segments.as_ref()
+    }
+
+    pub(crate) fn volume_candidates(&self) -> Option<&VolumeCandidates> {
+        self.failure_payload.as_ref()?.volume_candidates.as_deref()
+    }
+
+    pub(crate) fn payload_mut(&mut self) -> &mut FailurePayload {
+        self.failure_payload.get_or_insert_with(Box::default)
+    }
+
     // Keep the paths of an unresolved layout exactly once. Only singleton
     // choices common to every layout are fixed. Other paths still wake this
     // head, but are not aliases of the live task while there are alternatives.
     pub(crate) fn partition_volumes(&mut self, plan: &crate::io::archive_state::VolumeAttemptPlan) {
         if plan.layouts.is_empty() || plan.sources.iter().any(|s| s.start != 0 || s.view.is_some()) { return; }
-        let Some(members) = self.failure_payload.get_mut("source_group")
-            .and_then(|g| g["members"].as_array_mut()) else { return; };
+        let Some(payload) = &mut self.failure_payload else { return; };
+        let Some(group) = &mut payload.source_group else { return; };
         let mut fixed = HashMap::new();
         let mut required = usize::MAX;
         for (index, layout) in plan.layouts.iter().enumerate() {
@@ -385,41 +492,41 @@ impl EntryRecord {
                 }
             }
         }
-        let mut candidates = Vec::new();
-        members.retain_mut(|path| {
-            let name = path.as_str().unwrap_or_default();
-            if name == self.path || fixed.get(name) == Some(&plan.layouts.len()) { return true; }
-            candidates.push(path.take());
-            false
-        });
-        if !candidates.is_empty() {
-            // Variable-length layouts can admit just head + tail by name.
-            // Relations also supplies a byte lower bound for this archive.
-            if let Some(total) = plan.minimum_size {
-                let largest = plan.sources.iter().map(|s| s.end.unwrap_or(u64::MAX)).max().unwrap_or(0);
-                if largest != 0 { required = required.max(total.div_ceil(largest) as usize); }
-            }
-            let mut pool = serde_json::json!({"slots":required.saturating_sub(members.len())});
-            pool["members"] = Value::Array(candidates);
-            self.failure_payload.insert("volume_candidates".into(), pool);
+        // Keep sharing the event's group when every member is unambiguous.
+        let candidate = |name: &str| name != self.path && fixed.get(name) != Some(&plan.layouts.len());
+        let Some(first) = group.members.iter().position(|path| candidate(path)) else { return; };
+        let members = &mut Arc::make_mut(group).members;
+        let candidates = members.extract_if(first.., |path| candidate(path)).collect();
+        crate::collections::trim_vec(members);
+        // Variable-length layouts can admit just head + tail by name.
+        // Relations also supplies a byte lower bound for this archive.
+        if let Some(total) = plan.minimum_size {
+            let largest = plan.sources.iter().map(|s| s.end.unwrap_or(u64::MAX)).max().unwrap_or(0);
+            if largest != 0 { required = required.max(total.div_ceil(largest) as usize); }
         }
+        payload.volume_candidates = Some(Box::new(VolumeCandidates {
+            slots: required.saturating_sub(members.len()), members: candidates,
+        }));
     }
 
-    pub(crate) fn resolve_volume_candidates(&mut self, mut taken: impl FnMut(&str) -> bool) {
-        let Some(pool) = self.failure_payload.get_mut("volume_candidates") else { return; };
-        let slots = pool["slots"].as_u64().unwrap_or_default() as usize;
-        let Some(candidates) = pool["members"].as_array_mut() else { return; };
+    pub(crate) fn resolve_volume_candidates(&mut self, mut taken: impl FnMut(&str) -> bool) -> bool {
+        let Some(payload) = &mut self.failure_payload else { return false; };
+        let Some(pool) = &mut payload.volume_candidates else { return false; };
+        let candidates = &mut pool.members;
         // A shortage alone proves no ownership: two incomplete heads can
         // both need every remaining disk. Narrow only on a real selection.
         let before = candidates.len();
-        candidates.retain(|path| !path.as_str().is_some_and(|path| taken(&watch_path_key(path))));
-        if candidates.len() < before && candidates.len() <= slots {
-            let remaining = std::mem::take(candidates);
-            self.failure_payload.remove("volume_candidates");
-            if let Some(members) = self.failure_payload.get_mut("source_group").and_then(|g| g["members"].as_array_mut()) {
-                members.extend(remaining);
+        candidates.retain(|path| !taken(&watch_path_key(path)));
+        if candidates.len() == before { return false; }
+        if candidates.len() <= pool.slots {
+            let remaining = payload.volume_candidates.take().unwrap().members;
+            if let Some(group) = payload.source_group.as_mut().filter(|_| !remaining.is_empty()) {
+                Arc::make_mut(group).members.extend(remaining);
             }
+        } else {
+            crate::collections::trim_vec(candidates);
         }
+        true
     }
 
     pub(crate) fn displays_blocker(&self) -> bool {
@@ -439,69 +546,30 @@ impl EntryRecord {
     }
 
     pub(crate) fn volume_members(&self) -> impl Iterator<Item = &str> {
-        ["source_group", "volume_candidates"].into_iter()
-            .filter_map(move |field| self.failure_payload.get(field)?.get("members")?.as_array())
-            .flatten().filter_map(Value::as_str)
+        self.source_group().into_iter().flat_map(|group| &group.members)
+            .chain(self.volume_candidates().into_iter().flat_map(|pool| &pool.members))
+            .map(String::as_str)
     }
 
     pub(crate) fn waits_for_layout(&self) -> bool {
         matches!(self.status, EntryStatus::FailedPassword | EntryStatus::FailedTerminal)
-            && self.failure_payload.get("source_group").is_some_and(|group| group["multipart"] == true)
+            && self.source_group().is_some_and(|group| group.multipart)
     }
 
     pub(crate) fn continuation(&self) -> Option<&str> {
-        self.failure_payload.get("discovery_scope")?["parent"]["id"].as_str()
+        Some(&self.failure_payload.as_ref()?.discovery_scope.as_ref()?.parent.as_ref()?.id)
     }
 
     pub(crate) fn password_signature(&self) -> Option<&str> {
         // A carrier can wait for a password and a missing volume at once.
-        self.failure_payload.get("password_signature")?.as_str()
+        self.failure_payload.as_ref()?.password_signature.as_deref()
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Cursor {
-    pub(crate) journal_id: i128,
-    pub(crate) next_usn: i128,
-}
+/// The broker returns the journal identifier and the next signed USN.
+pub(crate) type Cursor = (u64, i64);
 
-pub(crate) type PendingUpdate = (String, FileBaseline, String, Option<Arc<Map<String, Value>>>);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PendingRefresh {
-    update: PendingUpdate,
-    password_scope_dir: String,
-    force: bool,
-    internal_recovery: bool,
-}
-
-impl PendingRefresh {
-    fn apply(&self, record: &mut PendingRecord) {
-        let (path, baseline, root, scope) = &self.update;
-        if !self.password_scope_dir.is_empty() {
-            record.password_scope_dir.clone_from(&self.password_scope_dir);
-        } else if record.password_scope_dir.is_empty() {
-            record.password_scope_dir = Path::new(path)
-                .parent()
-                .and_then(Path::to_str)
-                .unwrap_or_default()
-                .to_owned();
-        }
-        if !root.is_empty() {
-            record.source_input_root.clone_from(root);
-        }
-        if let Some(scope) = scope.as_ref().filter(|scope| !scope.is_empty()) {
-            record.discovery_scope = Arc::clone(scope);
-        }
-        record.path.clone_from(path);
-        record.baseline = *baseline;
-        record.force = self.force;
-        record.internal_recovery |= self.internal_recovery;
-        record.durable_owner = true;
-    }
-}
+pub(crate) type PendingUpdate = (String, FileBaseline, String, Option<Arc<StoredScope>>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Collection {
@@ -514,16 +582,15 @@ pub(crate) const CONTINUATION_PREFIX: &str = "continuation|";
 pub(crate) const CONTINUATION_OUTPUT_PREFIX: &str = "continuation-output|";
 pub(crate) const SOURCE_DELETE_PREFIX: &str = "delete-source|";
 
-#[derive(Debug, Clone)]
 enum Operation {
     Output(String, OutputChange),
-    ObservePending(String, Box<PendingRefresh>),
+    ObservePending(String, Arc<PendingRecord>),
     PutEntry(String, Arc<EntryRecord>),
     RefreshEntry(String, f64, i64),
     Delete(Collection, String),
     SetMetadata(i64, String),
-    SetCursors(BTreeMap<String, Cursor>),
-    Runtime(String, Option<Arc<Value>>),
+    SetCursor(String, Option<Cursor>),
+    Runtime(String, Option<RuntimeRecord>),
 }
 
 // Fixed numeric opcodes and tuple fields; put records persist their path once.
@@ -531,7 +598,7 @@ impl Serialize for Operation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             Self::Output(key, change) => (7u8, key, change).serialize(serializer),
-            Self::ObservePending(_, refresh) => (9u8, refresh).serialize(serializer),
+            Self::ObservePending(_, record) => (9u8, record).serialize(serializer),
             Self::PutEntry(_, record) => (1u8, record).serialize(serializer),
             Self::RefreshEntry(key, mtime, usn) => (10u8, key, mtime, usn).serialize(serializer),
             Self::Delete(Collection::Pending, key) => (2u8, key).serialize(serializer),
@@ -540,7 +607,7 @@ impl Serialize for Operation {
             Self::SetMetadata(generation, signature) => {
                 (4u8, generation, signature).serialize(serializer)
             }
-            Self::SetCursors(cursors) => (5u8, cursors).serialize(serializer),
+            Self::SetCursor(volume, cursor) => (5u8, volume, cursor).serialize(serializer),
             Self::Runtime(key, value) => (6u8, key, value).serialize(serializer),
         }
     }
@@ -591,22 +658,20 @@ impl<'de> Deserialize<'de> for Operation {
                         }
                         Operation::SetMetadata(generation, field(&mut seq)?)
                     }
-                    5 => Operation::SetCursors(field(&mut seq)?),
+                    5 => Operation::SetCursor(field(&mut seq)?, field(&mut seq)?),
                     6 => {
                         let key: String = field(&mut seq)?;
-                        if key != "watch_baseline" && !key.starts_with("flatten|")
-                            && !key.starts_with(CONTINUATION_PREFIX) && !key.starts_with(CONTINUATION_OUTPUT_PREFIX)
-                            && !key.starts_with(SOURCE_DELETE_PREFIX)
-                        {
-                            return Err(A::Error::custom("unknown runtime record"));
-                        }
-                        Operation::Runtime(key, field(&mut seq)?)
+                        let value = seq.next_element_seed(RuntimeKey(&key))?
+                            .ok_or_else(|| A::Error::custom("missing runtime payload"))?;
+                        Operation::Runtime(key, value)
                     }
                     7 => Operation::Output(field(&mut seq)?, field(&mut seq)?),
                     9 => {
-                        let refresh: Box<PendingRefresh> = field(&mut seq)?;
-                        let (path, ..) = &refresh.update;
-                        Operation::ObservePending(crate::path_keys::path_key(path), refresh)
+                        let record: Arc<PendingRecord> = field(&mut seq)?;
+                        if record.outputs.is_some() {
+                            return Err(A::Error::custom("pending observation contains output receipts"));
+                        }
+                        Operation::ObservePending(crate::path_keys::path_key(&record.path), record)
                     }
                     10 => {
                         let key: String = field(&mut seq)?;
@@ -702,11 +767,11 @@ pub(crate) struct StateData {
     password_generation: i64,
     password_source_signature: String,
     cursors: BTreeMap<String, Cursor>,
-    runtime: BTreeMap<String, Arc<Value>>,
+    runtime: BTreeMap<String, RuntimeRecord>,
 }
 
 impl StateData {
-    fn runtime_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a String, &'a Arc<Value>)> {
+    fn runtime_prefix<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a String, &'a RuntimeRecord)> {
         self.runtime.range::<str, _>((Included(prefix), Unbounded))
             .take_while(move |(key, _)| key.starts_with(prefix))
     }
@@ -744,14 +809,11 @@ impl StateData {
                     for _ in self.runtime.extract_if(
                         "flatten|".to_owned().."flatten}".to_owned(),
                         |_, record| {
-                            if !record["owner"].as_str().is_some_and(|path| watch_path_key(path) == *key) {
-                                return false;
-                            }
+                            let RuntimeRecord::Flatten(record) = record else { return false; };
+                            if watch_path_key(&record.owner) != *key { return false; }
                             let output_key = output_key.get_or_insert_with(|| watch_path_key(output));
-                            ["root", "work"].iter().any(|field| {
-                                record[*field].as_str()
-                                    .is_some_and(|path| watch_path_key(path) == *output_key)
-                            })
+                            watch_path_key(&record.root) == *output_key
+                                || record.work_paths.iter().any(|path| watch_path_key(path) == *output_key)
                         },
                     ) {}
                 }
@@ -765,14 +827,11 @@ impl StateData {
                     self.runtime.remove(key);
                 }
             }
-            Operation::ObservePending(key, refresh) => {
-                // Preserve output changes already applied at this WAL position.
-                if let Some(record) = self.pending.get_mut(key) {
-                    refresh.apply(Arc::make_mut(record));
+            Operation::ObservePending(key, record) => {
+                if let Some(current) = self.pending.get_mut(key) {
+                    Arc::make_mut(current).refresh(record);
                 } else {
-                    let mut record = PendingRecord::default();
-                    refresh.apply(&mut record);
-                    self.pending.insert(key.clone(), Arc::new(record));
+                    self.pending.insert(key.clone(), Arc::clone(record));
                 }
             }
             Operation::PutEntry(key, record) => {
@@ -803,12 +862,11 @@ impl StateData {
                 let previous = self.entries.remove(key);
                 if *collection == Collection::Entries {
                     if let Some(id) = previous.as_deref().and_then(EntryRecord::continuation) {
-                        if let Some(record) = self.runtime.get_mut(id) {
+                        if let Some(RuntimeRecord::Continuation(record)) = self.runtime.get_mut(id) {
                             let record = Arc::make_mut(record);
-                            let remaining = record["remaining"].as_u64().unwrap_or_default().saturating_sub(1);
-                            record["remaining"] = remaining.into();
-                            record["abandoned"] = true.into();
-                            if remaining == 0 { self.retire_continuation(id); }
+                            record.remaining = record.remaining.saturating_sub(1);
+                            record.abandoned = true;
+                            if record.remaining == 0 { self.retire_continuation(id); }
                         }
                     }
                 }
@@ -822,7 +880,16 @@ impl StateData {
                 self.password_generation = *generation;
                 self.password_source_signature = signature.clone();
             }
-            Operation::SetCursors(cursors) => self.cursors = cursors.clone(),
+            Operation::SetCursor(volume, cursor) => match cursor {
+                Some(cursor) => {
+                    if let Some(current) = self.cursors.get_mut(volume) {
+                        *current = *cursor;
+                    } else {
+                        self.cursors.insert(volume.clone(), *cursor);
+                    }
+                }
+                None => { self.cursors.remove(volume); }
+            },
         }
         None
     }
@@ -841,7 +908,30 @@ impl StateData {
 #[serde(transparent)]
 pub(crate) struct NativeWatchOperations(Vec<Operation>);
 
+// Positional structs only permit omission at the tail. Full retry receipts and
+// failure evidence omit fields in the middle, so name fields in those frames.
+fn encode_records(out: &mut dyn std::io::Write, records: &impl Serialize, named: bool) -> std::io::Result<()> {
+    if named {
+        rmp_serde::encode::write_named(out, records)
+    } else {
+        rmp_serde::encode::write(out, records)
+    }.map_err(wal::invalid)
+}
+
+fn sparse_runtime(record: &RuntimeRecord) -> bool {
+    matches!(record, RuntimeRecord::Continuation(row) if row.event.as_ref().is_some_and(|event| event.failure.is_some()))
+}
+
 impl NativeWatchOperations {
+    pub(crate) fn encode(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        let named = self.0.iter().any(|operation| match operation {
+            Operation::PutEntry(_, entry) => matches!(entry.input_checkpoints, crate::pipeline::StoredCheckpoints::Recovery(_)),
+            Operation::Runtime(_, Some(record)) => sparse_runtime(record),
+            _ => false,
+        });
+        encode_records(out, self, named)
+    }
+
     pub(crate) fn empty() -> Self {
         Self::default()
     }
@@ -850,22 +940,21 @@ impl NativeWatchOperations {
     pub(crate) fn observe_pending(
         &mut self, update: PendingUpdate, force: bool, password_scope_dir: String, internal_recovery: bool,
     ) {
-        let (path, ..) = &update;
-        self.0.push(Operation::ObservePending(crate::path_keys::path_key(path), Box::new(PendingRefresh {
-            update, password_scope_dir, force, internal_recovery,
+        let (path, baseline, source_input_root, discovery_scope) = update;
+        self.0.push(Operation::ObservePending(crate::path_keys::path_key(&path), Arc::new(PendingRecord {
+            path, baseline, force,
+            password_scope_dir: password_scope_dir.into(),
+            source_input_root: source_input_root.into(),
+            internal_recovery, discovery_scope, outputs: None,
         })));
     }
 
-    pub(crate) fn merge_cursors(&mut self, state: &NativeWatchState, cursors: BTreeMap<String, Cursor>) {
-        if !cursors.is_empty() {
-            let mut merged = state.watch_cursors();
-            merged.extend(cursors);
-            self.0.push(Operation::SetCursors(merged));
-        }
+    pub(crate) fn update_cursors(&mut self, cursors: BTreeMap<String, Cursor>) {
+        self.0.extend(cursors.into_iter().map(|(volume, cursor)| Operation::SetCursor(volume, Some(cursor))));
     }
 
-    pub(crate) fn set_runtime(&mut self, key: String, value: Option<Value>) {
-        self.0.push(Operation::Runtime(key, value.map(Arc::new)));
+    pub(crate) fn set_runtime(&mut self, key: String, value: Option<RuntimeRecord>) {
+        self.0.push(Operation::Runtime(key, value));
     }
 
     pub(crate) fn exclude_recovery_files(owner: &str, paths: Vec<String>) -> Self {
@@ -917,7 +1006,7 @@ impl NativeWatchOperations {
     }
 
     pub(crate) fn update_volume_candidates(&mut self, state: &NativeWatchState,
-        mut selected: impl Iterator<Item = String>, mut resolve: impl FnMut(&mut EntryRecord)) {
+        mut selected: impl Iterator<Item = String>, mut resolve: impl FnMut(&mut EntryRecord) -> bool) {
         let Some(first) = selected.next() else { return; };
         let mut affected = HashMap::new();
         {
@@ -926,7 +1015,7 @@ impl NativeWatchOperations {
             for path in std::iter::once(first).chain(selected) {
                 for head in data.volume_members.owners(&path) {
                     let entry = &data.entries[head.as_ref()];
-                    if entry.failure_payload.contains_key("volume_candidates") {
+                    if entry.volume_candidates().is_some() {
                         affected.entry(Arc::clone(head)).or_insert_with(|| Arc::clone(entry));
                     }
                 }
@@ -941,8 +1030,7 @@ impl NativeWatchOperations {
         }
         for entry in affected.into_values() {
             let mut next = entry.as_ref().clone();
-            resolve(&mut next);
-            if next.failure_payload.get("volume_candidates") != entry.failure_payload.get("volume_candidates") {
+            if resolve(&mut next) {
                 self.put_entry(Arc::new(next));
             }
         }
@@ -978,30 +1066,50 @@ pub(crate) struct NativeWatchSnapshot {
     // derived map keys, retry counters or look-up tables.
     pending_work: Vec<Arc<PendingRecord>>,
     entries: Vec<Arc<EntryRecord>>,
-    runtime: BTreeMap<String, Arc<Value>>,
+    runtime: BTreeMap<String, RuntimeRecord>,
 }
 
-trait RecordPath {
-    fn path(&self) -> &str;
-}
-impl RecordPath for PendingRecord {
-    fn path(&self) -> &str {
-        &self.path
+// The wire format has no shared pointers. Reuse one ordinary discovery
+// scope per root during decoding, without retaining a cache in live state.
+type RestoredScopes = HashMap<String, Arc<StoredScope>>;
+
+impl PendingRecord {
+    fn share_scope(&mut self, scopes: &mut RestoredScopes) {
+        if self.internal_recovery { return; }
+        let Some(scope) = &mut self.discovery_scope else { return; };
+        let root = &scope.discovery.root;
+        if let Some(shared) = scopes.get_mut(root) {
+            // A configuration change can put two policies for one root in a WAL.
+            if *shared == *scope { *scope = Arc::clone(shared); }
+            else { *shared = Arc::clone(scope); }
+        } else {
+            scopes.insert(root.clone(), Arc::clone(scope));
+        }
     }
 }
-impl RecordPath for EntryRecord {
-    fn path(&self) -> &str {
-        &self.path
+
+trait SnapshotRecord {
+    fn restore_key(&mut self, scopes: &mut RestoredScopes) -> String;
+}
+impl SnapshotRecord for PendingRecord {
+    fn restore_key(&mut self, scopes: &mut RestoredScopes) -> String {
+        self.share_scope(scopes);
+        crate::path_keys::path_key(&self.path)
+    }
+}
+impl SnapshotRecord for EntryRecord {
+    fn restore_key(&mut self, _: &mut RestoredScopes) -> String {
+        watch_path_key(&self.path)
     }
 }
 
 fn read_records<'de, D, T>(deserializer: D) -> Result<HashMap<String, Arc<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: Deserialize<'de> + RecordPath,
+    T: Deserialize<'de> + SnapshotRecord,
 {
     struct Visitor<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de> + RecordPath> serde::de::Visitor<'de> for Visitor<T> {
+    impl<'de, T: Deserialize<'de> + SnapshotRecord> serde::de::Visitor<'de> for Visitor<T> {
         type Value = HashMap<String, Arc<T>>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("state records")
@@ -1011,9 +1119,10 @@ where
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut records = HashMap::with_capacity(seq.size_hint().unwrap_or(0).min(4096));
-            while let Some(record) = seq.next_element::<T>()? {
+            let mut scopes = RestoredScopes::new();
+            while let Some(mut record) = seq.next_element::<T>()? {
                 if records
-                    .insert(watch_path_key(record.path()), Arc::new(record))
+                    .insert(record.restore_key(&mut scopes), Arc::new(record))
                     .is_some()
                 {
                     return Err(serde::de::Error::custom("duplicate state record"));
@@ -1034,7 +1143,8 @@ struct SnapshotInput {
     pending_work: HashMap<String, Arc<PendingRecord>>,
     #[serde(deserialize_with = "read_records")]
     entries: HashMap<String, Arc<EntryRecord>>,
-    runtime: BTreeMap<String, Arc<Value>>,
+    #[serde(deserialize_with = "read_runtime")]
+    runtime: BTreeMap<String, RuntimeRecord>,
 }
 
 impl NativeWatchSnapshot {
@@ -1049,7 +1159,11 @@ impl NativeWatchSnapshot {
             &mut file,
             Kind::TaskSnapshot,
             self.checkpoint_seq,
-            self,
+            |out| {
+                let named = self.entries.iter().any(|entry| matches!(entry.input_checkpoints, crate::pipeline::StoredCheckpoints::Recovery(_)))
+                    || self.runtime.values().any(sparse_runtime);
+                encode_records(out, self, named)
+            },
         )?;
         file.sync_all()?;
         Ok(bytes)
@@ -1064,16 +1178,15 @@ pub(crate) struct NativeWatchReplay {
     pub(crate) truncate_to: Option<u64>,
 }
 
-fn entry_event(record: &EntryRecord) -> Value {
-    let mut event = serde_json::json!({"event":record.status,"path":record.path,"ts":record.last_attempt_at,
-        "error":record.last_error,"error_kind":record.failure_kind.map_or("", FailureKind::as_str)});
-    if let Some(group) = record.failure_payload.get("source_group") {
-        event["group"] = group.clone();
+fn entry_event(record: &EntryRecord) -> TaskEvent {
+    TaskEvent {
+        ts: record.last_attempt_at,
+        error: Some(record.last_error.clone()),
+        error_kind: record.failure_kind,
+        group: record.source_group().cloned(),
+        segments: record.segments().cloned(),
+        ..TaskEvent::new(record.status.into(), &record.path)
     }
-    if let Some(segments) = record.failure_payload.get("segments") {
-        event["segments"] = segments.clone();
-    }
-    event
 }
 
 pub(crate) struct NativeWatchState {
@@ -1101,14 +1214,14 @@ impl NativeWatchState {
         VolumeOwners(Arc::downgrade(&self.data))
     }
 
-    pub(crate) fn with_event_projection<T>(&self, publish: impl FnOnce(Vec<Value>) -> T) -> T {
+    pub(crate) fn with_event_projection<T>(&self, publish: impl FnOnce(Vec<TaskEvent>) -> T) -> T {
         // Use the existing sink mutex to order snapshot publication with apply's
         // state mutation + notifications. The data-map lock still ends before
         // member checks and projection serialization.
         let _publication = self.events.lock().unwrap();
         publish(self.event_projection())
     }
-    fn event_projection(&self) -> Vec<Value> {
+    fn event_projection(&self) -> Vec<TaskEvent> {
         let mut entries: Vec<_> = {
             let data = self.lock();
             data.entries
@@ -1117,37 +1230,28 @@ impl NativeWatchState {
                 .cloned()
                 .collect()
         };
-        let mut rows = Vec::new();
         let mut member_presence = HashMap::new();
-        entries.sort_by(|a, b| {
-            a.last_attempt_at
-                .total_cmp(&b.last_attempt_at)
-                .then_with(|| a.path.cmp(&b.path))
+        entries.sort_unstable_by(|a, b| {
+            a.last_attempt_at.total_cmp(&b.last_attempt_at).then_with(|| a.path.cmp(&b.path))
         });
-        for record in &entries {
-            let mut status = entry_event(record);
-            if let Some(group) = status.get_mut("group") {
-                // A member can disappear after its blocker WAL commit (even
-                // while offline). Verify only recorded member presence; never
-                // probe or rediscover an archive for the GUI projection.
-                if let Some(members) = group["members"].as_array_mut() {
-                    let count = members.len();
-                    members.retain(|member| {
-                        member.as_str().is_some_and(|member| {
-                            !*member_presence
-                                .entry(watch_path_key(member))
-                                .or_insert_with(|| recorded_file_is_absent(member))
-                        })
-                    });
-                    if members.len() != count {
-                        crate::event_log::retain_waiting_members(&mut status, |member|
-                            !member_presence.get(&watch_path_key(member)).copied().unwrap_or(false));
-                    }
+        entries.into_iter().map(|record| {
+            let mut status = entry_event(&record);
+            if let Some(group) = status.group.as_mut() {
+                // Keep the committed group shared unless a member disappeared
+                // offline. Never rediscover archives for the display store.
+                let mut missing = false;
+                for member in &group.members {
+                    missing |= *member_presence.entry(watch_path_key(member))
+                        .or_insert_with(|| recorded_file_is_absent(member));
+                }
+                if missing {
+                    let present = |path: &str| !member_presence.get(&watch_path_key(path)).copied().unwrap_or(false);
+                    Arc::make_mut(group).members.retain(|member| present(member));
+                    status.retain_waiting_members(present);
                 }
             }
-            rows.push(status);
-        }
-        rows
+            status
+        }).collect()
     }
     pub(crate) fn lock(&self) -> MutexGuard<'_, StateData> {
         self.data
@@ -1189,12 +1293,8 @@ impl NativeWatchState {
             // between Delete(old) and PutEntry(head), which clears GUI groups.
             if events.is_some() {
                 for record in removed {
-                    let group = record.failure_payload.get("source_group");
-                    let remaining = group
-                        .and_then(|g| g["members"].as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
+                    let remaining = record.source_group().into_iter()
+                        .flat_map(|group| group.members.iter().map(String::as_str))
                         .chain(std::iter::once(record.path.as_str()))
                         .filter_map(|member| data.entries.get(&watch_path_key(member)))
                         .filter(|entry| entry.displays_blocker())
@@ -1216,20 +1316,18 @@ impl NativeWatchState {
         if let Some(events) = events {
             let mut published = (notifications.len() > 1).then(HashSet::new);
             for notification in notifications {
-                let event = match notification {
+                match notification {
                     Notification::Blocked(record) => {
                         if published.as_mut().is_some_and(|seen| !seen.insert(Arc::as_ptr(&record))) {
                             continue;
                         }
-                        entry_event(&record)
+                        let _ = events.submit(entry_event(&record));
                     }
                     Notification::Cleared(record) => {
-                        let task_path = record.failure_payload.get("source_group")
-                            .and_then(|group| group["path"].as_str()).unwrap_or(&record.path);
-                        serde_json::json!({"event":"blocker_cleared","path":record.path,"task_path":task_path})
+                        let path = record.source_group().map_or(&record.path, |group| &group.path);
+                        events.clear_blocker(path);
                     }
-                };
-                let _ = events.submit(event);
+                }
             }
         }
         // Retire large prepared plans after the caller releases the WAL frontier.
@@ -1264,13 +1362,10 @@ impl NativeWatchState {
         source: String,
     ) -> Option<NativeWatchOperations> {
         let key = watch_path_key(owner);
-        self.lock()
-            .pending
-            .contains_key(&key)
-            .then(|| NativeWatchOperations(vec![Operation::Output(
-                key,
-                OutputChange::Protect { sources: [source] },
-            )]))
+        let active = !self.lock().pending.get(&key)?.outputs().active_outputs.is_empty();
+        Some(if active {
+            NativeWatchOperations(vec![Operation::Output(key, OutputChange::Protect { source })])
+        } else { NativeWatchOperations::empty() })
     }
     /// Build a bounded WAL delta without exporting a growing pending record.
     pub(crate) fn output_operation(
@@ -1288,6 +1383,7 @@ impl NativeWatchState {
                 return Ok(None);
             };
             if let OutputAction::Finish(keep) = action {
+                let Some(record) = record.outputs.as_deref() else { return Ok(None); };
                 let active = record.active_outputs.contains(&task, &output);
                 if !active {
                     let output_key = watch_path_key(&output);
@@ -1335,7 +1431,7 @@ impl NativeWatchState {
                 })?;
                 *unpublished = created;
                 if !active_outputs::register(&self.outputs, &paths, &[&identity], active_outputs::Registration::Create)
-                    && self.lock().pending.get(&key).is_some_and(|record| {
+                    && self.lock().pending.get(&key).and_then(|record| record.outputs.as_deref()).is_some_and(|record| {
                         record.active_outputs.contains(&task, &output)
                             && record.output_identities.get(&output) == Some(&identity)
                     })
@@ -1348,11 +1444,11 @@ impl NativeWatchState {
         Ok(Some(NativeWatchOperations(vec![Operation::Output(key, change)])))
     }
 
-    pub(crate) fn runtime_record(&self, key: &str) -> Option<Arc<Value>> {
+    pub(crate) fn runtime_record(&self, key: &str) -> Option<RuntimeRecord> {
         self.lock().runtime.get(key).cloned()
     }
 
-    pub(crate) fn take_source_cleanup(&self, key: &str) -> Option<Arc<Value>> {
+    pub(crate) fn take_source_cleanup(&self, key: &str) -> Option<RuntimeRecord> {
         debug_assert!(key.starts_with(SOURCE_DELETE_PREFIX));
         self.lock().runtime.remove(key)
     }
@@ -1364,7 +1460,7 @@ impl NativeWatchState {
     pub(crate) fn project_runtime<T>(
         &self,
         prefix: &str,
-        mut project: impl FnMut(&str, &Arc<Value>) -> Option<T>,
+        mut project: impl FnMut(&str, &RuntimeRecord) -> Option<T>,
     ) -> Vec<T> {
         self.lock().runtime_prefix(prefix).filter_map(|(key, value)| project(key, value)).collect()
     }
@@ -1398,10 +1494,6 @@ impl NativeWatchState {
         self.lock().password_source_signature == signature
     }
 
-    pub(crate) fn pending(&self, path: &str) -> Option<Arc<PendingRecord>> {
-        self.pending_by_key(&watch_path_key(path))
-    }
-
     pub(crate) fn pending_by_key(&self, key: &str) -> Option<Arc<PendingRecord>> {
         self.lock().pending.get(key).cloned()
     }
@@ -1412,6 +1504,11 @@ impl NativeWatchState {
 
     pub(crate) fn entry_by_key(&self, key: &str) -> Option<Arc<EntryRecord>> {
         self.lock().entries.get(key).cloned()
+    }
+
+    pub(crate) fn records_by_key(&self, key: &str) -> (Option<Arc<EntryRecord>>, Option<Arc<PendingRecord>>) {
+        let data = self.lock();
+        (data.entries.get(key).cloned(), data.pending.get(key).cloned())
     }
 
     pub(crate) fn volume_check_needed(&self, key: &str, entry: &EntryRecord, revision: u64, force: bool) -> bool {
@@ -1518,11 +1615,16 @@ impl NativeWatchState {
         scopes: &[crate::scan::scope::NativeDiscoveryScope],
     ) -> NativeWatchOperations {
         let scope_roots: HashMap<_, _> = scopes.iter().map(|scope| (scope.key(), scope)).collect();
-        let (mut operations, cursor_check) = {
+        let (mut operations, mut stale) = {
             let data = self.lock();
+            let cursors = data.cursors.keys().cloned().collect::<HashSet<_>>();
+            if data.entries.is_empty() && cursors.is_empty() {
+                return NativeWatchOperations::empty();
+            }
             let recovery_roots: HashSet<_> = data
                 .pending
                 .values()
+                .filter_map(|record| record.outputs.as_deref())
                 .flat_map(|record| {
                     record
                         .active_outputs
@@ -1543,11 +1645,8 @@ impl NativeWatchState {
                     !crate::path_keys::path_ancestors(key).any(|ancestor| {
                         scope_roots.get(ancestor).is_some_and(|scope| scope.contains_key(key))
                     })
-                        && !record
-                            .failure_payload
-                            .get("source_input_root")
-                            .and_then(Value::as_str)
-                            .filter(|_| record.failure_payload.contains_key("discovery_scope"))
+                        && !record.failure_payload.as_ref().filter(|payload| payload.discovery_scope.is_some())
+                            .and_then(|payload| payload.source_input_root.as_deref())
                             .is_some_and(|root| scope_roots.contains_key(watch_path_key(root).trim_end_matches('\\')))
                         && !data.pending.contains_key(*key)
                         && !crate::path_keys::path_ancestors(key)
@@ -1555,37 +1654,28 @@ impl NativeWatchState {
                 })
                 .map(|(key, _)| Operation::Delete(Collection::Entries, key.clone()))
                 .collect::<Vec<_>>();
-            let cursor_check = (!data.cursors.is_empty()).then(|| {
-                let directories: HashSet<_> = scopes
-                    .iter()
-                    .map(|scope| scope.root.as_str())
-                    .chain(data.pending.values().map(|record| {
-                        Path::new(&record.path)
-                            .parent()
-                            .and_then(Path::to_str)
-                            .unwrap_or(&record.path)
-                    }))
-                    .collect();
-                (
-                    directories.into_iter().map(str::to_owned).collect::<Vec<_>>(),
-                    data.cursors.clone(),
-                )
-            });
-            (operations, cursor_check)
+            (operations, cursors)
         };
 
-        // The journal commit orders cursor changes. Release the resident state
-        // lock for readers while the resolver accesses the filesystem.
-        if let Some((directories, mut cursors)) = cursor_check {
-            if let Some(volumes) = directories.iter().map(|directory| {
-                crate::filesystem::resolve_output_volume_key(directory).map(|volume| volume.to_lowercase())
-            }).collect::<Option<HashSet<_>>>() {
-                let previous_count = cursors.len();
-                cursors.retain(|key, _| volumes.contains(key));
-                if cursors.len() != previous_count {
-                    operations.push(Operation::SetCursors(cursors));
-                }
-            }
+        // The journal commit orders pending and cursor changes. Resolve paths
+        // outside the state lock and only visit pending directories if needed.
+        if stale.is_empty() { return NativeWatchOperations(operations); }
+        let mut check = |directory: &str| {
+            // An unresolved directory can still own any remaining volume.
+            let Some(volume) = crate::filesystem::resolve_output_volume_key(directory) else { return false; };
+            stale.remove(&volume);
+            !stale.is_empty()
+        };
+        if !scopes.iter().all(|scope| check(&scope.root)) { return NativeWatchOperations(operations); }
+        let directories = {
+            let data = self.lock();
+            let parents: HashSet<_> = data.pending.values().map(|record| {
+                Path::new(&record.path).parent().and_then(Path::to_str).unwrap_or(&record.path)
+            }).collect();
+            parents.into_iter().map(str::to_owned).collect::<Vec<_>>()
+        };
+        if directories.iter().all(|directory| check(directory)) {
+            operations.extend(stale.into_iter().map(|volume| Operation::SetCursor(volume, None)));
         }
         NativeWatchOperations(operations)
     }
@@ -1637,12 +1727,8 @@ impl NativeWatchState {
         operations
     }
 
-    pub(crate) fn watch_cursors(&self) -> BTreeMap<String, Cursor> {
-        self.lock().cursors.clone()
-    }
-
     pub(crate) fn watch_cursor(&self, volume_key: &str) -> Option<Cursor> {
-        self.lock().cursors.get(&volume_key.to_lowercase()).copied()
+        self.lock().cursors.get(volume_key).copied()
     }
 
     pub(crate) fn capture(&self, checkpoint_seq: u64) -> NativeWatchSnapshot {
@@ -1729,11 +1815,7 @@ fn load_snapshot_file(path: &Path) -> std::io::Result<(u64, StateData)> {
         entries: snapshot.entries,
         password_generation,
         password_source_signature: snapshot.password_source_signature,
-        cursors: snapshot
-            .watch_cursors
-            .into_iter()
-            .map(|(key, cursor)| (key.to_lowercase(), cursor))
-            .collect(),
+        cursors: snapshot.watch_cursors,
         volume_checks: HashMap::new(),
     };
     Ok((checkpoint_seq, data))
@@ -1748,6 +1830,7 @@ fn replay_segment_file(
     let diagnose = |error| invalid(format!("corrupt watch state journal at {}: {error}", path.display()));
     let file = TrackedFile::open(path)?;
     let mut reader = wal::Reader::new(file, Kind::TaskWal).map_err(diagnose)?;
+    let mut scopes = RestoredScopes::new();
     let mut replay = NativeWatchReplay {
         applied_seq: 0,
         records: 0,
@@ -1767,8 +1850,11 @@ fn replay_segment_file(
                 "non-contiguous watch state sequence at {}: expected {expected_seq}, got {seq}", path.display()
             )));
         }
-        for operation in &decoded {
-            let _ = data.apply(operation);
+        for mut operation in decoded {
+            if let Operation::ObservePending(_, pending) = &mut operation {
+                Arc::make_mut(pending).share_scope(&mut scopes);
+            }
+            let _ = data.apply(&operation);
         }
         replay.applied_seq = seq;
         expected_seq = seq

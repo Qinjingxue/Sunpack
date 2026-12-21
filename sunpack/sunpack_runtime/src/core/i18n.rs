@@ -1,7 +1,7 @@
 mod catalog;
 
 #[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Language {
     #[default]
     En,

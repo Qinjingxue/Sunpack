@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -22,7 +23,15 @@ def pytest_addoption(parser):
     )
 
 
+@pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
+    # With retention disabled, pytest creates no session lock and its global
+    # numbered-dir cleanup can delete a concurrent run, including xdist workers.
+    # Give the controller its own root. Respect explicit and worker base paths.
+    if not config.option.basetemp and not hasattr(config, "workerinput"):
+        session = TemporaryDirectory(prefix="sunpack-tests-")
+        config.option.basetemp = os.path.join(session.name, "cases")
+        config.add_cleanup(session.cleanup)
     config.addinivalue_line(
         "markers",
         "requires_watch_broker: requires a configured Watch Broker service and pipe",

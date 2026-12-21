@@ -6,7 +6,6 @@ import shutil
 from ctypes import wintypes
 import json
 import os
-import platform
 import re
 import subprocess
 from pathlib import Path
@@ -14,7 +13,18 @@ from pathlib import Path
 import pytest
 
 from tests.helpers.installer import inno_compiler
-from tests.helpers.split_carrier import watch_encrypted_rar5_recovery
+from tests.helpers.native_build import selected_build
+
+
+@pytest.fixture
+def gui_binary(repo_root):
+    arch, _ = selected_build()
+    binary = Path(os.environ.get(
+        "SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe",
+    ))
+    assert binary.is_file(), f"Build the native GUI with scripts/build_gui.ps1 ({binary})"
+    return binary
+
 
 def _windows_argv(command: str) -> list[str]:
     parse = ctypes.windll.shell32.CommandLineToArgvW
@@ -29,65 +39,26 @@ def _windows_argv(command: str) -> list[str]:
         ctypes.windll.kernel32.LocalFree(argv)
 
 
-@pytest.mark.requires_watch_broker
-def test_encrypted_rar5_recovery_preserves_distinct_gui_cards(package, tmp_path, repo_root):
-    # Reuse the real archive lifecycle. Runtime-only assertions cannot catch
-    # stale cards, lost member chips, or C++ status projection after head changes.
-    arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
-    binary = Path(os.environ.get("SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe"))
-    assert binary.is_file(), "Build the native GUI with scripts/build_gui.ps1"
-
-    sibling_outputs = None
-
-    def project(phase, parts, head):
-        nonlocal sibling_outputs
-        result = subprocess.run(
-            [str(binary), "--project", str(package.data / ".sunpack_watch" / "events.json")],
-            capture_output=True, text=True, encoding="utf-8", check=True, timeout=30,
-        )
-        rows = json.loads(result.stdout)["tasks"]["rows"]
-        assert len(rows) == 2, rows
-        sibling, = [
-            row for row in rows
-            if any((Path(path) / "sibling.txt").is_file() for path in row["outputs"])
-        ]
-        assert sibling["statusTone"] == "success", sibling
-        if sibling_outputs is None:
-            sibling_outputs = sibling["outputs"]
-        assert sibling["outputs"] == sibling_outputs, sibling
-        row, = [row for row in rows if row is not sibling]
-        assert row["statusTone"] == ("success" if phase == "done" else "waiting"), row
-        assert row["statusText"] == {"password": "等待密码", "volumes": "等待分卷", "done": "成功"}[phase], row
-        assert set(row["parts"]) == {part.name for part in parts}, row
-        if head:
-            assert Path(row["path"]) == head and row["name"] == head.name, row
-        assert not row["error"] and not row["errorType"], row
-        if phase == "done":
-            assert row["outputs"] and all(Path(path).is_dir() for path in row["outputs"]), row
-
-    watch_encrypted_rar5_recovery(package, tmp_path, project)
-
-
 def _ps_string(value) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
 def _powershell(script: str):
+    # PowerShell may localize progress on stderr in the system code page.
+    # Only stdout carries the ACL report, including non-ASCII paths.
+    script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n" + script
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
     result = subprocess.run(
         ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, timeout=30,
     )
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def test_installer_repairs_existing_and_new_data_permissions(tmp_path, repo_root):
+def test_installer_repairs_existing_and_new_data_permissions(tmp_path, repo_root, gui_binary):
     # This real install hook also catches a skipped ACL repair after [Dirs]/[Files]
     # create the data directory. Runtime tests cannot detect that install order.
-    arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
-    binary = Path(os.environ.get("SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe"))
-    assert binary.is_file(), "Build the native GUI with scripts/build_gui.ps1"
     compiler = inno_compiler()
 
     existing = tmp_path / "existing ' [data]"
@@ -163,13 +134,14 @@ begin
   end;
 end;
 """, encoding="utf-8-sig")
-    result = subprocess.run([compiler, "/Qp", str(harness)], capture_output=True, text=True, timeout=30)
+    result = subprocess.run([compiler, "/Qp", str(harness)], capture_output=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     for directory in (existing, fresh, existing):
+        marker.unlink(missing_ok=True)
         result = subprocess.run(
             [str(harness.with_suffix(".exe")), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-",
              "/NORESTART", f"/Data={directory}", f"/LOG={tmp_path / 'setup.log'}"],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, timeout=30,
         )
         assert result.returncode == 0 and marker.exists(), (tmp_path / "setup.log").read_text(encoding="utf-8-sig", errors="replace")
     assert password_file.read_bytes() == original
@@ -186,8 +158,8 @@ end;
         # Python rename succeeds with Modify, while ReplaceFile without a
         # backup requires DELETE_CHILD here. Exercise the actual GUI writer;
         # ACL shape and runtime-only writes cannot detect this failure.
-        result = subprocess.run([str(binary), "--password-add", str(directory / "builtin_passwords.json"), "GUI saved"],
-                                capture_output=True, text=True, timeout=10)
+        result = subprocess.run([str(gui_binary), "--password-add", str(directory / "builtin_passwords.json"), "GUI saved"],
+                                capture_output=True, timeout=10)
         assert result.returncode == 0, result.stdout + result.stderr
         assert json.loads((directory / "builtin_passwords.json").read_text(encoding="utf-8")) == {
             "passwords": [{"value": "GUI saved", "enabled": True}], "clipboard_history": ["updated"], "recent_success_history": [],
@@ -224,12 +196,15 @@ $entries = @($items | ForEach-Object {{
             assert all(rule["inheritance"] == 3 and rule["propagation"] == 0 for rule in entry["rules"])
 
 
-@pytest.mark.parametrize("contract", [
-    "event_log::gui_contract::rust_writer_cpp_query_lifecycle",
-    "event_log::gui_contract::rust_writer_cpp_query_publication_conflict",
-    "runtime::watch::journal::tests::cpp_query_recovers_durable_blocker_after_writer_death",
-], ids=["lifecycle", "publication-conflict", "crash-recovery"])
-def test_rust_writer_cpp_query_contract(repo_root, contract):
+def test_rust_writer_cpp_query_contract(gui_binary):
+    contracts = [
+        "event_log::gui_contract::rust_writer_cpp_query_lifecycle",
+        "event_log::gui_contract::rust_writer_cpp_query_publication_conflict",
+        "event_log::gui_contract::rust_writer_cpp_query_deduplicated_is_green_named_success_without_outputs",
+        "event_log::gui_contract::rust_writer_cpp_query_preserves_oversized_diagnostics",
+        "runtime::watch::journal::tests::cpp_query_recovers_durable_blocker_after_writer_death",
+        "runtime::watch::completion_tests::carrier_segments_keep_individual_cards_and_volume_sets",
+    ]
     # The existing Rust decoder cannot detect C++ query/index/filter mistakes.
     # This prebuilt test drives the real writer and invokes --project itself;
     # no Python pipeline, copied store decoder, or build-on-test fallback.
@@ -238,16 +213,13 @@ def test_rust_writer_cpp_query_contract(repo_root, contract):
         pytest.skip("Set SUNPACK_GUI_WRITER_TEST_BINARY to the prebuilt Rust runtime test executable")
     binary = Path(writer)
     assert binary.is_file(), "Set SUNPACK_GUI_WRITER_TEST_BINARY to the Rust runtime test executable in the Cargo cache"
-    arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "x64"
-    gui = Path(os.environ.get("SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe"))
-    assert gui.is_file(), "Build the actual C++ GUI reader with scripts/build_gui.ps1"
-    environment = {**os.environ, "SUNPACK_GUI_TEST_BINARY": str(gui)}
+    environment = {**os.environ, "SUNPACK_GUI_TEST_BINARY": str(gui_binary)}
     result = subprocess.run(
-        [str(binary), "--ignored", "--exact", contract, "--nocapture"],
+        [str(binary), "--ignored", "--exact", *contracts, "--nocapture"],
         capture_output=True, text=True, encoding="utf-8", env=environment, timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "1 passed" in result.stdout, "the real writer/GUI boundary test was not selected"
+    assert f"test result: ok. {len(contracts)} passed;" in result.stdout, result.stdout
 
 
 @pytest.mark.parametrize(
@@ -258,20 +230,18 @@ def test_rust_writer_cpp_query_contract(repo_root, contract):
         ("Background", "UnwatchFolder", ["watch", "remove"]),
     ],
 )
-def test_context_menu_watch_passes_literal_complex_paths_to_child(tmp_path, repo_root, surface, verb, expected_args, native_argument_recorder):
+def test_context_menu_watch_passes_literal_complex_paths_to_child(tmp_path, gui_binary, surface, verb, expected_args, native_argument_recorder):
     # Exercise Explorer command -> actual GUI -> hidden native CLI, not merely
     # registry text. The probe reads production commands from redirected HKCU.
-    arch = "arm64" if os.environ.get("PROCESSOR_ARCHITECTURE", "").lower() == "arm64" else "x64"
     stub = tmp_path / "bin" / "sunpack.exe"
     stub.parent.mkdir(parents=True)
     shutil.copyfile(native_argument_recorder, stub)
-    probe = Path(os.environ.get("SUNPACK_GUI_TEST_BINARY", repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_tests.exe"))
-    gui = probe.with_name("SunPackGUI.exe")
+    gui = gui_binary.with_name("SunPackGUI.exe")
     assert gui.is_file(), "Build scripts/build_gui.ps1 before running GUI shell integration"
     folder = tmp_path / "WeChat's 中文 Files & (2026)"
     folder.mkdir()
     completed = subprocess.run(
-        [str(probe), "--context-menu-commands", str(stub), str(tmp_path)],
+        [str(gui_binary), "--context-menu-commands", str(stub), str(tmp_path)],
         check=True, capture_output=True, text=True, encoding="utf-8-sig", timeout=30,
     )
     commands = json.loads(completed.stdout.strip().splitlines()[-1])
@@ -283,7 +253,7 @@ def test_context_menu_watch_passes_literal_complex_paths_to_child(tmp_path, repo
     mutex = None
     kernel = ctypes.windll.kernel32
     if verb == "WatchFolderRecursive":
-        names = subprocess.check_output([str(probe), "--mutex", str(tmp_path)], text=True)
+        names = subprocess.check_output([str(gui_binary), "--mutex", str(tmp_path)], text=True)
         name = names.splitlines()[0].replace("SunPack.EditableFile", "SunPack.GUI")
         kernel.CreateMutexW.restype = wintypes.HANDLE
         kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
@@ -391,9 +361,8 @@ class Arguments {
     return executable
 
 
-def test_gui_runtime_status_reopens_and_tracks_daemon_lifecycle(package, repo_root):
-    arch = os.environ.get("SUNPACK_TEST_ARCH", "x64")
-    harness = repo_root / ".cache" / f"gui-{arch}" / "Release" / "sunpack_gui_ui_tests.exe"
+def test_gui_runtime_status_reopens_and_tracks_daemon_lifecycle(package, gui_binary):
+    harness = gui_binary.with_name("sunpack_gui_ui_tests.exe")
     assert harness.is_file(), "Build the GUI acceptance harness first"
     result = subprocess.run(
         [str(harness), "--runtime-status", str(package.data), str(package.launcher)],

@@ -9,7 +9,7 @@ fn password_retry_keeps_only_failed_carrier_siblings_and_generated_anchors() {
         let failure = failed.then(|| json!({"partial":false,"password_signature":null,
             "failure":crate::pipeline::Failure::new(FailureKind::WrongPassword,"password"),"complete_files":0}));
         serde_json::from_value::<crate::pipeline::InputCheckpoint>(json!({
-            "schema_version":1,"carrier":carrier,"input":input,"sources":[{"path":source,"generation":generation}],
+            "carrier":carrier,"input":input,"sources":[{"path":source,"generation":generation}],
             "output":format!("{carrier}-output"),"container":null,"files":1,"bytes":1,
             "encrypted":false,"discovery_source":"embedded","failure":failure
         })).unwrap()
@@ -39,6 +39,7 @@ fn password_retry_keeps_only_failed_carrier_siblings_and_generated_anchors() {
 }
 
 use super::*;
+use serde_json::{json, Value};
 
 #[derive(Default)]
 struct Input {
@@ -79,7 +80,7 @@ fn interrupted_cleanup_details_reach_stderr_once_in_both_modes() {
         let input = Input::default();
         let args = if json { vec!["extract".into(), "-j".into(), "input.zip".into()] }
             else { vec!["extract".into(), "input.zip".into()] };
-        let options = Options::parse(&args, &Language::default).unwrap();
+        let options = Options::parse(args, &Language::default).unwrap();
         let error = "C:\\output: access denied".to_owned();
         let (code, result) = interrupted(&options, &input, Language::En, None, vec![error.clone()]).unwrap();
         if json { write_json(&input, &result).unwrap(); }
@@ -205,11 +206,11 @@ fn parser_errors_preserve_english_text_and_translate_configured_language() {
     ];
     for &(args, expected) in cases {
         let argv: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
-        let error = Options::parse(&argv, &Language::default).err().expect("invalid arguments");
+        let error = Options::parse(argv, &Language::default).err().expect("invalid arguments");
         assert_eq!(format!("{error}\n"), expected, "{args:?}");
     }
-    let args = ["scan".into(), "x".into(), "--foo".into()];
-    let error = Options::parse(&args, &|| Language::Ja).err().expect("unknown option");
+    let args = vec!["scan".into(), "x".into(), "--foo".into()];
+    let error = Options::parse(args, &|| Language::Ja).err().expect("unknown option");
     assert_eq!(error.to_string(), "sunpack：エラー：認識できない引数：--foo");
 }
 
@@ -257,7 +258,7 @@ fn retry_replaces_all_carrier_segments_when_nested_input_becomes_root() {
         archive(path, 2, 900, false),
         archive("C:/data/other.zip", 1, 0, false),
     ]);
-    assert_eq!(retry.as_slice(), std::slice::from_ref(&carrier));
+    assert_eq!(retry.as_ref(), std::slice::from_ref(&carrier));
     assert_eq!(failed, HashSet::from([path_key(&carrier)]));
     assert!(record_archive_failures(&mut failed, &[archive(&path.to_ascii_uppercase(), 1, 100, false)]).is_empty());
     assert!(failed.is_empty());
@@ -334,10 +335,10 @@ fn scan_keeps_inconclusive_errors_without_changing_retry_or_json() {
                 assert!(password_failure(&archive));
                 let mut outcome = Outcome::default();
                 outcome.archives.push(archive);
-                let mut options = Options::parse(&["scan".into(), "encrypted.zip".into()], &Language::default).unwrap();
+                let mut options = Options::parse(vec!["scan".into(), "encrypted.zip".into()], &Language::default).unwrap();
                 options.json = json;
                 let session = Input::default();
-                let (_, result) = report_scan(outcome, vec![], &options, &session, language).unwrap();
+                let (_, result) = report_scan(outcome, Arc::default(), &options, &session, language).unwrap();
                 if json {
                     let report = serde_json::to_value(result).unwrap();
                     let item = report["items"].get(0).unwrap();
@@ -400,11 +401,11 @@ fn carrier_final_and_scan_reports_keep_parent_status_and_detail_indentation() {
         let segment = Language::En.translate("cli.scan.segment", &[("index", "2")]);
         assert!(text.find("child.zip").unwrap() < text.find(&segment).unwrap(), "{text}");
         assert!(text.find(&segment).unwrap() < text.find("\nother.zip\n").unwrap(), "{text}");
-        let options = Options::parse(&["scan".into(), "carrier.bin".into()], &Language::default).unwrap();
+        let options = Options::parse(vec!["scan".into(), "carrier.bin".into()], &Language::default).unwrap();
         input.combined.lock().unwrap().clear();
         let mut outcome = Outcome::default();
         outcome.archives = archives;
-        report_scan(outcome, vec![], &options, input.as_ref(), Language::En).unwrap();
+        report_scan(outcome, Arc::default(), &options, input.as_ref(), Language::En).unwrap();
         let text = String::from_utf8(input.stdout.lock().unwrap().clone()).unwrap();
         let combined = String::from_utf8(input.combined.lock().unwrap().clone()).unwrap();
         let segment = Language::En.translate("cli.scan.segment", &[("index", "2")]);
@@ -496,7 +497,7 @@ fn extract_round_summaries_keep_counts_times_and_cleanup_local() {
 }
 
 #[test]
-fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missing() {
+fn partial_recovery_references_the_carrier_warning_only_for_unconfirmed_loss() {
     let mut archive = report_archive("split.7z.001", 0);
     archive.partial = true;
     archive.output = Some("recovered".into());
@@ -512,10 +513,9 @@ fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missi
     })).unwrap()));
     archive.failure = Some(failure);
     let summary = ArchiveSummary::collect([&archive], &[], Language::En, true);
-    let warning = summary.report.totals.recovered_outputs[0].warning.as_deref().unwrap();
-    assert!(std::ptr::eq(warning, summary.report.failures[0].as_ref()));
+    let index = summary.totals.recovered_outputs[0].warning_index.unwrap();
+    let warning = serde_json::to_value(&summary.task.failures[index]).unwrap();
     assert_eq!(warning.as_object().unwrap().len(), 8);
-    assert_eq!(warning, &serde_json::to_value(failures::archive_report(&[&archive], Language::En).unwrap()).unwrap());
     assert_eq!(warning["stage"], "extraction_report");
     assert_eq!(warning["message_key"], "failure.possible_missing_volume");
     assert_eq!(warning["details"]["missing_volume_confirmed"], false);
@@ -529,12 +529,32 @@ fn partial_recovery_warning_reuses_full_carrier_report_and_omits_confirmed_missi
     for confirmed in [false, true] {
         if confirmed { outcome.archives[0].failure.as_mut().unwrap().kind = FailureKind::MissingVolume; }
         let summary = ArchiveSummary::collect(&outcome.archives, &[], Language::En, true);
-        assert_eq!(summary.report.totals.recovered_outputs[0].warning.is_some(), !confirmed);
+        assert_eq!(summary.totals.recovered_outputs[0].warning_index.is_some(), !confirmed);
         let input = Input::default();
         report_extract_round(&outcome, crate::pipeline::CommonAncestor::default(), 0, &input, Language::En).unwrap();
         let text = String::from_utf8(input.combined.lock().unwrap().clone()).unwrap();
         assert_eq!(text.contains(&Language::En.translate("report.partial_warning", &[("warning", &message)])), !confirmed);
     }
+    outcome.archives[0].failure.as_mut().unwrap().kind = FailureKind::Damaged;
+    let mut earlier = report_archive("a.zip", 0);
+    earlier.failure = Some(crate::pipeline::Failure::new(FailureKind::Damaged, "earlier failure"));
+    outcome.archives.insert(0, earlier);
+    let mut result = CommandResult::new("extract");
+    result.items = Items::Extract(Box::new(json::Extract {
+        archives: outcome.archives, errors: Vec::new(), language: Language::En, cleanup_results: Vec::new(),
+        passwords: PasswordSources::new(Vec::new(), Vec::new(), Arc::default()),
+    }));
+    let parsed = serde_json::to_value(&result).unwrap();
+    let task = &parsed["tasks"][0];
+    let totals = &parsed["summary"];
+    let output = &totals["recovered_outputs"][0];
+    let index = output["warning_index"].as_u64().unwrap() as usize;
+    assert_eq!(index, 1);
+    assert_eq!(task["failures"][index], warning);
+    assert_eq!(totals["partial_success_count"], 1);
+    assert_eq!(totals["failed_count"], 1);
+    assert!(task.get("recovered_outputs").is_none());
+    assert!(parsed["summary"].get("failures").is_none());
 }
 
 #[test]
@@ -556,7 +576,7 @@ fn final_failure_summary_uses_main_names_and_keeps_carrier_status() {
 
 #[test]
 fn scan_json_keeps_main_sparse_fields_without_internal_failure_evidence() {
-    let options = Options::parse(&["scan".into(), "-j".into(), "-v".into(), "input.bin".into()], &Language::default).unwrap();
+    let options = Options::parse(vec!["scan".into(), "-j".into(), "-v".into(), "input.bin".into()], &Language::default).unwrap();
     let mut archive = report_archive("input.bin", 0);
     archive.format.clear();
     let mut failure = crate::pipeline::Failure::new(FailureKind::Damaged, "damage");
@@ -580,14 +600,14 @@ fn scan_json_keeps_main_sparse_fields_without_internal_failure_evidence() {
     });
     outcome.errors.push(InputError { path: "folder".into(), message: "access denied".into(),
         kind: InputErrorKind::FilesystemScan, scan_operation: Some("read_dir".into()), failure: None });
-    let (_, report) = report_scan(outcome, vec![], &options, &Input::default(), Language::En).unwrap();
+    let (_, report) = report_scan(outcome, Arc::default(), &options, &Input::default(), Language::En).unwrap();
     assert_eq!(report.errors, [
         "Cannot read directory: folder (access denied)".to_owned(),
         format!("input.bin [{}]", Language::En.text("failure.embedded_extract_failed")),
         format!("a-first-in-sorted-items.zip [{}]", Language::En.text("failure.unsupported")),
     ]);
-    assert_eq!(report.summary, json!({"archive_count": 3, "failed_count": 2, "scan_error_count": 1, "input_error_count": 0}));
     let report = serde_json::to_value(report).unwrap();
+    assert_eq!(report["summary"], json!({"archive_count": 3, "failed_count": 2, "scan_error_count": 1, "input_error_count": 0}));
     let items = report["items"].as_array().unwrap();
     assert_eq!(items[0]["main_path"], "a-first-in-sorted-items.zip");
     let item = &items[1];
@@ -628,10 +648,10 @@ fn scan_sparse_layout_is_shared_by_text_and_json() {
             archive.scan_layout = crate::pipeline::ScanLayout::from_input(&descriptor, crate::pipeline::Mode::Scan);
             let mut outcome = Outcome::default();
             outcome.archives.push(archive);
-            let mut options = Options::parse(&["scan".into(), "carrier.bin".into()], &Language::default).unwrap();
+            let mut options = Options::parse(vec!["scan".into(), "carrier.bin".into()], &Language::default).unwrap();
             options.json = json;
             let session = Input::default();
-            let (_, result) = report_scan(outcome, vec![], &options, &session, Language::En).unwrap();
+            let (_, result) = report_scan(outcome, Arc::default(), &options, &session, Language::En).unwrap();
             if json {
                 let report = serde_json::to_value(result).unwrap();
                 let item = report["items"].get(0).unwrap();

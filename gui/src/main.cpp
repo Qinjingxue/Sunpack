@@ -55,7 +55,7 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
             if(const auto* error=dynamic_cast<const spg::WinError*>(&e)) result=int(error->code);
         } else {
             auto language=data_dir.empty()?"en":spg::startup_language(data_dir);
-            auto message=spg::wide(spg::translated_error(e.what(),language));
+            auto message=spg::wide(spg::translated_error(e,language));
             MessageBoxW(nullptr,message.c_str(),spg::wide(spg::tr("title",language)).c_str(),MB_ICONERROR|MB_OK);
         }
     }

@@ -757,11 +757,6 @@ struct StageIntent {
 }
 
 impl Stage {
-    /// A control poll that resumed after parking must reacquire a slot before IO.
-    pub(crate) async fn resume(self, cancel: &Cancellation) -> io::Result<()> {
-        if in_control_poll() { self.enter(cancel).await } else { cancel.check_io() }
-    }
-
     /// The future owns its stack across this boundary. Only the synchronous stage
     /// continuation consumes blocking capacity; ordinary async wakeups do not.
     pub(crate) async fn enter(self, cancel: &Cancellation) -> io::Result<()> {
@@ -774,14 +769,18 @@ impl Stage {
                 return Poll::Ready(Ok(()));
             };
             if !requested {
+                // A slot covers the entire synchronous poll. A real suspension
+                // drops it and the next control poll goes through admission.
+                if task.in_stage && task.next.is_none() {
+                    cancel.switch_stage();
+                    return Poll::Ready(Ok(()));
+                }
                 // Parked delivers the intent to the driver in the same event.
                 task.next = Some(StageIntent { stage: self, cancel: cancel.clone() });
                 requested = true;
             } else if let Some(error) = task.failure.take() {
                 return Poll::Ready(Err(error));
             } else if task.in_stage && task.next.is_none() {
-                // A fresh poll owns the grant. A second poll of this future
-                // inside the requesting continuation must still yield.
                 return Poll::Ready(Ok(()));
             }
             Poll::Pending

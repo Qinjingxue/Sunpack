@@ -7,10 +7,9 @@ pub(crate) use tests::coalesced_wait_batches;
 use crate::core::config::{ProcessMode, WorkerConfig};
 use crate::io::archive_state::ArchiveInput;
 use crate::io::cancellation::{cancelled_io, Cancellation};
-use crate::scan::worker_event::{NativeWorkerManifestChunks, WorkerFrame};
+use crate::scan::worker_event::{NativeWorkerManifestChunks, WorkerEvent, WorkerFrame, WorkerResult};
 use crate::scan::worker_wire::{encode_worker_frame, small_request, write_request, NativeWorkerFrameDecoder};
 use serde::{Serialize, Serializer};
-use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io::{self, Read, Write};
@@ -134,6 +133,14 @@ enum InputPayload {
 }
 
 #[derive(Serialize)]
+#[serde(tag = "worker_command", rename_all = "snake_case")]
+enum WorkerControl<'a> {
+    SetProcessMode { mode: &'static str },
+    Cancel { job_id: &'a str },
+    Shutdown,
+}
+
+#[derive(Serialize)]
 pub(super) struct WorkerRequest {
     pub job_id: String,
     pub operation: &'static str,
@@ -228,7 +235,7 @@ struct Job {
     mailbox: Arc<Mailbox>,
     chunks: NativeWorkerManifestChunks,
     submission_epoch: u64,
-    result: Option<io::Result<WorkerFrame>>,
+    result: Option<io::Result<Box<WorkerResult>>>,
     disk: Episode,
     memory: Episode,
     volume_error: Option<u64>,
@@ -264,8 +271,8 @@ impl Job {
         }
     }
 
-    fn resource_event(&mut self, event: &str, summary: &Value) -> bool {
-        let (disk, blocked) = match event {
+    fn resource_event(&mut self, frame: &WorkerEvent<'_>) -> bool {
+        let (disk, blocked) = match frame.event {
             "space_blocked" | "space_status" => (true, true),
             "space_resumed" => (true, false),
             "memory_blocked" => (false, true),
@@ -274,11 +281,11 @@ impl Job {
         };
         let previous = self.resource_wait();
         let current = if disk { &mut self.disk } else { &mut self.memory };
-        if !current.update(number(summary, "episode_id"), blocked) {
+        if !current.update(frame.episode_id, blocked) {
             return true;
         }
         if disk {
-            let error = number(summary, "volume_query_error");
+            let error = frame.volume_query_error;
             self.volume_error = (blocked && error != 0).then_some(error);
         }
         let resources = self.resource_wait();
@@ -333,7 +340,7 @@ struct Updates {
     started: bool,
     progress: Option<Progress>,
     resources: Option<ResourceWait>,
-    result: Option<io::Result<WorkerFrame>>,
+    result: Option<io::Result<Box<WorkerResult>>>,
     retry_granted: bool,
     cancel_requested: bool,
     waker: Option<Waker>,
@@ -499,9 +506,7 @@ impl Process {
         };
         let _waiter = ModeWaiter(&self.shared);
         if !startup {
-            let frame = encode_worker_frame(
-                &json!({"worker_command":"set_process_mode", "mode":mode_name(mode)}),
-            )?;
+            let frame = encode_worker_frame(&WorkerControl::SetProcessMode { mode: mode_name(mode) })?;
             self.shared.send(Arc::new(frame)).wait().await?;
         }
         poll_fn(|cx| {
@@ -529,7 +534,7 @@ impl Process {
         cancellation: &Cancellation,
         interest: WorkerUpdates,
         on_update: impl FnMut(Update),
-    ) -> io::Result<WorkerFrame> {
+    ) -> io::Result<Box<WorkerResult>> {
         request.report_progress = interest == WorkerUpdates::All;
         cancellation.check_io()?;
         let (job_id, payload) = match small_request(&request)? {
@@ -550,7 +555,7 @@ impl Process {
         cancellation: &Cancellation,
         interest: WorkerUpdates,
         mut on_update: impl FnMut(Update),
-    ) -> io::Result<WorkerFrame> {
+    ) -> io::Result<Box<WorkerResult>> {
         let mailbox = Arc::new(Mailbox {
             interest,
             updates: Mutex::new(Updates {
@@ -603,7 +608,7 @@ impl Process {
         mailbox: &Mailbox,
         cancellation: &Cancellation,
         on_update: &mut impl FnMut(Update),
-    ) -> io::Result<WorkerFrame> {
+    ) -> io::Result<Box<WorkerResult>> {
         let mut sent_cancel = false;
         let mut cancel_write: Option<Arc<WriteCompletion>> = None;
         poll_fn(|cx| {
@@ -633,8 +638,7 @@ impl Process {
                 return Poll::Ready(result);
             }
             if !sent_cancel && (cancel_requested || cancellation.cancelled()) {
-                let cancel =
-                    encode_worker_frame(&json!({"worker_command":"cancel", "job_id":job_id}))?;
+                let cancel = encode_worker_frame(&WorkerControl::Cancel { job_id })?;
                 cancel_write = Some(self.shared.send(Arc::new(cancel)));
                 // Keep the path/output leases until native writers and callbacks stop.
                 sent_cancel = true;
@@ -880,22 +884,33 @@ impl Shared {
         }
     }
 
-    fn event(&self, frame: WorkerFrame) {
+    fn event(&self, frame: WorkerFrame<'_>) {
         let mut state = self.state.lock().unwrap();
-        let kind = string(&frame.summary, "type");
         if state.closed.is_some() || state.abort_startup.is_some() {
             return;
         }
+        let frame = match frame {
+            WorkerFrame::Event(event) => event,
+            WorkerFrame::Result(result) => {
+                if let Some(job) = state.jobs.get_mut(&result.job_id).filter(|job| job.result.is_none()) {
+                    match std::mem::take(&mut job.chunks).finish(result) {
+                        Ok(result) => job.result = Some(Ok(result)),
+                        Err(error) => job.protocol_error(error),
+                    }
+                }
+                return;
+            }
+        };
+        let kind = frame.kind;
         if kind == "worker_ready" {
-            state.thread_capacity = usize::try_from(number(&frame.summary, "thread_capacity"))
-                .unwrap_or(usize::MAX).max(1);
-            if frame.summary.get("process_mode_applied").and_then(Value::as_bool) == Some(true) {
-                state.applied_mode = parse_mode(string(&frame.summary, "process_mode"));
+            state.thread_capacity = frame.thread_capacity.max(1);
+            if frame.applied {
+                state.applied_mode = parse_mode(frame.mode);
             }
             state.advance_startup();
         } else if kind == "process_mode_ack" {
-            let applied = frame.summary.get("applied").and_then(Value::as_bool) == Some(true);
-            let mode = parse_mode(string(&frame.summary, "mode"));
+            let applied = frame.applied;
+            let mode = parse_mode(frame.mode);
             state.applied_mode = mode.filter(|_| applied);
             if let Some(expected) = state.startup_command.take() {
                 if mode != Some(expected) {
@@ -930,8 +945,8 @@ impl Shared {
             }
             return;
         }
-        let job_id = string(&frame.summary, "job_id");
-        if kind == "native_event" && string(&frame.summary, "event") == "job_finished" {
+        let job_id = frame.job_id;
+        if kind == "native_event" && frame.event == "job_finished" {
             if let Some((job_id, mut job)) = state.take_job(job_id) {
                 let result = job.result.take().unwrap_or_else(|| {
                     Err(io::Error::new(
@@ -939,7 +954,7 @@ impl Shared {
                         "native job finished without a result",
                     ))
                 });
-                if result.as_ref().is_ok_and(rejected) {
+                if result.as_ref().is_ok_and(|frame| rejected(frame)) {
                     state.parked.push_back((job_id, Arc::clone(&job.mailbox)));
                     // A completion may have arrived between submission and
                     // rejection. Claim it once, including if other jobs are
@@ -965,8 +980,7 @@ impl Shared {
         let Some(job) = state.jobs.get_mut(job_id) else {
             return;
         };
-        let event = string(&frame.summary, "event");
-        if kind == "native_event" && event == "job_accepted" {
+        if kind == "native_event" && frame.event == "job_accepted" {
             // The queued pipe write holds its own reference until it finishes.
             // Acknowledgment only retires the copy reserved for a retry.
             let retired = job.mailbox.updates.lock().unwrap().retry_payload.take();
@@ -978,25 +992,25 @@ impl Shared {
             return;
         }
         if matches!(kind, "progress" | "native_memory")
-            && (job.mailbox.interest == WorkerUpdates::None || job.resource_event(event, &frame.summary)) {
+            && (job.mailbox.interest == WorkerUpdates::None || job.resource_event(&frame)) {
             return;
         }
         match kind {
             "native_event"
-                if event == "job_started" && job.mailbox.interest == WorkerUpdates::All =>
+                if frame.event == "job_started" && job.mailbox.interest == WorkerUpdates::All =>
             {
                 job.mailbox.update(|updates| updates.started = true);
             }
             "protocol_error" => {
                 job.protocol_error(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    string(&frame.summary, "message"),
+                    frame.message,
                 ))
             }
             "progress" if job.mailbox.interest == WorkerUpdates::All => {
                 let update = Progress {
-                    completed: number(&frame.summary, "completed_bytes"),
-                    total: number(&frame.summary, "total_bytes"),
+                    completed: frame.completed_bytes,
+                    total: frame.total_bytes,
                 };
                 job.mailbox
                     .update(|updates| updates.progress = Some(update));
@@ -1005,13 +1019,6 @@ impl Shared {
                 if let Err(error) = job.chunks.append(frame) {
                     job.protocol_error(error);
                 }
-            }
-            "result" => match std::mem::take(&mut job.chunks).finish(frame) {
-                Ok(frame) => job.result = Some(Ok(frame)),
-                Err(error) => job.protocol_error(error),
-            },
-            "" if frame.summary.get("type").and_then(Value::as_str).is_none() => {
-                job.protocol_error(io::Error::new(io::ErrorKind::InvalidData, "worker event type missing"));
             }
             _ => {}
         }
@@ -1086,7 +1093,7 @@ impl State {
             self.ready = true;
             self.startup_mode = None;
         } else {
-            match encode_worker_frame(&json!({"worker_command":"set_process_mode", "mode":mode_name(mode)})) {
+            match encode_worker_frame(&WorkerControl::SetProcessMode { mode: mode_name(mode) }) {
                 Ok(bytes) => {
                     self.startup_command = Some(mode);
                     self.writes.push_back(InputFrame {
@@ -1180,7 +1187,7 @@ fn dispatch_stdin(mut input: impl Write, shared: &Shared, failed: impl FnOnce(&i
             let Some(write) = state.writes.pop_front() else {
                 if state.closed.is_some() { return; }
                 drop(state);
-                let shutdown = encode_worker_frame(&json!({"worker_command":"shutdown"}))
+                let shutdown = encode_worker_frame(&WorkerControl::Shutdown)
                     .and_then(|frame| input.write_all(&frame));
                 if let Err(error) = shutdown { failed(&error); }
                 return;
@@ -1221,9 +1228,8 @@ fn dispatch_stdout(mut output: impl Read, shared: &Shared) -> io::Result<()> {
             return decoder.finish();
         }
         decoder.feed(&buffer[..count], |frame| {
-            if string(&frame.summary, "type") == "worker_fatal" {
-                return Err(io::Error::new(io::ErrorKind::InvalidData,
-                    string(&frame.summary, "message").to_owned()));
+            if let WorkerFrame::Event(WorkerEvent { kind: "worker_fatal", message, .. }) = frame {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, message));
             }
             shared.event(frame);
             Ok(())
@@ -1231,17 +1237,8 @@ fn dispatch_stdout(mut output: impl Read, shared: &Shared) -> io::Result<()> {
     }
 }
 
-fn rejected(frame: &WorkerFrame) -> bool {
-    frame.summary.get("retryable").and_then(Value::as_bool) == Some(true)
-        && string(&frame.summary, "native_status") == "backpressure"
-}
-
-pub(super) fn string<'a>(value: &'a Value, name: &str) -> &'a str {
-    value.get(name).and_then(Value::as_str).unwrap_or("")
-}
-
-pub(super) fn number(value: &Value, name: &str) -> u64 {
-    value.get(name).and_then(Value::as_u64).unwrap_or(0)
+fn rejected(frame: &WorkerResult) -> bool {
+    frame.retryable && frame.native_status == "backpressure"
 }
 
 fn mode_name(mode: ProcessMode) -> &'static str {
@@ -1294,7 +1291,7 @@ impl Process {
         Arc::new(Self { child, shared })
     }
 
-    pub(super) fn test_event(&self, summary: Value) {
+    pub(super) fn test_event(&self, summary: serde_json::Value) {
         let bytes = encode_worker_frame(&summary).unwrap();
         dispatch_stdout(bytes.as_slice(), &self.shared).unwrap();
     }

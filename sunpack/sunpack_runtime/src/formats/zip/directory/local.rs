@@ -56,26 +56,15 @@ pub(crate) fn read_zip_local_member<E, B: AsRef<[u8]>>(
     };
     let compressed_32 = u32_le(fixed, 18);
     let uncompressed_32 = u32_le(fixed, 22);
-    let mut compressed_size = u64::from(compressed_32);
-    if compressed_32 == u32::MAX || uncompressed_32 == u32::MAX {
+    let compressed_size = if compressed_32 == u32::MAX || uncompressed_32 == u32::MAX {
         let extra = read(extra_start, extra_len)?;
-        let Some(zip64) = zip64::extra_field(extra.as_ref()) else {
+        let Some((size, _)) = zip64::local_sizes(compressed_32, uncompressed_32, extra.as_ref()) else {
             return Ok(None);
         };
-        let mut cursor = 0;
-        if uncompressed_32 == u32::MAX {
-            if zip64.len() < 8 {
-                return Ok(None);
-            }
-            cursor = 8;
-        }
-        if compressed_32 == u32::MAX {
-            let Some(value) = zip64.get(cursor..cursor + 8) else {
-                return Ok(None);
-            };
-            compressed_size = u64::from_le_bytes(value.try_into().unwrap());
-        }
-    }
+        size
+    } else {
+        u64::from(compressed_32)
+    };
     let Some(data_end) = data_start.checked_add(compressed_size) else {
         return Ok(None);
     };

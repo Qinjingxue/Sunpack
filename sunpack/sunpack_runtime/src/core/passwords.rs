@@ -298,27 +298,25 @@ fn scope_key(path: &Path) -> String {
 struct Document<'a> {
     #[serde(borrow)]
     passwords: &'a RawValue,
-    #[serde(borrow, default, deserialize_with = "present_raw")]
+    #[serde(borrow, default, deserialize_with = "present")]
     clipboard_history: Option<&'a RawValue>,
     #[serde(borrow)]
     recent_success_history: &'a RawValue,
 }
 
-fn present_raw<'de, D>(deserializer: D) -> Result<Option<&'de RawValue>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    <&RawValue>::deserialize(deserializer).map(Some)
+// Missing is optional. An explicit null must still fail input validation.
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Record<'a> {
+#[serde(deny_unknown_fields, bound(deserialize = "P: Deserialize<'de>"))]
+struct Record<'a, P = String> {
     enabled: bool,
     #[serde(borrow)]
     value: Cow<'a, str>,
-    #[serde(borrow, default, deserialize_with = "present_raw", skip_serializing_if = "Option::is_none")]
-    scopes: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<P>>,
 }
 
 // Serde also accepts positional arrays for structs unless we require a map.
@@ -447,9 +445,7 @@ impl<'de> Visitor<'de> for Passwords<'_, '_> {
                 .index
                 .as_deref_mut()
                 .map(|index| index.intern(&record.value));
-            if let Some(raw) = record.scopes {
-                let scopes: Vec<String> =
-                    serde_json::from_str(raw.get()).map_err(de::Error::custom)?;
+            if let Some(scopes) = record.scopes {
                 if scopes.is_empty() {
                     return Err(de::Error::custom(
                         "scopes must be a non-empty array of absolute directories",
@@ -821,13 +817,8 @@ impl BuiltinStore {
             let list = document.passwords.get();
             let entries = list[1..list.len() - 1].trim_end();
             let end = raw_span(original, document.passwords).start + 1 + entries.len();
-            let scopes = if addition.global {
-                None
-            } else {
-                let paths: Vec<_> = addition.scopes.iter().filter_map(|&path| path).collect();
-                Some(serde_json::value::to_raw_value(&paths).map_err(invalid_json)?)
-            };
-            let record = Record { enabled: true, value: Cow::Borrowed(value), scopes: scopes.as_deref() };
+            let scopes = (!addition.global).then(|| addition.scopes.into_iter().flatten().collect::<Vec<_>>());
+            let record = Record { enabled: true, value: Cow::Borrowed(value), scopes };
             self.replace_span(original, end..end, |file| {
                 if !entries.is_empty() {
                     file.write_all(b",")?;

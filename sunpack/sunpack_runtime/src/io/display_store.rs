@@ -2,8 +2,7 @@
 //! Runs are ordered by UTC; clock rollback starts another run. No WAL or replay.
 use super::resource_lifecycle::{NativeResourceGuard, TrackedFile};
 use serde::{Deserialize, Serialize};
-use serde::ser::SerializeMap;
-use serde_json::Value;
+use crate::event_log::{segment_id, TaskEvent, TaskGroup, TaskKind, TaskSegment};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
@@ -48,8 +47,7 @@ pub(crate) struct Manifest {
     pub live: Option<Run>,
 }
 struct Live {
-    data: TrackedFile,
-    index: TrackedFile,
+    files: RunFiles,
     rows: HashMap<Arc<str>, LiveRow>,
     time: BTreeMap<(i64, u64), Arc<str>>,
     free: Vec<u64>,
@@ -62,15 +60,17 @@ struct LiveRow {
     stamp: i64,
     offset: u64,
     size: u64,
+    // The first slot owns the entire group. Secondary rows have no children.
+    group_len: usize,
 }
 
-struct HistoryRun {
+struct RunFiles {
     data: TrackedFile,
     index: TrackedFile,
     end: u64,
 }
 
-impl HistoryRun {
+impl RunFiles {
     fn open(folder: &Path, run: &Run) -> io::Result<Self> {
         let (data, index) = files(folder, &run.name);
         let mut data = open_sparse(&data)?;
@@ -94,30 +94,31 @@ impl HistoryRun {
 impl Live {
     fn set_revision(&mut self, revision: u64) -> io::Result<()> {
         if self.revision != revision {
-            self.index.seek(SeekFrom::Start(0))?;
-            self.index.write_all(&revision.to_le_bytes())?;
+            self.files.index.seek(SeekFrom::Start(0))?;
+            self.files.index.write_all(&revision.to_le_bytes())?;
             self.revision = revision;
         }
         Ok(())
     }
-    fn remove(&mut self, id: &str) -> io::Result<bool> {
+    fn remove(&mut self, id: &str) -> io::Result<Option<usize>> {
         if let Some(row) = self.rows.remove(id) {
             self.set_revision(0)?;
             let slot = row.slot;
+            let group_len = row.group_len;
             zero(
-                &self.index,
+                &self.files.index,
                 slot * ENTRY_BYTES as u64,
                 (slot + 1) * ENTRY_BYTES as u64,
             )?;
             self.release_data(row)?;
             self.free.push(slot);
-            return Ok(true);
+            return Ok(Some(group_len));
         }
-        Ok(false)
+        Ok(None)
     }
 
     fn release_data(&mut self, row: LiveRow) -> io::Result<()> {
-        zero(&self.data, row.offset, row.offset + row.size)?;
+        zero(&self.files.data, row.offset, row.offset + row.size)?;
         self.bytes -= row.size;
         self.time.remove(&(row.stamp, row.slot));
         Ok(())
@@ -128,7 +129,7 @@ pub(crate) struct Store {
     folder: PathBuf,
     pub manifest: Manifest,
     oldest_history: Option<i64>,
-    current: Option<HistoryRun>,
+    current: Option<RunFiles>,
     compressed: Vec<u8>,
     obsolete: Vec<String>,
     live: Option<Live>,
@@ -287,36 +288,20 @@ fn add_path(bits: &mut [u64; 4], path: &str) {
         previous = Some(ch);
     }
 }
-fn filter(value: &Value, group: Option<&Value>) -> [u64; 4] {
+fn filter(path: &str, group: Option<&TaskGroup>) -> [u64; 4] {
     let mut bits = [0; 4];
-    let event_path = value["path"].as_str();
-    if let Some(s) = event_path {
-        add_path(&mut bits, s);
-    }
-    let layout = group.or_else(|| value.get("group")).unwrap_or(value);
-    let group_path = layout["path"].as_str();
-    if let Some(s) = group_path.filter(|s| Some(*s) != event_path) {
-        add_path(&mut bits, s);
-    }
-    if let Some(members) = layout["members"].as_array() {
-        for member in members.iter().filter_map(Value::as_str) {
-            if Some(member) != event_path && Some(member) != group_path {
+    add_path(&mut bits, path);
+    if let Some(group) = group {
+        if group.path != path {
+            add_path(&mut bits, &group.path);
+        }
+        for member in &group.members {
+            if member != path && member != &group.path {
                 add_path(&mut bits, member);
             }
         }
     }
     bits
-}
-
-fn kind(value: &Value) -> u32 {
-    match value["event"].as_str().unwrap_or("") {
-        "processing_started" => 1,
-        "failed_password" => 2,
-        "suspended_missing_volume" => 3,
-        "done" | "watch_deduplicated" => 4,
-        "failed_terminal" | "partial_rejected" => 5,
-        _ => 0,
-    }
 }
 
 struct RecordIndex {
@@ -325,53 +310,85 @@ struct RecordIndex {
     filter: [u64; 4],
 }
 
-impl RecordIndex {
-    fn new(value: &Value, ts: i64, group: Option<&Value>) -> Self {
-        let kind = kind(value);
-        // The GUI discards non-task records before looking at the search bits.
-        let filter = if kind == 0 { [0; 4] } else { filter(value, group) };
-        Self { ts, kind, filter }
-    }
+// Both live and historical rows use this borrowed view. A carrier's summary
+// remains a diagnostic, while its segments have independent search indexes.
+#[derive(Serialize)]
+struct DisplayRow<'a> {
+    event: TaskKind,
+    ts: f64,
+    task_id: &'a str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a TaskGroup>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    members: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    multipart: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_kind: Option<crate::pipeline::FailureKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    success_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    partial_success_count: Option<usize>,
+    output_dirs: &'a [PathBuf],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failures: Option<[crate::runtime::FailureReport<'a>; 1]>,
 }
 
-pub(crate) struct EventField<'a, T> {
-    pub fields: &'a serde_json::Map<String, Value>,
-    pub name: &'static str,
-    pub value: T,
-}
-
-impl<T: Serialize> Serialize for EventField<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let count = self.fields.len() + usize::from(!self.fields.contains_key(self.name));
-        let mut event = serializer.serialize_map(Some(count))?;
-        for (key, value) in self.fields {
-            if key != self.name {
-                event.serialize_entry(key, value)?;
-            }
-        }
-        event.serialize_entry(self.name, &self.value)?;
-        event.end()
-    }
-}
-
-pub(crate) struct LiveEvent {
-    pub ts: i64,
-    pub value: Value,
-    pub group: Option<Arc<Value>>,
-}
-
-pub(crate) struct HistoryRecord {
+pub(crate) struct DisplayRecord {
     index: RecordIndex,
     raw: super::scratch::Blob,
 }
 
-impl HistoryRecord {
-    pub(crate) fn new(value: &Value, ts: i64, payload: &impl Serialize) -> io::Result<Self> {
-        Self::encode(RecordIndex::new(value, ts, None), payload)
+impl DisplayRecord {
+    pub(crate) fn task(task: &TaskEvent, id: &str, segment: Option<&TaskSegment>) -> io::Result<Self> {
+        let event = segment.and_then(|row| row.event).unwrap_or(task.event);
+        let kind = match event {
+            _ if segment.is_none() && task.segments.as_ref().is_some_and(|rows| !rows.is_empty()) => 0,
+            TaskKind::ProcessingStarted => 1,
+            TaskKind::FailedPassword => 2,
+            TaskKind::SuspendedMissingVolume => 3,
+            TaskKind::Done | TaskKind::WatchDeduplicated => 4,
+            TaskKind::FailedTerminal => 5,
+            _ => 0,
+        };
+        let (path, group, error, error_kind, outputs, counts, failure) = match segment {
+            Some(row) => (&row.group.path, Some(&row.group), &row.error, row.error_kind, row.output.as_slice(), None, None),
+            None => (&task.path, task.group.as_deref(), &task.error, task.error_kind, task.output.as_slice(), task.counts, task.failure.as_deref()),
+        };
+        let filter = if kind == 0 { [0; 4] } else { filter(path, group) };
+        Self::encode(RecordIndex { ts: task.timestamp(), kind, filter }, &DisplayRow {
+            event, ts: task.ts, task_id: id, path, owner: task.owner.as_deref(),
+            group: group.filter(|_| segment.is_none()),
+            members: segment.map(|row| row.group.members.as_slice()),
+            multipart: segment.is_some_and(|row| row.group.multipart),
+            error: error.as_deref(), error_kind,
+            success_count: counts.map(|counts| counts.success_count),
+            partial_success_count: counts.map(|counts| counts.partial_success_count),
+            output_dirs: outputs,
+            failures: failure.map(|(failure, language)| [crate::runtime::FailureReport::from_failure(failure, *language)]),
+        })
     }
 
-    pub(crate) fn diagnostic(ts: i64, payload: &impl Serialize) -> io::Result<Self> {
-        Self::encode(RecordIndex { ts, kind: 0, filter: [0; 4] }, payload)
+    pub(crate) fn diagnostic(
+        ts: i64, name: &str, fields: usize,
+        write: impl FnOnce(&mut rmp_serde::encode::Compound<'_, &mut super::scratch::Spool,
+            rmp_serde::config::StructMapConfig<rmp_serde::config::DefaultConfig>>)
+            -> Result<(), rmp_serde::encode::Error>,
+    ) -> io::Result<Self> {
+        use serde::{ser::SerializeStruct, Serializer};
+        let mut raw = super::scratch::Spool::default();
+        let mut serializer = rmp_serde::Serializer::new(&mut raw).with_struct_map();
+        let mut record = serializer.serialize_struct("Event", 2 + fields).map_err(io::Error::other)?;
+        record.serialize_field("event", name).map_err(io::Error::other)?;
+        record.serialize_field("ts", &(ts as f64 / 1_000_000.0)).map_err(io::Error::other)?;
+        write(&mut record).map_err(io::Error::other)?;
+        record.end().map_err(io::Error::other)?;
+        Ok(Self { index: RecordIndex { ts, kind: 0, filter: [0; 4] }, raw: raw.finish()? })
     }
 
     fn encode(index: RecordIndex, payload: &impl Serialize) -> io::Result<Self> {
@@ -457,11 +474,11 @@ impl Store {
             }
         }
         if let Some(run) = store.manifest.runs.last() {
-            store.current = Some(HistoryRun::open(&store.folder, run)?);
+            store.current = Some(RunFiles::open(&store.folder, run)?);
         }
         Ok(store)
     }
-    fn create_run(&self, prefix: &str) -> Run {
+    fn create_run(prefix: &str) -> Run {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_RUN: AtomicU64 = AtomicU64::new(0);
         let nonce = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
@@ -475,17 +492,15 @@ impl Store {
         }
     }
 
-    // Both handles are positioned by the caller: history appends sequentially,
-    // while live records can overwrite an existing index slot.
+    // The data handle always advances sequentially. Live index slots may
+    // be reused, so only the caller knows where to position the index.
     fn write_record(
-        compressed: &mut Vec<u8>,
-        data: &mut TrackedFile,
-        index: &mut TrackedFile,
-        position: u64,
-        slot: u64,
-        raw: &[u8],
-        record: &RecordIndex,
-    ) -> io::Result<LiveRow> {
+        compressed: &mut Vec<u8>, files: &mut RunFiles, slot: u64, row: &DisplayRecord,
+    ) -> io::Result<u64> {
+        let data = &mut files.data;
+        let position = files.end;
+        let raw = &row.raw;
+        let record = &row.index;
         let (packed_length, raw_length, size) = if raw.len() <= super::scratch::MEMORY_BYTES {
             let packed = compress_block(raw, compressed)?;
             data.write_all(packed)?;
@@ -521,15 +536,11 @@ impl Store {
         for (i, bits) in record.filter.iter().enumerate() {
             bytes[32 + i * 8..40 + i * 8].copy_from_slice(&bits.to_le_bytes());
         }
-        index.write_all(&bytes)?;
-        Ok(LiveRow {
-            slot,
-            stamp: record.ts,
-            offset: position,
-            size,
-        })
+        files.index.write_all(&bytes)?;
+        files.end += size;
+        Ok(size)
     }
-    pub(crate) fn append(&mut self, record: &HistoryRecord) -> io::Result<()> {
+    pub(crate) fn append(&mut self, record: &DisplayRecord) -> io::Result<()> {
         let ts = record.timestamp();
         if record.index.kind != 0 {
             self.manifest.task_revision += 1;
@@ -540,22 +551,13 @@ impl Store {
             .last()
             .is_none_or(|r| ts < r.last || ts.div_euclid(DAY_US) != r.last.div_euclid(DAY_US));
         if new {
-            let run = self.create_run("history");
-            self.current = Some(HistoryRun::open(&self.folder, &run)?);
+            let run = Self::create_run("history");
+            self.current = Some(RunFiles::open(&self.folder, &run)?);
             self.manifest.runs.push(run);
         }
         let current = self.current.as_mut().unwrap();
         let run = self.manifest.runs.last_mut().unwrap();
-        let row = Self::write_record(
-            &mut self.compressed,
-            &mut current.data,
-            &mut current.index,
-            current.end,
-            run.count,
-            &record.raw,
-            &record.index,
-        )?;
-        current.end += row.size;
+        Self::write_record(&mut self.compressed, current, run.count, record)?;
         if run.count == 0 {
             run.first = ts;
             self.oldest_history = Some(self.oldest_history.map_or(ts, |first| first.min(ts)));
@@ -565,7 +567,7 @@ impl Store {
         Ok(())
     }
     fn new_live(&self) -> io::Result<(Run, Live)> {
-        let mut run = self.create_run("live");
+        let mut run = Self::create_run("live");
         run.unordered = true;
         // The first index entry is a commit marker, outside the row range.
         // Zero rejects readers while slots/data are changing; publish installs
@@ -578,8 +580,7 @@ impl Store {
         Ok((
             run,
             Live {
-                data: open_sparse(&data)?,
-                index,
+                files: RunFiles { data: open_sparse(&data)?, index, end: 0 },
                 rows: HashMap::new(),
                 time: BTreeMap::new(),
                 free: Vec::new(),
@@ -590,7 +591,7 @@ impl Store {
     }
     pub(crate) fn update_live(
         &mut self,
-        rows: impl Iterator<Item = io::Result<(Arc<str>, Option<LiveEvent>)>>,
+        rows: impl IntoIterator<Item = (Arc<str>, Option<Arc<TaskEvent>>)>,
         reset: bool,
         cutoff: i64,
     ) -> io::Result<()> {
@@ -602,69 +603,63 @@ impl Store {
                 changed = true;
             }
         }
-        for row in rows {
-            let (id, value) = row?;
-            let expired = value.as_ref().is_some_and(|event| event.ts <= cutoff);
-            let Some(LiveEvent { ts, value, group }) = value.filter(|_| !expired) else {
-                if let Some(live) = &mut self.live {
-                    changed |= live.remove(&id)?;
+        for (id, event) in rows {
+            let previous = self.live.as_ref().and_then(|live| live.rows.get(&id))
+                .map_or(0, |row| row.group_len);
+            let mut next = 0;
+            if let Some(event) = event {
+                if event.timestamp() <= cutoff {
+                    self.expired_live.push(Arc::clone(&id));
+                } else {
+                    let segments = event.segments.as_deref().unwrap_or_default();
+                    next = segments.len().max(1);
+                    for index in 0..next {
+                        let id = segment_id(&id, index);
+                        let row = DisplayRecord::task(&event, &id, segments.get(index))?;
+                        self.write_live(id, &row, if index == 0 { next } else { 0 })?;
+                    }
+                    changed = true;
                 }
-                if expired {
-                    self.expired_live.push(id);
-                }
-                continue;
-            };
-            if self.live.is_none() {
-                let (run, live) = self.new_live()?;
-                if let Some(old) = self.manifest.live.replace(run) {
-                    self.obsolete.push(old.name);
-                }
-                self.live = Some(live);
             }
-            let live = self.live.as_mut().unwrap();
-            let run = self.manifest.live.as_mut().unwrap();
-            live.set_revision(0)?;
-            let slot = if let Some(row) = live.rows.remove(id.as_ref()) {
-                // Readers already reject this revision. Overwrite the index slot
-                // directly and reclaim only the old record's data.
-                let slot = row.slot;
-                live.release_data(row)?;
-                slot
-            } else {
-                live.free.pop().unwrap_or(run.count)
-            };
-            let mut raw = super::scratch::Spool::default();
-            let group = group.as_deref();
-            match group {
-                Some(group) => rmp_serde::encode::write(&mut raw, &EventField {
-                    fields: value.as_object().ok_or_else(|| invalid("live event must be an object"))?,
-                    name: "group",
-                    value: group,
-                }),
-                None => rmp_serde::encode::write(&mut raw, &value),
+            if let Some(live) = &mut self.live {
+                for index in next..previous {
+                    changed |= live.remove(&segment_id(&id, index))?.is_some();
+                }
             }
-            .map_err(io::Error::other)?;
-            let position = live.data.seek(SeekFrom::End(0))?;
-            live.index.seek(SeekFrom::Start(slot * ENTRY_BYTES as u64))?;
-            let row = Self::write_record(
-                &mut self.compressed,
-                &mut live.data,
-                &mut live.index,
-                position,
-                slot,
-                &raw.finish()?,
-                &RecordIndex::new(&value, ts, group),
-            )?;
-            run.count = run.count.max(slot + 1);
-            live.bytes += row.size;
-            live.time.insert((ts, slot), Arc::clone(&id));
-            live.rows.insert(id, row);
-            changed = true;
         }
         if changed {
             self.manifest.task_revision += 1;
             self.finish_live()?;
         }
+        Ok(())
+    }
+
+    fn write_live(&mut self, id: Arc<str>, record: &DisplayRecord, group_len: usize) -> io::Result<()> {
+        if self.live.is_none() {
+            let (run, live) = self.new_live()?;
+            if let Some(old) = self.manifest.live.replace(run) {
+                self.obsolete.push(old.name);
+            }
+            self.live = Some(live);
+        }
+        let live = self.live.as_mut().unwrap();
+        let run = self.manifest.live.as_mut().unwrap();
+        live.set_revision(0)?;
+        let slot = if let Some(row) = live.rows.remove(id.as_ref()) {
+            let slot = row.slot;
+            live.release_data(row)?;
+            slot
+        } else {
+            live.free.pop().unwrap_or(run.count)
+        };
+        live.files.index.seek(SeekFrom::Start(slot * ENTRY_BYTES as u64))?;
+        let offset = live.files.end;
+        let size = Self::write_record(&mut self.compressed, &mut live.files, slot, record)?;
+        let stamp = record.timestamp();
+        run.count = run.count.max(slot + 1);
+        live.bytes += size;
+        live.time.insert((stamp, slot), Arc::clone(&id));
+        live.rows.insert(id, LiveRow { slot, stamp, offset, size, group_len });
         Ok(())
     }
     fn finish_live(&mut self) -> io::Result<()> {
@@ -680,7 +675,7 @@ impl Store {
         run.first = first;
         let (&(last, _), _) = live.time.last_key_value().unwrap();
         run.last = last;
-        if live.data.metadata()?.len() > (4 * 1024 * 1024).max(live.bytes.saturating_mul(2))
+        if live.files.end > (4 * 1024 * 1024).max(live.bytes.saturating_mul(2))
             || run.count > 256.max(live.rows.len() as u64 * 4)
         {
             self.repack_live()?;
@@ -693,29 +688,31 @@ impl Store {
         let mut buffer = [0u8; 65536];
         for ((ts, _), id) in &old.time {
             let row = &old.rows[id];
-            let mut bytes = entry(&mut old.index, row.slot)?;
+            let mut bytes = entry(&mut old.files.index, row.slot)?;
             let position = new.bytes;
-            old.data.seek(SeekFrom::Start(row.offset))?;
+            old.files.data.seek(SeekFrom::Start(row.offset))?;
             let mut remaining = row.size;
             while remaining != 0 {
                 let count = remaining.min(buffer.len() as u64) as usize;
-                old.data.read_exact(&mut buffer[..count])?;
-                new.data.write_all(&buffer[..count])?;
+                old.files.data.read_exact(&mut buffer[..count])?;
+                new.files.data.write_all(&buffer[..count])?;
                 remaining -= count as u64;
             }
             bytes[8..16].copy_from_slice(&position.to_le_bytes());
             bytes[28..32].copy_from_slice(&(run.count as u32).to_le_bytes());
-            new.index.write_all(&bytes)?;
+            new.files.index.write_all(&bytes)?;
             new.time.insert((*ts, run.count), id.clone());
             new.rows.insert(id.clone(), LiveRow {
                 slot: run.count,
                 stamp: *ts,
                 offset: position,
                 size: row.size,
+                group_len: row.group_len,
             });
             run.count += 1;
             new.bytes += row.size;
         }
+        new.files.end = new.bytes;
         let current = self.manifest.live.as_mut().unwrap();
         run.first = current.first;
         run.last = current.last;
@@ -736,8 +733,8 @@ impl Store {
                 }
                 let id = id.clone();
                 let removed = live.remove(id.as_ref())?;
-                debug_assert!(removed);
-                self.expired_live.push(id);
+                debug_assert!(removed.is_some());
+                if removed.is_some_and(|len| len != 0) { self.expired_live.push(id); }
                 expired = true;
             }
         }
@@ -790,7 +787,7 @@ impl Store {
         }
         if self.current.is_none() {
             if let Some(run) = runs.last() {
-                self.current = Some(HistoryRun::open(&self.folder, run)?);
+                self.current = Some(RunFiles::open(&self.folder, run)?);
             }
         }
         self.manifest.task_revision += 1;

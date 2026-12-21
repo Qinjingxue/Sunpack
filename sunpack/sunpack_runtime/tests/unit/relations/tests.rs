@@ -101,15 +101,13 @@ fn ordinary_words_and_invalid_part_numbers_are_not_volumes() {
     assert_eq!(get_logical_name("Counterpart2.zip", true), "Counterpart2");
     assert_eq!(get_logical_name("Rampart1.rar", true), "Rampart1");
     assert_eq!(get_logical_name("图表.zip.１２３.tmp", false), "图表");
-    assert!(!relations_size_filter_split_family_keys("Counterpart2.zip")
-        .iter()
-        .any(|key| key.starts_with("rar:part")));
+    assert!(!size_filter_families("Counterpart2.zip").any(|(_, families)| families & SIZE_RAR_PART != 0));
 }
 
 #[test]
 fn zipx_aliases_share_only_the_standard_zip_spanned_size_family() {
     // Family keys span directories within the active discovery scope.
-    let expected = vec![split_size_family_key("zip:spanned", "payload")];
+    let expected = vec![("payload".to_owned(), SIZE_ZIP_SPANNED)];
     for name in [
         "payload.zx01",
         "payload.ZX12",
@@ -117,7 +115,7 @@ fn zipx_aliases_share_only_the_standard_zip_spanned_size_family() {
         "payload.ZIPX",
     ] {
         assert_eq!(
-            relations_size_filter_split_family_keys(&format!(r"C:\downloads\{name}")),
+            size_filter_families(&format!(r"C:\downloads\{name}")).collect::<Vec<_>>(),
             expected,
             "{name}"
         );

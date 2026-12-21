@@ -4,17 +4,8 @@ use encoding_rs::{DecoderResult, BIG5, EUC_KR, GBK, SHIFT_JIS};
 use std::io;
 use std::sync::OnceLock;
 
-#[cfg(test)]
-const ZIP_EOCD_SIGNATURE: &[u8] = b"PK\x05\x06";
-#[cfg(test)]
-const ZIP_CENTRAL_DIRECTORY_SIGNATURE: &[u8] = b"PK\x01\x02";
 const ZIP_UTF8_FLAG: u16 = 0x800;
 const ZIP_UNICODE_PATH_EXTRA_FIELD: u16 = 0x7075;
-const ZIP64_MARKER: u32 = 0xFFFF_FFFF;
-const ZIP_EOCD_LENGTH: usize = 22;
-#[cfg(test)]
-const ZIP_CENTRAL_HEADER_LENGTH: usize = 46;
-const MAX_ZIP_COMMENT_BYTES: u64 = 65_535;
 
 // Derived from CharacterEncodingDetectorTables.h (Copyright 2013 The Android
 // Open Source Project, Apache-2.0) by scripts/generate_zip_filename_frequencies.py.
@@ -158,11 +149,11 @@ fn scan_zip_names(
     spanning: &mut Option<(u64, u64, u64)>,
 ) -> io::Result<Option<&'static str>> {
     let file_size = reader.len();
-    if file_size < ZIP_EOCD_LENGTH as u64 {
+    if file_size < super::EOCD_MIN_SIZE {
         return Ok(None);
     }
 
-    let search_size = file_size.min(MAX_ZIP_COMMENT_BYTES + ZIP_EOCD_LENGTH as u64);
+    let search_size = file_size.min(super::EOCD_SEARCH_BYTES);
     let tail_start = file_size - search_size;
     let tail = reader.read_at(tail_start, search_size as usize)?;
     let Some(eocd) = super::find_eocd_record(&tail, false) else {
@@ -175,9 +166,17 @@ fn scan_zip_names(
     let mut central_offset = eocd.cd_offset as u64;
     let eocd_logical_offset = tail_start + eocd.offset as u64;
     let mut directory_end = eocd_logical_offset;
-    match super::zip64::locate_end_record(eocd_logical_offset, disk_starts, |at, size| {
-        reader.read_at(at, size)
-    }) {
+    let mut read_tail = |at: u64, size: usize| {
+        if let Some(bytes) = at.checked_sub(tail_start)
+            .and_then(|start| tail.get(start as usize..))
+            .and_then(|data| data.get(..size))
+        {
+            Ok(std::borrow::Cow::Borrowed(bytes))
+        } else {
+            reader.read_at(at, size).map(std::borrow::Cow::Owned)
+        }
+    };
+    match super::zip64::locate_end_record(eocd_logical_offset, disk_starts, &mut read_tail) {
         Ok(Some(found)) => {
             central_disk = found.record.cd_disk as usize;
             total_entries = found.record.total_entries;
@@ -186,13 +185,13 @@ fn scan_zip_names(
             directory_end = found.offset;
         }
         Ok(None) => {
-            if eocd.cd_offset == ZIP64_MARKER || eocd.cd_size == ZIP64_MARKER {
+            if eocd.cd_offset == u32::MAX || eocd.cd_size == u32::MAX {
                 return Ok(None);
             }
         }
         Err(_) => return Ok(None),
     }
-    if central_size_u64 == 0 && total_entries == 0 {
+    if total_entries == 0 || total_entries > central_size_u64 / 46 {
         return Ok(None);
     }
     let physical_candidate = directory_end.checked_sub(central_size_u64);
@@ -205,7 +204,7 @@ fn scan_zip_names(
             .and_then(|start| start.checked_add(central_offset)),
         None if central_disk == 0 => Some(central_offset),
         None => None,
-    };
+    }.filter(|candidate| Some(*candidate) != physical_candidate);
     let mut central_logical_offset = None;
     for candidate in [physical_candidate, declared_candidate]
         .into_iter()
@@ -217,13 +216,7 @@ fn scan_zip_names(
         {
             continue;
         }
-        let has_signature = if candidate >= tail_start {
-            tail.get((candidate - tail_start) as usize..)
-                .is_some_and(|bytes| bytes.starts_with(super::CD_SIG))
-        } else {
-            reader.read_at(candidate, super::CD_SIG.len())?.as_slice() == super::CD_SIG
-        };
-        if has_signature {
+        if read_tail(candidate, super::CD_SIG.len())?.as_ref() == super::CD_SIG {
             central_logical_offset = Some(candidate);
             break;
         }
@@ -240,59 +233,25 @@ fn scan_zip_names(
 }
 
 fn score_directory(
-    mut cursor: u64, end: u64, total_entries: u64, mut window_start: u64, mut window: Vec<u8>,
-    mut read: impl FnMut(u64, usize, &mut Vec<u8>) -> io::Result<()>,
+    cursor: u64, end: u64, total_entries: u64, window_start: u64, window: Vec<u8>,
+    read: impl FnMut(u64, usize, &mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Option<&'static str>> {
     let mut scoring = None;
-    window.truncate(end.saturating_sub(window_start) as usize);
-    let mut checked = 0u64;
-    while checked < total_entries {
-        if cursor < window_start || cursor + 46 > window_start + window.len() as u64 {
-            window_start = cursor;
-            read(cursor, (end - cursor).min(64 * 1024) as usize, &mut window)?;
-        }
-        let offset = (cursor - window_start) as usize;
-        let Some(fixed) = window.get(offset..offset + 46) else {
-            return Ok(None);
-        };
-        let Some(length) = super::central_directory_record_len(fixed) else { return Ok(None); };
-        if cursor + length as u64 > end {
-            return Ok(None);
-        }
-        if offset + length > window.len() {
-            window_start = cursor;
-            read(
-                cursor,
-                (end - cursor).min((64 * 1024).max(length) as u64) as usize,
-                &mut window,
-            )?;
-        }
-        let offset = (cursor - window_start) as usize;
-        let Some(record) = super::parse_central_directory_record(&window[offset..]) else {
-            return Ok(None);
-        };
-        // The worker honors the UTF-8 flag even for a malformed name. A legacy
-        // code page cannot change those entries, so they supply no evidence.
-        if record.flags & ZIP_UTF8_FLAG == 0
-            && !record.name.is_ascii()
-            && !valid_unicode_path_name(record.name, record.extra)
-        {
-            scoring
-                .get_or_insert_with(FilenameScoring::new)
-                .observe(record.name);
-        }
-        checked += 1;
-        cursor += length as u64;
-    }
-    let Some(scoring) = scoring else {
-        return Ok(None);
-    };
-    if !super::central_directory_complete(cursor, end, |offset, length| {
-        read(offset, length, &mut window).map(|()| std::mem::take(&mut window))
-    })? {
-        return Ok(None);
-    }
-    Ok(scoring.finish())
+    let complete = super::visit_central_directory(
+        cursor..end, total_entries, (window_start, window), read,
+        |_, _, record| {
+            // UTF-8 flagged entries keep their declared encoding even if malformed.
+            if record.flags & ZIP_UTF8_FLAG == 0
+                && !record.name.is_ascii()
+                && !valid_unicode_path_name(record.name, record.extra)
+            {
+                scoring.get_or_insert_with(FilenameScoring::new).observe(record.name);
+            }
+            Ok(true)
+        },
+    )?;
+    if !complete { return Ok(None); }
+    Ok(scoring.and_then(FilenameScoring::finish))
 }
 
 struct FilenameScoring {
@@ -529,45 +488,11 @@ fn select_codepage(raw_names: &[&[u8]]) -> Option<&'static str> {
 /// Info-ZIP Unicode Path Extra Field (0x7075): version 1, CRC32 of the
 /// central-directory raw name, followed by the authoritative UTF-8 name.
 fn valid_unicode_path_name(raw_name: &[u8], extra: &[u8]) -> bool {
-    let mut offset = 0usize;
-    while offset + 4 <= extra.len() {
-        let field_id = read_u16_le(extra, offset);
-        let field_len = read_u16_le(extra, offset + 2) as usize;
-        let data_start = offset + 4;
-        let Some(data_end) = data_start.checked_add(field_len) else {
-            return false;
-        };
-        if data_end > extra.len() {
-            return false;
-        }
-        if field_id == ZIP_UNICODE_PATH_EXTRA_FIELD {
-            let data = &extra[data_start..data_end];
-            if data.len() >= 6
-                && data[0] == 1
-                && read_u32_le(data, 1) == crc32fast::hash(raw_name)
-                && !data[5..].is_empty()
-            {
-                if std::str::from_utf8(&data[5..]).is_ok() {
-                    return true;
-                }
-            }
-        }
-        offset = data_end;
-    }
-    false
-}
-
-fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
-}
-
-fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+    super::extra_fields(extra, ZIP_UNICODE_PATH_EXTRA_FIELD).any(|data| {
+        data.len() > 5 && data[0] == 1
+            && super::u32_le(data, 1) == crc32fast::hash(raw_name)
+            && std::str::from_utf8(&data[5..]).is_ok()
+    })
 }
 
 #[cfg(test)]

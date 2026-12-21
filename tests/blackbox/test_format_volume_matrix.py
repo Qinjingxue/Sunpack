@@ -5,7 +5,10 @@ checks), not hand-built descriptor mocks. Missing generators are setup failures,
 not a reason to silently skip format coverage in a configured Windows run.
 """
 import io
+import json
+import os
 import shutil
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -16,7 +19,7 @@ from tests.helpers.real_archives import (
     create_encrypted_rar_archive,
 )
 from tests.helpers.split_carrier import (
-    PASSWORD, SIBLING, assert_split_carrier_outputs, make_split_carrier, watch_encrypted_rar5_recovery,
+    PASSWORD, SIBLING, assert_split_carrier_outputs, make_split_carrier,
 )
 
 
@@ -191,36 +194,75 @@ def test_encrypted_rar5_same_stem_keeps_independent_sets_and_singleton(package, 
         assert markers[0].read_text(encoding="utf-8") == case.marker_text
 
 
-@pytest.mark.requires_watch_broker
-def test_watch_encrypted_rar5_group_recovers_password_and_missing_volume(package, tmp_path):
-    watch_encrypted_rar5_recovery(package, tmp_path)
+def _check_recovery_cards(package, sibling, parts, expected, head=None):
+    # Project the same durable boundaries once when the native GUI is available.
+    gui = os.environ.get("SUNPACK_GUI_TEST_BINARY")
+    if not gui:
+        return
+    result = subprocess.run(
+        [gui, "--project", str(package.watch_event_file)], capture_output=True,
+        text=True, encoding="utf-8", check=True, timeout=30,
+    )
+    rows = json.loads(result.stdout)["tasks"]["rows"]
+    assert len(rows) == 2, rows
+    saved, = [row for row in rows if list(map(Path, row["outputs"])) == [sibling.parent]]
+    assert saved["statusTone"] == "success", saved
+    row, = [row for row in rows if row is not saved]
+    assert row["statusTone"] == ("success" if expected == "成功" else "waiting"), row
+    assert row["statusText"] == expected, row
+    assert set(row["parts"]) == {part.name for part in parts}, row
+    if head:
+        assert Path(row["path"]) == head and row["name"] == head.name, row
+    assert not row["error"] and not row["errorType"], row
+    if expected == "成功":
+        assert row["outputs"] and all(Path(path).is_dir() for path in row["outputs"]), row
 
 
 @pytest.mark.requires_watch_broker
-@pytest.mark.parametrize("kind", ["rar4", "rar5", "zip-spanned"])
-def test_watch_format_volume_arrival_survives_runtime_restart(package, tmp_path, kind):
-    # One restart case per format covers persisted missing-volume ownership,
-    # preserved independent output, and the subsequent worker callback geometry.
-    case, parts = make_split_carrier(tmp_path, kind)
+@pytest.mark.parametrize(("kind", "encrypted"), [
+    ("rar4", False), ("rar5", False), ("zip-spanned", False), ("rar5", True),
+])
+def test_watch_format_volume_arrival_survives_runtime_restart(package, tmp_path, kind, encrypted):
+    # Preserve the independent sibling across retries and restarts. An encrypted
+    # header first needs a password before discovery can name the missing slot.
+    case, parts = make_split_carrier(tmp_path, kind, PASSWORD if encrypted else None)
     missing = parts[1].read_bytes()
     parts[1].unlink()
+    present = [parts[0], *parts[2:]]
     output = tmp_path / "out"
     package.configure(post_extract={"archive_cleanup_mode": "d", "flatten_single_directory": False})
     package.json("watch", "add", "-d", "-o", output, case.archive_dir)
     with package.watch_session():
-        package.await_watch_event("suspended_missing_volume", path=parts[0].name)
-    siblings = list(output.rglob("sibling.txt"))
-    assert len(siblings) == 1, siblings
-    sibling = siblings[0]
+        if encrypted:
+            package.await_watch_event("failed_password", root=case.archive_dir)
+        else:
+            package.await_watch_event("suspended_missing_volume", path=parts[0].name)
+    sibling, = output.rglob("sibling.txt")
     before = (sibling, sibling.stat().st_ino, sibling.stat().st_mtime_ns)
     assert sibling.read_bytes() == SIBLING
-    assert all(path.is_file() for path in parts if path != parts[1])
+    assert all(path.is_file() for path in present)
+    if encrypted:
+        events = package.watch_display()
+        blocked = [row for row in (*events["history"], *events["live"]) if row.get("event") == "failed_password"]
+        assert len(blocked) == 1, blocked
+        _check_recovery_cards(package, sibling, present, "等待密码")
+        package.json("password", "add", PASSWORD, "-p", case.archive_dir)
+        with package.watch_session():
+            package.await_watch_event("suspended_missing_volume", root=case.archive_dir)
+        assert all(path.is_file() for path in present)
+        assert not list(output.rglob(case.marker_name))
+        events = package.watch_display()
+        assert any(row.get("event") == "suspended_missing_volume" for row in events["live"]), events
+        assert list(output.rglob("sibling.txt")) == [sibling]
+        _check_recovery_cards(package, sibling, present, "等待分卷", parts[0])
     parts[1].write_bytes(missing)
     with package.watch_session():
         package.await_watch_event("done", path=parts[0].name)
     sibling = assert_split_carrier_outputs(output, case)
     assert (sibling, sibling.stat().st_ino, sibling.stat().st_mtime_ns) == before
     assert all(not path.exists() for path in parts)
+    if encrypted:
+        _check_recovery_cards(package, sibling, parts, "成功", parts[0])
 
 
 @pytest.mark.parametrize("cleanup", ["k", "d", "r"])

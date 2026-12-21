@@ -46,11 +46,11 @@ bool absolute_windows(const std::wstring& path) {
     auto slash = path.find_first_of(L"\\/", 2);
     return slash != std::wstring::npos && slash > 2 && slash+1 < path.size() && !separator(path[slash+1]);
 }
-std::wstring scope_key(const fs::path& path) {
-    auto key=path_key(path);
+std::wstring scope_identity(std::wstring key) {
     while(!key.empty() && (key.back()==L'\\' || key.back()==L'/')) key.pop_back();
     return key;
 }
+std::wstring scope_key(const fs::path& path) { return scope_identity(path_key(path)); }
 template<typename MatchPath>
 bool matches_password_scope(const Json& record,bool global,const MatchPath& matches) {
     if(record.is_null()) return false;
@@ -83,7 +83,7 @@ void validate_password_record(const Json& record) {
         }
     }
 }
-std::string pointer_escape(const std::string& key) {
+std::string pointer_escape(std::string_view key) {
     std::string out;
     for (char c : key) {
         if(c=='~') out+="~0";
@@ -144,7 +144,13 @@ struct JsonTokens {
             ++at; space();
             while(source.at(at)!='}') {
                 auto begin=at; string();
-                auto key=parse_json(std::string_view(source).substr(begin,at-begin)).get<std::string>();
+                const auto token=std::string_view(source).substr(begin,at-begin);
+                auto key=token.substr(1,token.size()-2);
+                std::string decoded;
+                if(key.find('\\')!=std::string_view::npos) {
+                    decoded=parse_json(token).get<std::string>();
+                    key=decoded;
+                }
                 auto child=path+"/"+pointer_escape(key);
                 space(); ++at; value(ranges.find(child));
                 space();
@@ -196,7 +202,7 @@ Json parse_json(std::string_view text) {
     UniqueKeys parser(result);
     try { Json::sax_parse(text,&parser); }
     catch(const Json::parse_error& error) {
-        throw std::runtime_error(error_text("invalidJson",{{"byte",error.byte}}));
+        throw InvalidJson(error.byte);
     }
     return result;
 }
@@ -217,7 +223,7 @@ std::string read_password_file(const fs::path& path) {
 
 static Json parse_password_json(std::string_view text) {
     const auto nul=text.find('\0');
-    if(nul!=std::string::npos) throw std::runtime_error(error_text("invalidJson",{{"byte",nul+1}}));
+    if(nul!=std::string::npos) throw InvalidJson(nul+1);
     return parse_json(text);
 }
 
@@ -339,20 +345,26 @@ static std::string format_password_document(const Json& document) {
     return text;
 }
 
-static std::string patch_config(std::string source,const Json& edit) {
+std::string save_setting(const fs::path& dir,const ConfigEdit& edit) {
+    const auto path=dir/"sunpack_config.json";
+    FileMutex lock(path);
+    auto source=read_file(path);
     Json j=parse_json(source); JsonTokens tokens(source);
-    const auto& pointer=edit.at("pointer").get_ref<const std::string&>();
+    const auto& pointer=edit.pointer;
     tokens.select(pointer);
     tokens.scan();
-    const auto& original=edit.at("original").get_ref<const std::string&>();
-    const auto& type=edit.at("type").get_ref<const std::string&>();
-    const auto& text=edit.at("text").get_ref<const std::string&>();
+    const auto& original=edit.original;
+    const auto& type=edit.type;
+    const auto& value=edit.value;
     Json::json_pointer target(pointer);
     if(!j.contains(target)) throw std::runtime_error("settingChanged");
     const auto& range=tokens.ranges.at(pointer);
     if(tokens.text(range)!=original) throw std::runtime_error("settingChanged");
-    Json replacement=type=="string"?Json(text):type=="boolean"?Json(edit.at("boolean").get<bool>()):parse_json(text);
-    if((type=="number" && !replacement.is_number()) || (type=="array" && !replacement.is_array()) ||
+    const bool raw=type=="number" && value.is_string();
+    const auto parsed=raw?parse_json(value.get_ref<const std::string&>()):Json();
+    const auto& replacement=raw?parsed:value;
+    if((type=="boolean" && !replacement.is_boolean()) || (type=="number" && !replacement.is_number()) ||
+       (type=="array" && !replacement.is_array()) || (type=="string" && !replacement.is_string()) ||
        (type=="object" && !replacement.is_object())) throw std::runtime_error("settingTypeMismatch");
     std::string module;
     const auto parent=Json::json_pointer(pointer.substr(0,pointer.find_last_of('/')));
@@ -365,9 +377,10 @@ static std::string patch_config(std::string source,const Json& edit) {
     if(current.is_object() && current.contains("name") && (current["name"]=="size_range" || current["name"]=="mtime_range"))
         validate_range_module(replacement,current["name"]=="mtime_range");
     else validate_setting(pointer,replacement,module);
-    if(type=="string" || type=="boolean") source.replace(range.start,range.length,replacement.dump());
-    else source.replace(range.start,range.length,text);
-    return source;
+    auto token=raw?value.get_ref<const std::string&>():replacement.dump();
+    source.replace(range.start,range.length,token);
+    atomic_write(path,source);
+    return token;
 }
 static size_t password_partition(bool scoped,bool enabled) {
     return size_t(scoped)*2+size_t(enabled);
@@ -376,65 +389,6 @@ static size_t password_partition(const Json& record) {
     return password_partition(record.contains("scopes"),record.at("enabled").get<bool>());
 }
 
-// A scope owns its setting independently, including when it inherits the
-// same value from another directory or from the global list at runtime.
-static Json deduplicate_passwords(Json& records, const std::unordered_set<std::string>& values, size_t target, size_t existing_count) {
-    struct Scope { const Json* path; size_t row; };
-    struct Group {
-        std::vector<size_t> rows;
-        std::map<std::wstring,Scope> scopes;
-    };
-    std::unordered_map<std::string_view,Group> groups;
-    const auto priority=[&](size_t row) { return std::pair{row==target || row>=existing_count,row}; };
-    for(size_t i=0;i<records.size();++i) {
-        const auto& value=records[i]["value"].get_ref<const std::string&>();
-        const auto touched=values.find(value);
-        if(touched==values.end()) continue;
-        auto& group=groups[*touched];
-        group.rows.push_back(i);
-        const auto claim=[&](std::wstring key,const Json* path) {
-            auto entry=group.scopes.try_emplace(std::move(key),Scope{path,i}).first;
-            if(priority(i)<priority(entry->second.row)) entry->second={path,i};
-        };
-        if(!records[i].contains("scopes")) claim({},nullptr);
-        else for(const auto& path:records[i]["scopes"]) claim(scope_key(wide(path.get_ref<const std::string&>())),&path);
-    }
-    std::vector<bool> keep;
-    Json saved;
-    for(auto& [value,group]:groups) {
-        std::array<Json,4> merged;
-        std::array<size_t,4> canonical;
-        canonical.fill(records.size());
-        std::array<bool,4> contributes{};
-        for(const auto& [key,scope]:group.scopes) {
-            const auto partition=password_partition(records[scope.row]);
-            auto& row=canonical[partition];
-            auto& record=merged[partition];
-            if(row==records.size()) {
-                record={{"value",value},{"enabled",records[scope.row].at("enabled")}};
-                if(scope.path) record["scopes"]=Json::array();
-            }
-            if(priority(scope.row)<priority(row)) row=scope.row;
-            if(scope.path) record["scopes"].push_back(*scope.path);
-            contributes[partition]|=scope.row==target;
-        }
-        for(auto row:group.rows) {
-            const auto partition=password_partition(records[row]);
-            if(row==canonical[partition]) {
-                records[row]=std::move(merged[partition]);
-                if(contributes[partition]) saved=records[row];
-            } else {
-                if(keep.empty()) keep.resize(records.size(),true);
-                keep[row]=false;
-            }
-        }
-    }
-    if(keep.empty()) return saved;
-    size_t out=0;
-    for(size_t i=0;i<records.size();++i) if(keep[i]) { if(out!=i) records[out]=std::move(records[i]); ++out; }
-    records.erase(records.begin()+out,records.end());
-    return saved;
-}
 static bool remove_password_scope(Json& record,const std::wstring& selected) {
     if(!record.contains("scopes") || selected.empty()) throw std::runtime_error("scopeNotDirect");
     auto& scopes=record["scopes"];
@@ -445,98 +399,179 @@ static bool remove_password_scope(Json& record,const std::wstring& selected) {
     scopes.erase(end,scopes.end());
     return scopes.empty();
 }
-static Json patch_password(Json& records, const std::string& op, const Json& original,
-    Json replacement, const std::string& scope) {
-    const auto previous_count=records.size();
-    size_t target=records.size();
-    std::unordered_set<std::string> touched;
-    const auto validate_replacement=[&](const Json& record) {
-        validate_password_record(record);
-        touched.insert(record["value"].get_ref<const std::string&>());
-    };
-    if (op == "add") {
-        validate_replacement(replacement);
-        records.push_back(std::move(replacement));
-    }
-    else if(op=="addMany") {
-        if(!replacement.is_array() || replacement.empty()) throw std::runtime_error("batchEmpty");
-        for(auto& record:replacement) {
-            validate_replacement(record);
-            records.push_back(std::move(record));
-        }
-    }
-    else {
-        auto it = std::find(records.begin(), records.end(), original);
-        if (it == records.end()) throw std::runtime_error("passwordChanged");
-        target=size_t(it-records.begin());
-        if (op == "delete") records.erase(it);
-        else if (op == "removeScope") {
-            if(scope.empty()) throw std::runtime_error("scopeNotDirect");
-            if(remove_password_scope(*it,scope_key(wide(scope)))) records.erase(it);
-        } else if (op == "replace") {
-            Json remaining;
-            if(!scope.empty()) {
-                remaining=*it;
-                remove_password_scope(remaining,scope_key(wide(scope)));
-            }
-            validate_replacement(replacement);
-            *it=std::move(replacement);
-            // Editing one displayed scope must preserve all other scope links.
-            if(!remaining.is_null() && !remaining["scopes"].empty()) records.push_back(std::move(remaining));
-        }
-        else throw std::runtime_error("passwordOperationUnknown");
-    }
-    if(!original.is_null()) touched.insert(original["value"].get_ref<const std::string&>());
-    if(op!="add" && op!="addMany" && op!="replace") target=records.size();
-    return deduplicate_passwords(records,touched,target,op=="addMany"?previous_count:records.size());
+
+static Json password_document(const std::string& source) {
+    auto document=parse_password_json(source);
+    validate_passwords(document);
+    return document;
 }
-static Json apply_password_changes(Json& document,const Json& edits) {
-    auto& records=document["passwords"];
-    Json saved_record;
-    bool first=true;
-    for(auto& edit:edits) {
-        if(edit.contains("originals")) {
-            const auto directory=edit.value("scope",std::string());
-            const auto* history=password_history_key(directory);
-            auto& rows=document.at(history?history:"passwords");
-            const auto scope=history || directory.empty()?std::wstring():scope_key(wide(directory));
-            const auto& originals=edit.at("originals");
-            std::unordered_multiset<std::string_view> selected;
-            selected.reserve(originals.size());
-            for(const auto& original:originals) selected.insert(original.get_ref<const std::string&>());
-            size_t kept=0;
-            for(size_t i=0;i<rows.size();++i) {
-                auto& row=rows[i];
-                if(!selected.empty()) {
-                    std::string encoded;
-                    const auto& key=history?row.get_ref<const std::string&>():(encoded=row.dump());
-                    auto found=selected.find(key);
-                    if(found!=selected.end()) {
-                        selected.erase(found);
-                        if(history || scope.empty() || remove_password_scope(row,scope)) continue;
-                    }
-                }
-                if(kept!=i) rows[kept]=std::move(row);
-                ++kept;
+static void write_passwords(const fs::path& path,PasswordSaveSnapshot& saved) {
+    saved.file_text=format_password_document(saved.document);
+    atomic_write(path,saved.file_text);
+}
+PasswordSaveSnapshot delete_passwords(const fs::path& dir,const PasswordSelection& selection) {
+    const auto path=dir/"builtin_passwords.json";
+    FileMutex lock(path);
+    PasswordSaveSnapshot saved;
+    saved.document=password_document(read_password_file(path));
+    const auto* history=password_history_key(selection.scope);
+    auto& rows=saved.document.at(history?history:"passwords");
+    const auto scope=history || selection.scope.empty()?std::wstring():scope_key(wide(selection.scope));
+    std::unordered_multiset<const Json*,RecordHash,RecordEqual> selected;
+    selected.reserve(selection.originals.size());
+    for(const auto& original:selection.originals) selected.insert(&original);
+    size_t kept=0;
+    for(size_t i=0;i<rows.size();++i) {
+        auto& row=rows[i];
+        if(!selected.empty()) {
+            auto found=selected.find(&row);
+            if(found!=selected.end()) {
+                selected.erase(found);
+                if(history || scope.empty() || remove_password_scope(row,scope)) continue;
             }
-            if(!selected.empty()) throw std::runtime_error("passwordChanged");
-            rows.erase(rows.begin()+kept,rows.end());
-            continue;
         }
-        Json replacement={{"value",edit.value("value",std::string())},{"enabled",edit.value("enabled",true)}};
-        auto scopes=edit.value("scopes",Json::array()); if(!scopes.empty()) replacement["scopes"]=scopes;
-        auto op=edit.at("operation").get<std::string>();
-        if(op=="addMany") {
-            Json batch=Json::array();
-            for(auto& value:edit.at("values")) { auto record=replacement; record["value"]=value; batch.push_back(std::move(record)); }
-            replacement=std::move(batch);
-        }
-        auto original=edit.value("original",std::string());
-        auto record=patch_password(records,op,original.empty()?Json():parse_json(original),std::move(replacement),edit.value("scope",std::string()));
-        if(first) saved_record=std::move(record);
-        first=false;
+        if(kept!=i) rows[kept]=std::move(row);
+        ++kept;
     }
-    return saved_record;
+    if(!selected.empty()) throw std::runtime_error("passwordChanged");
+    rows.erase(rows.begin()+kept,rows.end());
+    write_passwords(path,saved);
+    return saved;
+}
+
+// A scope owns its setting independently, including when it inherits the
+// same value from another directory or from the global list at runtime.
+PasswordSaveSnapshot save_password(const fs::path& dir,const PasswordEdit& edit,std::string_view baseline) {
+    const auto path=dir/"builtin_passwords.json";
+    FileMutex lock(path);
+    PasswordSaveSnapshot saved;
+    {
+        const auto source=read_password_file(path);
+        saved.document=password_document(source);
+        saved.delta_base_matches=source==baseline;
+    }
+    auto& records=saved.document.at("passwords");
+    const auto count=records.size();
+    constexpr size_t none=size_t(-1);
+    struct Scope { const Json* path; size_t row; };
+    struct Group {
+        std::vector<size_t> rows;
+        std::map<std::wstring,Scope> scopes;
+    };
+    // Keys borrow the immutable edit. The first pasted line replaces the
+    // edited row and all following lines append to this same transaction.
+    std::unordered_map<std::string_view,Group> groups;
+    size_t edited=none;
+    Json remaining;
+    if(!edit.original.is_null()) {
+        auto it=std::find(records.begin(),records.end(),edit.original);
+        if(it==records.end()) throw std::runtime_error("passwordChanged");
+        edited=size_t(it-records.begin());
+        groups.try_emplace(edit.original.at("value").get_ref<const std::string&>());
+        if(!edit.scope.empty()) {
+            remaining=std::move(*it);
+            if(remove_password_scope(remaining,scope_key(wide(edit.scope)))) remaining=nullptr;
+        }
+    }
+    size_t target=none;
+    if(edit.remove) {
+        if(edited==none) throw std::runtime_error("passwordChanged");
+        records[edited]=std::move(remaining);
+    } else if(!remaining.is_null()) records.push_back(std::move(remaining));
+    const auto existing_count=records.size();
+    const auto append=[&](std::string_view value) {
+        Json row={{"value",value},{"enabled",edit.enabled}};
+        if(!edit.scope.empty()) row["scopes"]=Json::array({edit.scope});
+        validate_password_record(row);
+        groups.try_emplace(value);
+        if(target==none) {
+            target=edited==none?records.size():edited;
+            if(edited!=none) { records[edited]=std::move(row); return; }
+        }
+        records.push_back(std::move(row));
+    };
+    if(!edit.remove) {
+        std::string_view text=edit.value;
+        if(!edit.batch) append(text);
+        else {
+            while(!text.empty()) {
+                auto end=text.find_first_of("\r\n");
+                if(end!=0) append(text.substr(0,end));
+                if(end==text.npos) break;
+                text.remove_prefix(end+1);
+            }
+            if(target==none) throw std::runtime_error("batchEmpty");
+        }
+    }
+    // Each pre-existing owner takes priority over pasted rows. Capture the
+    // rebase receipts while merging so neither file nor rows are rescanned.
+    const auto priority=[&](size_t row) { return std::pair{row==target || row>=existing_count,row}; };
+    std::vector<bool> removed;
+    auto discard=[&](size_t row) {
+        if(removed.empty()) removed.resize(records.size());
+        removed[row]=true;
+    };
+    for(size_t i=0;i<records.size();++i) {
+        if(records[i].is_null()) { discard(i); continue; }
+        auto found=groups.find(records[i]["value"].get_ref<const std::string&>());
+        if(found==groups.end()) continue;
+        auto& group=found->second;
+        group.rows.push_back(i);
+        const auto claim=[&](std::wstring key,const Json* path) {
+            auto entry=group.scopes.try_emplace(std::move(key),Scope{path,i}).first;
+            if(priority(i)<priority(entry->second.row)) entry->second={path,i};
+        };
+        if(!records[i].contains("scopes")) claim({},nullptr);
+        else for(const auto& path:records[i]["scopes"]) claim(scope_key(wide(path.get_ref<const std::string&>())),&path);
+    }
+    for(auto& [value,group]:groups) {
+        std::array<Json,4> merged,previous;
+        std::array<size_t,4> canonical;
+        canonical.fill(none);
+        size_t saved_part=none;
+        for(const auto& [key,scope]:group.scopes) {
+            const auto partition=password_partition(records[scope.row]);
+            auto& row=canonical[partition];
+            auto& record=merged[partition];
+            if(row==none) {
+                record={{"value",value},{"enabled",records[scope.row].at("enabled")}};
+                if(scope.path) record["scopes"]=Json::array();
+            }
+            if(priority(scope.row)<priority(row)) row=scope.row;
+            if(scope.path) record["scopes"].push_back(*scope.path);
+            if(scope.row==target) saved_part=partition;
+        }
+        if(edited!=none && value==edit.original.at("value").get_ref<const std::string&>()) {
+            const auto partition=password_partition(edit.original);
+            if(edit.original!=merged[partition]) previous[partition].push_back(edit.original);
+        }
+        for(auto row:group.rows) {
+            const auto partition=password_partition(records[row]);
+            if(row<count && row!=edited && records[row]!=merged[partition])
+                previous[partition].push_back(std::move(records[row]));
+            if(row!=canonical[partition]) discard(row);
+        }
+        for(size_t part=0;part<merged.size();++part) {
+            if(part==saved_part) saved.record=merged[part];
+            if(!previous[part].empty()) {
+                auto& rebase=saved.rebases.emplace_back();
+                rebase["originals"]=std::move(previous[part]);
+                rebase["record"]=merged[part];
+            }
+            if(canonical[part]!=none) records[canonical[part]]=std::move(merged[part]);
+        }
+    }
+    if(!removed.empty()) {
+        size_t out=0;
+        for(size_t i=0;i<records.size();++i) if(!removed[i]) {
+            if(out!=i) records[out]=std::move(records[i]);
+            ++out;
+        }
+        records.erase(records.begin()+out,records.end());
+    }
+    saved.delta_base_matches&=count==records.size();
+    write_passwords(path,saved);
+    return saved;
 }
 WatchRoots parse_roots(std::string_view text, const fs::path& base, std::string* comments) {
     WatchRoots result; std::unordered_map<std::wstring,size_t> positions;
@@ -574,8 +609,8 @@ WatchRoots parse_roots(std::string_view text, const fs::path& base, std::string*
         const auto scanned=flag(parts[3],"rootsLineInvalid");
         const auto recursive=flag(parts[4],"rootsLineInvalid");
         if(parts[5].empty()) throw std::runtime_error("rootsLineInvalid");
-        WatchRoot entry{resolve_path(wide(parts[0]),base),std::string(parts[1]),deep,scanned,recursive,flag(parts[5],"rootsLineInvalid")};
-        const auto [it,inserted]=positions.try_emplace(path_key(entry.input),result.size());
+        WatchRoot entry{resolve_path(wide(parts[0]),base),{std::string(parts[1]),deep,recursive,flag(parts[5],"rootsLineInvalid")},scanned};
+        const auto [it,inserted]=positions.try_emplace(fold_path(entry.input.native()),result.size());
         if (inserted) result.push_back(std::move(entry));
         else { entry.input=std::move(result[it->second].input); result[it->second]=std::move(entry); }
     }
@@ -590,223 +625,159 @@ WatchRoots read_roots(const fs::path& p, std::string* comments,const fs::path& b
     }
     return parse_roots(text,base.empty()?p.parent_path():base,comments);
 }
-static void apply_root_changes(WatchRoots& roots,const fs::path& base,const Json& edits) {
-    // Normalize each existing key once. A multi-line paste must not rescan
-    // and normalize the complete directory list for every added row.
-    std::unordered_map<std::wstring,size_t> indices;
+static std::unordered_map<std::wstring,size_t> apply_root_changes(
+    RootSaveSnapshot& saved,const fs::path& base,const RootEdits& edits) {
+    auto& roots=saved.roots;
+    // Parsed inputs and acknowledged baselines are already absolute.
+    std::unordered_map<std::wstring,size_t> indices,removed;
     indices.reserve(roots.size()+edits.size());
-    for(size_t i=0;i<roots.size();++i) indices.emplace(path_key(roots[i].input),i);
-    std::vector<bool> removed(roots.size(),false);
+    for(size_t i=0;i<roots.size();++i) indices.emplace(fold_path(roots[i].input.native()),i);
     bool compact=false;
-    auto apply=[&](const Json& edit,const std::string& input) {
-        std::string op=edit.at("operation"), original=edit.value("original",std::string()), output=edit.at("output");
-        bool enabled=edit.value("enabled",true), deep=edit.at("deep"), recursive=edit.value("recursive",false);
-        auto path = resolve_path(wide(input),base);
-        if (input.empty() || input.find_first_of("|\r\n") != std::string::npos || output.find_first_of("|\r\n") != std::string::npos)
-            throw std::runtime_error("rootInvalid");
-        auto previous = original.empty()?std::wstring():path_key(wide(original));
-        auto found=indices.find(previous);
-        auto index=found==indices.end()?size_t(-1):found->second;
-        if (!original.empty() && index==size_t(-1)) throw std::runtime_error("rootRemoved");
-        if(!original.empty() && edit.contains("expected") && !edit["expected"].is_null() &&
-            (roots[index].enabled!=edit["expected"].value("enabled",true) || roots[index].output!=edit["expected"].value("output",std::string()) || roots[index].deep!=edit["expected"].value("deep",false) || roots[index].recursive!=edit["expected"].value("recursive",false)))
+    saved.receipts.reserve(edits.size());
+    for(const auto& edit:edits) {
+        auto& receipt=saved.receipts.emplace_back();
+        auto previous=edit.expected?indices.find(fold_path(wide(edit.expected->input))):indices.end();
+        if(edit.expected && previous==indices.end()) throw std::runtime_error("rootRemoved");
+        const auto index=previous==indices.end()?roots.size():previous->second;
+        if(edit.expected && !(roots[index].settings==edit.expected->settings))
             throw std::runtime_error("rootConflict");
-        auto remove=[&] {
-            if(index!=size_t(-1)) { removed[index]=true; indices.erase(previous); compact=true; }
+        auto erase=[&] {
+            if(previous==indices.end()) return;
+            roots[index].input.clear();
+            indices.erase(previous);
+            compact=true;
         };
-        if (op=="delete") remove();
-        else {
-            auto key=path_key(path);
-            auto duplicate=indices.find(key);
-            if (duplicate!=indices.end() && duplicate->second!=index) {
-                const auto& record=roots[duplicate->second];
-                if(record.enabled==enabled && record.output==trim(output) && record.deep==deep && record.recursive==recursive) { remove(); return; }
-                throw std::runtime_error("rootDuplicate");
-            }
-            WatchRoot replacement{std::move(path),std::string(trim(output)),deep,false,recursive,enabled};
-            if(index!=size_t(-1) && previous==key)
-                replacement.initial_scanned=roots[index].initial_scanned && !(recursive && !roots[index].recursive);
-            if(index==size_t(-1)) {
-                indices.emplace(std::move(key),roots.size());
-                roots.push_back(std::move(replacement)); removed.push_back(false);
-            } else {
-                indices.erase(previous); indices[std::move(key)]=index;
-                roots[index]=std::move(replacement);
-            }
+        if(edit.remove) {
+            if(edit.expected) removed[scope_identity(previous->first)]=saved.receipts.size()-1;
+            erase();
+            continue;
         }
-    };
-    for(auto& edit:edits) {
-        if(edit.at("operation")=="addMany") {
-            const auto& inputs=edit.at("inputs");
-            if(!inputs.is_array() || inputs.empty()) throw std::runtime_error("rootsEmpty");
-            for(auto& input:inputs) apply(edit,input.get<std::string>());
-        } else apply(edit,edit.at("input").get<std::string>());
-    }
-    if(compact) {
-        size_t count=0;
-        for(size_t i=0;i<roots.size();++i) if(!removed[i]) {
-            if(count!=i) roots[count]=std::move(roots[i]);
-            ++count;
+        const auto& input=edit.value.input;
+        const auto& settings=edit.value.settings;
+        if(input.empty() || input.find_first_of("|\r\n")!=std::string::npos ||
+            settings.output.find_first_of("|\r\n")!=std::string::npos) throw std::runtime_error("rootInvalid");
+        auto path=resolve_path(wide(input),base);
+        auto key=fold_path(path.native());
+        auto duplicate=indices.find(key);
+        receipt.identity=utf8(key);
+        if(duplicate!=indices.end() && duplicate->second!=index) {
+            const auto& record=roots[duplicate->second];
+            if(!(record.settings==settings)) throw std::runtime_error("rootDuplicate");
+            receipt.input=utf8(record.input.native());
+            erase();
+            continue;
         }
-        roots.resize(count);
+        receipt.input=utf8(path.native());
+        if(index==roots.size()) {
+            indices.emplace(std::move(key),roots.size());
+            roots.push_back({std::move(path),settings});
+        } else {
+            auto& current=roots[index];
+            if(previous->first!=key) {
+                indices.erase(previous);
+                indices.emplace(std::move(key),index);
+                current.initial_scanned=false;
+            } else if(settings.recursive && !current.settings.recursive) current.initial_scanned=false;
+            current.input=std::move(path);
+            current.settings=settings;
+        }
     }
+    // A paste can re-add a deleted path. Do not drop its password links or drafts.
+    for(const auto& [key,index]:indices) {
+        if(removed.empty()) break;
+        removed.erase(scope_identity(key));
+    }
+    for(const auto& [key,row]:removed) saved.receipts[row].cleared_scope=true;
+    if(compact) roots.erase(std::remove_if(roots.begin(),roots.end(),
+        [](const WatchRoot& root){return root.input.empty();}),roots.end());
+    return removed;
 }
 static void append_roots(std::string& content,const WatchRoots& roots) {
     for(const auto& r:roots) {
-        content.append(utf8(r.input.wstring())).append(" | ").append(r.output)
-            .append(r.deep?" | true":" | false").append(r.initial_scanned?" | true":" | false")
-            .append(r.recursive?" | true":" | false").append(r.enabled?" | true\n":" | false\n");
+        const auto& settings=r.settings;
+        content.append(utf8(r.input.native())).append(" | ").append(settings.output)
+            .append(settings.deep?" | true":" | false").append(r.initial_scanned?" | true":" | false")
+            .append(settings.recursive?" | true":" | false").append(settings.enabled?" | true\n":" | false\n");
     }
 }
-Json save_changes(const fs::path& dir,const Json& field,const Json& passwords,const Json& roots,
-    PasswordSaveSnapshot* password_snapshot,std::string_view password_baseline,const fs::path& root_base) {
-    Json result={{"saved",Json::array()},{"error",""}};
-    struct Write { std::string section; fs::path path; std::string text; };
-    std::vector<Write> writes;
-    Json committed_passwords;
-    Json saved_record;
-    Json password_rebases=Json::array();
-    bool delta_base_matches=false;
-    const bool deleting_roots=std::any_of(roots.begin(),roots.end(),[](const Json& edit){return edit.at("operation")=="delete";});
-    std::unordered_set<std::wstring> removed_scopes;
-    std::string root_text,original_password_text;
-    std::unique_ptr<FileMutex> config_lock,password_lock,roots_lock;
-    try {
-        // Keep GUI writers in a fixed acquisition order. Runtime writers keep
-        // using their existing individual file locks.
-        if(!field.is_null()) config_lock=std::make_unique<FileMutex>(dir/"sunpack_config.json");
-        if(!passwords.empty() || deleting_roots) password_lock=std::make_unique<FileMutex>(dir/"builtin_passwords.json");
-        if(!roots.empty()) roots_lock=std::make_unique<FileMutex>(dir/"sunpack_watch_roots.txt",L"SunPackWatchRoots");
-        if(!field.is_null()) { auto path=dir/"sunpack_config.json"; writes.push_back({"config",path,patch_config(read_file(path),field)}); }
-        if(!roots.empty()) {
-            const auto& base=root_base.empty()?dir:root_base;
-            auto updated=read_roots(dir/"sunpack_watch_roots.txt",&root_text,base);
-            apply_root_changes(updated,base,roots);
-            if(deleting_roots) {
-                for(const auto& edit:roots) if(edit.at("operation")=="delete" && !edit.value("original",std::string()).empty()) {
-                    removed_scopes.insert(scope_key(resolve_path(wide(edit.at("original").get_ref<const std::string&>()),base)));
+RootSaveSnapshot save_roots(const fs::path& dir,const RootEdits& edits,const fs::path& root_base) {
+    const auto path=dir/"sunpack_watch_roots.txt", passwords=dir/"builtin_passwords.json";
+    const auto& base=root_base.empty()?dir:root_base;
+    // A root deletion can change both files. Always acquire passwords first.
+    std::optional<FileMutex> password_lock;
+    if(std::any_of(edits.begin(),edits.end(),[](const RootEdit& edit){return edit.remove && edit.expected;}))
+        password_lock.emplace(passwords);
+    FileMutex lock(path,L"SunPackWatchRoots");
+    RootSaveSnapshot result;
+    result.roots=read_roots(path,&result.file_text,base);
+    auto removed=apply_root_changes(result,base,edits);
+    append_roots(result.file_text,result.roots);
+    auto& saved=result.passwords;
+    std::string previous_text;
+    if(!removed.empty() && fs::exists(passwords)) {
+        previous_text=read_password_file(passwords);
+        auto document=password_document(previous_text);
+        auto& rows=document["passwords"];
+        size_t kept=0;
+        for(size_t i=0;i<rows.size();++i) {
+            auto& record=rows[i];
+            if(record.contains("scopes")) {
+                auto& scopes=record["scopes"];
+                const auto matches=[&](const Json& scope){return removed.count(scope_key(wide(scope.get_ref<const std::string&>())));};
+                auto first=std::find_if(scopes.begin(),scopes.end(),matches);
+                if(first!=scopes.end()) {
+                    auto& rebase=saved.rebases.emplace_back();
+                    rebase["originals"].push_back(record);
+                    scopes.erase(std::remove_if(first,scopes.end(),matches),scopes.end());
+                    rebase["record"]=scopes.empty()?Json():record;
                 }
-                for(const auto& entry:updated) {
-                    if(removed_scopes.empty()) break;
-                    removed_scopes.erase(scope_key(entry.input));
-                }
+                if(scopes.empty()) continue;
             }
-            append_roots(root_text,updated);
+            if(kept!=i) rows[kept]=std::move(record);
+            ++kept;
         }
-        if(!passwords.empty() || (!removed_scopes.empty() && fs::exists(dir/"builtin_passwords.json"))) {
-            auto path=dir/"builtin_passwords.json";
-            original_password_text=read_password_file(path);
-            delta_base_matches=original_password_text==password_baseline;
-            auto current=parse_password_json(original_password_text);
-            if(!deleting_roots) std::string().swap(original_password_text);
-            validate_passwords(current);
-            auto count=current["passwords"].size();
-            struct RebaseRows { std::vector<std::string> before; const Json* after = nullptr; };
-            using Rebases=std::unordered_map<std::string,RebaseRows>;
-            std::array<Rebases,4> rebases;
-            size_t affected=0;
-            if(password_snapshot) {
-                for(const auto& edit:passwords) {
-                    const auto scopes=edit.find("scopes");
-                    auto& group=rebases[password_partition(scopes!=edit.end() && !scopes->empty(),edit.value("enabled",true))];
-                    if(edit.contains("value")) group.try_emplace(edit.at("value").get_ref<const std::string&>());
-                    if(edit.contains("values")) for(const auto& value:edit.at("values")) group.try_emplace(value.get_ref<const std::string&>());
-                    auto original=edit.value("original",std::string());
-                    if(!original.empty()) {
-                        auto row=parse_json(original);
-                        rebases[password_partition(row)].try_emplace(row.at("value").get<std::string>());
-                    }
-                }
-                for(const auto& group:rebases) affected+=group.size();
-                if(affected) for(const auto& record:current["passwords"]) {
-                    auto& group=rebases[password_partition(record)];
-                    auto found=group.find(record["value"].get_ref<const std::string&>());
-                    if(found!=group.end()) found->second.before.push_back(record.dump());
-                }
-            }
-            saved_record=apply_password_changes(current,passwords);
-            committed_passwords=std::move(current);
-            bool cleaned=false;
-            if(!removed_scopes.empty()) {
-                auto& rows=committed_passwords["passwords"];
-                size_t kept=0;
-                for(size_t i=0;i<rows.size();++i) {
-                    auto& record=rows[i];
-                    if(record.contains("scopes")) {
-                        auto& scopes=record["scopes"];
-                        auto matches=[&](const Json& scope){return removed_scopes.count(scope_key(wide(scope.get<std::string>())));};
-                        auto first=std::find_if(scopes.begin(),scopes.end(),matches);
-                        if(first!=scopes.end()) {
-                            auto previous=password_snapshot?record.dump():std::string();
-                            scopes.erase(std::remove_if(first,scopes.end(),matches),scopes.end()); cleaned=true;
-                            if(password_snapshot) password_rebases.push_back({{"originals",Json::array({previous})},{"record",scopes.empty()?Json():record}});
-                        }
-                        if(scopes.empty()) continue;
-                    }
-                    if(kept!=i) rows[kept]=std::move(record);
-                    ++kept;
-                }
-                rows.erase(rows.begin()+kept,rows.end());
-            }
-            if(affected) {
-                for(auto& record:committed_passwords["passwords"]) {
-                    auto& group=rebases[password_partition(record)];
-                    auto found=group.find(record["value"].get_ref<const std::string&>());
-                    if(found!=group.end() && !found->second.after) {
-                        found->second.after=&record;
-                        if(!--affected) break;
-                    }
-                }
-                for(auto& group:rebases) for(auto& [value,rebase]:group) {
-                    auto& previous=rebase.before;
-                    const auto encoded=rebase.after?rebase.after->dump():std::string();
-                    previous.erase(std::remove(previous.begin(),previous.end(),encoded),previous.end());
-                    if(!previous.empty()) password_rebases.push_back({{"originals",std::move(previous)},{"record",rebase.after?*rebase.after:Json()}});
-                }
-            }
-            delta_base_matches&=count==committed_passwords["passwords"].size();
-            if(!passwords.empty() || cleaned) writes.push_back({"passwords",path,format_password_document(committed_passwords)});
+        if(!saved.rebases.empty()) {
+            rows.erase(rows.begin()+kept,rows.end());
+            saved.document=std::move(document);
+            write_passwords(passwords,saved);
         }
-        if(!roots.empty()) writes.push_back({"roots",dir/"sunpack_watch_roots.txt",std::move(root_text)});
-        for(auto& write:writes) {
-            const auto& section=write.section;
-            try { atomic_write(write.path,write.text); }
-            catch(...) {
-                if(section=="roots" && deleting_roots && std::find(result["saved"].begin(),result["saved"].end(),"passwords")!=result["saved"].end()) {
-                    atomic_write(dir/"builtin_passwords.json",original_password_text);
-                    auto& saved=result["saved"]; saved.erase(std::remove(saved.begin(),saved.end(),Json("passwords")),saved.end());
-                    if(password_snapshot) *password_snapshot=PasswordSaveSnapshot{};
-                }
-                throw;
-            }
-            result["saved"].push_back(section);
-            if(section=="passwords" && password_snapshot) {
-                password_snapshot->document=std::move(committed_passwords);
-                password_snapshot->file_text=std::move(write.text);
-                password_snapshot->record=std::move(saved_record);
-                password_snapshot->rebases=std::move(password_rebases);
-                password_snapshot->delta_base_matches=delta_base_matches;
-            }
-        }
-    } catch(const std::exception& error) { result["error"]=error.what(); }
+    }
+    try { atomic_write(path,result.file_text); }
+    catch(...) {
+        if(!saved.document.is_null()) atomic_write(passwords,previous_text);
+        throw;
+    }
     return result;
 }
 void EventLog::set_path(const fs::path& p) {
     if (path_==p) return;
-    manifest=Json();
+    manifest.reset();
     path_=p;
 }
 bool EventLog::refresh() {
-    auto next=read_json(path_);
-    if(!next.is_object() || next.value("format",0)!=1) throw std::runtime_error("logRecordTooLarge");
-    // File identity detects rebuilt storage even when counters collide.
-    // Diagnostic-only appends can change run sizes without changing tasks.
-    auto same_run=[](const Json& a,const Json& b) {
-        return a.is_null() || b.is_null()?a==b:a.at("name")==b.at("name");
+    auto input=read_json(path_);
+    if(!input.is_object() || input.value("format",0)!=1 || !input.at("runs").is_array())
+        throw std::runtime_error("logRecordTooLarge");
+    auto take_run=[](Json& run) {
+        auto& name=run.at("name").get_ref<std::string&>();
+        if(name.empty() || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-")!=std::string::npos)
+            throw std::runtime_error("logRecordTooLarge");
+        return Run{std::move(name),run.at("first").get<int64_t>(),run.at("last").get<int64_t>(),
+            run.at("head").get<uint64_t>(),run.at("count").get<uint64_t>(),run.value("unordered",false)};
     };
-    auto changed=manifest.is_null() || next.value("task_revision",uint64_t(0))!=manifest.value("task_revision",uint64_t(0)) ||
-        !std::equal(next.at("runs").begin(),next.at("runs").end(),manifest.at("runs").begin(),manifest.at("runs").end(),same_run) ||
-        !same_run(next.at("live"),manifest.at("live"));
+    Manifest next{input.value("task_revision",uint64_t(0))};
+    auto& runs=input.at("runs");
+    next.runs.reserve(runs.size());
+    for(auto& run:runs) next.runs.push_back(take_run(run));
+    auto& live=input.at("live");
+    if(!live.is_null()) next.live=take_run(live);
+    // Compare file identity even if a rebuild reused the revision. Keep the
+    // new bounds for diagnostic-only appends without redrawing task cards.
+    const bool changed=!manifest || next.revision!=manifest->revision ||
+        next.live.has_value()!=manifest->live.has_value() ||
+        (next.live && next.live->name!=manifest->live->name) ||
+        !std::equal(next.runs.begin(),next.runs.end(),manifest->runs.begin(),manifest->runs.end(),
+            [](const Run& a,const Run& b){return a.name==b.name;});
     manifest=std::move(next);
     return changed;
 }
@@ -825,18 +796,18 @@ fs::path task_directory(const Json& row) {
     if(exists(input.parent_path())) return input.parent_path();
     throw std::runtime_error("pathMissing");
 }
-Json password_rows(const Json& passwords,const View& v) {
+Json password_rows(const Json& passwords,const PasswordFilter& v) {
     Json rows=Json::array();
-    const auto* history=password_history_key(v.password_scope);
+    const auto* history=password_history_key(v.scope);
     const auto source=passwords.find(history?history:"passwords");
     if(source!=passwords.end()) {
-        const auto query=fold_search(v.password_query);
-        const auto selected=history || v.password_scope=="@all"?std::wstring():scope_key(wide(v.password_scope));
+        const auto query=fold_search(v.query);
+        const auto selected=history || v.scope=="@all"?std::wstring():scope_key(wide(v.scope));
         // Many passwords share one directory spelling. Normalize it once for
         // this projection, with keys borrowed from the unchanged document.
         std::unordered_map<std::string_view,bool> scope_matches;
         const auto matches=[&](const std::string& path) {
-            if(path==v.password_scope) return true;
+            if(path==v.scope) return true;
             auto [at,inserted]=scope_matches.try_emplace(path);
             if(inserted) at->second=scope_key(wide(path))==selected;
             return at->second;
@@ -846,10 +817,10 @@ Json password_rows(const Json& passwords,const View& v) {
             const auto& value=history?record:record.at("value");
             if(!query.empty() && fold_search(value.get_ref<const std::string&>()).find(query)==std::wstring::npos) continue;
             if(history) rows.push_back({{"value",value}});
-            else rows.push_back({{"value",value},{"enabled",record.at("enabled")},{"original",record.dump()}});
+            else rows.push_back(record);
         }
     }
-    return {{"rows",std::move(rows)},{"scope",v.password_scope}};
+    return {{"rows",std::move(rows)},{"scope",v.scope}};
 }
 Json config_fields(const Json& config,const std::string& source,const std::string& language) {
     Json rows=Json::array();
@@ -899,16 +870,16 @@ Json config_fields(const Json& config,const std::string& source,const std::strin
         const auto raw=tokens.text(range);
         field["original"]=std::string(raw);
         if(field["editor"]=="rule_list" || field["editor"]=="view_list") field.erase("text");
-        else if(field["type"]!="string") field["text"]=std::string(raw);
+        else if(field["type"]!="string" && !field.contains("range")) field["text"]=std::string(raw);
     }
     return rows;
 }
 Json directory_rows(const WatchRoots& roots) {
     Json rows=Json::array();
     for(auto& r:roots) {
-        auto key=path_key(r.input);
-        rows.push_back({{"id",utf8(key)},{"path",utf8(r.input.wstring())},{"name",utf8(r.input.filename().wstring())},
-            {"output",r.output},{"deep",r.deep},{"recursive",r.recursive},{"enabled",r.enabled}});
+        const auto& settings=r.settings;
+        rows.push_back({{"id",utf8(fold_path(r.input.native()))},{"path",utf8(r.input.native())},{"name",utf8(r.input.filename().native())},
+            {"output",settings.output},{"deep",settings.deep},{"recursive",settings.recursive},{"enabled",settings.enabled}});
     }
     return rows;
 }

@@ -1,5 +1,21 @@
+use crate::scan::directory::CatalogUpdate;
 use crate::io::archive_state::archive_input_slices;
 use super::*;
+use serde_json::{json, Value};
+
+impl<'run, O: Observer> Run<'run, O> {
+    fn run_task(
+        self: &Arc<Self>, task: Task, id: TaskId, depth: usize, requested: Option<WatchTaskGenerations>,
+        spawner: Spawner<'run>,
+    ) -> crate::pipeline::scheduling::Task<'run, io::Result<Outcome>> {
+        let run = Arc::clone(self);
+        let sources = self.cleanup_owners(std::slice::from_ref(&task)).and_then(|mut owners| owners.pop());
+        Box::pin(async move {
+            let path = PathBuf::from(&task.entry().entry_path);
+            run.execute_task((task, sources, None, requested), &path, id, depth, None, spawner).await
+        })
+    }
+}
 
 impl Outcome {
     fn succeeded(&self) -> usize {
@@ -15,8 +31,10 @@ fn shared_cleanup_waits_for_every_owner_and_preserves_failed_sources() {
     let registry = Arc::new(Mutex::new(CleanupRefs::default()));
     let paths = |items: &[&str]| items.iter().map(|item| (*item).to_owned()).collect::<Vec<_>>();
     let key = |path: &str| namespace_key(Path::new(path));
-    let mut first = CleanupOwner::new(&registry, &paths(&["a.001", "tail.002"]));
-    let mut second = CleanupOwner::new(&registry, &paths(&["b.001", "tail.002"]));
+    let a = paths(&["a.001", "tail.002"]);
+    let b = paths(&["b.001", "tail.002"]);
+    let mut first = CleanupOwner::new(&registry, &a);
+    let mut second = CleanupOwner::new(&registry, &b);
     {
         use std::future::Future;
         let mut cx = std::task::Context::from_waker(Waker::noop());
@@ -29,26 +47,28 @@ fn shared_cleanup_waits_for_every_owner_and_preserves_failed_sources() {
         drop((first_commit, peer));
         assert!(matches!(waiting.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(_)))));
     }
-    assert_eq!(first.allowed(), HashSet::from(["a.001"]));
+    assert_eq!(first.allowed(&a).collect::<Vec<_>>(), ["a.001"]);
     first.release(true);
-    assert_eq!(second.allowed(), HashSet::from(["b.001", "tail.002"]));
+    assert_eq!(second.allowed(&b).collect::<Vec<_>>(), ["b.001", "tail.002"]);
     second.release(true);
     assert!(registry.lock().unwrap().paths.is_empty());
 
-    let first = CleanupOwner::new(&registry, &paths(&["a.001", "tail.002"]));
-    let mut second = CleanupOwner::new(&registry, &paths(&["b.001", "tail.002"]));
+    let first = CleanupOwner::new(&registry, &a);
+    let mut second = CleanupOwner::new(&registry, &b);
     drop(first); // Includes cancelled and never-dispatched batch owners.
-    assert_eq!(second.allowed(), HashSet::from(["b.001"]));
+    assert_eq!(second.allowed(&b).collect::<Vec<_>>(), ["b.001"]);
     second.release(true);
     assert!(registry.lock().unwrap().paths.is_empty());
 
     let mut first = CleanupOwner::new(&registry, &paths(&["a.001", "old.002"]));
-    let mut second = CleanupOwner::new(&registry, &paths(&["b.001", "new.002"]));
-    first.refresh(&paths(&["a.001", "new.002"]));
+    let a = paths(&["a.001", "new.002", "NEW.002"]);
+    let b = paths(&["b.001", "new.002"]);
+    let mut second = CleanupOwner::new(&registry, &b);
+    first.refresh(&a);
     assert!(!registry.lock().unwrap().paths.contains_key(key("old.002").as_str()));
-    assert_eq!(second.allowed(), HashSet::from(["b.001"]));
+    assert_eq!(second.allowed(&b).collect::<Vec<_>>(), ["b.001"]);
     second.release(true);
-    assert_eq!(first.allowed(), HashSet::from(["a.001", "new.002"]));
+    assert_eq!(first.allowed(&a).collect::<Vec<_>>(), ["a.001", "new.002"]);
     first.release(true);
     assert!(registry.lock().unwrap().paths.is_empty());
 }
@@ -254,8 +274,9 @@ fn worker_failure_proof_survives_json_and_streamed_report() {
             json!({"classification_evidence":"empty_password_failed_without_crc_proof", "backend_operation_result":"crc_error"})),
     ];
     for (worker, proof, expected) in cases {
-        let mut failure = classify_worker_failure(&worker, proof, false);
-        failure.evidence = worker_evidence(&worker, proof);
+        let mut fields = serde_json::from_value(worker).unwrap();
+        let mut failure = classify_worker_failure(&mut fields, proof, false);
+        failure.evidence = worker_evidence(fields, proof);
         let mut report = Vec::new();
         crate::failure_report::stream_json(&mut report, &failure, false, &Cancellation::new()).unwrap();
         let value: Value = serde_json::from_slice(&report).unwrap();
@@ -289,8 +310,9 @@ fn password_evidence_controls_retry_without_reclassifying_weak_crc_damage() {
             Some("strong_password_proof"), FailureKind::Damaged, false),
     ];
     for (worker, evidence, kind, retry) in cases {
-        let mut failure = classify_worker_failure(&worker, evidence, true);
-        failure.evidence = worker_evidence(&worker, evidence);
+        let mut fields = serde_json::from_value(worker.clone()).unwrap();
+        let mut failure = classify_worker_failure(&mut fields, evidence, true);
+        failure.evidence = worker_evidence(fields, evidence);
         assert_eq!(failure.kind, kind, "{worker}");
         let failure: Failure = serde_json::from_value(serde_json::to_value(&failure).unwrap()).unwrap();
         assert_eq!(failure.is_password_retry(), retry, "{worker}");
@@ -470,7 +492,7 @@ fn cancelled_startup_is_shared_until_cleanup_then_live_borrowers_retry() {
 
 #[test]
 fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
-    use crate::scan::worker_wire::encode_worker_frame;
+    use crate::scan::worker_wire::{decode_request, encode_worker_frame};
     use std::thread;
     use std::time::Duration;
 
@@ -537,8 +559,8 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     fn ack(process: &Process, mode: &str) {
         process.test_event(json!({"type": "process_mode_ack", "mode": mode, "applied": true}));
     }
-    fn command(mode: &str) -> Vec<u8> {
-        encode_worker_frame(&json!({"worker_command": "set_process_mode", "mode": mode})).unwrap()
+    fn command(mode: &str) -> Value {
+        json!({"worker_command": "set_process_mode", "mode": mode})
     }
 
     let timeout = Duration::from_secs(10);
@@ -551,7 +573,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     let (initial, writing, release) = process();
     engine.worker.lock().unwrap().process = Some(Arc::clone(&initial));
     let background = change(&engine, ProcessMode::Background);
-    assert_eq!(writing.recv_timeout(timeout).unwrap(), command("background"));
+    assert_eq!(decode_request(&writing.recv_timeout(timeout).unwrap()), command("background"));
     let (first, first_done) = borrow_on_scheduler(&scheduler, &engine, &initial, 1);
     let during_write = first_done.recv_timeout(timeout);
     release.send(()).unwrap();
@@ -560,7 +582,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     let high = change(&engine, ProcessMode::High);
     ack(&initial, "background");
     assert!(background.join().unwrap().unwrap());
-    assert_eq!(writing.recv_timeout(timeout).unwrap(), command("high"));
+    assert_eq!(decode_request(&writing.recv_timeout(timeout).unwrap()), command("high"));
     release.send(()).unwrap();
     ack(&initial, "high");
     assert!(high.join().unwrap().unwrap());
@@ -570,7 +592,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     assert!(during_ack.expect("mode ACK held the worker ownership mutex"));
 
     let normal = change(&engine, ProcessMode::Normal);
-    assert_eq!(writing.recv_timeout(timeout).unwrap(), command("normal"));
+    assert_eq!(decode_request(&writing.recv_timeout(timeout).unwrap()), command("normal"));
     release.send(()).unwrap();
     let (replacement, replacement_writing, replacement_release) = process();
     {
@@ -579,7 +601,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
         let mut owner = engine.worker.lock().unwrap();
         assert!(matches!(owner.desired_mode, ProcessMode::Normal));
         replacement.test_event(json!({
-            "type": "worker_ready", "process_mode": "normal", "process_mode_applied": true,
+            "type": "worker_ready", "mode": "normal", "applied": true,
         }));
         owner.process = Some(Arc::clone(&replacement));
         initial.test_exit();
@@ -587,7 +609,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     assert!(normal.join().unwrap().is_err());
     let final_change = change(&engine, ProcessMode::Background);
     assert_eq!(
-        replacement_writing.recv_timeout(timeout).unwrap(),
+        decode_request(&replacement_writing.recv_timeout(timeout).unwrap()),
         command("background"),
     );
     replacement_release.send(()).unwrap();
@@ -637,10 +659,9 @@ fn preflight_damage_keeps_a_proven_password_in_scan_and_extract() {
         input.analysis.password_required = true;
         let logical = LogicalInput { input, password: Some(Arc::from("confirmed")),
             failure: Some(Failure::new(FailureKind::Damaged, "missing ENDARC")) };
-        let mut shell = engine.shell.branch();
         let mut outcome = Outcome::default();
         let mut future = Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome));
+            1, None, None, None, &run.candidates, &mut outcome));
         let waker = Waker::from(Arc::new(NoWake));
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             panic!("preflight failure started worker execution");
@@ -687,11 +708,10 @@ fn verified_scan_finishes_without_starting_worker() {
             }));
         }
         let logical = LogicalInput { input, password: None, failure: None };
-        let mut shell = engine.shell.branch();
         let mut outcome = Outcome::default();
         let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Detection,
-                1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+                1, None, None, None, &run.candidates, &mut outcome))
         }).unwrap();
         assert!(executed.result.failure.is_none(), "{:?}", executed.result.failure);
         assert_eq!(executed.result.encrypted, Some(true));
@@ -705,7 +725,7 @@ fn verified_scan_finishes_without_starting_worker() {
 
 #[test]
 fn worker_failure_preserves_only_noncontradicted_strong_password() {
-    use crate::scan::worker_event::parse_worker_transport_event;
+    use crate::scan::worker_wire::decode_request;
     struct Input(mpsc::Sender<Vec<u8>>);
     impl io::Write for Input {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -733,7 +753,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         engine.worker.lock().unwrap().process = Some(Arc::clone(&process));
         let responder = std::thread::spawn(move || {
             let bytes = received.recv().unwrap();
-            let request = parse_worker_transport_event(&bytes).unwrap().summary;
+            let request = decode_request(&bytes);
             let id = &request["job_id"];
             process.test_event(json!({"type":"result", "job_id":id,
                 "status":"error", "failure_kind":failure,
@@ -747,11 +767,10 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         // No discovery-supplied password: only the real probe's strong
         // plan can populate the failed result, not an existing receipt.
         let logical = LogicalInput { input, password: None, failure: None };
-        let mut shell = engine.shell.branch();
         let mut outcome = Outcome::default();
         let result = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-                1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+                1, None, None, None, &run.candidates, &mut outcome))
         }).unwrap().result;
         let submitted = responder.join().unwrap();
         assert_eq!(submitted["password"], "secret");
@@ -854,11 +873,10 @@ fn password_failure_keeps_real_planned_output_after_cleanup() {
     let mut input = ArchiveInput::file(source.to_string_lossy().into_owned(), "rar".into(), "encrypted".into());
     input.analysis.password_required = true;
     let logical = LogicalInput { input, password: None, failure: None };
-    let mut shell = engine.shell.branch();
     let mut outcome = Outcome::default();
     let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
         Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, None, &run.candidates, |path| shell.output(path), &mut outcome))
+            1, None, None, None, &run.candidates, &mut outcome))
     }).unwrap();
     assert!(matches!(executed.result.failure.as_ref().unwrap().context.as_deref(),
         Some(super::super::FailureContext::PasswordResolution)));
@@ -882,7 +900,7 @@ fn completed_cleanup_retires_jobs_and_keeps_only_failures() {
                 let mut pending = tasks.lock().unwrap();
                 let task = spawner.spawn(Box::pin(async move {
                     let failures = if id == 0 {
-                        cleanup_failure(Path::new("source.zip"), "delete", Err(io::ErrorKind::PermissionDenied.into()))
+                        cleanup_failure(Path::new("source.zip"), "delete", io::ErrorKind::PermissionDenied.into())
                             .into_iter().collect()
                     } else {
                         Vec::new()
@@ -929,7 +947,6 @@ fn test_run<'a, O: Observer>(
         recursion: RecursivePrompts::default(),
         output_names: OutputReservationGuard { registry: Arc::clone(&engine.output_names), owner: 1 },
         created_outputs: Mutex::default(),
-        output_base: None,
         checkpoints: HashMap::new(),
         checkpoint_anchors: OnceLock::new(),
         watch_input_positions: OnceLock::new(),
@@ -958,7 +975,6 @@ fn replacement_worker_spawn_failure_preserves_start_classification() {
         input: ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "archive".into()),
         password: None, failure: None,
     };
-    let mut shell = engine.shell.branch();
     let mut outcome = Outcome::default();
     let result = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
         Box::pin(async {
@@ -966,7 +982,7 @@ fn replacement_worker_spawn_failure_preserves_start_classification() {
             let started = engine.worker(&request.config.performance.worker, &request.cancel).await.unwrap();
             assert!(Arc::ptr_eq(&started, &initial));
             run.execute_input(logical, 1, DiscoverySource::Embedded, 1, None, None, None,
-                &run.candidates, |path| shell.output(path), &mut outcome).await
+                &run.candidates, &mut outcome).await
         })
     }).unwrap().result;
     let failure = result.failure.unwrap();
@@ -1008,7 +1024,7 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     request.origin = Origin::Watch;
     let leader = Arc::new(request.clone());
     let follower = Arc::new(Request {
-        inputs: vec![tail2.clone()], cancel: Cancellation::new(), ..request.clone()
+        inputs: Arc::from([tail2.clone()]), cancel: Cancellation::new(), ..request.clone()
     });
     let notify = |_: Event| {};
     let (members, layouts) = test_run(&engine, &leader, &notify).watch_generations(&Discovered {
@@ -1222,10 +1238,9 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     task.inputs[0].input.parts[1].extent.view = original_view;
     observer.queries.store(0, Ordering::SeqCst);
     fs::remove_file(&tail).unwrap();
-    let mut registered = run.register_task(task);
-    registered.3 = Some((Arc::new(generations.into_iter().collect()), Some(layout)));
+    let requested = Some((Arc::new(generations.into_iter().collect()), Some(layout)));
     let outcome = Scheduler::new().run(1, Origin::Watch, &request.cancel, |spawner| {
-        run.execute_task(registered, 1, 1, None, spawner)
+        run.run_task(task, 1, 1, requested, spawner)
     }).unwrap();
     assert_eq!(observer.queries.load(Ordering::SeqCst), 1);
     assert!(outcome.archives.is_empty());
@@ -1291,7 +1306,7 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
                 }));
         }
         let outcome = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
-            run.execute_task(run.register_task(task), 1, 1, None, spawner)
+            run.run_task(task, 1, 1, None, spawner)
         }).unwrap();
         assert_eq!(outcome.archives.len(), if mode == Mode::Scan { count } else { 1 });
         let events = events.lock().unwrap();
@@ -1368,7 +1383,7 @@ fn discovery_blocked_tasks_register_display_segments_without_executing_them() {
                 path.parent().unwrap().to_string_lossy().into_owned(), Some(0), Vec::new())))),
         };
         let outcome = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner|
-            run.execute_task(run.register_task(task), 1, 1, None, spawner)).unwrap();
+            run.run_task(task, 1, 1, None, spawner)).unwrap();
         assert_eq!(outcome.archives.len(), count);
         for (index, result) in outcome.archives.iter().enumerate() {
             assert_eq!(result.failure.as_ref().unwrap().kind,
@@ -1488,7 +1503,7 @@ fn departed_discovered_tasks_skip_before_started_across_modes_and_depths() {
                     context: None,
                 };
                 let outcome = Scheduler::new().run(1, origin, &request.cancel, |spawner| {
-                    run.execute_task(run.register_task(task), 1, depth, None, spawner)
+                    run.run_task(task, 1, depth, None, spawner)
                 }).unwrap();
                 assert!(outcome.archives.is_empty());
                 assert!(outcome.errors.is_empty());
@@ -1586,7 +1601,7 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
         let outcome = run.recursion.serve(&request.cancel,
             |depth, pending| observer.allow_recursive(depth, pending),
             || scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
-                run.execute_task(run.register_task(task), 1000, 1, None, spawner)
+                run.run_task(task, 1000, 1, None, spawner)
             }),
         ).unwrap();
         assert_eq!(observer.started.lock().unwrap().len(), if count == 1 { 1 } else { count + 1 });
@@ -1725,7 +1740,7 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     let source_key = Arc::from(resolved_key(&source));
     let leases = Arc::clone(&engine.leases);
     let outcome = scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| Box::pin(async move {
-        let outcome = run.execute_task(run.register_task(task), 1, 1, None, spawner.clone()).await;
+        let outcome = run.run_task(task, 1, 1, None, spawner.clone()).await;
         let (checked, check) = mpsc::channel();
         spawner.spawn(Box::pin(async move {
             let cancel = Cancellation::new();
@@ -2162,7 +2177,7 @@ fn a_same_size_replacement_cannot_execute_an_old_read_view() {
     let observer = |_: Event| {};
     let run = test_run(&engine, &request, &observer);
     let outcome = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
-        run.execute_task(run.register_task(task), 1, 1, None, spawner)
+        run.run_task(task, 1, 1, None, spawner)
     }).unwrap();
     let result = outcome.archives.iter().next().unwrap();
     let failure = result.failure.as_ref().unwrap();
@@ -2330,7 +2345,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     // replace the same-sized peer between discovery and lease acquisition.
     let catalog = Arc::new(crate::scan::directory::NativeWatchCatalog::new(&state, None));
     fs::write(&last, [0; 4]).unwrap();
-    options.catalog_refresh(&catalog, lookup.discovery_scope.as_ref().unwrap(), None).unwrap();
+    options.catalog_update(&catalog, lookup.discovery_scope.as_ref().unwrap(), None, CatalogUpdate::Refresh).unwrap();
     lookup.watch_catalog = Some(catalog);
     let mut writer = fs::OpenOptions::new().append(true).open(&last).unwrap();
     writer.write_all(&[0; 9]).unwrap();
@@ -2352,7 +2367,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     assert_eq!(changed, [last.clone()]);
     let mut outcome = Outcome::default();
     let selected = Request {
-        inputs: vec![last.clone(), previous.clone(), first.clone(), last.clone()], ..request.clone()
+        inputs: Arc::from([last.clone(), previous.clone(), first.clone(), last.clone()]), ..request.clone()
     };
     test_run(&engine, &selected, &observer).rediscover_task(proposal, 1, changed, &mut outcome);
     assert!(outcome.errors.iter().map(|error| &error.path).eq([&last, &first, &last]));
@@ -2364,7 +2379,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let worker_failure = |code: i64| {
         let mut archive = receipt(proposal.entry(), proposal.source, 1);
         let mut failure = Failure::new(FailureKind::Unknown, "input stream");
-        failure.evidence = worker_evidence(&json!({"failure_kind": "input_stream", "hresult": code}), None);
+        failure.evidence = worker_evidence(serde_json::from_value(json!({"failure_kind": "input_stream", "hresult": code})).unwrap(), None);
         archive.failure = Some(failure);
         changed_worker_input(&[archive], &proposal.owned_paths, &bound)
     };
@@ -2391,12 +2406,12 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let options = discovery::scan_options(&late.config, false).unwrap();
     let catalog = Arc::new(crate::scan::directory::NativeWatchCatalog::new(&state, None));
     let scope = late.discovery_scope.as_ref().unwrap();
-    options.catalog_refresh(&catalog, scope, None).unwrap();
+    options.catalog_update(&catalog, scope, None, CatalogUpdate::Refresh).unwrap();
     late.watch_catalog = Some(Arc::clone(&catalog));
     drop(discovery::discover(&late, &options, &candidates, true).unwrap());
     fs::copy(&previous, &last).unwrap();
-    options.catalog_refresh(&catalog, scope, last.to_str()).unwrap();
-    late.inputs = vec![last.clone()];
+    options.catalog_update(&catalog, scope, last.to_str(), CatalogUpdate::Refresh).unwrap();
+    late.inputs = Arc::from([last.clone()]);
     let recovered = discovery::discover(&late, &options, &candidates, true).unwrap();
     let [task] = recovered.tasks.as_slice() else { panic!("expected one recovered volume group") };
     assert!(task.inputs[0].failure.is_none());
@@ -2902,7 +2917,7 @@ fn complete_carrier_discards_only_failed_segments() {
             context: None,
         };
         let outcome = Scheduler::new().run(1, request.origin, &request.cancel, |spawner| {
-            run.execute_task(run.register_task(task), 1, 1, None, spawner)
+            run.run_task(task, 1, 1, None, spawner)
         }).unwrap();
         assert_eq!(outcome.archives.len(), 2);
         assert_eq!(outcome.failed(), if !damaged { 0 } else if complete_sibling { 1 } else { 2 });
@@ -2996,7 +3011,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                     let outcome = run.recursion.serve(&request.cancel,
                         |depth, pending| observer.allow_recursive(depth, pending),
                         || Scheduler::new().run(1, request.origin, &request.cancel, |spawner| {
-                            run.execute_task(run.register_task(task), 1, 1, None, spawner)
+                            run.run_task(task, 1, 1, None, spawner)
                         }),
                     ).unwrap();
                     assert_eq!(observer.0.lock().unwrap().as_deref(), Some(container.as_path()),
@@ -3037,7 +3052,7 @@ fn split_recovery_warning_preserves_original_failure_and_confirmation() {
         let mut result = receipt(&input, DiscoverySource::Embedded, 1);
         result.partial = partial;
         let mut failure = Failure::new(kind, "native cause");
-        failure.evidence = worker_evidence(&json!({"missing_volume_suspected": suspected}), None);
+        failure.evidence = worker_evidence(serde_json::from_value(json!({"missing_volume_suspected": suspected})).unwrap(), None);
         result.failure = Some(failure);
         project_possible_missing_volume(std::slice::from_mut(&mut result), split);
         let failure = result.failure.unwrap();
@@ -3104,7 +3119,7 @@ fn changed_id_replacement_without_output_clears_rejected_recovery() {
     outcome.checkpoints.push(checkpoint);
     let recovery = InputRecovery::capture(&outcome.checkpoints, &source, None,
         None, 1, true, true).unwrap();
-    let report = recovery.report(|failure| json!({"kind": format!("{:?}", failure.kind)}));
+    let report = serde_json::to_value(recovery.report_view(|failure| json!({"kind": format!("{:?}", failure.kind)}))).unwrap();
     assert_eq!(report["output_dir"], "");
     assert!(recovery.retry_output().is_none());
     for checkpoint in report["inputs"].as_array().unwrap() {
@@ -3184,7 +3199,7 @@ fn failed_carrier_recovery_counts_choose_only_eligible_output_roots() {
         };
         assert_eq!(selected == container, eligible);
         let recovery = InputRecovery::capture(&checkpoints, &source, Some(&container), None, 2, true, eligible).unwrap();
-        let report = recovery.report(|failure| json!({"kind": format!("{:?}", failure.kind)}));
+        let report = serde_json::to_value(recovery.report_view(|failure| json!({"kind": format!("{:?}", failure.kind)}))).unwrap();
         assert_eq!(report["inputs"][0]["recovered_complete_files"], u64::from(eligible));
         assert_eq!(fs::read(container.join("salvaged/complete.txt")).unwrap(), b"manual recovery");
         if selected != container { fs::remove_dir(selected).unwrap(); }
@@ -3201,9 +3216,10 @@ fn retained_payload_does_not_authorize_partial_success() {
         ("output_filesystem", "item_extract", false),
         ("process_exit", "archive_extract", false),
     ] {
-        let frame: WorkerFrame = serde_json::from_str(&serde_json::json!({
-            "failure_kind":kind, "failure_stage":stage, "recovered_complete_files":2,
-        }).to_string()).unwrap();
+        let mut frame = WorkerResult::default();
+        frame.failure_kind = kind.into();
+        frame.failure_stage = stage.into();
+        frame.recovered_complete_files = 2;
         assert_eq!(recoverable_file_count(&frame), expected.then_some(2));
     }
     for kind in [FailureKind::Damaged, FailureKind::MissingVolume,
@@ -3294,7 +3310,7 @@ fn rollback_isolates_cleanup_failures_and_preserves_journal_errors() {
         fs::write(&bad, b"replacement must survive").unwrap();
         let observer = Discards { fail: journal_fails, paths: Mutex::default() };
         let mut created = created.into_inner().unwrap();
-        let result = created.rollback(&observer, &mut outcome);
+        let result = created.rollback(&observer, &mut outcome, &mut ShellNotifier::default().branch());
         if journal_fails {
             assert_eq!(result.unwrap_err().to_string(), "journal unavailable");
             assert_eq!(created.0.len(), 3);
@@ -3428,7 +3444,7 @@ fn cancellation_joins_nested_writer_then_rolls_back_only_uncommitted_trees() {
     stopper.join().unwrap();
     assert!(nested.join("writer-finished.txt").is_file());
     let observer = Discards(Mutex::default());
-    created.into_inner().unwrap().rollback(&observer, &mut outcome).unwrap();
+    created.into_inner().unwrap().rollback(&observer, &mut outcome, &mut ShellNotifier::default().branch()).unwrap();
     assert!(!parent.exists());
     assert!(!retry_child.exists());
     assert_eq!(fs::read(sibling.join("kept.txt")).unwrap(), b"committed");
@@ -3543,7 +3559,7 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
                 if origin == Origin::Watch { let _ = observer.ready.send(()); }
                 true
             }, || Scheduler::new().run(1, origin, &request.cancel, |spawner|
-                run.execute_task(run.register_task(task), 1000, 1, None, spawner))));
+                run.run_task(task, 1000, 1, None, spawner))));
             let reached = signal.recv_timeout(std::time::Duration::from_secs(10));
             observer.gate.complete(true);
             let result = job.join().unwrap();
@@ -3622,7 +3638,7 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                 let outcome = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
                     let run = Arc::clone(&run);
                     Box::pin(async move {
-                    let result = run.execute_task(run.register_task(task), 1000, 1, None, spawner).await;
+                    let result = run.run_task(task, 1000, 1, None, spawner).await;
                     let before = result.as_ref().unwrap();
                     assert_eq!(before.archives.len(), if multi { 2 } else { 1 });
                     assert_eq!(before.archives[0].partial, damaged, "multi={multi} cancel={cancel_after} failure={:?}", before.archives[0].failure);
@@ -3653,7 +3669,7 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                     let retained = Scheduler::new().run(2, Origin::Foreground, &continued.cancel, |spawner| {
                     let run = Arc::clone(&run);
                     Box::pin(async move {
-                        let result = run.execute_task(run.register_task(task), 1000, 1, None, spawner).await;
+                        let result = run.run_task(task, 1000, 1, None, spawner).await;
                         run.finish(result).await
                     })}).unwrap();
                     assert!(retained.archives.iter().all(|archive| archive.retained
@@ -3712,7 +3728,7 @@ fn retained_parent_does_not_publish_new_child_before_its_commit_boundary() {
             Box::pin(run.finish_root(1, &source, Ok(outcome)))
         }).unwrap();
         assert_eq!(observer.0.load(std::sync::atomic::Ordering::Relaxed), 0);
-        run.created_outputs.lock().unwrap().rollback(&observer, &mut outcome).unwrap();
+        run.created_outputs.lock().unwrap().rollback(&observer, &mut outcome, &mut ShellNotifier::default().branch()).unwrap();
         assert!(parent.join("old.txt").is_file());
         assert!(!child.exists());
         assert_eq!(outcome.archives[1].failure.as_ref().unwrap().kind, FailureKind::Cancelled);
@@ -3792,8 +3808,8 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     struct Work(Mutex<Option<PathBuf>>);
     impl Observer for Work {
         fn notify(&self, _: Event) {}
-        async fn before_flatten(&self, _: &Path, work: &Path, _: &Path, _: &Path, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
-            *self.0.lock().unwrap() = Some(work.to_owned());
+        async fn before_flatten(&self, plan: Flatten<'_>, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+            *self.0.lock().unwrap() = plan.staging.map(Path::to_owned);
             Ok(())
         }
     }
@@ -3804,16 +3820,18 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "sample".into());
     let mut archive = receipt(&input, DiscoverySource::Embedded, 1);
     archive.output = Some(output.clone());
-    let mut work = output.as_os_str().to_os_string();
-    work.push(".__sunpack_flatten_work__");
-    let preferred = PathBuf::from(work);
+    let preferred = output.with_file_name(".__sunpack_flatten_work__1");
     let names = OutputReservationGuard { registry: Arc::default(), owner: 1 };
     let reserved = OutputNames::plan(&names.registry, preferred.clone(), &archive.path, 2, None).unwrap().unwrap();
     assert_eq!(reserved, preferred);
     assert!(!reserved.exists()); // Peer has claimed but not created its output.
     let observer = Work(Mutex::default());
+    use std::os::windows::fs::OpenOptionsExt;
+    let reader = fs::OpenOptions::new().access_mode(1).share_mode(7)
+        .custom_flags(0x0200_0000).open(output.join("wrapper")).unwrap();
     let mut outcome = Outcome::default();
-    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None)).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &archive.path, &mut archive.output, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None)).unwrap();
+    drop(reader);
     let staging = observer.0.lock().unwrap().clone().unwrap();
     assert_ne!(staging, reserved);
     assert!(outcome.cleanup_results.is_empty());
@@ -3860,8 +3878,14 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     let mut children = Outcome::default();
     children.archives.push(nested);
     let observer = Discards(Mutex::default());
+    // This is the share mode used by a directory enumerator. It permits
+    // moving the leaf itself but prevents moving its parent on Windows.
+    use std::os::windows::fs::OpenOptionsExt;
+    let reader = fs::OpenOptions::new().access_mode(1).share_mode(7)
+        .custom_flags(0x0200_0000).open(&leaf).unwrap();
     let names = OutputReservationGuard { registry: Arc::default(), owner: 1 };
-    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &archive.path, &mut archive.output, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
+    drop(reader);
     let destination = numbered(&occupied, 1);
     assert_eq!(archive.output.as_ref(), Some(&destination));
     assert!(names.registry.lock().unwrap().claimed.contains_key(output_key(&destination).as_str()));
@@ -3869,7 +3893,7 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     let published_child = destination.join("child");
     assert_eq!(children.archives[0].output.as_ref(), Some(&published_child));
     assert!(published_child.join("payload.txt").is_file());
-    created.lock().unwrap().rollback(&observer, &mut children).unwrap();
+    created.lock().unwrap().rollback(&observer, &mut children, &mut ShellNotifier::default().branch()).unwrap();
     let discarded = observer.0.lock().unwrap();
     assert!(discarded.contains(&published_child));
     assert!(!discarded.contains(&child));
@@ -3902,19 +3926,20 @@ fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     // failure, distinct from ordinary source-cleanup warnings.
     let held = fs::OpenOptions::new().access_mode(0x1).share_mode(3)
         .custom_flags(0x0200_0000).open(&output).unwrap();
-    let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &mut archive, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
+    let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &archive.path, &mut archive.output, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
     let payload = fs::read(wrapper.join("payload.txt"));
     drop(held);
     fs::remove_dir_all(&output).unwrap();
     fs::remove_file(&source).unwrap();
 
     assert!(!result.unwrap(), "a failed promotion must withhold source cleanup");
+    assert_ne!(outcome.cleanup_results[0].error_code, 0, "retain the Windows rename error");
     outcome.archives.push(archive);
     assert_eq!(outcome.succeeded(), 1);
     assert_eq!(outcome.failed(), 0);
     assert!(!outcome.subtree_complete(), "ancestors must not flatten an unsettled child");
     let mut source_warning = Outcome::default();
-    record_cleanup(&mut source_warning, &source, "delete", Err(io::ErrorKind::PermissionDenied.into()));
+    record_cleanup(&mut source_warning, &source, "delete", io::ErrorKind::PermissionDenied.into());
     assert!(source_warning.subtree_complete(), "source cleanup alone does not block ancestors");
     assert_eq!(outcome.archives[0].output.as_ref(), Some(&output));
     assert_eq!(payload.unwrap(), b"payload");
@@ -4008,7 +4033,9 @@ fn completed_extract_compacts_segments_but_keeps_nested_summary_and_retry_receip
                 archive.partial = partial;
                 archive.failure = failure_kind.map(|kind| {
                     let mut failure = Failure::new(kind, "worker diagnostic");
-                    failure.evidence = worker_evidence(&json!({"failure_stage": "item_extract"}), None);
+                    let mut frame = WorkerResult::default();
+                    frame.failure_stage = "item_extract".into();
+                    failure.evidence = worker_evidence(frame, None);
                     failure
                 });
             }
@@ -4086,7 +4113,7 @@ fn declined_watch_input_retires_without_worker_success_or_cleanup() {
         }], source: DiscoverySource::Detection, context: None,
     };
     let result = Scheduler::new().run(1, Origin::Watch, &request.cancel, |spawner| {
-        run.execute_task(run.register_task(task), 1, 1, None, spawner)
+        run.run_task(task, 1, 1, None, spawner)
     }).unwrap();
     assert!(result.archives.is_empty() && result.errors.is_empty() && result.cleanup_results.is_empty());
     assert!(result.checkpoints.is_empty());
@@ -4197,9 +4224,8 @@ fn streaming_discovery_retry_waits_for_all_initial_cleanup_owners() {
         assert_eq!(task.inputs[0].failure.as_ref().unwrap().kind, FailureKind::MissingVolume);
         let signal = run.initial_owners.get_or_init(Arc::default);
         let mut registration = Some(InitialOwners(signal));
-        let task = run.register_task(task);
         Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
-            let mut execute = run.execute_task(task, 1, request.start_depth, None, spawner);
+            let mut execute = run.run_task(task, 1, request.start_depth, None, spawner);
             let ready = &ready;
             Box::pin(poll_fn(move |cx| {
                 let result = execute.as_mut().poll(cx);

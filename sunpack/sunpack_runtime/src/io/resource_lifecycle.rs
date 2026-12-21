@@ -256,10 +256,6 @@ impl TrackedFile {
         Self::open_with(path, configure_shared_reader)
     }
 
-    pub(crate) fn write_shared(&self, buffer: &[u8]) -> io::Result<()> {
-        let mut file = &self.file;
-        file.write_all(buffer)
-    }
 }
 
 impl Deref for TrackedFile {

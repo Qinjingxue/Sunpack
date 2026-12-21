@@ -78,14 +78,16 @@ void development_entrypoint_contract() {
                     context.data_dir == root.wstring(), "native source layout");
             require(state_path(context) == (root / (L"runtime-" + wide_utf8(context.runtime_id) + L".state")).wstring(),
                     "source launcher and runtime share the state directory");
-            std::ofstream(root / L"sunpack_config.json") << "{\"cli\":{\"language\":\"zh\"}}";
-            require(cli_language_from_config(context) == Language::Zh, "source writable config language");
         }
     }
     // Launcher diagnostics also work before a runtime process exists.
     InstallContext source;
     source.directory = root.wstring();
     source.data_dir = root.wstring();
+    std::ofstream(root / L"sunpack_config.json") <<
+        R"({"meta":{"cli":{"language":"ja"}},"cli":{"groups":[{"language":"ko"}],"language":"\fz\u0068"}})";
+    require(cli_language_from_config(source) == Language::Zh,
+            "launcher selects only the direct cli.language, including JSON escapes");
     const std::pair<const char*, std::string_view> launch_messages[] = {
         {" ZH-tw ", "sunpack 執行階段啟動失敗（Win32 錯誤 2）"},
         {"ja", "sunpack のランタイムを起動できませんでした（Win32 エラー 2）"},

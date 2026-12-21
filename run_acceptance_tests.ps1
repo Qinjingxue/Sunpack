@@ -455,7 +455,7 @@ if (-not (Test-Path -LiteralPath $brokerPath -PathType Leaf)) {
 $watchServiceManager = Join-Path $repoRoot "scripts\manage_test_watch_service.ps1"
 $powerShellHost = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
 $watchServiceRunId = [guid]::NewGuid().ToString("N")
-$watchServiceName = "SunPackWatchBrokerTest_$watchServiceRunId"
+$watchServiceName = "SunPackWatchBrokerTest_${PID}_$watchServiceRunId"
 $watchPipeName = "\\.\pipe\SunPack.WatchBroker.Test.$watchServiceRunId"
 $watchEnvironmentNames = @(
     "SUNPACK_WATCH_BROKER_SERVICE_NAME",

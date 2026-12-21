@@ -5,9 +5,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-$testTempRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot ".sunpack-test-tmp"))
+$testTempRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot ".cache\test-vhd"))
 $testServicePrefix = "SunPackWatchBrokerTest_"
-$testServicePattern = '^SunPackWatchBrokerTest_[0-9a-fA-F]{32}$'
 $script:CleanupFailures = 0
 
 . (Join-Path $PSScriptRoot "test_elevation.ps1")
@@ -19,7 +18,8 @@ if ($null -ne $elevatedExitCode) {
 function Remove-StaleWatchBrokerServices {
     $services = @(Get-Service -Name ("{0}*" -f $testServicePrefix) -ErrorAction SilentlyContinue)
     foreach ($service in $services) {
-        if ($service.Name -notmatch $testServicePattern) {
+        if ($service.Name -notmatch '^SunPackWatchBrokerTest_([0-9]+)_[0-9a-f]{32}$' -or
+            (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
             continue
         }
         try {
@@ -46,11 +46,13 @@ function Remove-StaleTestVhds {
         if (-not (Test-Path -LiteralPath $root -PathType Container)) {
             continue
         }
-        # Keep the former space-* names recoverable as well as the current
-        # test's exact volume-label name. Do not sweep unrelated VHD images.
-        $vhdFiles = @(Get-ChildItem -LiteralPath $root -Filter "*.vhdx" -File -Recurse -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like "space-*.vhdx" -or $_.Name -match '^SP[0-9a-fA-F]{12}\.vhdx$' })
-        foreach ($vhdFile in $vhdFiles) {
+        # Only the test owner writes here. A concurrent worker keeps its disk
+        # mounted throughout extraction, outside the DiskPart attachment lock.
+        foreach ($vhdFile in (Get-ChildItem -LiteralPath $root -Filter "SunPackTest_*.vhdx" -File)) {
+            if ($vhdFile.Name -notmatch '^SunPackTest_([0-9]+)_[0-9a-f]{32}\.vhdx$' -or
+                (Get-Process -Id $Matches[1] -ErrorAction SilentlyContinue)) {
+                continue
+            }
             try {
                 if (Get-Command Dismount-DiskImage -ErrorAction SilentlyContinue) {
                     Dismount-DiskImage -ImagePath $vhdFile.FullName -ErrorAction SilentlyContinue | Out-Null

@@ -7,7 +7,7 @@ use super::*;
 fn frames_reject_corruption_and_recover_only_incomplete_tails() {
     let mut bytes = file_header(Kind::TaskWal).to_vec();
     let mut previous_header = file_header(Kind::TaskWal);
-    previous_header[4..6].copy_from_slice(&2u16.to_le_bytes());
+    previous_header[4..6].copy_from_slice(&3u16.to_le_bytes());
     assert!(Reader::new(Cursor::new(previous_header), Kind::TaskWal).is_err());
     append_frame(&mut bytes, &mut Vec::new(), 7, |out| {
         rmp_serde::encode::write(out, &vec!["雪", "payload"]).map_err(invalid)
@@ -56,12 +56,19 @@ fn fragmented_replay_releases_consumed_payload_and_commits_only_complete_transac
     let large = vec![0x5a; crate::io::scratch::MEMORY_BYTES + 17];
     append_frame(&mut bytes, &mut buffer, 2, |out| out.write_all(&large)).unwrap();
     let large_end = bytes.len();
-    let mut framed = Vec::new();
-    append_payload(&mut framed, 2, &large).unwrap();
     assert_eq!(framed_payload_bytes(large.len()), (large_end - first_end) as u64);
-    assert!(framed == bytes[first_end..large_end]);
-    drop(framed);
     append_frame(&mut bytes, &mut buffer, 3, |out| out.write_all(b"last")).unwrap();
+
+    // A fragment that fills up after a preceding short record must retain its
+    // own CRC and length, independent of how the payload was fed to the sink.
+    let mut batched = Vec::new();
+    let mut writer = FrameWriter::new(&mut batched, &mut buffer);
+    writer.append(1, |out| out.write_all(b"first")).unwrap();
+    writer.append(2, |out| large.chunks(3071).try_for_each(|part| out.write_all(part))).unwrap();
+    writer.append(3, |out| out.write_all(b"last")).unwrap();
+    assert_eq!(writer.finish().unwrap(), bytes.len() as u64 - FILE_HEADER_BYTES);
+    assert!(batched == bytes[FILE_HEADER_BYTES as usize..]);
+    drop(batched);
 
     let mut reader = Reader::new(Cursor::new(&bytes), Kind::TaskWal).unwrap();
     let first = reader.next(None).unwrap().unwrap();
@@ -102,13 +109,12 @@ fn fragmented_replay_releases_consumed_payload_and_commits_only_complete_transac
 // independent binary envelope coverage at negligible in-memory cost.
 #[test]
 fn snapshots_stream_and_validate_the_entire_envelope() {
-    type Payload = (Vec<String>, serde_json::Value);
-    let value: Payload = (
-        vec!["雪".repeat(BUFFER_BYTES)],
-        serde_json::json!({"values": [true, null, 3.25]}),
-    );
+    type Payload = (Vec<String>, (bool, Option<u8>, f64));
+    let value: Payload = (vec!["雪".repeat(BUFFER_BYTES)], (true, None, 3.25));
     let mut file = Cursor::new(Vec::new());
-    let len = write_snapshot(&mut file, Kind::TaskSnapshot, 19, &value).unwrap();
+    let len = write_snapshot(&mut file, Kind::TaskSnapshot, 19, |out| {
+        rmp_serde::encode::write(out, &value).map_err(invalid)
+    }).unwrap();
     assert_eq!(len, file.get_ref().len() as u64);
     let (seq, restored): (_, Payload) =
         read_snapshot(file.clone(), Kind::TaskSnapshot).unwrap();

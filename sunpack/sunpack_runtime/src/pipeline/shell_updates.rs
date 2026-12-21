@@ -126,16 +126,15 @@ impl Shared {
                 }
                 std::mem::take(&mut state.directories)
             };
-            let mut paths = directories
-                .into_values()
-                .filter(|path| path.is_dir())
-                .peekable();
+            // The publisher provides settled paths. An existence check here
+            // opens directories concurrently with the next batch's renames.
+            let mut paths = directories.into_values();
             while let Some(directory) = paths.next() {
                 wide.clear();
                 wide.extend(directory.as_os_str().encode_wide().chain(Some(0)));
                 // Send a batch to the shell without forcing delivery per path.
                 let flags = SHCNF_PATHW
-                    | if paths.peek().is_none() {
+                    | if paths.len() == 0 {
                         SHCNF_FLUSHNOWAIT
                     } else {
                         0

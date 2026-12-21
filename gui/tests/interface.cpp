@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <cassert>
 #include <cwchar>
+#include <dwmapi.h>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <unordered_set>
 #include <ui/ui_context.h>
 #include <ui/ui_window.h>
 #include <ui/controls.h>
@@ -126,7 +128,7 @@ void settings_action_contract(const wchar_t* layout) {
     // Markers select by tag index, including when earlier tags have no match.
     TagCollection tags;
     tags.rect={0,0,90,0};
-    tags.SetItems(R"(["first","second","third","fourth"])");
+    tags.SetItems(R"(["first","second","third","fourth"])",nullptr);
     tags.DoLayout();
     tags.SetHighlights({{1,{{0,2,false}}},{3,{{0,2,false}}}},-1);
     tags.SetActiveHighlight(3,0,true);
@@ -391,23 +393,40 @@ ui::UiWindowImpl* date_popup(Application& app) {
     return search.popup;
 }
 
-class DateTestActivation {
-public:
-    DateTestActivation()
-        : hook_(SetWindowsHookExW(WH_CBT,filter,nullptr,GetCurrentThreadId())) {
-        assert(hook_);
-    }
-    ~DateTestActivation() { UnhookWindowsHookEx(hook_); }
-    DateTestActivation(const DateTestActivation&)=delete;
-    DateTestActivation& operator=(const DateTestActivation&)=delete;
-private:
-    static LRESULT CALLBACK filter(int code,WPARAM wp,LPARAM lp) {
-        // The test drives the popup HWND directly. Keep it out of desktop
-        // activation so a foreground switch cannot cancel a synthetic edit.
-        if(code==HCBT_ACTIVATE && date_popup_window(reinterpret_cast<HWND>(wp))) return 1;
+// Drive real HWNDs without exposing test windows or taking desktop input.
+// DWM still composes a cloaked window. Do not change WS_VISIBLE, alpha or
+// the first-present path exercised by the theme and presentation contracts.
+class TestWindows {
+    static LRESULT CALLBACK activation(int code,WPARAM wp,LPARAM lp) {
+        if(code==HCBT_ACTIVATE || (code==HCBT_SETFOCUS && wp)) return 1;
         return CallNextHookEx(nullptr,code,wp,lp);
     }
-    HHOOK hook_;
+    static LRESULT CALLBACK cloak(int code,WPARAM wp,LPARAM lp) {
+        if(code==HC_ACTION) {
+            const auto& msg=*reinterpret_cast<const CWPSTRUCT*>(lp);
+            if(msg.message==WM_CREATE && !(GetWindowLongPtrW(msg.hwnd,GWL_STYLE)&WS_CHILD)) {
+                wchar_t name[64]{};
+                GetClassNameW(msg.hwnd,name,64);
+                if(std::wcscmp(name,L"UiCore_Window")==0 || _wcsicmp(name,L"Static")==0) {
+                    const auto style=GetWindowLongPtrW(msg.hwnd,GWL_EXSTYLE);
+                    SetWindowLongPtrW(msg.hwnd,GWL_EXSTYLE,(style&~WS_EX_APPWINDOW)|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE);
+                    const BOOL hide=TRUE;
+                    DWORD flags=0;
+                    assert(SUCCEEDED(DwmSetWindowAttribute(msg.hwnd,DWMWA_CLOAK,&hide,sizeof(hide))));
+                    assert(SUCCEEDED(DwmGetWindowAttribute(msg.hwnd,DWMWA_CLOAKED,&flags,sizeof(flags))) &&
+                        (flags&DWM_CLOAKED_APP));
+                }
+            }
+        }
+        return CallNextHookEx(nullptr,code,wp,lp);
+    }
+    HHOOK input_=SetWindowsHookExW(WH_CBT,activation,nullptr,GetCurrentThreadId());
+    HHOOK windows_=SetWindowsHookExW(WH_CALLWNDPROC,cloak,nullptr,GetCurrentThreadId());
+public:
+    TestWindows() { assert(input_ && windows_); }
+    ~TestWindows() { UnhookWindowsHookEx(windows_); UnhookWindowsHookEx(input_); }
+    TestWindows(const TestWindows&)=delete;
+    TestWindows& operator=(const TestWindows&)=delete;
 };
 
 ui::UiWindowImpl* open_date(Application& app,const std::string& id,const char* side) {
@@ -464,7 +483,7 @@ void range_config(Application& app,const fs::path& config_path) {
         pump([&]{return state(app.page(),"saveErrors").contains(id);},"Range validation");
     };
     auto lower_bytes=[&](const Json& expected) {
-        pump([&]{return parse_json(setting(app,size)["text"])["min_bytes"]==expected;},
+        pump([&]{return parse_json(setting(app,size)["original"])["min_bytes"]==expected;},
             "Reload saved size bound");
         assert(persisted(size)["min_bytes"]==expected);
     };
@@ -498,7 +517,6 @@ void range_config(Application& app,const fs::path& config_path) {
         std::cout<<"Date picker animation and interaction require the input desktop.\n";
         return;
     }
-    DateTestActivation activation;
     auto* popup=open_date(app,date,"lower");
     auto popup_hwnd=popup->Handle();
     BYTE alpha=0;
@@ -883,6 +901,44 @@ void password_history(Application& app,const fs::path& dir) {
         assert_aligned(preview,text_position(id,"password-input-"),"Editing password");
         click(app,"passwordSearch");
     }
+    // A single global replacement keeps its mounted row. If another writer
+    // then changes only the flag, identical-looking rows must get separate
+    // identities and an outstanding edit must not overwrite either of them.
+    const auto id=rows.at(0).at("id").get<std::string>();
+    auto start_edit=[&](const wchar_t* text) {
+        click(app,("password-text-"+id).c_str());
+        focus(app,"password-input-"+id);
+        replace_text(app.window(),text);
+    };
+    const auto literal=LR"({"value":"edited"})";
+    start_edit(literal);
+    finish_input(app);
+    auto snapshot=state(app.page(),"passwords").at("rows");
+    if(snapshot.front()["id"]!=id || snapshot.front()["value"]!=utf8(literal))
+        throw std::runtime_error("A global replacement lost the row or reinterpreted its text");
+    start_edit(L"pending edit");
+    auto external=read_json(path);
+    auto& records=external["passwords"];
+    auto edited=std::find_if(records.begin(),records.end(),[&](const Json& row){return row.at("value")==utf8(literal);});
+    if(edited==records.end()) throw std::runtime_error("Missing committed row");
+    (*edited)["enabled"]=false;
+    auto duplicate=*edited;
+    records.push_back(duplicate);
+    atomic_write(path,external.dump());
+    pump([&]{return state(app.page(),"passwords").at("rows").size()==records.size();},"Refresh changed password flags");
+    snapshot=state(app.page(),"passwords").at("rows");
+    std::unordered_set<std::string> changed;
+    for(const auto& row:snapshot) if(row.at("value")==utf8(literal)) changed.insert(row.at("id").get<std::string>());
+    if(changed.size()!=2 || changed.count(id)) throw std::runtime_error("Distinct duplicate rows reused a stale editor identity");
+    ui_window_focus_widget(app.window(),0);
+    pump([&]{
+        auto drafts=state(app.page(),"passwordDrafts");
+        return drafts.contains(id) && drafts.at(id).at("error").is_object();
+    },"Reject stale password edit");
+    if(state(app.page(),"passwordDrafts").at(id).at("error").at("source")!="passwordChanged" || read_json(path)!=external)
+        throw std::runtime_error("A stale edit overwrote a concurrent change");
+    click(app,("discard-password-"+id).c_str());
+
     click(app,"recentSuccessHistory");
     pump([&]{return state(app.page(),"passwords")["scope"]=="@recent";},"Return to recently successful passwords");
     click(app,"selectAllPasswords");
@@ -925,7 +981,7 @@ void roots_and_passwords(Application& app,const fs::path& dir) {
     auto disk_root=[&](const std::string& output) {
         auto roots=read_roots(root_path);
         return std::any_of(roots.begin(),roots.end(),[&](const auto& entry){
-            return entry.input==root && entry.output==output;
+            return entry.input==root && entry.settings.output==output;
         });
     };
 
@@ -936,9 +992,16 @@ void roots_and_passwords(Application& app,const fs::path& dir) {
     assert(new_card);
     gui_test::same_color(new_card->bgColor,window(app).Root()->FindById("rootTableHeader")->bgColor);
     focus(app,"root-input-input-"+new_root);
-    assert(ui_debug_type_text(app.window(),root.c_str())==0);
+    // Submit again before the relative input's first receipt arrives. The
+    // queued edit must target the canonical row under the package root.
+    assert(ui_debug_type_text(app.window(),L"..\\new-root")==0);
+    assert(ui_page_call_json(app.page(),"finishRootCell","{}")==0);
+    auto next=state(app.page(),"rootDrafts").at(new_root);
+    assert(next["pending"]==true && next["original"]=="");
+    next["output"]="queued";
+    assert(ui_page_call_json(app.page(),"commitRoots",Json::array({next}).dump().c_str())==0);
     finish_input(app);
-    assert(disk_root({}) && !fs::exists(root));
+    assert(disk_root("queued") && root_row_id(app,root)==new_root && !fs::exists(root));
 
     // Exercise the observer's missing-file path after a successful GUI add.
     // Keeping the name absent also checks the settled empty-list behavior.
@@ -1084,7 +1147,7 @@ void roots_and_passwords(Application& app,const fs::path& dir) {
     auto* hit=window(app).Root()->HitTest(remove.right-2,(remove.top+remove.bottom)/2);
     assert(hit && hit->id=="delete-root-"+root_id);
     screenshot(app.window(),L"roots-narrow.png");
-    assert(!read_roots(root_path).back().enabled);
+    assert(!read_roots(root_path).back().settings.enabled);
     assert(ui_page_call_json(app.page(),"searchRoots",R"("new-root")")==0);
     assert(state(app.page(),"shownRootRows").size()==1);
     click(app,"selectAllRoots");
@@ -1166,14 +1229,14 @@ ui::Widget* active_find_widget(ui::Widget* root) {
 void task_history(Application& app,const fs::path& dir) {
     constexpr int total=201;
     auto history_path=dir/".sunpack_watch"/"events.json";
-    std::string events;
+    std::vector<Json> events; events.reserve(total);
     for(int i=0;i<total;++i) {
         auto path=utf8((dir/"history"/(i?"task-"+std::to_string(i)+".001":"task-0-task-0.001")).wstring());
         Json event={{"event","done"},{"path",path},{"ts",1792401342+i}};
         if(!i) event["group"]={{"multipart",true},{"members",{utf8((dir/"history"/"task-0-volume.002").wstring())}}};
-        events+=event.dump()+"\n";
+        events.push_back(std::move(event));
     }
-    publish_events(history_path,events);
+    publish_events(history_path,std::move(events));
 
     auto rows=[&]{return state(app.page(),"tasks")["rows"];};
     auto search=[&](const std::string& query) {
@@ -1201,8 +1264,8 @@ void task_history(Application& app,const fs::path& dir) {
     auto manifest=read_json(history_path);
     auto boundary=rows()[99]["id"];
     navigate(app,"tabPasswords","passwords");
-    publish_events(history_path,Json{{"event","done"},{"path",utf8((dir/"newest.001").wstring())},
-        {"ts",1792402000}}.dump()+"\n",manifest["runs"]);
+    publish_events(history_path,{Json{{"event","done"},{"path",utf8((dir/"newest.001").wstring())},
+        {"ts",1792402000}}},manifest["runs"]);
     navigate(app,"tabTasks","tasks");
     pump([&]{return !rows().empty() && rows()[0]["name"]=="newest.001";},"Refresh loaded history");
     assert(rows().size()==200 && rows()[100]["id"]==boundary);
@@ -1247,7 +1310,7 @@ void task_history(Application& app,const fs::path& dir) {
         if(phase>=2) members.push_back(utf8((dir/"shared.chunk2.opaque").wstring()));
         Json value={{"event",phases[phase].first},{"task_id","encrypted-group"},{"path",utf8(path.wstring())},
             {"ts",1792403000+phase},{"group",{{"path",utf8(path.wstring())},{"members",members},{"multipart",true}}}};
-        publish_events(history_path,value.dump()+"\n");
+        publish_events(history_path,{value});
         pump([&]{
             const auto visible=rows();
             return visible.size()==1 && visible[0]["id"]=="encrypted-group" &&
@@ -1419,7 +1482,7 @@ int fake_cli(int argc,wchar_t** argv) {
     }
     if(args==Json::array({"watch","relog"}))
         publish_events(dir/".sunpack_watch"/"events.json",
-            Json{{"event","done"},{"path",utf8((dir/"recovered.001").wstring())}}.dump()+"\n");
+            {Json{{"event","done"},{"path",utf8((dir/"recovered.001").wstring())}}});
     std::cout<<args.dump();
     return 0;
 }
@@ -1431,10 +1494,11 @@ int wmain(int argc,wchar_t** argv) {
     const std::wstring mode=argc>1?argv[1]:L"--acceptance";
     if(mode==L"--settings-actions" && argc==3) { settings_action_contract(argv[2]); return 0; }
     if(mode==L"--script-errors") { script_error_contracts(); return 0; }
+    if(mode==L"--fake-cli") return fake_cli(argc,argv);
+    TestWindows windows;
     if(mode==L"--startup-failure") return startup_failure_contract();
     if(mode==L"--rendering-presentation") return rendering_presentation_contracts();
     if(mode==L"--theme" || mode==L"--theme-session") return theme_contracts(argc,argv);
-    if(mode==L"--fake-cli") return fake_cli(argc,argv);
     if(mode==L"--runtime-status" && argc==4) return runtime_status_contract(argv[2],argv[3]);
 
     const bool acceptance=mode==L"--acceptance";
@@ -1476,7 +1540,7 @@ int wmain(int argc,wchar_t** argv) {
         atomic_write(dir/"builtin_passwords.json",R"({"passwords":[{"value":"  #中文  ","enabled":true}],"clipboard_history":["history"],"recent_success_history":["recent-key"]})");
         atomic_write(dir/"sunpack_watch_roots.txt",utf8(dir.wstring())+" | | false | false | false | true\n");
         publish_events(dir/".sunpack_watch"/"events.json",
-            Json{{"event","done"},{"path",utf8((dir/"carrier.001").wstring())}}.dump()+"\n");
+            {Json{{"event","done"},{"path",utf8((dir/"carrier.001").wstring())}}});
 
         Options options;
         options.data_dir=dir;

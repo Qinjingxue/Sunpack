@@ -135,11 +135,13 @@ Windows 錯誤視窗會依 `cli.language` 列出已移除的規則和檔案系�
 
 封存檔發現一次產生執行計劃。舊 Direct-file 二次規劃、流報告快取及 `analysis.modules` 開關已刪除。Deep 在每個解壓縮輪次透過完整檔案 Embedded 掃描發現封存檔，普通模式保留快速發現流程；兩者重用現有密碼與分卷解析。共用分析快取仍為 64 MiB，worker 單任務緩沖預算仍為 32 MiB，獨立讀取保留既有快取同步和資源生命週期保護。已刪除的 `input_planning`、`analysis.shared_cache_mb`、`analysis.max_concurrent_reads` 和 `performance.worker.job_buffer_budget_bytes` 參數仍不保留執行階段相容路徑。
 
-原生 worker 和 Python 階段執行緒容量始終採用現有自動策略。佇列上限固定為內部參數 4096，保留原有背壓。記憶體預留自動計算為 128 MiB 加上每個名義 CPU 配額 16 MiB。磁碟空間不足暫停/復原及閒置快取維護始終開啟；`watch.runtime_cache_cleanup_idle_seconds` 仍可設定，預設 10 秒，繼續按事件和截止時間喚醒，不新增閒置輪詢。寫入執行緒由原生 worker 內部管理，預設每卷 4 個。
+SunPack 自動調整 worker 和 Rust 執行緒集區的並行度，佇列上限為 4096 個工作。記憶體預留為 128 MiB 加上每個名義 CPU 配額 16 MiB。每個磁碟區預設使用 4 個寫入執行緒。磁碟空間不足時自動暫停，空間恢復後繼續。
+
+Watch 未執行時，CLI 處理程序預設閒置 15 秒後結束。`performance.persistent_server_idle_seconds` 可設為秒數，`0` 表示工作完成後立即結束，`null` 表示保持常駐。缺少設定或格式錯誤時恢復預設值。`watch.runtime_cache_cleanup_idle_seconds` 控制 CLI 和 Watch 的閒置快取清理，預設 10 秒。秒數請使用不含引號的 JSON 數字。
 
 兩個剪貼簿開關和歷史上限已複製到一般設定，進階範本中也保留。這兩個開關獨立：關閉目前剪貼簿密碼使用不等於關閉 Watch 歷史擷取；兩者都關閉也不會刪除已儲存歷史。歷史以明文儲存在 `builtin_passwords.json`。
 
-失敗報告僅按 `watch.toast_report_retention_days` 保留，數量上限、位元組預算及詳情截斷均已移除。批次詳情由原生程式碼流式寫入磁碟，使用固定緩沖和惰性失敗檢視，不拼接大錯誤文字、不複製整棵失敗樹，也不產生完整逸出 JSON 大型字串。報告任務重用現有工作排程，編碼和 I/O 時釋放 GIL，寫入磁碟不持有通知狀態鎖；取消會等待寫入退出並清理未完成檔案。這裡約束的是報告編碼的額外記憶體，不是解壓縮流程已經持有的診斷和原生清單；遍歷仍需要與巢狀深度成正比的空間。新報告寫入時清理過期報告和遺留臨時報告，不新增定時器。
+執行階段會按需讀取既有的失敗記錄，用固定緩衝區將報告串流寫入磁碟。寫入期間不持有通知狀態鎖，取消時會等待寫入結束並清理未完成的檔案。走訪堆疊的用量隨巢狀深度增加。寫入新報告時，SunPack 會依 `watch.toast_report_retention_days` 清理過期報告和遺留的暫存檔。
 
 狀態固定放在可寫資料目錄下的 `.sunpack_watch`，安裝版即 `%ProgramData%\SunPack\.sunpack_watch`，CLI、Watch、GUI 共用。不再提供狀態目錄設定或執行階段切換機制。
 

@@ -1,4 +1,5 @@
 //! Offline input adapter for the real Watch capture and admission methods.
+use serde_json::{json, Value};
 use super::*;
 use crate::postprocess::FileBaseline;
 use std::cell::RefCell;
@@ -163,7 +164,7 @@ fn replay(base: &Path, input: Replay) -> Value {
         .options
         .as_ref()
         .unwrap()
-        .catalog_update(&scheduler.catalog, scope, None)
+        .catalog_update(&scheduler.catalog, scope, None, CatalogUpdate::Inventory)
         .unwrap();
     let indices = paths
         .iter()

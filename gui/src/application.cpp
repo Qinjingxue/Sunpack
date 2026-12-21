@@ -54,7 +54,7 @@ bool copy_text(HWND owner,const std::wstring& text) {
 bool rule_editor(std::string_view editor) { return editor=="rule_list" || editor=="view_list"; }
 void update_tags(TagCollection& tags,const std::string& id,const std::string& original,const Json& drafts) {
     auto draft=drafts.find(id);
-    tags.SetItems(draft==drafts.end()?original:(*draft)["text"].get_ref<const std::string&>());
+    tags.SetItems(original,draft==drafts.end()?nullptr:&draft->at("items"));
 }
 // Keep host messages outside Core UI's startup/render message range.
 constexpr UINT Dispatch = WM_APP + 0x401, Update = WM_APP + 0x402, DateResult = WM_APP + 0x403, TaskRange = WM_APP + 0x404;
@@ -189,15 +189,12 @@ void Application::request_stop() {
     SetEvent(stop_);
     cv_.notify_all();
 }
-void Application::publish(Json patch) {
-    Json retired_password_delta;
+void Application::publish(Json patch,std::optional<SaveAck> ack) {
     std::lock_guard<std::mutex> lock(mutex_);
     if(stopping_) return;
-    // A later full snapshot supersedes previous incremental updates.
-    if(patch.contains("passwords")) if(auto delta=pending_.find("passwordDelta");delta!=pending_.end()) {
-        retired_password_delta.swap(*delta);
-        pending_.erase(delta);
-    }
+    // A full snapshot supersedes any pending single-row replacement.
+    if(ack) pending_ack_=std::move(ack);
+    if(patch.contains("passwords") && pending_ack_) pending_ack_->delta=false;
     if(patch.contains("tasks") && pending_.contains("tasks") &&
         patch["tasks"]["generation"]==pending_["tasks"]["generation"] && pending_["tasks"].value("reset",false))
         patch["tasks"]["reset"]=true;
@@ -205,252 +202,240 @@ void Application::publish(Json patch) {
     for(auto it=patch.begin();it!=patch.end();++it) pending_[it.key()].swap(it.value());
     if(!notified_) { notified_=true; PostMessageW(hwnd_,Update,0,0); }
 }
-Json Application::localized_error(const std::string& message) const {
-    if(message.empty()) return "";
-    return {{"source",message},{"text",translated_error(message,page_value(page_,"language").get<std::string>())}};
+Json Application::localized_error(const std::exception& error) const {
+    return Diagnostic::from(error).display(page_value(page_,"language").get<std::string>());
 }
-void Application::set_error(const char* field,const std::string& message) {
-    auto encoded=localized_error(message).dump(); ui_page_set_json(page_,field,encoded.c_str());
+void Application::action_error(const Json& message) {
+    auto encoded=message.dump(); ui_page_set_json(page_,"actionError",encoded.c_str());
 }
-void Application::save_error(const std::string& key,const std::string& message) {
+void Application::save_error(const std::string& key,const Json& message) {
     auto errors=page_value(page_,"saveErrors");
-    if(message.empty()) { if(!errors.erase(key)) return; }
-    else errors[key]=localized_error(message);
+    if(message.is_null() || message=="") { if(!errors.erase(key)) return; }
+    else errors[key]=message;
     auto encoded=errors.dump(); ui_page_set_json(page_,"saveErrors",encoded.c_str());
 }
 void Application::refresh_error_texts() {
     auto language=page_value(page_,"language").get<std::string>();
     auto refresh=[&](Json& error) {
-        if(error.is_object() && error.contains("source")) error["text"]=translated_error(error["source"].get<std::string>(),language);
+        if(!error.is_object() || !error.contains("source")) return false;
+        Diagnostic message{error.value("kind",Diagnostic::Key),error["source"].get<std::string>(),error.value("code",uint64_t{})};
+        error["text"]=message.translate(language);
+        return true;
     };
     auto errors=page_value(page_,"saveErrors");
-    for(auto& error:errors) refresh(error);
-    auto encoded=errors.dump(); ui_page_set_json(page_,"saveErrors",encoded.c_str());
-    for(auto field:{"actionError"}) {
-        auto error=page_value(page_,field); refresh(error);
-        encoded=error.dump(); ui_page_set_json(page_,field,encoded.c_str());
+    if(!errors.empty()) {
+        for(auto& error:errors) refresh(error);
+        auto encoded=errors.dump(); ui_page_set_json(page_,"saveErrors",encoded.c_str());
     }
+    auto action=page_value(page_,"actionError");
+    if(refresh(action)) action_error(action);
 }
 bool Application::field_pending(const std::string& id) const {
-    auto match=[&](const Json& job){return job.is_object() && job.value("kind",std::string())=="config" && job.value("key",std::string())==id;};
+    auto match=[&](const SaveJob& job){
+        auto field=std::get_if<ConfigEdit>(&job);
+        return field && field->pointer==id;
+    };
     return (active_save_ && match(*active_save_)) || std::any_of(saves_.begin(),saves_.end(),match);
 }
 void Application::save_field(const std::string& id,Json draft,const std::string& type,bool datetime_range) {
     try {
-        Json edit={{"pointer",id},{"original",std::move(draft.at("original"))},
-            {"type",type},{"text",std::move(draft.at("text"))},{"boolean",std::move(draft.at("boolean"))}};
+        ConfigEdit edit{id,std::move(draft.at("original").get_ref<std::string&>()),type};
         if(draft.contains("range")) {
-            auto draft_text=std::move(edit["text"]);
-            edit["text"]=range_configuration(draft["range"],datetime_range).dump();
-            edit["draftText"]=std::move(draft_text);
-        }
-        queue_save(Json{{"kind","config"},{"key",id},{"field",std::move(edit)}});
-    } catch(const std::exception& e) { save_error(id,e.what()); }
+            edit.range=std::move(draft.at("range"));
+            edit.value=range_configuration(edit.range,datetime_range);
+        } else edit.value=std::move(draft.at(type=="boolean"?"boolean":type=="array"?"items":"text"));
+        queue_save(std::move(edit));
+    } catch(const std::exception& e) { save_error(id,localized_error(e)); }
 }
-void Application::queue_save(Json job) {
-    const auto kind=job.at("kind").get<std::string>();
-    if(kind!="config" && kind!="passwords" && kind!="roots" && kind!="collection") return;
-    const auto& key=job.at("key");
-    if(kind=="config") save_error(key.get_ref<const std::string&>(),"");
-    auto previous=std::find_if(saves_.begin(),saves_.end(),[&](const Json& queued){return queued["kind"]==kind && queued["key"]==key;});
-    if(previous!=saves_.end() && kind=="roots") {
-        // A later edit to the first row must not drop the other rows of an
-        // already queued atomic paste. Replace only overlapping row values.
-        for(auto [field,id]:{std::pair<const char*,const char*>{"edits","row"},{"snapshot","id"}}) {
-            auto& items=(*previous)[field];
-            auto& updates=job[field];
-            // A single edited row only needs one scan of the queued paste.
-            if(updates.size()==1) {
-                auto& update=updates.front();
-                const auto& row_key=update.at(id);
-                auto found=std::find_if(items.begin(),items.end(),[&](const Json& item){return item.at(id)==row_key;});
-                if(found==items.end()) items.push_back(std::move(update)); else *found=std::move(update);
-                continue;
-            }
+void Application::queue_save(SaveJob job) {
+    const auto* field=std::get_if<ConfigEdit>(&job);
+    const auto* password=std::get_if<PasswordEdit>(&job);
+    auto* roots=std::get_if<RootEdits>(&job);
+    if(field) save_error(field->pointer,"");
+    auto previous=std::find_if(saves_.begin(),saves_.end(),[&](const SaveJob& queued){
+        if(queued.index()!=job.index()) return false;
+        if(field) return std::get<ConfigEdit>(queued).pointer==field->pointer;
+        if(password) return std::get<PasswordEdit>(queued).id==password->id;
+        return roots && std::get<RootEdits>(queued).front().id==roots->front().id;
+    });
+    if(previous!=saves_.end() && roots) {
+        // Replacing the first edit of a pending paste must retain its other rows.
+        auto& items=std::get<RootEdits>(*previous);
+        if(roots->size()==1) items.front()=std::move(roots->front());
+        else {
             std::unordered_map<std::string,size_t> positions;
-            positions.reserve(items.size()+updates.size());
-            for(size_t i=0;i<items.size();++i) positions.try_emplace(items[i].at(id).get_ref<const std::string&>(),i);
-            for(auto& update:updates) {
-                auto [position,inserted]=positions.try_emplace(update.at(id).get_ref<const std::string&>(),items.size());
+            positions.reserve(items.size()+roots->size());
+            for(size_t i=0;i<items.size();++i) positions.try_emplace(items[i].id,i);
+            for(auto& update:*roots) {
+                auto [position,inserted]=positions.try_emplace(update.id,items.size());
                 if(inserted) items.push_back(std::move(update)); else items[position->second]=std::move(update);
             }
         }
     } else if(previous!=saves_.end()) *previous=std::move(job); else saves_.push_back(std::move(job));
-    start_save();
+    start_save(field!=nullptr);
 }
-void Application::start_save() {
+void Application::start_save(bool refresh_fields) {
     if(!active_save_ && !saves_.empty()) {
-        active_save_=std::make_shared<const Json>(std::move(saves_.front())); saves_.pop_front();
+        active_save_=std::make_shared<const SaveJob>(std::move(saves_.front())); saves_.pop_front();
         { std::lock_guard<std::mutex> lock(mutex_); commands_.emplace_back(active_save_); }
         cv_.notify_one();
     }
+    if(!refresh_fields) return;
     Json pending=Json::array();
-    auto include=[&](const Json& job) {
-        if(job.at("kind")=="config") pending.push_back(job["key"]);
+    auto include=[&](const SaveJob& job) {
+        if(auto field=std::get_if<ConfigEdit>(&job)) pending.push_back(field->pointer);
     };
     if(active_save_) include(*active_save_);
     for(const auto& job:saves_) include(job);
     auto text=pending.dump(); ui_page_set_json(page_,"pendingFields",text.c_str());
 }
-void Application::acknowledge_save(const Json& ack) {
-    const auto& job=*active_save_; auto kind=job.at("kind").get<std::string>();
-    bool ok=ack.at("ok").get<bool>();
-    if(kind=="collection") {
+void Application::acknowledge_save(SaveAck& ack) {
+    const auto& job=*active_save_;
+    const bool ok=ack.error.is_null();
+    if(std::holds_alternative<PasswordSelection>(job)) {
         ui_page_set_bool(page_,"collectionPending",false);
-        if(!ok) set_error("actionError",ack.at("error").get<std::string>());
-        active_save_.reset();
+        if(!ok) action_error(ack.error);
         return;
     }
-    if(kind=="roots") {
+    // The acknowledgement owns the old and new rows throughout this dispatch.
+    std::unordered_map<const Json*,const Json*,RecordHash,RecordEqual> changed;
+    if(ok && !ack.rebases.empty() && (std::holds_alternative<PasswordEdit>(job) || !saves_.empty()))
+        for(const auto& group:ack.rebases)
+            for(const auto& previous:group.at("originals")) changed.emplace(&previous,&group.at("record"));
+    if(const auto* roots=std::get_if<RootEdits>(&job)) {
         Json records=Json::array(),pending=Json::array();
         Json removed_scopes=Json::array();
         if(ok) {
             std::unordered_set<std::wstring> removed;
-            for(auto& edit:job.at("edits")) if(edit.at("operation")=="delete") {
-                auto path=edit.at("original").get<std::string>();
-                removed_scopes.push_back(path); removed.insert(path_key(wide(path)));
-            }
-            std::unordered_map<std::string_view,size_t> rebased;
-            std::vector<std::string> rebased_records;
-            if(!saves_.empty() && ack.contains("passwordRebases")) {
-                for(const auto& group:ack.at("passwordRebases")) if(!group.at("record").is_null()) {
-                    for(const auto& previous:group.at("originals"))
-                        rebased.emplace(previous.get_ref<const std::string&>(),rebased_records.size());
-                    rebased_records.push_back(group.at("record").dump());
-                }
+            for(size_t i=0;i<roots->size();++i) if(ack.roots[i].cleared_scope) {
+                const auto& path=(*roots)[i].expected->input;
+                removed_scopes.push_back(path);
+                if(!saves_.empty()) removed.insert(fold_path(wide(path)));
             }
             for(auto it=saves_.begin();it!=saves_.end();) {
-                if((*it)["kind"]!="passwords") { ++it; continue; }
-                auto& edit=(*it)["edit"];
-                auto scope=edit.value("scope",std::string());
-                if(!scope.empty() && removed.count(path_key(wide(scope)))) {
+                auto* edit=std::get_if<PasswordEdit>(&*it);
+                if(!edit) { ++it; continue; }
+                if(!removed.empty() && !edit->scope.empty() && removed.count(fold_path(wide(edit->scope)))) {
                     it=saves_.erase(it); continue;
                 }
-                auto found=rebased.find(edit.at("original").get_ref<const std::string&>());
-                if(found!=rebased.end()) edit["original"]=rebased_records[found->second];
+                auto found=changed.find(&edit->original);
+                if(found!=changed.end() && !found->second->is_null()) edit->original=*found->second;
                 ++it;
             }
         }
-        std::unordered_multimap<std::string_view,Json*> queued_rows;
-        for(auto& queued:saves_) if(queued["kind"]==kind) for(auto& edit:queued["edits"]) {
-            const auto& id=edit.at("row");
-            pending.push_back(id);
-            if(ok) queued_rows.emplace(id.get_ref<const std::string&>(),&edit);
+        std::unordered_multimap<std::string_view,RootEdit*> queued_rows;
+        for(auto& queued:saves_) if(auto batch=std::get_if<RootEdits>(&queued)) for(auto& edit:*batch) {
+            pending.push_back(edit.id);
+            if(ok) queued_rows.emplace(edit.id,&edit);
         }
-        if(ok) for(auto& edit:job.at("edits")) {
-            const auto& id=edit.at("row").get_ref<const std::string&>();
-            bool remove=edit.at("operation")=="delete";
-            auto input=remove?std::string():utf8(resolve_path(wide(edit.at("input").get<std::string>()),options_.root_base()).wstring());
-            auto output=edit.at("output").get<std::string>(); auto first=output.find_first_not_of(" \t\r\n");
-            output=first==std::string::npos?"":output.substr(first,output.find_last_not_of(" \t\r\n")-first+1);
-            records.push_back({{"id",id},{"input",input},{"identity",remove?std::string():utf8(path_key(wide(input)))},{"output",output},{"deep",edit.at("deep")},{"recursive",edit.value("recursive",false)},{"enabled",edit.value("enabled",true)},{"remove",remove}});
-            auto [first_match,end]=queued_rows.equal_range(id);
+        for(size_t i=0;i<roots->size();++i) {
+            const auto& edit=(*roots)[i];
+            auto& row=records.emplace_back();
+            row["id"]=edit.id;
+            if(!ok) continue;
+            auto& result=ack.roots[i];
+            const auto& settings=edit.value.settings;
+            auto [first_match,end]=queued_rows.equal_range(edit.id);
             for(auto match=first_match;match!=end;++match) {
                 auto& next=*match->second;
-                next["original"]=input;
-                next["expected"]=remove?Json():Json{{"output",output},{"deep",edit["deep"]},{"recursive",edit.value("recursive",false)},{"enabled",edit.value("enabled",true)}};
-                if(next["operation"]=="delete") next["input"]=input;
-                else next["operation"]=remove?"addMany":"save";
+                if(edit.remove) next.expected.reset();
+                else next.expected=RootDraft{result.input,settings};
             }
+            if(result.input!=edit.value.input) row["submittedInput"]=edit.value.input;
+            row["input"]=std::move(result.input);
+            row["identity"]=std::move(result.identity);
+            row["output"]=settings.output;
+            row["deep"]=settings.deep;
+            row["recursive"]=settings.recursive;
+            row["enabled"]=settings.enabled;
+            row["remove"]=edit.remove;
         }
-        if(!ok) set_error("actionError",ack.at("error").get<std::string>());
-        auto reply=Json{{"snapshot",job.at("snapshot")},{"ok",ok},
-            {"records",std::move(records)},{"pending",std::move(pending)}};
+        if(!ok) action_error(ack.error);
+        auto reply=Json{{"ok",ok},{"records",std::move(records)},{"pending",std::move(pending)}};
         reply["removedPasswordScopes"]=std::move(removed_scopes);
-        reply["passwordRebases"]=ack.value("passwordRebases",Json::array());
+        reply["passwordRebases"]=std::move(ack.rebases);
         auto encoded=reply.dump();
         if(ui_page_call_json(page_,"rootSaved",encoded.c_str())!=0) throw std::runtime_error("uiBindingFailed");
-        active_save_.reset(); return;
-    }
-    if(kind=="passwords") {
-        const auto& edit=job.at("edit");
-        const bool removed=ok && ack.at("passwordOriginal").get<std::string>().empty();
-        std::string original;
-        Json rebases=Json::array(),row_rebases=Json::array();
-        if(ok) {
-            struct Rebase { const Json* record; std::string original; };
-            std::vector<Rebase> records;
-            std::unordered_map<std::string_view,size_t> changed;
-            for(auto& group:ack.at("passwordRebases")) {
-                const auto& record=group.at("record");
-                const auto index=records.size();
-                records.push_back({&record,record.is_null()?std::string():record.dump()});
-                for(auto& previous:group.at("originals")) changed.emplace(previous.get_ref<const std::string&>(),index);
-            }
-            // Merging another directory into a shared password also changes
-            // the baseline of already queued edits in its other directories.
-            if(!changed.empty()) {
-                for(auto it=saves_.begin();it!=saves_.end();) {
-                    auto& queued=*it;
-                    if(queued["kind"]!=kind || queued["key"]==job["key"]) { ++it; continue; }
-                    auto& pending_edit=queued["edit"];
-                    auto found=changed.find(pending_edit["original"].get_ref<const std::string&>());
-                    if(found==changed.end()) { ++it; continue; }
-                    auto& rebase=records[found->second];
-                    bool missing=!password_matches_scope(*rebase.record,pending_edit.value("scope",std::string()));
-                    auto& operation=pending_edit["operation"];
-                    if(missing && (operation=="delete" || operation=="removeScope")) { it=saves_.erase(it); continue; }
-                    pending_edit["original"]=missing?std::string():rebase.original;
-                    if(missing) operation="addMany";
-                    ++it;
-                }
-                std::unordered_set<std::string_view> pending_keys;
-                for(const auto& queued:saves_) if(queued["kind"]==kind)
-                    pending_keys.insert(queued["key"].get_ref<const std::string&>());
-                auto drafts=page_value(page_,"passwordDrafts");
-                const auto& active_key=job.at("key").get_ref<const std::string&>();
-                for(auto it=drafts.begin();it!=drafts.end();++it) {
-                    if(it.key()==active_key) continue;
-                    const auto& previous=it.value().at("original").get_ref<const std::string&>();
-                    auto found=changed.find(previous); if(found==changed.end()) continue;
-                    auto& rebase=records[found->second];
-                    bool missing=!password_matches_scope(*rebase.record,it.value().value("scope",std::string()));
-                    rebases.push_back({{"key",it.key()},{"previous",previous},{"original",missing?std::string():rebase.original},
-                        {"removed",missing},{"pending",pending_keys.count(it.key())!=0}});
-                }
-                auto scope=page_value(page_,"passwordScope").get<std::string>();
-                if(!password_history_key(scope)) for(size_t i=0;i<records.size();++i) if(password_matches_scope(*records[i].record,scope))
-                    row_rebases.push_back({{"originals",ack["passwordRebases"][i]["originals"]},{"original",records[i].original}});
-            }
-            original=ack.at("passwordOriginal").get<std::string>();
-            if(removed) saves_.erase(std::remove_if(saves_.begin(),saves_.end(),[&](const Json& queued) {
-                return queued["kind"]==kind && queued["key"]==job["key"] && (queued["edit"]["operation"]=="delete" || queued["edit"]["operation"]=="removeScope");
-            }),saves_.end());
-            for(auto& queued:saves_) if(queued["kind"]==kind && queued["key"]==job["key"] && queued["edit"]["original"]==edit["original"]) {
-                queued["edit"]["original"]=original;
-                if(removed) queued["edit"]["operation"]="addMany";
-                else if(queued["edit"]["operation"]=="addMany") queued["edit"]["operation"]="replace";
-                if(queued["edit"]["values"]==edit["values"] && edit["values"].size()>1)
-                    queued["edit"]["values"]=Json::array({edit["value"]});
-            }
-        }
-        bool pending=std::any_of(saves_.begin(),saves_.end(),[&](const Json& queued){return queued["kind"]==kind && queued["key"]==job["key"];});
-        auto reply=Json{{"key",job["key"]},{"snapshot",job["snapshot"]},{"ok",ok},{"error",localized_error(ack.at("error").get_ref<const std::string&>())},
-            {"original",original},{"pending",pending},{"removed",removed},{"rebases",std::move(rebases)},{"rowRebases",std::move(row_rebases)}};
-        auto encoded=reply.dump();
-        if(ui_page_call_json(page_,"passwordSaved",encoded.c_str())!=0) throw std::runtime_error("passwordBindingFailed");
-        active_save_.reset();
         return;
     }
-    save_error(job["key"].get_ref<const std::string&>(),ack.at("error"));
+    if(const auto* edit=std::get_if<PasswordEdit>(&job)) {
+        const auto& original=ack.original;
+        const bool removed=ok && original.is_null();
+        bool pending=false;
+        Json rebases=Json::array(),row_rebases=Json::array();
+        std::unordered_set<std::string_view> pending_keys;
+        for(auto it=saves_.begin();it!=saves_.end();) {
+            auto* queued=std::get_if<PasswordEdit>(&*it);
+            if(!queued) { ++it; continue; }
+            if(queued->id==edit->id) {
+                if(removed && queued->remove) { it=saves_.erase(it); continue; }
+                if(ok && queued->original==edit->original) {
+                    queued->original=original;
+                    if(!removed && queued->value==edit->value && edit->batch && edit->value.find_first_of("\r\n")!=std::string::npos) {
+                        queued->value=original.at("value").get_ref<const std::string&>();
+                        queued->batch=false;
+                    }
+                }
+                pending=true;
+            } else if(!changed.empty()) {
+                // A shared password can also have queued edits in other scopes.
+                auto found=changed.find(&queued->original);
+                if(found!=changed.end()) {
+                    const auto& record=*found->second;
+                    bool missing=!password_matches_scope(record,queued->scope);
+                    if(missing && queued->remove) { it=saves_.erase(it); continue; }
+                    if(missing) queued->original=nullptr; else queued->original=record;
+                }
+            }
+            ++it;
+        }
+        if(!changed.empty()) {
+            // Erasing from the deque can invalidate earlier string views.
+            for(const auto& item:saves_) if(auto queued=std::get_if<PasswordEdit>(&item))
+                pending_keys.insert(queued->id);
+            auto drafts=page_value(page_,"passwordDrafts");
+            for(auto it=drafts.begin();it!=drafts.end();++it) {
+                if(it.key()==edit->id) continue;
+                const auto& previous=it.value().at("original");
+                auto found=changed.find(&previous); if(found==changed.end()) continue;
+                const auto& record=*found->second;
+                bool missing=!password_matches_scope(record,it.value().value("scope",std::string()));
+                rebases.push_back({{"key",it.key()},{"previous",previous},{"original",missing?Json():record},
+                    {"removed",missing},{"pending",pending_keys.count(it.key())!=0}});
+            }
+            auto scope=page_value(page_,"passwordScope").get<std::string>();
+            if(!password_history_key(scope)) for(auto& group:ack.rebases)
+                if(password_matches_scope(group.at("record"),scope)) row_rebases.push_back(std::move(group));
+        }
+        auto reply=Json{{"key",edit->id},{"sent",edit->value},{"ok",ok},{"error",std::move(ack.error)},{"delta",ack.delta},
+            {"original",std::move(ack.original)},{"pending",pending},{"removed",removed},{"rebases",std::move(rebases)},{"rowRebases",std::move(row_rebases)}};
+        auto encoded=reply.dump();
+        if(ui_page_call_json(page_,"passwordSaved",encoded.c_str())!=0) throw std::runtime_error("passwordBindingFailed");
+        return;
+    }
+    const auto& edit=std::get<ConfigEdit>(job);
+    const auto& id=edit.pointer;
+    save_error(id,ack.error);
     if(ok) {
-        const auto& edit=job["field"]; auto id=edit["pointer"].get<std::string>();
-        const auto& draft_text=edit.contains("draftText")?edit["draftText"]:edit["text"];
-        auto original=edit["type"]=="string"?Json(edit["text"]).dump():edit["type"]=="boolean"?Json(edit["boolean"]).dump():edit["text"].get<std::string>();
+        const char* part=!edit.range.is_null()?"range":edit.type=="boolean"?"boolean":edit.type=="array"?"items":"text";
+        const auto& submitted=edit.range.is_null()?edit.value:edit.range;
+        const auto& original=ack.original;
         for(auto name:{"drafts","toggleDrafts"}) {
             auto drafts=page_value(page_,name);
             auto current=drafts.find(id);
-            if(current==drafts.end() || (*current)["original"]!=edit["original"]) continue;
-            bool same=edit["type"]=="boolean"?(*current)["boolean"]==edit["boolean"]:(*current)["text"]==draft_text;
-            if(same) drafts.erase(current);
-            else { (*current)["original"]=original; (*current)["baselineText"]=draft_text; (*current)["baselineBoolean"]=edit["boolean"]; }
+            if(current==drafts.end() || (*current)["original"]!=edit.original) continue;
+            if(current->at(part)==submitted) drafts.erase(current);
+            else {
+                (*current)["original"]=original;
+                if(current->contains("baselineText")) (*current)["baselineText"]=submitted;
+                if(current->contains("baselineBoolean")) (*current)["baselineBoolean"]=submitted;
+            }
             auto text=drafts.dump(); ui_page_set_json(page_,name,text.c_str());
         }
-        for(auto& queued:saves_) if(queued["kind"]==kind && queued["key"]==job["key"] && queued["field"]["original"]==edit["original"]) {
-            queued["field"]["original"]=original;
-        }
+        for(auto& item:saves_) if(auto queued=std::get_if<ConfigEdit>(&item);
+            queued && queued->pointer==id && queued->original==edit.original)
+            queued->original=original.get_ref<const std::string&>();
     }
-    active_save_.reset();
 }
 void Application::schedule_task_range() {
     // Defer data edits until the virtual list has finished realization/layout.
@@ -458,7 +443,8 @@ void Application::schedule_task_range() {
 }
 void Application::apply_pending() {
     Json patch;
-    { std::lock_guard<std::mutex> lock(mutex_); patch=std::move(pending_); pending_=Json::object(); notified_=false; }
+    std::optional<SaveAck> ack;
+    { std::lock_guard<std::mutex> lock(mutex_); patch=std::move(pending_); pending_=Json::object(); ack.swap(pending_ack_); notified_=false; }
     auto take=[&](const char* key) {
         auto at=patch.find(key);
         if(at==patch.end()) return Json();
@@ -466,8 +452,7 @@ void Application::apply_pending() {
         patch.erase(at);
         return value;
     };
-    auto reset_scroll=take("resetScroll");
-    auto password_delta_patch=take("passwordDelta");
+    const bool reset_password_scroll=!take("resetPasswordScroll").is_null();
     auto task_snapshot=take("tasks");
     VisualBatch visual(window_);
     const auto language_change=patch.find("language");
@@ -476,14 +461,12 @@ void Application::apply_pending() {
         if(window->GetRenderer().SetTextLocale(gui_text_locale(language_change->get_ref<const std::string&>())))
             window->Invalidate();
     }
-    auto ack=take("saveAck");
-    const bool cell_ack=!ack.is_null() && active_save_ && (*active_save_)["kind"]!="config";
-    const bool config_ack=!ack.is_null() && active_save_ && !cell_ack;
-    if(cell_ack) acknowledge_save(ack);
+    const bool config_ack=ack && std::holds_alternative<ConfigEdit>(*active_save_);
+    const bool cell_ack=ack && !config_ack;
+    if(cell_ack) acknowledge_save(*ack);
     auto password_snapshot=take("passwords");
     auto directory_snapshot=take("directories");
     if(patch.contains("fields")) bind_controls(patch["fields"]);
-    auto action=take("actionError");
     for(auto it=patch.begin();it!=patch.end();++it) {
         auto text=it.value().dump();
         if(ui_page_set_json(page_,it.key().c_str(),text.c_str())!=0) throw std::runtime_error("uiBindingFailed");
@@ -506,11 +489,6 @@ void Application::apply_pending() {
         auto encoded=password_snapshot.dump();
         if(ui_page_call_json(page_,"applyPasswords",encoded.c_str())!=0) throw std::runtime_error("passwordBindingFailed");
     }
-    if(!password_delta_patch.is_null()) {
-        auto encoded=password_delta_patch.dump();
-        if(ui_page_call_json(page_,"applyPasswordDelta",encoded.c_str())!=0)
-            throw std::runtime_error("passwordBindingFailed");
-    }
     if(patch.contains("fields")) {
         auto drafts=page_value(page_,"drafts");
         for(auto it=controls_.begin();it!=controls_.end();) {
@@ -525,15 +503,14 @@ void Application::apply_pending() {
             ++it;
         }
     }
-    if(!action.is_null()) set_error("actionError",action.get<std::string>());
-    if(config_ack) acknowledge_save(ack);
+    if(config_ack) acknowledge_save(*ack);
     if(cell_ack) ui_page_call_json(page_,"prunePasswordDrafts","{}");
     if(cell_ack || !directory_snapshot.is_null()) ui_page_call_json(page_,"pruneRootDrafts","{}");
     if(patch.contains("fields") || config_ack) { sync_toggles(); sync_tags(); }
-    for(auto& id:reset_scroll) scroll_top(window_,id.get_ref<const std::string&>());
+    if(reset_password_scroll) scroll_top(window_,"passwordListScroll");
     // Only an acknowledgement advances the save queue. Data/log publishes
     // must not rewrite pendingFields and rebind hidden editors.
-    if(!ack.is_null()) start_save();
+    if(ack) { active_save_.reset(); start_save(config_ack); }
     if(patch.contains("language")) {
         date_popup_.reset();
         auto language=patch["language"].get<std::string>();
@@ -543,12 +520,12 @@ void Application::apply_pending() {
     }
     if(find_) {
         if(patch.contains("fields") || patch.contains("language") || patch.contains("texts") ||
-            !directory_snapshot.is_null() || !ack.is_null()) find_->Refresh();
+            !directory_snapshot.is_null() || ack) find_->Refresh();
         else {
             // Frequent task publications must not rematch the retained directory
             // pane or a configuration/password page with unchanged sources.
             if(apply_tasks) find_->Refresh("task");
-            if(!password_snapshot.is_null() || !password_delta_patch.is_null()) find_->Refresh("password");
+            if(!password_snapshot.is_null()) find_->Refresh("password");
             if(patch.contains("startupEnabled") || patch.contains("themeChoice") || patch.contains("contextMenuEnabled")) find_->Refresh("config");
         }
     }
@@ -666,7 +643,7 @@ void Application::bind_controls(const Json& fields) {
                     if(find_widget(ui::GetContext().GetWindow(self->window_),collection->id)!=collection) return;
                     auto payload=Json{{"id",id},{"index",index},{"value",utf8(value)},{"regex",regex}}.dump();
                     if(ui_page_call_json(self->page_,remove?"removeTag":"editTag",payload.c_str())!=0)
-                        self->set_error("actionError","uiBindingFailed");
+                        self->action_error(self->localized_error(std::runtime_error("uiBindingFailed")));
                 };
                 update_tags(*tags,id,binding->original,page_value(self->page_,"drafts"));
                 host->AddChild(tags); return;
@@ -688,13 +665,13 @@ void Application::bind_controls(const Json& fields) {
                     // separate so a click doesn't rebind every text/list control.
                     auto drafts=page_value(self->page_,"toggleDrafts");
                     if(page_value(self->page_,"saveErrors").contains(id) && !self->field_pending(id)) drafts.erase(id);
-                    Json draft=drafts.contains(id)?drafts[id]:Json{{"original",binding->original},{"text",binding->text},{"boolean",binding->boolean},{"baselineText",binding->text},{"baselineBoolean",binding->boolean}};
+                    Json draft=drafts.contains(id)?drafts[id]:Json{{"original",binding->original},{"boolean",binding->boolean},{"baselineBoolean",binding->boolean}};
                     draft["boolean"]=value!=0;
                     if(draft["boolean"]==draft["baselineBoolean"] && !self->field_pending(id)) drafts.erase(id); else drafts[id]=std::move(draft);
                     auto encoded=drafts.dump(); ui_page_set_json(self->page_,"toggleDrafts",encoded.c_str());
                     self->save_error(id,"");
                     if(auto selected=drafts.find(id); selected!=drafts.end()) self->save_field(id,std::move(*selected),binding->type);
-                    } catch(const std::exception& e) { self->save_error(binding->id,e.what()); }
+                    } catch(const std::exception& e) { self->save_error(binding->id,self->localized_error(e)); }
                 },binding);
                 ui_widget_add_child(parent,widget); ui_widget_destroy(widget); return;
             }
@@ -713,14 +690,14 @@ void Application::bind_controls(const Json& fields) {
                     auto drafts=page_value(self->page_,"drafts");
                     if(page_value(self->page_,"saveErrors").contains(id) && !self->field_pending(id)) drafts.erase(id);
                     if(index<0 || size_t(index)>=binding->options.size()) return;
-                    Json draft=drafts.contains(id)?drafts[id]:Json{{"original",binding->original},{"text",binding->text},{"boolean",binding->boolean},{"choice",binding->choice},{"baselineText",binding->text},{"baselineBoolean",binding->boolean}};
+                    Json draft=drafts.contains(id)?drafts[id]:Json{{"original",binding->original},{"text",binding->text},{"choice",binding->choice},{"baselineText",binding->text}};
                     const auto& value=binding->options[index]["value"].get_ref<const std::string&>();
                     draft["choice"]=index; draft["text"]=value=="#"?"1":value;
                     if(draft["text"]==draft["baselineText"] && !self->field_pending(id)) drafts.erase(id); else drafts[id]=std::move(draft);
                     auto encoded=drafts.dump(); ui_page_set_json(self->page_,"drafts",encoded.c_str());
                     self->save_error(id,"");
                     if(auto selected=drafts.find(id); selected!=drafts.end()) self->save_field(id,std::move(*selected),binding->type);
-                } catch(const std::exception& e) { self->set_error("actionError",e.what()); }
+                } catch(const std::exception& e) { self->action_error(self->localized_error(e)); }
             },binding);
             ui_widget_add_child(parent,combo);
         },binding.get());
@@ -756,7 +733,7 @@ void Application::rebuild_theme(const std::string& language) {
         // Persist the selection, not its resolved appearance. One atomic value
         // write also survives an immediate close without a shutdown save queue.
         try { save_theme_choice(choice); save_error("@theme",""); }
-        catch(const std::exception& e) { save_error("@theme",e.what()); }
+        catch(const std::exception& e) { save_error("@theme",localized_error(e)); }
     });
     std::vector<std::wstring> statuses={wide(tr("allStatus",language))};
     for(auto& status:page_value(page_,"statusNames")) if(status!="") statuses.push_back(wide(tr(status.get<std::string>(),language)));
@@ -774,17 +751,16 @@ void Application::dispatch() {
     ui_page_set_bool(page_,"dispatch",false);
     bool refresh=false;
     if(commands.is_array()) for(auto& command:commands) {
-        const auto op=command.value("op",std::string());
-        refresh=refresh || (op!="taskWindow" && op!="taskPage" && op!="copyTaskText" && op!="openPath" && op!="openTask");
-        try { handle_command(std::move(command)); }
-        catch(const std::exception& e) { set_error("actionError",e.what()); }
+        if(!command.is_object()) continue;
+        try {
+            const auto& op=command.at("op").get_ref<const std::string&>();
+            refresh=refresh || (op!="taskWindow" && op!="taskPage" && op!="copyTaskText" && op!="openPath" && op!="openTask");
+            handle_command(op,command.at("payload"));
+        } catch(const std::exception& e) { action_error(localized_error(e)); }
     }
     if(find_ && refresh) find_->Refresh();
 }
-void Application::handle_command(Json command) {
-    if(!command.is_object()) return;
-    auto op=command.value("op",std::string());
-    auto& p=command.at("payload");
+void Application::handle_command(const std::string& op, Json& p) {
     if(op=="refreshSearch") return;
     if(op=="navigate") { navigate(p.value("tab",std::string())); return; }
     if(op=="copyTaskText") {
@@ -898,7 +874,34 @@ void Application::handle_command(Json command) {
         return;
     }
     if(op=="saveField") { save_field(p.at("id"),std::move(p.at("draft")),p.at("type"),p.at("datetimeRange")); return; }
-    if(op=="saveRecord") { queue_save(std::move(p)); return; }
+    if(op=="saveRoots") {
+        auto draft=[](Json& row) -> RootDraft {
+            return {std::move(row.at("input").get_ref<std::string&>()),
+                {std::move(row.at("output").get_ref<std::string&>()),row.at("deep"),row.at("recursive"),row.at("enabled")}};
+        };
+        RootEdits edits;
+        edits.reserve(p.size());
+        for(auto& row:p) {
+            auto& edit=edits.emplace_back();
+            edit.value=draft(row);
+            edit.id=std::move(row.at("id").get_ref<std::string&>());
+            edit.remove=row.at("remove");
+            if(auto it=row.find("expected");it!=row.end() && !it->is_null()) edit.expected=draft(*it);
+        }
+        if(!edits.empty()) queue_save(std::move(edits));
+        return;
+    }
+    if(op=="deletePasswords") {
+        queue_save(PasswordSelection{std::move(p.at("scope").get_ref<std::string&>()),
+            std::move(p.at("originals").get_ref<Json::array_t&>())});
+        return;
+    }
+    if(op=="savePassword") {
+        queue_save(PasswordEdit{std::move(p.at("value").get_ref<std::string&>()),
+            std::move(p.at("scope").get_ref<std::string&>()),std::move(p.at("original")),
+            p.at("enabled"),p.at("batch"),p.at("remove"),std::move(p.at("id").get_ref<std::string&>())});
+        return;
+    }
     if(op=="openRecord") {
         bool roots=p.at("roots");
         auto path=options_.data_dir/(roots?"sunpack_watch_roots.txt":"builtin_passwords.json");
@@ -938,17 +941,42 @@ void Application::handle_command(Json command) {
         } else throw std::runtime_error("pathMissing");
         return;
     }
-    { std::lock_guard<std::mutex> lock(mutex_);
-      if(op=="filterTasks" || op=="taskPage") {
-          ++task_query_generation_;
-          commands_.erase(std::remove_if(commands_.begin(),commands_.end(),[](const Command& pending){
-              const auto* message=std::get_if<Json>(&pending);
-              if(!message) return false;
-              const auto op=message->find("op");
-              return op!=message->end() && (*op=="filterTasks" || *op=="taskPage");
-          }),commands_.end());
-      }
-      commands_.emplace_back(std::move(command)); }
+    Command command;
+    if(op=="filterTasks") {
+        command=TaskFilter{p.value("query",std::string()),p.value("root",std::string()),p.value("status",std::string())};
+    } else if(op=="filterPasswords") {
+        command=PasswordFilter{p.value("query",std::string()),p.value("scope",std::string("@all"))};
+    } else if(op=="taskWindow") {
+        command=TaskWindow{p.at("window").get<std::vector<std::string>>(),p.value("revision",uint64_t(0))};
+    } else if(op=="taskPage") {
+        command=TaskPage{p.at("window").get<std::vector<std::string>>(),p.value("cursor",std::string())};
+    } else if(op=="contextMenu") {
+        command=p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable;
+    } else if(op=="cli") {
+        auto action=p.value("action",std::string());
+        if(action=="enable" || action=="disable") command=CliArgs{L"watch",wide(action)};
+        else if(action=="startupEnable" || action=="startupDisable")
+            command=CliArgs{L"daemon",L"startup",action=="startupEnable"?L"enable":L"disable"};
+        else {
+            ui_page_set_bool(page_,"cliBusy",false);
+            throw std::runtime_error("cliOperationUnknown");
+        }
+    } else throw std::runtime_error("uiOperationUnknown");
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const bool filter=std::holds_alternative<TaskFilter>(command);
+        const bool page=std::holds_alternative<TaskPage>(command);
+        if(filter || page) ++task_query_generation_;
+        // A new filter invalidates its old pages. A page still needs its
+        // preceding filter, even when both arrive during the same disk read.
+        if(filter || page || std::holds_alternative<TaskWindow>(command) || std::holds_alternative<PasswordFilter>(command)) {
+            commands_.erase(std::remove_if(commands_.begin(),commands_.end(),[&](const Command& pending){
+                return pending.index()==command.index() || (filter &&
+                    (std::holds_alternative<TaskPage>(pending) || std::holds_alternative<TaskWindow>(pending)));
+            }),commands_.end());
+        }
+        commands_.push_back(std::move(command));
+    }
     cv_.notify_one();
 }
 void Application::finish_date_popup(UINT_PTR generation) {
@@ -968,7 +996,7 @@ void Application::finish_date_popup(UINT_PTR generation) {
         if(ui_page_call_json(page_,"pickedRange",reply.c_str())!=0) throw std::runtime_error("uiBindingFailed");
         date_popup_->close();
     } catch(const std::exception& e) {
-        if(date_popup_) date_popup_->error(e.what());
+        if(date_popup_) date_popup_->error(e);
         else throw;
     }
 }
@@ -1033,7 +1061,7 @@ LRESULT CALLBACK Application::subclass(HWND hwnd,UINT message,WPARAM wparam,LPAR
         if(message==WM_ACTIVATE && LOWORD(wparam)!=WA_INACTIVE) { self->changed(Startup|ContextMenu); SetEvent(self->service_refresh_); }
         if(message==WM_SETTINGCHANGE && page_value(self->page_,"theme")=="system") apply_theme(self->page_,system_theme(),self->hwnd_);
     } catch(const std::exception& e) {
-        self->set_error("actionError",e.what());
+        self->action_error(self->localized_error(e));
         self->reveal(); // A binding failure must remain visible and closable.
     }
     return DefSubclassProc(hwnd,message,wparam,lparam);
@@ -1132,13 +1160,12 @@ void Application::open() {
             if(WaitForMultipleObjects(2,waits,FALSE,INFINITE)!=WAIT_OBJECT_0+1) break;
         } while(true);
     });
-    } catch(const std::exception& e) { throw std::runtime_error(error_text("startupFailure",{{"stage",{{"source",stage}}},{"detail",{{"source",e.what()}}}})); }
+    } catch(const std::exception& e) { throw StartupFailure(stage,Diagnostic::from(e)); }
 }
 int Application::run() {
     open();
     auto result=ui_run();
-    if(render_failed_) throw std::runtime_error(error_text("startupFailure",{
-        {"stage",{{"source","stageRenderer"}}},{"detail",{{"source","firstFrameFailed"}}}}));
+    if(render_failed_) throw StartupFailure("stageRenderer",{Diagnostic::Key,"firstFrameFailed"});
     return result;
 }
 Application::~Application() {
@@ -1158,9 +1185,10 @@ void Application::work() {
     CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     std::string language="en";
     try {
-        Json config=Json::object(), passwords={{"passwords",Json::array()}};
-        WatchRoots roots; EventLog log; View view;
-        Json errors=Json::object();
+        Json passwords={{"passwords",Json::array()}};
+        WatchRoots roots; EventLog log; TaskFilter view; PasswordFilter password_filter;
+        std::string task_cursor;
+        std::map<std::string,Diagnostic> errors,reported_errors;
         auto dir=options_.data_dir;
         const auto log_dir=dir/".sunpack_watch";
         const auto dir_key=path_key(dir);
@@ -1186,7 +1214,8 @@ void Application::work() {
         std::string last_config,last_passwords,last_roots;
         PasswordHistorySpans password_spans;
         bool config_read=false,passwords_read=false,roots_read=false;
-        Json previous_patch=Json::object();
+        bool first_update=true;
+        std::optional<bool> startup,context_menu;
         // Retry only after an observed publication race; no history cache.
         bool task_query_pending=true;
         std::vector<std::string> task_window{""};
@@ -1222,156 +1251,130 @@ void Application::work() {
                 if(flags&retry.first) { retry.second=ReadRetry{}; }
                 else if(retry.second.due<=Clock::now()) { flags|=retry.first; retry.second.due=Clock::time_point::max(); }
             }
-            bool tasks_changed=false,passwords_changed=false,roots_changed=false,config_changed=false;
+            bool tasks_changed=false,passwords_changed=false,roots_changed=false;
+            bool language_changed=first_update;
             bool task_page_requested=false;
             bool refresh_context_menu=false;
-            Json password_delta;
-            Json edit_feedback=Json::object();
+            std::optional<SaveAck> ack;
+            Json patch;
             if(!data_watcher || !data_watcher->alive() || (!data_watcher->direct() && fs::is_directory(dir))) {
                 try {
                     data_watcher=std::make_unique<DirectoryWatcher>(dir,classify_data,notify_changes);
                     errors.erase("fileObserver");
                     SetEvent(service_refresh_); // Close the initial subscribe/connect race.
                 }
-                catch(const std::exception& e) { errors["fileObserver"]=e.what(); }
+                catch(const std::exception& e) { errors["fileObserver"]=Diagnostic::from(e); }
             }
-            for(const auto& command:commands) {
-                const auto* message=std::get_if<Json>(&command);
-                const auto op=message?message->value("op",std::string()):"commit";
-                const auto& p=message?message->at("payload"):*std::get<Save>(command);
+            for(auto& command:commands) {
+                const auto* save=std::get_if<Save>(&command);
                 try {
-                    if(op=="taskWindow") {
-                        task_window=p.at("window").get<std::vector<std::string>>();
-                        if(p.value("revision",uint64_t(0))==task_revision) task_window_dirty=false;
-                    } else if(op=="taskPage") {
-                        view.task_cursor=p.value("cursor",std::string()); tasks_changed=true;
-                        task_window=p.at("window").get<std::vector<std::string>>(); task_page_requested=true;
-                    } else if(op=="filterTasks") {
-                        auto query=p.value("query",std::string()), root=p.value("root",std::string());
-                        auto status=p.value("status",std::string());
-                        view.task_cursor.clear();
-                        view.task_query=std::move(query); view.task_root=std::move(root);
-                        view.task_status=std::move(status); tasks_changed=true;
-                        task_window={""};
-                        task_window_reset=true;
-                    } else if(op=="filterPasswords") {
-                        password_delta=Json(); // Filter changes require the whole result set.
-                        if(!edit_feedback.contains("resetScroll")) edit_feedback["resetScroll"]=Json::array();
-                        edit_feedback["resetScroll"].push_back("passwordListScroll");
-                        view.password_query=p.value("query",std::string());
-                        auto scope=p.value("scope",std::string("@all"));
-                        if(scope!=view.password_scope) {
-                            password_spans.select(last_passwords,scope,passwords);
-                            view.password_scope=std::move(scope);
-                        }
-                        passwords_changed=true;
-                    } else if(op=="commit") {
-                        auto kind=p.at("kind").get<std::string>();
-                        const Json empty;
-                        const auto& config_edit=kind=="config"?p.at("field"):empty;
-                        if(!config_edit.is_null()) {
-                            const auto& pointer=config_edit.at("pointer").get_ref<const std::string&>();
+                    if(save) {
+                        const auto& job=**save;
+                        auto& receipt=ack.emplace();
+                        if(const auto* config=std::get_if<ConfigEdit>(&job)) {
+                            const auto& pointer=config->pointer;
                             auto field=std::string_view(pointer).substr(pointer.find_last_of('/')+1);
                             if(pointer.rfind("/filesystem/scan_filters/",0)==0 &&
                                (field=="paths" || field=="files" || field=="extensions" || field=="full_names")) {
                                 if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
-                                auto input=Json{{std::string(field),parse_json(config_edit.at("text").get_ref<const std::string&>())}}.dump(-1,' ',true)+"\n";
+                                auto input=Json{{std::string(field),config->value}}.dump(-1,' ',true)+"\n";
                                 auto check=run_cli(options_.cli,{L"config",L"validate",L"-srs",L"-j"},stop_,&input);
                                 if(check.code!=0) {
                                     auto report=Json::parse(check.output,nullptr,false);
-                                    auto errors=report.is_object()?report.value("errors",Json::array()):Json::array();
                                     std::string message;
-                                    for(const auto& error:errors) { if(!message.empty()) message+='\n'; message+=error.get<std::string>(); }
+                                    if(report.is_object() && report.contains("errors")) for(const auto& error:report["errors"]) {
+                                        if(!message.empty()) message+='\n';
+                                        message+=error.get_ref<const std::string&>();
+                                    }
                                     throw std::runtime_error(message.empty()?"validation":message);
                                 }
                             }
+                            receipt.original=save_setting(dir,*config);
+                            flags|=Config;
+                            refresh_context_menu|=options_.allow_cli && pointer=="/cli/language";
+                            continue;
                         }
-                        PasswordSaveSnapshot saved_passwords;
-                        Json password_edits=Json::array();
-                        if(kind=="collection") password_edits.push_back(p.at("edit"));
-                        if(kind=="passwords") {
-                            password_edits.push_back(p.at("edit"));
-                            const auto& edit=p.at("edit");
-                            if(edit["operation"]=="replace" && edit["values"].size()>1) {
-                                auto tail=edit["values"]; tail.erase(tail.begin());
-                                password_edits.push_back({{"operation","addMany"},{"values",std::move(tail)},{"scopes",edit["scopes"]},{"enabled",edit.at("enabled")}});
+                        PasswordSaveSnapshot saved;
+                        const auto* edit=std::get_if<PasswordEdit>(&job);
+                        if(edit) saved=save_password(dir,*edit,last_passwords);
+                        else if(auto selection=std::get_if<PasswordSelection>(&job)) saved=delete_passwords(dir,*selection);
+                        else {
+                            auto updated=save_roots(dir,std::get<RootEdits>(job),options_.root_base());
+                            if(!roots_read || last_roots!=updated.file_text) {
+                                roots=std::move(updated.roots);
+                                last_roots=std::move(updated.file_text);
+                                roots_read=roots_changed=tasks_changed=true;
                             }
+                            receipt.roots=std::move(updated.receipts);
+                            saved=std::move(updated.passwords);
+                            flags&=~Roots;
+                            errors.erase("sunpack_watch_roots.txt");
+                            retries.erase(Roots);
                         }
-                        const Json no_edits=Json::array();
-                        auto result=save_changes(dir,config_edit,
-                            password_edits,
-                            kind=="roots"?p.at("edits"):no_edits,
-                            &saved_passwords,last_passwords,options_.root_base());
-                        std::string password_original;
-                        for(auto& section:result["saved"]) {
-                            if(section=="config") {
-                                flags|=Config;
-                                refresh_context_menu|=options_.allow_cli && config_edit.at("pointer")=="/cli/language";
-                            }
-                            if(section=="passwords") {
-                                // The atomic write already validated and built this snapshot.
-                                // Our own rename notification can reuse it. Concurrent changes
-                                // are detected against the bytes read under the write lock.
-                                passwords=std::move(saved_passwords.document);
-                                last_passwords=std::move(saved_passwords.file_text);
-                                password_spans={};
-                                password_spans.select(last_passwords,view.password_scope,passwords);
-                                passwords_read=true;
-                                flags&=~Passwords;
-                                retries.erase(Passwords);
-                                // A single replacement preserves ordering and filtered count
-                                // in the unfiltered saved-password view.
-                                const auto edit=p.find("edit");
-                                if(!saved_passwords.record.is_null()) password_original=saved_passwords.record.dump();
-                                if(kind=="passwords" && edit!=p.end() && edit->value("operation",std::string())=="replace" &&
-                                   saved_passwords.delta_base_matches && !password_original.empty() && !saved_passwords.record.contains("scopes") &&
-                                   edit->at("values").size()<=1 && view.password_query.empty() && view.password_scope=="@all" &&
-                                   !passwords_changed && previous_patch.contains("passwords")) {
-                                    password_delta={{"scope",view.password_scope},{"original",edit->at("original")},
-                                        {"row",{{"value",saved_passwords.record.at("value")},{"enabled",saved_passwords.record.at("enabled")},{"original",password_original}}}};
-                                } else password_delta=Json();
-                                passwords_changed=true;
-                            }
-                            if(section=="roots") flags|=Roots;
+                        if(!saved.document.is_null()) {
+                            // The write validated this exact snapshot under the file lock.
+                            passwords=std::move(saved.document);
+                            last_passwords=std::move(saved.file_text);
+                            password_spans={};
+                            password_spans.select(last_passwords,password_filter.scope,passwords);
+                            passwords_read=true;
+                            flags&=~Passwords;
+                            retries.erase(Passwords);
+                            // Only an unfiltered one-row replacement can preserve the displayed list.
+                            receipt.delta=edit && !edit->original.is_null() && !edit->remove &&
+                                saved.delta_base_matches && !saved.record.is_null() && !saved.record.contains("scopes") &&
+                                (!edit->batch || edit->value.find_first_of("\r\n")==std::string::npos) &&
+                                password_filter.query.empty() && password_filter.scope=="@all" && !passwords_changed && !first_update;
+                            passwords_changed=true;
+                            receipt.original=std::move(saved.record);
+                            receipt.rebases=std::move(saved.rebases);
                         }
-                        auto message=result["error"].get<std::string>();
-                        // The sole in-flight save already belongs to the UI.
-                        edit_feedback["saveAck"]={{"ok",message.empty()},{"error",message}};
-                        if(kind=="passwords") {
-                            edit_feedback["saveAck"]["passwordOriginal"]=password_original;
-                            edit_feedback["saveAck"]["passwordRebases"]=std::move(saved_passwords.rebases);
-                        }
-                        if(kind=="roots") edit_feedback["saveAck"]["passwordRebases"]=std::move(saved_passwords.rebases);
-                    } else if(op=="contextMenu") {
+                        continue;
+                    }
+                    if(auto* window=std::get_if<TaskWindow>(&command)) {
+                        task_window=std::move(window->cursors);
+                        if(window->revision==task_revision) task_window_dirty=false;
+                    } else if(auto* page=std::get_if<TaskPage>(&command)) {
+                        task_cursor=std::move(page->cursor);
+                        task_window=std::move(page->cursors);
+                        tasks_changed=task_page_requested=true;
+                    } else if(auto* filter=std::get_if<TaskFilter>(&command)) {
+                        view=std::move(*filter);
+                        task_cursor.clear(); task_window={""};
+                        tasks_changed=task_window_reset=true;
+                    } else if(auto* passwords_view=std::get_if<PasswordFilter>(&command)) {
+                        if(ack) ack->delta=false; // Filter changes require the whole result set.
+                        patch["resetPasswordScroll"]=true;
+                        if(passwords_view->scope!=password_filter.scope)
+                            password_spans.select(last_passwords,passwords_view->scope,passwords);
+                        password_filter=std::move(*passwords_view);
+                        passwords_changed=true;
+                    } else if(auto* action=std::get_if<ContextMenuAction>(&command)) {
                         flags|=ContextMenu;
-                        edit_feedback["contextMenuBusy"]=false;
+                        patch["contextMenuBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
-                        const auto action=p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable;
-                        change_context_menu(options_.cli,action,action==ContextMenuAction::Enable
+                        change_context_menu(options_.cli,*action,*action==ContextMenuAction::Enable
                             ?startup_language(dir):std::string{});
-                    } else if(op=="cli") {
-                        edit_feedback["cliBusy"]=false;
+                    } else {
+                        patch["cliBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
-                        auto action=p.value("action",std::string());
-                        std::vector<std::wstring> args={L"watch"};
-                        if(action=="enable" || action=="disable") args.push_back(wide(action));
-                        else if(action=="startupEnable" || action=="startupDisable") { args={L"daemon",L"startup"}; args.push_back(action=="startupEnable"?L"enable":L"disable"); }
-                        else throw std::runtime_error("cliOperationUnknown");
-                        auto result=run_cli(options_.cli,args,stop_);
+                        auto result=run_cli(options_.cli,std::get<CliArgs>(command),stop_);
                         SetEvent(service_refresh_);
                         if(result.code!=0) {
-                            Json output;
-                            try { wide(result.output); output=std::move(result.output); }
-                            catch(...) { output={{"source","cliEncoding"}}; }
-                            edit_feedback["actionError"]=error_text("cliFailureOutput",{
-                                {"failure",{{"source",error_text("cliFailed",{{"code",result.code}})}}},{"output",output}});
+                            Diagnostic failure{Diagnostic::Cli,{},result.code};
+                            try { wide(result.output); failure.source=std::move(result.output); }
+                            catch(...) { failure.kind=Diagnostic::CliEncoding; }
+                            patch["actionError"]=failure.display(language);
                         }
                         flags|=Startup;
-                    } else throw std::runtime_error("uiOperationUnknown");
+                    }
                 } catch(const std::exception& e) {
-                    auto message=std::string(e.what());
-                    if(op=="commit") edit_feedback["saveAck"]={{"ok",false},{"error",message}};
-                    else edit_feedback["actionError"]=std::move(message);
+                    auto message=Diagnostic::from(e).display(language);
+                    if(save) {
+                        ack.emplace().error=std::move(message);
+                        if(std::holds_alternative<RootEdits>(**save)) flags|=Passwords|Roots;
+                    }
+                    else patch["actionError"]=std::move(message);
                 }
             }
             auto read=[&](unsigned bit,const char* file,std::string& previous,bool& loaded,auto apply) {
@@ -1387,18 +1390,30 @@ void Application::work() {
                     retries.erase(bit);
                     if(bit==Roots && (e.code==ERROR_FILE_NOT_FOUND || e.code==ERROR_PATH_NOT_FOUND)) {
                         apply(std::string()); previous.clear(); loaded=true; errors.erase(file);
-                    } else errors[file]=e.what();
+                    } else errors[file]=Diagnostic::from(e);
                 }
-                catch(const std::exception& e) { retries.erase(bit); errors[file]=e.what(); }
+                catch(const std::exception& e) { retries.erase(bit); errors[file]=Diagnostic::from(e); }
             };
-            read(Config,"sunpack_config.json",last_config,config_read,[&](const std::string& text){
-                auto value=parse_json(text); if(!value.is_object()) throw std::runtime_error("configObjectRequired");
-                config=std::move(value); config_changed=true;
-            });
+            // The source text detects duplicate notifications. The parsed
+            // settings only need to live until their controls are projected.
+            {
+                Json config;
+                read(Config,"sunpack_config.json",last_config,config_read,[&](const std::string& text){
+                    auto value=parse_json(text); if(!value.is_object()) throw std::runtime_error("configObjectRequired");
+                    config=std::move(value);
+                });
+                if(first_update || !config.is_null()) {
+                    auto next_language=gui_language(config);
+                    language_changed|=language!=next_language;
+                    language=std::move(next_language);
+                    if(language_changed) { patch["language"]=language; patch["texts"]=interface_texts(language); }
+                    patch["fields"]=config_fields(config,last_config,language);
+                }
+            }
             read(Passwords,"builtin_passwords.json",last_passwords,passwords_read,[&](const std::string& text){
-                if(password_spans.refresh(last_passwords,text,view.password_scope,passwords)) {
+                if(password_spans.refresh(last_passwords,text,password_filter.scope,passwords)) {
                     passwords_changed=true;
-                    password_delta=Json();
+                    if(ack) ack->delta=false;
                 }
             });
             read(Roots,"sunpack_watch_roots.txt",last_roots,roots_read,[&](const std::string& text){
@@ -1413,9 +1428,9 @@ void Application::work() {
                         return key==manifest_key || is_under(log_key,key)?Log:0u;
                     },notify_changes);
                     errors.erase("logObserver");
-                } catch(const std::exception& e) { errors["logObserver"]=e.what(); }
+                } catch(const std::exception& e) { errors["logObserver"]=Diagnostic::from(e); }
                 log.set_path(log_dir/"events.json"); flags|=Log; tasks_changed=true;
-                task_window={""}; view.task_cursor.clear(); task_window_reset=true;
+                task_window={""}; task_cursor.clear(); task_window_reset=true;
             }
             bool rebuild_log=false, log_unavailable=false;
             auto log_error=[&](const std::exception& error) {
@@ -1433,7 +1448,7 @@ void Application::work() {
                     errors.erase("events.json");
                     return;
                 }
-                errors["events.json"]=error.what(); rebuild_log=true;
+                errors["events.json"]=Diagnostic::from(error); rebuild_log=true;
             };
             // Page and filter changes can reuse the manifest already read by
             // the directory observer. A publication conflict still forces refresh.
@@ -1450,47 +1465,35 @@ void Application::work() {
                 }
                 catch(const std::exception& e){ log_error(e); }
             }
-            Json patch=Json::object();
-            auto next_language=gui_language(config);
-            bool language_changed=language!=next_language || !previous_patch.contains("language");
-            language=std::move(next_language);
-            if(language_changed) { patch["language"]=language; patch["texts"]=interface_texts(language); }
             if(!tasks_visible) task_query_pending|=tasks_changed || language_changed;
-            if(tasks_visible && !log_unavailable && (tasks_changed || language_changed || !previous_patch.contains("tasks"))) {
+            if(tasks_visible && !log_unavailable && (tasks_changed || language_changed || task_query_pending)) {
                 log.cancelled=[this,query_generation]{
                     return !tasks_visible_.load(std::memory_order_relaxed) || task_query_generation_.load()!=query_generation;
                 };
                 try {
                     // Replaced/expired runs cannot keep old disk cursors alive.
-                    if(!log.manifest.is_null()) for(const auto& cursor:task_window) if(!cursor.empty()) {
-                        auto key=Json::parse(cursor); auto name=key.at(1);
-                        bool exists=log.manifest["live"].is_object() && log.manifest["live"]["name"]==name;
-                        for(const auto& run:log.manifest["runs"]) if(run["name"]==name)
-                            exists=key.at(2).get<uint64_t>()>=run.at("head").get<uint64_t>();
-                        if(!exists) { task_window_reset=true; break; }
-                    }
-                    if(task_window_reset) { task_window={""}; view.task_cursor.clear(); }
+                    if(task_window.empty() || std::any_of(task_window.begin(),task_window.end(),
+                        [&](const auto& cursor){return !log.has_cursor(cursor);})) task_window_reset=true;
+                    if(task_window_reset) { task_window={""}; task_cursor.clear(); }
                     Json pages=Json::array();
-                    const bool full=!task_page_requested || task_query_pending || task_window_reset || task_window_dirty || language_changed || view.task_cursor==task_window.front();
-                    auto cursors=full?task_window:std::vector<std::string>{view.task_cursor};
+                    const bool full=!task_page_requested || task_query_pending || task_window_reset || task_window_dirty || language_changed || task_cursor==task_window.front();
                     std::vector<std::string> refreshed_window;
-                    std::string next_cursor=cursors.front();
-                    for(const auto& requested_cursor:cursors) {
-                        const auto cursor=full?next_cursor:requested_cursor;
-                        auto selected=view; selected.task_cursor=cursor;
-                        auto projected=log.query(roots,selected,language);
+                    auto cursor=full?task_window.front():task_cursor;
+                    const auto page_count=full?task_window.size():1;
+                    for(size_t i=0;i<page_count;++i) {
+                        auto projected=log.query(roots,view,language,cursor);
                         if(projected.is_null()) { pages=Json(); break; }
                         projected["cursor"]=cursor;
-                        refreshed_window.push_back(cursor);
-                        next_cursor=projected["next"].get<std::string>();
+                        if(full) refreshed_window.push_back(std::move(cursor));
                         const bool more=projected["hasMore"].get<bool>();
+                        if(more && i+1<page_count) cursor=projected["next"].get_ref<const std::string&>();
                         pages.push_back(std::move(projected));
-                        if(full && !more) break;
+                        if(!more) break;
                     }
                     if(!pages.is_null()) {
                         patch["tasks"]={{"generation",query_generation},{"pages",std::move(pages)},{"reset",task_window_reset},
-                            {"full",full},{"window",std::move(cursors)},{"revision",task_revision},
-                            {"query",view.task_query},{"root",view.task_root},{"status",view.task_status}};
+                            {"full",full},{"window",full?Json(task_window):Json::array({task_cursor})},{"revision",task_revision},
+                            {"query",view.query},{"root",view.root},{"status",view.status}};
                         if(full) task_window=std::move(refreshed_window);
                         task_query_pending=false; task_window_reset=false;
                     } else task_query_pending=true;
@@ -1500,62 +1503,57 @@ void Application::work() {
             }
             if(rebuild_log) {
                 task_query_pending=true;
-                view.task_cursor.clear();
+                task_cursor.clear();
                 task_window={""}; task_window_reset=true;
-                log.manifest=Json();
+                log.manifest.reset();
                 try {
                     if(options_.allow_cli) run_cli(options_.cli,{L"watch",L"relog"},stop_);
                 } catch(...) {} // A later log operation can request recovery again.
             }
-            if(passwords_changed || !previous_patch.contains("passwords")) {
-                bool send_delta=!password_delta.is_null() && previous_patch.contains("passwords");
-                if(send_delta) {
+            if(passwords_changed || first_update) {
+                if(ack && ack->delta) {
                     // This worker is the sole password publisher. An earlier full
                     // snapshot can only be drained between here and publication.
                     std::lock_guard<std::mutex> lock(mutex_);
-                    send_delta=!pending_.contains("passwords");
+                    ack->delta=!pending_.contains("passwords");
                 }
-                if(send_delta)
-                    patch["passwordDelta"]=std::move(password_delta);
-                else patch["passwords"]=password_rows(passwords,view);
+                if(!ack || !ack->delta) patch["passwords"]=password_rows(passwords,password_filter);
             }
-            if(config_changed || language_changed || !previous_patch.contains("fields")) patch["fields"]=config_fields(config,last_config,language);
-            if(roots_changed || !previous_patch.contains("directories")) patch["directories"]=directory_rows(roots);
-            if(flags&Startup || !previous_patch.contains("startupEnabled")) {
-                try { patch["startupEnabled"]=startup_enabled(); errors.erase("startup"); }
-                catch(const std::exception& e){errors["startup"]=e.what();}
+            if(roots_changed || first_update) patch["directories"]=directory_rows(roots);
+            if(flags&Startup || !startup) {
+                try {
+                    const bool enabled=startup_enabled();
+                    if(startup!=enabled) patch["startupEnabled"]=enabled;
+                    startup=enabled;
+                    errors.erase("startup");
+                } catch(const std::exception& e) { errors["startup"]=Diagnostic::from(e); }
             }
-            if(refresh_context_menu || flags&ContextMenu || !previous_patch.contains("contextMenuEnabled")) {
+            if(refresh_context_menu || flags&ContextMenu || !context_menu) {
                 if(refresh_context_menu) {
                     try { change_context_menu(options_.cli,ContextMenuAction::Refresh,language); }
-                    catch(const std::exception& e) { edit_feedback["actionError"]=e.what(); }
+                    catch(const std::exception& e) { patch["actionError"]=Diagnostic::from(e).display(language); }
                 }
-                try { patch["contextMenuEnabled"]=context_menu_enabled(); errors.erase("contextMenu"); }
-                catch(const std::exception& e) { patch["contextMenuEnabled"]=false; errors["contextMenu"]=e.what(); }
+                bool enabled=false;
+                try { enabled=context_menu_enabled(); errors.erase("contextMenu"); }
+                catch(const std::exception& e) { errors["contextMenu"]=Diagnostic::from(e); }
+                if(context_menu!=enabled) patch["contextMenuEnabled"]=enabled;
+                context_menu=enabled;
             }
-            auto displayed_errors=Json::object();
-            for(auto it=errors.begin();it!=errors.end();++it) displayed_errors[tr(it.key(),language)]=translated_error(it.value().get<std::string>(),language);
-            // Reuse observed I/O retries before revealing the initial snapshot.
-            // Permanent failures still reveal their error after retries finish.
-            initial_load_complete|=std::none_of(retries.begin(),retries.end(),[](const auto& retry){return retry.second.due!=Clock::time_point::max();});
-            patch["errors"]=std::move(displayed_errors); patch["ready"]=initial_load_complete;
-            Json changed_patch=Json::object();
-            for(auto it=patch.begin();it!=patch.end();++it) {
-                // These projections are regenerated when their inputs change.
-                // Keep only their initialization markers in the worker.
-                const bool projection=it.key()=="tasks" || it.key()=="passwords" || it.key()=="passwordDelta" ||
-                    it.key()=="fields" || it.key()=="texts" || it.key()=="directories";
-                if(projection || !previous_patch.contains(it.key()) || previous_patch[it.key()]!=it.value()) {
-                    previous_patch[it.key()]=projection?Json():it.value();
-                    changed_patch[it.key()]=std::move(it.value());
-                }
+            if(language_changed || errors!=reported_errors) {
+                auto& displayed=patch["errors"]=Json::object();
+                for(const auto& [key,error]:errors) displayed[tr(key,language)]=error.translate(language);
+                reported_errors=errors;
             }
-            for(auto it=edit_feedback.begin();it!=edit_feedback.end();++it)
-                changed_patch[it.key()]=std::move(it.value());
-            if(!changed_patch.empty()) publish(std::move(changed_patch));
+            // Reveal the first snapshot once observed transient reads settle.
+            if(!initial_load_complete) {
+                initial_load_complete=std::none_of(retries.begin(),retries.end(),[](const auto& retry){return retry.second.due!=Clock::time_point::max();});
+                if(first_update || initial_load_complete) patch["ready"]=initial_load_complete;
+            }
+            first_update=false;
+            if(ack || !patch.empty()) publish(std::move(patch),std::move(ack));
         }
     } catch(const std::exception& e) {
-        publish({{"language",language},{"texts",interface_texts(language)},{"actionError",e.what()},{"ready",true}});
+        publish({{"language",language},{"texts",interface_texts(language)},{"actionError",Diagnostic::from(e).display(language)},{"ready",true}});
     }
     CoUninitialize();
 }

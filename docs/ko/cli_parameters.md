@@ -31,7 +31,11 @@ sunpack.exe <command> [options] [paths...]
 
 `extract`와 `scan`은 일반 메시지를 표준 출력에, 오류를 표준 오류에 기록합니다. `-j`를 사용하면 텍스트 메시지 대신 `command`, `inputs`, `summary`, `errors`, `items`, `tasks`, `logs` 필드가 있는 JSON을 출력합니다. 일부 경로를 읽을 수 없어도 나머지 입력은 계속 처리합니다.
 
+`scan`, `extract`, `watch add`, `watch remove`의 `inputs.paths`에는 명령이 실제로 사용한 절대 경로가 들어갑니다. 경로를 확인하기 전에 오류가 발생하면 `inputs`가 비어 있을 수 있습니다. `-r`에 숫자를 지정하면 `inputs.config_overrides.recursive_extract`에 십진수 문자열로 출력됩니다.
+
 압축 해제 실패는 `failed_count`, 잘못된 입력은 `input_error_count`, 파일 시스템 검색 오류는 `scan_error_count`에 집계됩니다. 검색 진단의 세부 항목은 보고서당 최대 100개, 디렉터리당 최대 20개이며, 초과분은 개수만 집계합니다. 이 한도는 압축 파일 처리 결과와 별개입니다. `extract -j`는 처리 또는 입력 실패를 `tasks[].failures`에, `scan -j`는 논리적 압축 파일 오류를 `items[].error`와 `items[].error_kind`에 보고합니다. 보존된 복구 출력은 `summary.recovered_outputs`에 나옵니다.
+
+`extract -j`의 집계 값은 `summary`에, 검색 오류 세부 정보는 `summary.scan_failures`에 표시됩니다. 복구한 출력에 `warning_index`가 있으면 이 값으로 `tasks[0].failures`에서 해당 경고를 찾을 수 있습니다. 인덱스는 0부터 시작합니다.
 
 포그라운드 `extract`와 `scan`은 높은 프로세스 우선순위로 동작합니다. 마지막 포그라운드 요청이 끝난 뒤 Watch가 동작 중이면 유휴 기한까지 우선순위를 유지하며, 그렇지 않으면 즉시 `runtime.process_mode`로 돌아갑니다.
 
@@ -86,6 +90,8 @@ sunpack.exe watch list
 sunpack.exe daemon start
 ```
 
+`watch add -j`는 추가, 갱신, 거부한 경로를 각각 `summary.added`, `summary.updated`, `summary.rejected`에 기록합니다. `watch remove -j`는 제거한 경로를 `summary.removed`에 기록합니다. 감시 프로세스가 실행 중이면 `summary.apply`에는 `applied`와 `generation`이 포함되며 실행 중이 아니면 `null`입니다.
+
 감시 폴더는 데이터 디렉터리의 `sunpack_watch_roots.txt`에 저장합니다. 열 순서는 `입력 폴더 | 출력 루트 | deep_detect | initial_scanned | recursive | enabled`입니다.
 
 ```text
@@ -95,7 +101,7 @@ F:\Incoming | . | true | false | true | true
 G:\Incoming | | true | false | false | false
 ```
 
-출력 열이 비어 있으면 압축 파일 옆에 풉니다. 상대 출력 경로는 해당 입력 폴더를 기준으로 하며 절대 경로로 저장됩니다. 감시 입력은 읽을 수 있는 USN 저널이 있는 NTFS 또는 ReFS 볼륨이어야 합니다. `deep_detect`와 `recursive`의 기본값은 `false`입니다. 심층 검사를 켠 입력 루트에서는 파일 시스템 검색 필터를 건너뛰며, 중첩 압축 해제·암호 재시도·복구에서도 해당 루트의 설정을 적용합니다.
+출력 열이 비어 있으면 압축 파일 옆에 풉니다. 상대 출력 경로는 해당 입력 폴더를 기준으로 하며 절대 경로로 저장됩니다. 감시 입력 및 출력 폴더는 모두 확장 특성(EA)을 지원하는 NTFS 또는 ReFS 볼륨에 있어야 합니다. 입력 볼륨에는 읽을 수 있는 USN 저널도 필요합니다. `deep_detect`와 `recursive`의 기본값은 `false`입니다. 심층 검사를 켠 입력 루트에서는 파일 시스템 검색 필터를 건너뛰며, 중첩 압축 해제·암호 재시도·복구에서도 해당 루트의 설정을 적용합니다.
 
 `initial_scanned`가 비어 있거나 `false`이면 첫 검색에서 후보를 대기열에 넣은 뒤 `true`로 갱신합니다. 입력 경로를 바꾸면 초기화되며 출력 위치나 심층 검사만 바꿀 때는 유지됩니다. 검색을 마친 경로에서 프로그램이 중단된 동안 발생한 변경은 USN으로 복구합니다. `enabled=false`는 해당 폴더의 감시를 중지합니다.
 
@@ -147,6 +153,8 @@ sunpack.exe config edit
 기본 텍스트 편집기로 사용자 설정 파일을 엽니다.
 
 `show`는 유효 설정을 표시하고, `validate`는 JSON, 필드값, 검색 규칙 이름과 규칙 설정을 검사합니다. `-j`는 JSON 출력입니다. 자세한 내용은 [설정 가이드](configuration.md)를 참고하세요.
+
+설정을 불러오면 `config validate -j`는 규칙 검사 결과를 `items[0].ok`와 `items[0].errors`에 기록합니다. 설정을 불러오지 못하면 `items`는 비어 있고 최상위 `errors`에 이유가 표시됩니다.
 
 ## doctor
 

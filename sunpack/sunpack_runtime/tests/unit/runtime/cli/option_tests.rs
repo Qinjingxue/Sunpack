@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 #[test]
 fn alternating_request_sources_reuse_their_config_subscriptions() {
@@ -35,15 +36,15 @@ fn alternating_request_sources_reuse_their_config_subscriptions() {
     });
     let seed = armed.recv().unwrap();
     let host = Host::new();
-    assert_eq!(host.generation(cwd, source_a.clone(), false).language(), Language::En);
+    assert_eq!(host.generation(cwd, source_a.clone(), ReadMode::CheckStamp).language(), Language::En);
     let first = Arc::clone(host.sources.lock().unwrap().front().unwrap());
-    assert_eq!(host.generation(cwd, source_b, false).language(), Language::Zh);
+    assert_eq!(host.generation(cwd, source_b, ReadMode::CheckStamp).language(), Language::Zh);
     drop(leave);
     issuer.join().unwrap();
     // Joining the issuer cancels its outstanding read. Wait for the
     // shared observer to process that completion before the next request.
     changed.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(host.generation(cwd, source_a, false).language(), Language::En);
+    assert_eq!(host.generation(cwd, source_a, ReadMode::CheckStamp).language(), Language::En);
     let sources = host.sources.lock().unwrap();
     assert_eq!(sources.len(), 2);
     assert!(Arc::ptr_eq(sources.front().unwrap(), &first));
@@ -68,9 +69,12 @@ fn password_display_escapes_controls_without_changing_candidates() {
     assert_eq!(password_repr("\u{4e2d}\u{6587}\u{2028}"), "'\u{4e2d}\u{6587}\\u2028'");
 }
 
+fn parse(args: &[&str]) -> io::Result<Options> {
+    Options::parse(args.iter().map(|s| (*s).into()).collect(), &Language::default)
+}
+
 #[test]
 fn option_aliases_share_values_without_leaking_action_scope() {
-    let parse = |args: &[&str]| Options::parse(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>(), &Language::default);
     for args in [
         vec!["e", "-vRd", "-p", "secret", "-Ppasswords.txt", "-r1", "-ck", "-odest", "-fa", "a.zip"],
         vec!["extract", "-v", "-R", "-d", "-p", "secret", "-P=passwords.txt", "-r=1", "-c=k", "-o=dest", "-f", "-a", "a.zip"],
@@ -79,7 +83,7 @@ fn option_aliases_share_values_without_leaking_action_scope() {
         assert!(value.verbose && value.recursive && value.deep);
         assert!(value.prompt_passwords);
         assert_eq!(value.flatten, Some(true));
-        assert_eq!(value.depth, Some((Recursion::Fixed(1), "1".into())));
+        assert_eq!(value.depth, Some(Recursion::Fixed(1)));
         assert_eq!(value.cleanup, Some(CleanupMode::Keep));
         assert_eq!(value.output.as_deref(), Some("dest"));
         assert_eq!(value.password_file.as_deref(), Some("passwords.txt"));
@@ -91,9 +95,9 @@ fn option_aliases_share_values_without_leaking_action_scope() {
     assert_eq!(added.output.as_deref(), Some("dest"));
     let value = parse(&["e", "-nf", "-pa", "-p", "a", "a.zip"]).unwrap();
     assert_eq!(value.flatten, Some(false));
-    assert!(value.pause && !value.no_pause);
+    assert_eq!(value.pause, Some(true));
     assert_eq!(value.passwords[0].as_ref(), "a");
-    assert!(parse(&["e", "-npa", "a.zip"]).unwrap().no_pause);
+    assert_eq!(parse(&["e", "-npa", "a.zip"]).unwrap().pause, Some(false));
     for flag in ["--help", "--json", "--verbose", "--no-pause", "--pause", "--recursive",
         "--deep-detect", "--password=x", "--pw-file=x", "--ask-pw", "--no-builtin-pw",
         "--no-bpw", "--recur=1", "--cleanup=k", "--out-dir=x", "--flatten", "--no-flatten", "-F",
@@ -119,7 +123,6 @@ fn option_aliases_share_values_without_leaking_action_scope() {
 // subparser boundaries; no worker/filesystem is needed for these failures.
 #[test]
 fn argparse_option_resolution_and_boundaries() {
-    let parse = |args: &[&str]| Options::parse(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>(), &Language::default);
     let value = parse(&["extract", "-p", "-secret", "-o=dest", "file.zip"]).unwrap();
     assert_eq!(value.passwords[0].as_ref(), "-secret");
     assert_eq!(value.output.as_deref(), Some("dest"));
@@ -135,23 +138,19 @@ fn argparse_option_resolution_and_boundaries() {
     assert!(parse(&["watch", "-v", "status"]).unwrap().verbose);
     assert!(parse(&["config", "-j", "show"]).unwrap().json);
     let value = parse(&["extract", "--", "-j", "-v", "-pa"]).unwrap();
-    assert!(!value.json && !value.verbose && !value.pause);
+    assert!(!value.json && !value.verbose && value.pause.is_none());
     assert_eq!(value.paths, ["-j", "-v", "-pa"]);
     // The token after standalone -p is always a literal password.
     for password in ["-h", "-j", "-v", "-pa", "-npa", "--", "-p", "", "=x"] {
         let value = parse(&["extract", "-p", password, "a.zip"]).unwrap();
         assert_eq!(value.passwords[0].as_ref(), password);
         assert!(!value.help);
-        assert!(!value.json && !value.verbose && !value.pause);
+        assert!(!value.json && !value.verbose && value.pause.is_none());
     }
     let value = parse(&["watch", "-jv", "status"]).unwrap();
-    assert!(!value.json && !value.verbose);
-    let value = parse(&["watch", "-j", "-v", "status"]).unwrap();
     assert!(value.json && value.verbose);
-    let value = parse(&["watch", "-jv", "status", "-j"]).unwrap();
-    assert!(value.json && !value.verbose);
     let value = parse(&["watch", "-pa", "enable", "-npa"]).unwrap();
-    assert!(!value.pause && value.no_pause);
+    assert_eq!(value.pause, Some(false));
     let value = parse(&["extract", "-P=", "-o=", "a.zip"]).unwrap();
     assert!(value.password_file.is_none());
     assert!(value.output.is_none());
@@ -189,7 +188,7 @@ fn argparse_option_resolution_and_boundaries() {
     assert_eq!(parse(&["extract", "a.zip", "--", "-b.zip"]).unwrap().paths, ["a.zip", "-b.zip"]);
     let value = parse(&["daemon", "-j", "start", "-nt"]).unwrap();
     assert!(value.no_tray);
-    assert!(value.json); // main restores explicitly supplied parent flags
+    assert!(value.json);
     assert!(parse(&["daemon", "start", "-j"]).unwrap().json);
     assert!(parse(&["config", "validate", "-srs"]).unwrap().rule_stdin);
     assert!(parse(&["--", "extract", "file.zip"]).is_err());
@@ -238,7 +237,6 @@ fn argparse_option_resolution_and_boundaries() {
 
 #[test]
 fn daemon_and_watch_control_have_distinct_scopes() {
-    let parse = |args: &[&str]| Options::parse(&args.iter().map(|s| (*s).into()).collect::<Vec<_>>(), &Language::default);
     assert_eq!(parse(&["d", "start", "-nt"]).unwrap().command, "daemon");
     assert_eq!(parse(&["doc"]).unwrap().command, "doctor");
     for (action, canonical) in [("enable", "enable"), ("disable", "disable"),

@@ -301,7 +301,7 @@ fn recursive_outputs_keep_their_retry_scope_and_empty_output() {
         OutputDiscovery::prepare(inventory, &options).unwrap().discover(&candidates, &request).unwrap()
     }).collect::<Vec<_>>();
     assert_eq!(results.len(), request.inputs.len());
-    for (result, scope) in results.into_iter().zip(&request.inputs) {
+    for (result, scope) in results.into_iter().zip(request.inputs.iter()) {
         assert!(result.errors.is_empty());
         assert!(result.blocked_paths.is_empty());
         for task in result.tasks {

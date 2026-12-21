@@ -1,5 +1,6 @@
 //! Actual Rust writer -> shipped C++ query boundary; no fixture decoder.
 use super::*;
+use serde_json::{json, Value};
 use crate::test_support::Directory;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -59,9 +60,11 @@ fn rust_writer_cpp_query_preserves_oversized_diagnostics() {
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
     let message = "读".repeat(crate::io::scratch::MEMORY_BYTES / 3 + 1) + " last error";
     let ts = utc_us() as f64 / 1_000_000.0;
-    log.write(json!({"event":"failed_terminal","path":root.0.join("large.zip"),
-        "ts":ts,"error_kind":"damaged","error":message})).unwrap();
-    log.write(json!({"event":"done","path":root.0.join("after.zip"),"ts":ts})).unwrap();
+    log.shared().submit(TaskEvent {
+        ts, error_kind: Some(crate::pipeline::FailureKind::Damaged), error: Some(message.clone()),
+        ..TaskEvent::fixture(TaskKind::FailedTerminal, "", root.0.join("large.zip"))
+    }).unwrap();
+    log.shared().submit(TaskEvent { ts, ..TaskEvent::fixture(TaskKind::Done, "", root.0.join("after.zip")) }).unwrap();
     log.flush().unwrap();
     let failed = project(&binary, &path, "large.zip", "", "", "");
     assert_eq!(failed["rows"][0]["error"].as_str(), Some(message.as_str()));
@@ -76,8 +79,7 @@ fn rust_writer_cpp_query_publication_conflict() {
     let path = root.0.join("events.json");
     let source = root.0.join("carrier.001");
     let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"test",
-        "group":{"path":source,"members":[source]}})).unwrap();
+    log.shared().submit(TaskEvent::claim("test", &source, &[&source])).unwrap();
     log.flush().unwrap();
 
     // A live GUI reader shares DELETE. Replacement must let its old handle
@@ -86,7 +88,7 @@ fn rust_writer_cpp_query_publication_conflict() {
     let mut shared = OpenOptions::new().read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .open(&path).unwrap();
-    log.write(json!({"event":"failed_password","path":source})).unwrap();
+    log.shared().submit(TaskEvent::fixture(TaskKind::FailedPassword, "", &source)).unwrap();
     log.flush().unwrap();
     let mut old_manifest = Vec::new();
     shared.read_to_end(&mut old_manifest).unwrap();
@@ -97,8 +99,8 @@ fn rust_writer_cpp_query_publication_conflict() {
 
     let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&path).unwrap();
     let before = fs::read(&path).unwrap();
-    log.write(json!({"event":"suspended_missing_volume","path":source})).unwrap();
-    log.write(json!({"event":"done","path":root.0.join("staged.zip")})).unwrap();
+    log.shared().submit(TaskEvent::fixture(TaskKind::SuspendedMissingVolume, "", &source)).unwrap();
+    log.shared().submit(TaskEvent::fixture(TaskKind::Done, "", root.0.join("staged.zip"))).unwrap();
     std::thread::scope(|scope| {
         let (send, receive) = std::sync::mpsc::channel();
         let log = &log;
@@ -119,8 +121,10 @@ fn rust_writer_cpp_query_publication_conflict() {
     let healed = project(&binary, &path, "carrier.001", "", "", "");
     assert_eq!(healed["rows"][0]["statusText"], "等待分卷");
     assert_eq!(healed["rows"][0]["id"], waiting["rows"][0]["id"]);
-    log.write(json!({"event":"done","owner":"test","path":source,
-        "output_dirs":["retained-output"]})).unwrap();
+    log.shared().submit(TaskEvent {
+        output: Some("retained-output".into()),
+        ..TaskEvent::fixture(TaskKind::Done, "test", &source)
+    }).unwrap();
     log.flush().unwrap();
     drop(log);
     let offline = project(&binary, &path, "carrier.001", "", "", "");
@@ -147,9 +151,11 @@ fn rust_writer_cpp_query_lifecycle() {
         };
         let member = root.0.join(format!("密钥_{index}%.002"));
         let ts = base + f64::from(index / 100) * 86400.0 + f64::from(index) / 1000.0;
-        log.write(json!({"event":"pipeline_sources_claimed", "owner":index.to_string(),
-            "ts":ts,"group":{"path":source,"members":[source,member]}})).unwrap();
-        log.write(json!({"event":"done","owner":index.to_string(),"path":member,"ts":ts})).unwrap();
+        let owner = index.to_string();
+        log.shared().submit(TaskEvent {
+            ts, ..TaskEvent::claim(&owner, &source, &[Path::new(&source), &member])
+        }).unwrap();
+        log.shared().submit(TaskEvent { ts, ..TaskEvent::fixture(TaskKind::Done, &owner, &member) }).unwrap();
     }
     log.flush().unwrap();
     let history = rows(&binary, &path, "", "", "");
@@ -172,9 +178,17 @@ fn rust_writer_cpp_query_lifecycle() {
     let a = root.0.join("carrier.001");
     let b = root.0.join("other.bin");
     let c = root.0.join("retired.part");
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"active",
-        "group":{"path":a,"members":[a,b,c]}})).unwrap();
-    log.write(json!({"event":"failed_password","owner":"active","path":a})).unwrap();
+    let active = TaskEvent::claim("active", &a, &[&a, &b, &c]);
+    let mut waiting = TaskEvent::fixture(TaskKind::FailedPassword, "active", &a);
+    // Keep one physical ID with three cards across compaction, then shrink
+    // it to one. An orphaned secondary row would still be visible to C++.
+    waiting.segments = Some([&a, &b, &c].map(|path| TaskSegment {
+        group: TaskGroup::from_paths(path, std::slice::from_ref(path), false),
+        event: Some(TaskKind::FailedPassword),
+        ..Default::default()
+    }).into());
+    log.shared().submit(active).unwrap();
+    log.shared().submit(waiting).unwrap();
     log.flush().unwrap();
     assert_eq!(rows(&binary, &path, "retired.part", "", "taskWaiting").len(), 1);
 
@@ -182,28 +196,32 @@ fn rust_writer_cpp_query_lifecycle() {
     // by rewriting its manifest or constructing a parallel index implementation.
     for index in 0..260 {
         let source = root.0.join(format!("transient-{index}.zip"));
-        log.write(json!({"event":"pipeline_sources_claimed","owner":format!("transient-{index}"),
-            "group":{"path":source,"members":[source]}})).unwrap();
+        log.shared().submit(TaskEvent::claim(&format!("transient-{index}"), &source, &[&source])).unwrap();
     }
     log.flush().unwrap();
     let before = manifest(&path)["live"]["name"].clone();
     assert!(before.is_string());
-    log.write(json!({"event":"task_retired","path":c})).unwrap();
     for index in 0..260 {
-        log.write(json!({"event":"pipeline_sources_released","owner":format!("transient-{index}"),
-            "path":root.0.join(format!("transient-{index}.zip"))})).unwrap();
+        let path = root.0.join(format!("transient-{index}.zip"));
+        log.shared().release(&format!("transient-{index}"), Some(&path.to_string_lossy()));
     }
     log.flush().unwrap();
     assert_ne!(manifest(&path)["live"]["name"], before, "live records were not compacted");
+    assert_eq!(rows(&binary, &path, "", "", "taskWaiting").len(), 3);
+    log.shared().submit(TaskEvent::fixture(TaskKind::FailedPassword, "active", &a)).unwrap();
+    log.shared().departed(&c.to_string_lossy(), false);
+    log.flush().unwrap();
     let waiting = rows(&binary, &path, "", "", "taskWaiting");
     assert_eq!(waiting.len(), 1);
     assert_eq!(waiting.values().next().unwrap()["parts"], json!(["carrier.001", "other.bin"]));
     assert!(rows(&binary, &path, "retired.part", "", "").is_empty());
     assert_eq!(rows(&binary, &path, "", "", "taskSucceeded"), history);
 
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"active",
-        "group":{"path":a,"members":[a,b]}})).unwrap();
-    log.write(json!({"event":"done","owner":"active","path":b,"output_dirs":["new-output"]})).unwrap();
+    log.shared().submit(TaskEvent::claim("active", &a, &[&a,&b])).unwrap();
+    log.shared().submit(TaskEvent {
+        output: Some("new-output".into()),
+        ..TaskEvent::fixture(TaskKind::Done, "active", &b)
+    }).unwrap();
     log.flush().unwrap();
     let completed = rows(&binary, &path, "", "", "");
     assert_eq!(completed.len(), 251);
@@ -234,14 +252,16 @@ fn rust_writer_cpp_query_deduplicated_is_green_named_success_without_outputs() {
     let source = root.0.join("copy.zip");
     let member = root.0.join("extra.002");
     let ts = utc_us() as f64 / 1_000_000.0;
-    log.write(json!({"event":"pipeline_sources_claimed","owner":"dedup-run",
-        "group":{"path":source,"members":[source,member],"segments":[
-            {"path":source,"members":[source]},
-            {"path":source,"members":[source,member],"multipart":true}
-        ]},"ts":ts})).unwrap();
-    log.write(json!({"event":"watch_deduplicated","owner":"dedup-run","path":source,
-        "output_dirs":[],"retire_group":true,"ts":ts})).unwrap();
-    log.write(json!({"event":"pipeline_sources_released","owner":"dedup-run","ts":ts})).unwrap();
+    let mut claim = TaskEvent::claim("dedup-run", &source, &[&source,&member]);
+    claim.segments = Some([vec![source.clone()], vec![source.clone(), member.clone()]].iter()
+        .map(|members| TaskSegment {
+            group: TaskGroup::from_paths(&source, members, members.len() > 1),
+            ..Default::default()
+        }).collect());
+    claim.ts = ts;
+    log.shared().submit(claim).unwrap();
+    log.shared().submit(TaskEvent { ts, ..TaskEvent::fixture(TaskKind::WatchDeduplicated, "dedup-run", &source) }).unwrap();
+    log.shared().release("dedup-run", None);
     log.flush().unwrap();
     let result = project(&binary, &path, "copy.zip", "", "", "");
     let cards = result["rows"].as_array().unwrap();

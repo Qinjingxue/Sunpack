@@ -1,7 +1,8 @@
 use super::*;
 use crate::scan::worker_wire::encode_worker_frame;
+use serde_json::json;
 
-fn manifest_frame(job: &str) -> WorkerFrame {
+fn manifest_frame(job: &str) -> Vec<u8> {
     let sentinel = "__binary_magic__";
     let mut bytes = encode_worker_frame(&json!({
         "type": "manifest_chunk", "job_id": job, "seq": 0,
@@ -18,27 +19,30 @@ fn manifest_frame(job: &str) -> WorkerFrame {
     );
     let size = (bytes.len() - 8) as u32;
     bytes[4..8].copy_from_slice(&size.to_le_bytes());
-    parse_worker_transport_event(&bytes).unwrap()
+    bytes
 }
 
-fn result_frame(job: &str, files: u64) -> WorkerFrame {
-    parse_worker_transport_event(
-        &encode_worker_frame(&json!({
-            "type": "result", "job_id": job,
-            "verified_manifest": {
-                "file_count": files, "complete": true, "total_size": 3,
-                "chunk_count": 1,
-            },
-        }))
-        .unwrap(),
-    )
-    .unwrap()
+fn result_frame(job: &str, files: u64) -> Box<WorkerResult> {
+    let bytes = encode_worker_frame(&json!({
+        "type": "result", "job_id": job,
+        "verified_manifest": {
+            "file_count": files, "complete": true, "total_size": 3,
+            "chunk_count": 1,
+        },
+    })).unwrap();
+    let WorkerFrame::Result(result) = parse_worker_transport_event(&bytes).unwrap() else { panic!("expected result"); };
+    result
 }
 
 #[test]
 fn worker_manifest_preserves_binary_rows_and_validates_counts() {
+    let bytes = manifest_frame("job");
+    let chunk = || {
+        let WorkerFrame::Event(event) = parse_worker_transport_event(&bytes).unwrap() else { panic!("expected chunk"); };
+        event
+    };
     let mut chunks = NativeWorkerManifestChunks::default();
-    chunks.append(manifest_frame("job")).unwrap();
+    chunks.append(chunk()).unwrap();
     let manifest = chunks.finish(result_frame("job", 1)).unwrap().take_manifest().unwrap();
     assert!(manifest.complete());
     let row = &manifest.records().unwrap()[0];
@@ -47,7 +51,7 @@ fn worker_manifest_preserves_binary_rows_and_validates_counts() {
     assert_eq!(row.mtime_ns, Some(123));
 
     let mut incomplete = NativeWorkerManifestChunks::default();
-    incomplete.append(manifest_frame("job")).unwrap();
+    incomplete.append(chunk()).unwrap();
     let Err(mismatch) = incomplete.finish(result_frame("job", 2)) else {
         panic!("bad count")
     };
@@ -61,8 +65,8 @@ fn malformed_job_body_does_not_break_frame_routing() {
         "verified_manifest": {"file_count": 0},
     }))
     .unwrap();
-    let event = parse_worker_transport_event(&malformed).unwrap();
-    assert_eq!(event.summary["type"], "protocol_error");
-    assert_eq!(event.summary["job_id"], "malformed");
+    let WorkerFrame::Event(event) = parse_worker_transport_event(&malformed).unwrap() else { panic!("malformed result"); };
+    assert_eq!(event.kind, "protocol_error");
+    assert_eq!(event.job_id, "malformed");
     assert!(parse_worker_transport_event(b"broken stream").is_err());
 }

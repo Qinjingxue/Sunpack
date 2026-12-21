@@ -325,13 +325,13 @@ fn runtime_identity_accepts_only_the_test_namespace() {
     let variable = "SUNPACK_TEST_BROKER_IDENTITY_NAMESPACE";
     std::env::set_var(variable, "OtherWatchBroker");
     assert_eq!(
-        configured_name(variable, SERVICE_NAME, TEST_SERVICE_NAME_PREFIX),
-        SERVICE_NAME
+        configured_name(variable, &DEFAULT_SERVICE, TEST_SERVICE_NAME_PREFIX),
+        wide(SERVICE_NAME)
     );
     std::env::set_var(variable, "SunPackWatchBrokerTest_example");
     assert_eq!(
-        configured_name(variable, SERVICE_NAME, TEST_SERVICE_NAME_PREFIX),
-        "SunPackWatchBrokerTest_example"
+        configured_name(variable, &DEFAULT_SERVICE, TEST_SERVICE_NAME_PREFIX),
+        wide("SunPackWatchBrokerTest_example")
     );
     std::env::remove_var(variable);
 }

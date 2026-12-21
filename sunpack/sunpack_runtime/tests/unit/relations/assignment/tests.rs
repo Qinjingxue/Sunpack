@@ -262,15 +262,23 @@ fn unnamed_terminal_family_stays_compact_and_keeps_numbered_tail_fixed() {
 }
 
 #[test]
-fn repeated_seed_numbers_are_global_channels_not_a_seed_failure() {
-    let rows = vec![
-        row("same.build1.chunk1.bin", "7z", Some(1), false),
-        row("same.build1.chunk002.bin", "", None, false),
-        row("same.build1.chunk0003.bin", "", None, false),
-    ];
-    let groups = resolve(&rows);
-    assert_eq!(slots(&groups[0]), vec![1, 2, 3]);
-    assert_eq!(groups[0].reason, None);
+fn member_numbers_resolve_when_channels_imply_one_mapping() {
+    for [head, second, third] in [
+        // The repeated build number is not a volume number.
+        ["same.build1.chunk1.bin", "same.build1.chunk002.bin", "same.build1.chunk0003.bin"],
+        // Both channels describe the same ordered mapping.
+        ["same.build1.chunk01", "same.build2.chunk002", "same.build3.chunk0003"],
+        // The 7 in a bare extension does not constrain member numbers.
+        ["same.7z", "same.chunk2", "same.chunk3"],
+    ] {
+        let groups = resolve(&[
+            row(head, "7z", Some(1), false),
+            row(second, "", None, false),
+            row(third, "", None, false),
+        ]);
+        assert_eq!(slots(&groups[0]), [1, 2, 3], "{head}");
+        assert_eq!(groups[0].reason, None, "{head}");
+    }
 }
 
 #[test]
@@ -287,30 +295,19 @@ fn every_structural_anchor_constrains_the_channel() {
 }
 
 #[test]
-fn equivalent_channels_deduplicate_by_mapping() {
-    let rows = vec![
-        row("same.build1.chunk01", "7z", Some(1), false),
-        row("same.build2.chunk002", "", None, false),
-        row("same.build3.chunk0003", "", None, false),
-    ];
-    let groups = resolve(&rows);
-    assert_eq!(slots(&groups[0]), vec![1, 2, 3]);
-    assert_eq!(groups[0].reason, None);
-}
-
-#[test]
-fn distinct_global_mappings_are_ambiguous() {
-    let rows = vec![
-        row("same.build1.chunk1", "7z", Some(1), false),
-        row("same.build2.chunk3", "", None, false),
-        row("same.build3.chunk2", "", None, false),
-    ];
-    let groups = resolve(&rows);
-    assert!(groups[0]
-        .attempts
-        .as_ref()
-        .is_some_and(|plan| !plan.layouts.is_empty()));
-    assert_eq!(slots(&groups[0]), vec![1]);
+fn ambiguous_numbering_preserves_alternatives_instead_of_picking_by_width() {
+    for (format, head, second, third) in [
+        ("7z", "same.build1.chunk1", "same.build2.chunk3", "same.build3.chunk2"),
+        ("zip", "same.header1", "same.part2.zip", "same.zip.003"),
+    ] {
+        let groups = resolve(&[
+            row(head, format, Some(1), false),
+            row(second, "", None, false),
+            row(third, "", None, false),
+        ]);
+        assert!(groups[0].attempts.as_ref().is_some_and(|plan| !plan.layouts.is_empty()), "{head}");
+        assert_eq!(slots(&groups[0]), [1], "{head}");
+    }
 }
 
 #[test]
@@ -416,21 +413,6 @@ fn canonical_and_stable_facts_are_monotonic_before_loose_numbers() {
     for (i, volume) in groups[0].proposal.volumes.iter().enumerate() {
         assert_eq!(volume.0, rows[i].path);
     }
-}
-
-#[test]
-fn partial_canonical_ambiguity_does_not_fall_through_to_widths() {
-    let rows = vec![
-        row("same.header1", "zip", Some(1), false),
-        row("same.part2.zip", "", None, false),
-        row("same.zip.003", "", None, false),
-    ];
-    let groups = resolve(&rows);
-    assert!(groups[0]
-        .attempts
-        .as_ref()
-        .is_some_and(|plan| !plan.layouts.is_empty()));
-    assert_eq!(slots(&groups[0]), vec![1]);
 }
 
 #[test]
@@ -558,18 +540,6 @@ fn singleton_domain_requires_a_structural_terminal_bound() {
         Some(RelationFailureReason::MissingVolume)
     );
     rows.push(row("same.end", "rar", Some(3), true));
-    let groups = resolve(&rows);
-    assert_eq!(slots(&groups[0]), vec![1, 2, 3]);
-    assert_eq!(groups[0].reason, None);
-}
-
-#[test]
-fn bare_seven_zip_extension_does_not_constrain_a_member_number_channel() {
-    let rows = vec![
-        row("same.7z", "7z", Some(1), false),
-        row("same.chunk2", "", None, false),
-        row("same.chunk3", "", None, false),
-    ];
     let groups = resolve(&rows);
     assert_eq!(slots(&groups[0]), vec![1, 2, 3]);
     assert_eq!(groups[0].reason, None);

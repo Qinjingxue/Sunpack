@@ -1,10 +1,16 @@
 use super::*;
 
+impl NativeWatchState {
+    pub(crate) fn pending(&self, path: &str) -> Option<Arc<PendingRecord>> {
+        self.pending_by_key(&watch_path_key(path))
+    }
+}
+
 impl EntryRecord {
     pub(crate) fn fixture(path: impl Into<String>, status: EntryStatus, size: u64) -> Self {
         Self {
             path: path.into(), status, baseline: FileBaseline { size, mtime: 1.0, ..Default::default() },
-            last_error: String::new(), failure_kind: None, failure_payload: Map::new(),
+            last_error: String::new(), failure_kind: None, failure_payload: Default::default(),
             input_checkpoints: Default::default(),
             layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
         }
@@ -42,7 +48,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     ));
     let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
     state.apply(&started);
-    let registered = state.pending(&owner).unwrap().output_identities[&path].clone();
+    let registered = state.pending(&owner).unwrap().outputs().output_identities[&path].clone();
 
     // Keep the first object alive so even immediate NTFS ID reuse cannot
     // disguise a second attempt that materializes the same output name.
@@ -54,7 +60,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
         .unwrap().unwrap();
     assert_eq!(completed.finished_output_identity(), Some(current.as_str()));
     state.apply(&completed);
-    assert_eq!(state.pending(&owner).unwrap().output_identities[&path], current);
+    assert_eq!(state.pending(&owner).unwrap().outputs().output_identities[&path], current);
 
     fs::remove_dir(&output).unwrap();
     fs::remove_dir(&old).unwrap();
@@ -88,22 +94,30 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
         identity: "container-id".into(),
     }));
     state.apply(&operations);
-    assert!(state.pending(&owner).unwrap().active_outputs.contains(&task, &container));
+    assert!(state.pending(&owner).unwrap().outputs().active_outputs.contains(&task, &container));
     fs::write(&journal, wal::file_header(Kind::TaskWal)).unwrap();
     let outputs = |changes: Vec<OutputChange>| NativeWatchOperations(changes.into_iter()
         .map(|change| Operation::Output(watch_path_key(&owner), change)).collect());
     let append = |seq, operations: NativeWatchOperations| {
         let mut file = OpenOptions::new().append(true).open(&journal).unwrap();
         wal::append_frame(&mut file, &mut Vec::new(), seq, |out| {
-            rmp_serde::encode::write(out, &operations).map_err(wal::invalid)
+            operations.encode(out)
         }).unwrap();
         file.flush().unwrap();
     };
     // The completion path can prepare an observation before a different
     // worker publishes a new output. Replay must merge the observation into
     // the ownership present at its WAL position.
+    let peer = base.join("peer.zip").to_string_lossy().into_owned();
+    let scope = crate::scan::scope::NativeDiscoveryScope::new(
+        base.to_string_lossy().into_owned(), None, vec![container.clone()],
+    );
+    let scope = Arc::new(StoredScope { discovery: (&scope).into(), extract_depth: None, parent: None });
     let refresh = crate::watch_store::NativeWatchOperations::pending_fixture(
-        [(owner.clone(), FileBaseline { size: 42, mtime: 1.0, file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 }, String::new(), None)],
+        [
+            (owner.clone(), FileBaseline { size: 42, mtime: 1.0, file_id: crate::filesystem::FileId::from_bytes(&1u64.to_le_bytes()), change_usn: 7 }, String::new(), Some(Arc::clone(&scope))),
+            (peer.clone(), FileBaseline::default(), String::new(), Some(scope)),
+        ],
         false, "", false,
     );
     let mut operations = outputs(vec![
@@ -113,17 +127,24 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     operations.extend(refresh);
     append(2, operations);
     state.replay_segment(&journal, 1, 2).unwrap();
-    assert_eq!(state.pending(&owner).unwrap().active_outputs.values().count(), 3);
+    let shared_scope = |state: &NativeWatchState| Arc::ptr_eq(
+        state.pending(&owner).unwrap().discovery_scope.as_ref().unwrap(),
+        state.pending(&peer).unwrap().discovery_scope.as_ref().unwrap(),
+    );
+    assert!(shared_scope(&state));
+    assert_eq!(state.pending(&owner).unwrap().outputs().active_outputs.values().count(), 3);
     state.capture(2).write(&snapshot).unwrap();
     let resumed = NativeWatchState::new();
     assert_eq!(resumed.load_snapshot(&snapshot).unwrap(), 2);
-    assert_eq!(resumed.pending(&owner).unwrap().active_outputs.values().count(), 3);
+    assert!(shared_scope(&resumed));
+    assert_eq!(resumed.pending(&owner).unwrap().outputs().active_outputs.values().count(), 3);
     assert_eq!(resumed.pending(&owner).unwrap().baseline.change_usn, 7);
     append(3, outputs(vec![OutputChange::Finish {
         task: task.clone(), output: first.clone(), keep: true, identity: None,
     }]));
     resumed.replay_segment(&journal, 2, 3).unwrap();
-    let pending = resumed.pending(&owner).unwrap();
+    let record = resumed.pending(&owner).unwrap();
+    let pending = record.outputs();
     assert!(pending.active_outputs.contains(&task, &container));
     assert!(pending.active_outputs.contains(&task, &second));
     assert!(!pending.active_outputs.contains(&task, &first));
@@ -139,19 +160,20 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     let rollback = resumed.output_operation(&owner, task.clone(), first.clone(), OutputAction::Finish(false))
         .unwrap().unwrap();
     resumed.apply(&rollback);
-    assert!(resumed.pending(&owner).unwrap().committed_roots.contains(&container));
+    assert!(resumed.pending(&owner).unwrap().outputs().committed_roots.contains(&container));
     append(4, outputs(vec![OutputChange::Finish {
         task: task.clone(), output: second.clone(), keep: false, identity: None,
     }, OutputChange::Relocate {
         source: container.clone(), leaf: container.clone(), destination: moved.clone(), identity: "moved-id".into(),
     }]));
     resumed.replay_segment(&journal, 3, 4).unwrap();
-    let pending = resumed.pending(&owner).unwrap();
+    let record = resumed.pending(&owner).unwrap();
+    let pending = record.outputs();
     assert_eq!(pending.active_outputs.iter().collect::<Vec<_>>(), vec![(&task, &moved)]);
     assert!(pending.committed_roots.contains(&moved));
     assert_eq!(pending.output_identities[&moved], "moved-id");
     assert!(!pending.output_identities.contains_key(&second));
-    drop(pending);
+    drop(record);
     // Recovery can replay both the original and work-directory spelling.
     // Once they converge, neither task's active output may disappear.
     let work = base.join("work").to_string_lossy().into_owned();
@@ -163,12 +185,14 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
         },
     ]));
     resumed.replay_segment(&journal, 4, 5).unwrap();
-    let pending = resumed.pending(&owner).unwrap();
+    let record = resumed.pending(&owner).unwrap();
+    let pending = record.outputs();
     assert!(pending.active_outputs.contains(&moved, &first));
     assert!(pending.active_outputs.contains(&moved, &second));
-    drop(pending);
+    drop(record);
     let mut operations = NativeWatchOperations::empty();
     operations.finish_pending(&owner, None);
+    operations.finish_pending(&peer, None);
     resumed.apply(&operations);
     assert_eq!(resumed.lock().pending.capacity(), 0);
     fs::remove_file(snapshot).unwrap();
@@ -177,59 +201,52 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
 
 #[test]
 fn recovery_publication_orders_concurrent_blocker_changes() {
-    // Python-thread tests retain the GIL across native recover, masking the
-    // actual native publication gap. Exercise deletion and status change
-    // from a real native thread while the snapshot callback is paused.
+    use crate::event_log::TaskKind;
+    // Exercise both deletion and status change in one concurrent WAL batch
+    // while the initial projection is still being published.
     let error = format!("{}末尾诊断", "密码不在密码列表中".repeat(512));
-    for delete in [true, false] {
-        let state = Arc::new(NativeWatchState::new());
-        let record = EntryRecord {
-            last_error: error.clone(),
-            failure_kind: Some(FailureKind::WrongPassword),
-            ..EntryRecord::fixture(r"c:\input\opaque.001", EntryStatus::FailedPassword, 1)
-        };
-        let key = watch_path_key(&record.path);
-        state.apply(&NativeWatchOperations(vec![Operation::PutEntry(
-            key.clone(),
-            Arc::new(record.clone()),
-        )]));
-        let (captured, start) = std::sync::mpsc::channel();
-        let (finished, done) = std::sync::mpsc::channel();
-        let worker_state = state.clone();
-        let worker = std::thread::spawn(move || {
-            start.recv().unwrap();
-            let operation = if delete {
-                Operation::Delete(Collection::Entries, key)
-            } else {
-                let mut record = record;
-                record.status = EntryStatus::SuspendedMissingVolume;
-                Operation::PutEntry(key, Arc::new(record))
-            };
-            worker_state.apply(&NativeWatchOperations(vec![operation]));
-            finished.send(()).unwrap();
-        });
-        state.with_event_projection(|rows| {
-            assert_eq!(rows[0]["event"], "failed_password");
-            assert_eq!(rows[0]["error_kind"], "wrong_password");
-            assert_eq!(rows[0]["error"], error);
-            captured.send(()).unwrap();
-            assert_eq!(
-                done.recv_timeout(std::time::Duration::from_millis(100)),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-            );
-        });
-        done.recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        worker.join().unwrap();
-        state.with_event_projection(|rows| {
-            if delete {
-                assert!(rows.is_empty());
-                assert_eq!(state.lock().entries.capacity(), 0);
-            } else {
-                assert_eq!(rows[0]["event"], "suspended_missing_volume");
-            }
-        });
-    }
+    let state = Arc::new(NativeWatchState::new());
+    let path = r"c:\input\opaque.001";
+    let removed = r"c:\input\removed.zip";
+    let mut record = EntryRecord {
+        last_error: error.clone(),
+        failure_kind: Some(FailureKind::WrongPassword),
+        ..EntryRecord::fixture(path, EntryStatus::FailedPassword, 1)
+    };
+    let mut initial = NativeWatchOperations::empty();
+    initial.put_entry(Arc::new(record.clone()));
+    initial.put_entry(Arc::new(EntryRecord::fixture(removed, EntryStatus::FailedPassword, 1)));
+    state.apply(&initial);
+    let (captured, start) = std::sync::mpsc::channel();
+    let (finished, done) = std::sync::mpsc::channel();
+    let worker_state = state.clone();
+    let worker = std::thread::spawn(move || {
+        let mut update = NativeWatchOperations::retire_entries([watch_path_key(removed)]);
+        record.status = EntryStatus::SuspendedMissingVolume;
+        update.put_entry(Arc::new(record));
+        start.recv().unwrap();
+        worker_state.apply(&update);
+        finished.send(()).unwrap();
+    });
+    state.with_event_projection(|rows| {
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].event, TaskKind::FailedPassword);
+        assert_eq!(rows[0].error_kind, Some(FailureKind::WrongPassword));
+        assert_eq!(rows[0].error.as_deref(), Some(error.as_str()));
+        captured.send(()).unwrap();
+        assert_eq!(
+            done.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+    });
+    done.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    worker.join().unwrap();
+    state.with_event_projection(|rows| {
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].path.as_str(), rows[0].event), (path, TaskKind::SuspendedMissingVolume));
+    });
+    state.apply(&NativeWatchOperations::retire_entries([watch_path_key(path)]));
+    assert_eq!(state.lock().entries.capacity(), 0);
 }
 
 #[test]
@@ -256,7 +273,9 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
 
     let snapshot = crate::test_support::temp_file("missing_volume_retry_gate", b"");
     let mut damaged = (*record(r"C:\input\multipart.bin", EntryStatus::FailedTerminal, 3)).clone();
-    damaged.failure_payload.insert("source_group".into(), serde_json::json!({"multipart":true}));
+    damaged.payload_mut().source_group = Some(Arc::new(crate::event_log::TaskGroup {
+        multipart: true, ..Default::default()
+    }));
     damaged.layout_checked_at = 42;
     let mut operations = NativeWatchOperations::empty();
     operations.put_entry(Arc::new(damaged));
@@ -267,20 +286,24 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     assert!(resumed.has_volume_waiters());
     let before = resumed.entry(path).unwrap();
     assert!(resumed.volume_check_needed(&key, &before, 1, false));
-    let expected_event = entry_event(&before);
-    assert_eq!(expected_event["error_kind"], "");
+    let displayed = |record: &EntryRecord| {
+        let event = entry_event(record);
+        assert!(event.error_kind.is_none());
+        (event.path, event.event, event.ts, event.error, event.group, event.segments)
+    };
+    let expected_event = displayed(&before);
     let refresh = resumed.refresh_entry_observation(&key, &before, 2.0, 37);
     let journal = snapshot.with_extension("wal");
     let mut bytes = wal::file_header(Kind::TaskWal).to_vec();
     wal::append_frame(&mut bytes, &mut Vec::new(), 2, |out| {
-        rmp_serde::encode::write(out, &refresh).map_err(wal::invalid)
+        refresh.encode(out)
     }).unwrap();
     std::fs::write(&journal, bytes).unwrap();
     resumed.replay_segment(&journal, 1, 2).unwrap();
     std::fs::remove_file(journal).unwrap();
     let current = resumed.entry(path).unwrap();
     assert_eq!((current.baseline.mtime, current.baseline.change_usn), (2.0, 37));
-    assert_eq!(entry_event(&current), expected_event);
+    assert_eq!(displayed(&current), expected_event);
     assert!(resumed.refresh_entry_observation(&key, &before, 3.0, 40).is_empty());
     resumed.apply(&NativeWatchOperations::retire_entries([watch_path_key(path)]));
     let restored = resumed.entry(r"C:\input\multipart.bin").unwrap();

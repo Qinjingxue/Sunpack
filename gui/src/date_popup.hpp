@@ -41,6 +41,6 @@ public:
     bool confirming() const { return state_==State::confirming; }
     std::string value() const;
     const DYNAMIC_TIME_ZONE_INFORMATION* zone() const { return &zone_; }
-    void error(const std::string& key);
+    void error(const std::exception& reason);
 };
 }

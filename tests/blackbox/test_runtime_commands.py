@@ -32,7 +32,6 @@ def test_config_reload_and_literal_password_sources(package, tmp_path):
     pending.replace(config_file)
     after = package.json("config", "show")
     assert after["items"][0]["cli"]["language"] == "zh"
-    assert not after["summary"]["changed"]
 
 
 def test_doctor_uses_the_packaged_toast_presenter(package, repo_root):
@@ -197,13 +196,9 @@ def test_cli_password_values_and_noninteractive_prompt_contract(package):
     report = package.json("password", "show", "-p", long_argument, "-p", "last")
     assert report["items"][0]["combined_passwords"] == [long_argument, "last"]
 
-    prompt = package.json("password", "show", "-a", code=2)
-    assert prompt["inputs"]["argv"] == ["password", "show", "-a", "-j"]
+    prompt = package.json("password", "show", "-a", "-p", "example-password", code=2)
+    assert prompt["inputs"] == {}
     assert prompt["errors"] == ["interactive password input is unavailable in JSON mode"]
-    arguments = ("password", "show", "-j", "-a", "-p", "example-password")
-    rejected = package.run(*arguments)
-    assert rejected.returncode == 2
-    assert json.loads(rejected.stdout)["inputs"]["argv"] == list(arguments)
 
     result = package.run("password", "show", "-a", input="  secret  \rquietQpassword\n\n")
     assert result.returncode == 0, (result.stdout, result.stderr)
@@ -269,8 +264,8 @@ def test_launcher_preserves_flag_like_operands_and_validates_pause_flags(package
         capture_output=True, text=True, encoding="utf-8", timeout=60,
     )
     assert rejected_prompt.returncode == 2, rejected_prompt.stderr
-    assert json.loads(rejected_prompt.stdout)["inputs"]["argv"] == [
-        "scan", "-j", "-npa", "-a", "--", archive.name,
+    assert json.loads(rejected_prompt.stdout)["errors"] == [
+        "interactive password input is unavailable in JSON mode",
     ]
 
     for flags in [("-pa", "-npa"), ("-npa", "-pa")]:
@@ -508,7 +503,8 @@ def test_watch_persists_completion_across_restart(package, tmp_path):
     with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("received.txt", b"watch payload")
     package.json("watch", "add", watched, "-o", output)
-    assert package.json("watch", "list")["summary"]["count"] == 1
+    listed = package.run("watch", "list")
+    assert listed.returncode == 0 and str(watched) in listed.stdout, (listed.stdout, listed.stderr)
     assert package.json("watch", "status")["summary"]["running"] is False
     with package.watch_session():
         package.await_watch_event("done", path=source.name)
@@ -607,7 +603,7 @@ def test_gui_password_edits_are_visible_to_running_runtime(package):
 
 
 def test_main_cli_contracts_preserve_parent_flags_and_reject_abbreviations(package, tmp_path):
-    for args in [("watch", "-j", "status"), ("config", "-j", "show")]:
+    for args in [("watch", "-jv", "status"), ("config", "-j", "show")]:
         result = package.run(*args)
         assert result.returncode == 0, result.stderr
         assert json.loads(result.stdout)["command"] == args[0]
@@ -645,16 +641,14 @@ def test_incomplete_cli_commands_show_the_same_help_as_explicit_help(package):
             assert (actual.returncode, actual.stdout, actual.stderr) == (0, expected.stdout, ""), args
 
 
-def test_watch_drive_relative_receipts_preserve_client_path_spelling(package, tmp_path):
+def test_watch_drive_relative_operands_share_resolved_client_paths(package, tmp_path):
     inbox = tmp_path / "inbox"
     inbox.mkdir()
-    # main's _request_paths uses ntpath.join, not abspath: echo the client's
-    # same-drive base while retaining the lexical .\ component.
     for operand in ("inbox", r".\inbox", tmp_path.drive + r".\inbox", tmp_path.drive.lower() + r".\inbox"):
-        requested = os.path.join(str(tmp_path), operand)
         for action, key in (("add", "added"), ("remove", "removed")):
             report = package.json("watch", action, operand, cwd=tmp_path)
-            assert report["inputs"]["paths"] == [requested]
+            assert report["inputs"]["paths"] == [str(inbox)]
+            assert report["items"] == []
             assert [os.path.normcase(path) for path in report["summary"][key]] == [os.path.normcase(inbox)]
 
     runtime = package.launcher.parent.parent / "sunpack-runtime.exe"

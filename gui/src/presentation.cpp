@@ -109,9 +109,6 @@ std::string startup_language(const fs::path& data_dir) {
     try { return gui_language(read_json(data_dir/"sunpack_config.json")); }
     catch(const std::exception&) { return "en"; }
 }
-std::string error_text(const std::string& key,const Json& arguments) {
-    return Json{{"$guiError",key},{"arguments",arguments}}.dump();
-}
 Json interface_texts(const std::string& language) {
     const auto locale=locale_index(language);
     Json result=Json::object();
@@ -183,9 +180,12 @@ void validate_setting(const std::string& pointer,const Json& value,const std::st
             [&](const Locale& choice){return value.get_ref<const std::string&>()==choice.code;}))
             throw std::runtime_error("validation");
     } else if(pointer=="/recursive_extract") {
-        auto text=value.is_string()?value.get<std::string>():value.dump();
-        if(text=="*" || text=="?") return;
-        if(text.empty() || text.find_first_not_of("0123456789")!=std::string::npos || text.find_first_not_of('0')==std::string::npos)
+        if(value.is_string()) {
+            const auto& text=value.get_ref<const std::string&>();
+            if(text=="*" || text=="?") return;
+            if(text.empty() || text.find_first_not_of("0123456789")!=std::string::npos || text.find_first_not_of('0')==std::string::npos)
+                throw std::runtime_error("validation");
+        } else if(!value.is_number_integer() || (value.is_number_unsigned()?value.get<uint64_t>()==0:value.get<int64_t>()<=0))
             throw std::runtime_error("validation");
     } else if(meta.contains("options")) {
         if(std::none_of(meta["options"].begin(),meta["options"].end(),[&](const Json& o){return o["value"]==value;})) throw std::runtime_error("validation");
@@ -208,33 +208,52 @@ std::string windows_message(DWORD code,const std::string& language) {
     message.resize(end==std::wstring::npos?0:end+1);
     return utf8(message);
 }
-std::string render_error(const std::string& message,const std::string& language,unsigned depth) {
-    if(depth>8 || message.rfind("{\"$guiError\":",0)!=0) return tr(message,language);
-    auto value=Json::parse(message,nullptr,false);
-    if(!value.is_object() || !value.contains("$guiError") || !value["$guiError"].is_string() ||
-        !value.contains("arguments") || !value["arguments"].is_object()) return message;
-    auto key=value["$guiError"].get<std::string>();
-    auto& arguments=value["arguments"];
-    if(key=="windowsFailure" && arguments.contains("code") && arguments["code"].is_number_unsigned())
-        arguments["detail"]=windows_message(arguments["code"].get<DWORD>(),language);
-    auto pattern=tr(key,language);
+std::string format_error(std::string_view key,const std::string& language,
+    std::initializer_list<std::pair<std::string_view,std::string_view>> arguments) {
+    const auto pattern=tr(key,language);
     std::string result;
     size_t at=0;
     while(at<pattern.size()) {
         auto begin=pattern.find('{',at), end=begin==std::string::npos?begin:pattern.find('}',begin+1);
-        if(end==std::string::npos) { result+=pattern.substr(at); break; }
-        result+=pattern.substr(at,begin-at);
-        auto field=arguments.find(pattern.substr(begin+1,end-begin-1));
-        if(field==arguments.end()) result+=pattern.substr(begin,end-begin+1);
-        else if(field->is_object() && field->contains("source") && (*field)["source"].is_string())
-            result+=render_error((*field)["source"].get_ref<const std::string&>(),language,depth+1);
-        else result+=field->is_string()?field->get_ref<const std::string&>():field->dump();
+        if(end==std::string::npos) { result.append(pattern,at); break; }
+        result.append(pattern,at,begin-at);
+        auto name=std::string_view(pattern).substr(begin+1,end-begin-1);
+        auto field=std::find_if(arguments.begin(),arguments.end(),[&](const auto& item){return item.first==name;});
+        if(field==arguments.end()) result.append(pattern,begin,end-begin+1);
+        else result+=field->second;
         at=end+1;
     }
     return result;
 }
 }
-std::string translated_error(const std::string& message,const std::string& language) {
-    return render_error(message,language,0);
+Diagnostic Diagnostic::from(const std::exception& error) {
+    if(const auto* win=dynamic_cast<const WinError*>(&error)) return {Windows,win->what(),win->code};
+    if(const auto* json=dynamic_cast<const InvalidJson*>(&error)) return {JsonByte,{},json->byte};
+    return {Key,error.what()};
+}
+std::string Diagnostic::translate(const std::string& language) const {
+    switch(kind) {
+    case Windows:
+        return format_error("windowsFailure",language,{{"operation",tr(source,language)},
+            {"code",std::to_string(code)},{"detail",windows_message(static_cast<DWORD>(code),language)}});
+    case JsonByte:
+        return format_error("invalidJson",language,{{"byte",std::to_string(code)}});
+    case Cli: case CliEncoding:
+        return format_error("cliFailureOutput",language,{
+            {"failure",format_error("cliFailed",language,{{"code",std::to_string(code)}})},
+            {"output",kind==Cli?source:tr("cliEncoding",language)}});
+    default: return tr(source,language);
+    }
+}
+Json Diagnostic::display(const std::string& language) const {
+    Json result={{"source",source},{"text",translate(language)}};
+    if(kind!=Key) { result["kind"]=kind; result["code"]=code; }
+    return result;
+}
+std::string translated_error(const std::exception& error,const std::string& language) {
+    if(const auto* startup=dynamic_cast<const StartupFailure*>(&error))
+        return format_error("startupFailure",language,{{"stage",tr(startup->what(),language)},
+            {"detail",startup->detail.translate(language)}});
+    return Diagnostic::from(error).translate(language);
 }
 }

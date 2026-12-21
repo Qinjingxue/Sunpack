@@ -115,31 +115,47 @@ fn directory_walk_releases_its_windows_without_populating_shared_blocks() {
     record[..4].copy_from_slice(b"PK\x01\x02");
     record[28..30].copy_from_slice(&1u16.to_le_bytes());
     record[46] = b'x';
-    let bytes = record.repeat(4096);
+    let mut bytes = record.repeat(4096);
+    // A record wider than the window and a trailing directory signature
+    // exercise both the slow path and consumption of the preloaded suffix.
+    record[32..34].copy_from_slice(&u16::MAX.to_le_bytes());
+    bytes.extend(record);
+    bytes.resize(bytes.len() + u16::MAX as usize, 0);
+    bytes.extend(b"PK\x05\x05\x03\0end");
     let path = crate::test_support::temp_file("zip_relation_directory_cache", &bytes);
     let directory = RelationDirectory {
         disk: 1,
         cd_disk: 1,
         offset: 0,
         size: bytes.len() as u64,
-        entries: 4096,
-        disk_entries: 4096,
+        entries: 4097,
+        disk_entries: 4097,
         end: bytes.len() as u64,
     };
     let mut count = 0;
+    let reader = ManagedReader::open(&path).unwrap();
     let before = THREAD_PHYSICAL_READS.with(std::cell::Cell::get);
-    assert!(
-        visit_relation_directory(&ManagedReader::open(&path).unwrap(), directory, |_, _| count += 1)
-            .unwrap()
-    );
+    assert!(visit_relation_directory(&reader, directory, |_, _| count += 1).unwrap());
     let reads = THREAD_PHYSICAL_READS.with(std::cell::Cell::get) - before;
-    assert_eq!(count, 4096);
+    assert_eq!(count, 4097);
     assert!(reads < 32, "directory walk issued {reads} physical reads");
-    let source = manager().open_file(&path).unwrap();
-    assert!(!cached_source_has_blocks(source.identity.source_id));
-    manager()
-        .release_resources_under_roots(&ResourceRoots::new([source.identity.path.to_path_buf()]))
-        .unwrap();
+    let identity = reader.file_identity().unwrap();
+    assert!(!cached_source_has_blocks(identity.source_id));
+    // A private window must stop yielding records on either cancellation
+    // or a promotion that closed its backing file during the first callback.
+    let roots = ResourceRoots::new([identity.path.to_path_buf()]);
+    for cancel in [true, false] {
+        let token = Cancellation::new();
+        let mut visits = 0;
+        let result = token.run(|| visit_relation_directory(&reader, directory, |_, _| {
+            visits += 1;
+            assert_eq!(visits, 1);
+            if cancel { token.cancel(); } else { manager().release_resources_under_roots(&roots).unwrap(); }
+        }));
+        assert_eq!(visits, 1);
+        assert_eq!(crate::io::cancellation::is_cancellation(&result.unwrap_err()), cancel);
+    }
+    drop(reader);
     std::fs::remove_file(path).unwrap();
 }
 
@@ -364,7 +380,7 @@ fn final_reader_releases_source_and_blocks_without_a_cleanup_event() {
     assert_eq!(THREAD_PHYSICAL_READS.with(std::cell::Cell::get), reads);
     drop(second);
 
-    assert!(!manager().handles.lock().unwrap().contains_key(&identity.path));
+    assert!(!manager().handles.lock().unwrap().current.contains_key(&identity.path));
     assert!(!cached_source_has_blocks(identity.source_id));
     assert_eq!(&*data, b"payload");
     let reopened = ManagedReader::open(&path).unwrap();
@@ -377,30 +393,27 @@ fn final_reader_releases_source_and_blocks_without_a_cleanup_event() {
 fn small_blocks_charge_metadata_and_reserved_capacity() {
     // A cached short read can own more memory than it returned. Exercise
     // that and empty block metadata against each tier's budget.
-    let path = temp_file("managed_reader_tiny_cache", b"x");
-    let source = manager().open_file(&path).unwrap();
     let mut short = Vec::with_capacity(8);
     short.push(b'x');
     let capacity = short.capacity();
     let short = Arc::new(short);
     let budget = 2 * CACHE_BLOCK_METADATA_BYTES + capacity;
     let mut shard = CacheShard::new(budget, budget);
-    let source_path = &source.identity.path;
     for (start, tier) in [(0, CacheTier::Hot), (3, CacheTier::General)] {
-        let first = BlockKey::new(&source, start);
-        let second = BlockKey::new(&source, start + 1);
-        let third = BlockKey::new(&source, start + 2);
-        shard.insert(first, source_path, Arc::new(Vec::new()), tier);
-        shard.insert(second, source_path, Arc::clone(&short), tier);
+        let key = |index| BlockKey { source_id: 1, index };
+        let first = key(start);
+        let second = key(start + 1);
+        let third = key(start + 2);
+        shard.insert(first, Arc::new(Vec::new()), tier);
+        shard.insert(second, Arc::clone(&short), tier);
         assert!(shard.entries.contains_key(&first));
         assert!(shard.entries.contains_key(&second));
-        shard.insert(third, source_path, Arc::new(Vec::new()), tier);
+        shard.insert(third, Arc::new(Vec::new()), tier);
         assert!(!shard.entries.contains_key(&first));
         assert!(shard.entries.contains_key(&second));
         assert!(shard.entries.contains_key(&third));
         assert_eq!(shard.queue(tier).bytes, capacity);
     }
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -408,8 +421,6 @@ fn targeted_cache_cleanup_drops_peak_allocations_and_keeps_live_borrows() {
     // Existing release tests check bytes and ownership, but cannot see a
     // sparse shard's retained allocations. Keep this local so parallel
     // readers cannot mask the peak-to-idle transition.
-    let path = temp_file("managed_reader_cache_peak", b"payload");
-    let source = manager().open_file(&path).unwrap();
     let payload = Arc::new(b"payload".to_vec());
     let mut shard = CacheShard::new(usize::MAX, usize::MAX);
     let mut keys = Vec::new();
@@ -423,7 +434,7 @@ fn targeted_cache_cleanup_drops_peak_allocations_and_keeps_live_borrows() {
         } else {
             CacheTier::General
         };
-        shard.insert(key, &source.identity.path, Arc::clone(&payload), tier);
+        shard.insert(key, Arc::clone(&payload), tier);
         keys.push(key);
     }
     let live = keys.pop().unwrap();
@@ -458,10 +469,6 @@ fn targeted_cache_cleanup_drops_peak_allocations_and_keeps_live_borrows() {
         0
     );
     assert_eq!(&*payload, b"payload");
-    manager()
-        .release_resources_under_roots(&ResourceRoots::new([source.identity.path.to_path_buf()]))
-        .unwrap();
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -474,6 +481,13 @@ fn batched_release_removes_only_indexed_file_identities() {
     let second = manager().open_file(&second_path).unwrap();
     let other = manager().open_file(&other_path).unwrap();
     let borrowed = first.read_cached_at(0, 8).unwrap();
+    // A superseded borrower remains usable until explicit release. Promotion
+    // cannot wait on an unclosed generation still held by the same batch.
+    invalidate_reader_path(|| &first_path);
+    let current = manager().open_file(&first_path).unwrap();
+    assert_ne!(first.identity, current.identity);
+    assert_eq!(first.read_at(0, 8).unwrap(), b"abcdefgh");
+    assert_eq!(current.read_at(0, 8).unwrap(), b"abcdefgh");
     assert_eq!(second.read_at(0, 8).unwrap(), b"ijklmnop");
     assert_eq!(other.read_at(0, 8).unwrap(), b"qrstuvwx");
 
@@ -491,6 +505,8 @@ fn batched_release_removes_only_indexed_file_identities() {
     manager().release_resources_under_roots(&ResourceRoots::new(roots)).unwrap();
 
     assert!(first.closed.load(Ordering::Acquire));
+    assert!(current.closed.load(Ordering::Acquire));
+    assert!(!cached_source_has_blocks(current.identity.source_id));
     assert!(second.closed.load(Ordering::Acquire));
     assert!(!manager().cached_block(&first_key).unwrap().is_some());
     assert!(!manager().cached_block(&second_key).unwrap().is_some());
@@ -580,7 +596,7 @@ fn failed_read_releases_claimed_block() {
     let data = vec![0x31u8; BLOCK_SIZE * 2];
     let path = temp_file("managed_reader_block_error_cleanup", &data);
     let source = manager().open_file(&path).unwrap();
-    source.close().unwrap();
+    manager().release_resources_under_roots(&ResourceRoots::new([source.identity.path.to_path_buf()])).unwrap();
 
     assert!(manager().read_block(&source, 0).is_err());
     let key = BlockKey::new(&source, 0);
@@ -692,6 +708,11 @@ fn bug_regression_replacement_with_restored_timestamps_uses_new_file_id() {
     );
     assert_eq!(second.read_all().unwrap(), b"new!");
     assert_eq!(first.read_all().unwrap(), b"old!");
+    manager()
+        .release_resources_under_roots(&ResourceRoots::new([std::fs::canonicalize(&path).unwrap()]))
+        .unwrap();
+    assert!(first.read_all().is_err());
+    assert!(second.read_all().is_err());
     std::fs::remove_file(path).unwrap();
     std::fs::remove_file(old_path).unwrap();
 }
@@ -772,7 +793,8 @@ fn bug_regression_in_place_write_with_restored_mtime_invalidates_blocks() {
     drop(old_source);
     drop(second);
     drop(third);
-    assert!(!manager().cached_block(&old_key).unwrap().is_some());
+    assert!(manager().cached_block(&old_key).unwrap().is_none());
+    assert!(!manager().handles.lock().unwrap().detached.contains_key(&old_key.source_id));
     assert_eq!(current.read_at(0, 4).unwrap(), b"last");
     std::fs::write(&path, b"new-data").unwrap();
     let grown = ManagedReader::open(&path).unwrap();

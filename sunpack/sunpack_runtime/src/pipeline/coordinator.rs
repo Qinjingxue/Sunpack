@@ -1,5 +1,5 @@
 use super::results::RunOutcome as Outcome;
-use super::checkpoint::{CheckpointKey, checkpoint_input_id, InputCheckpoint, InputRecovery, GeneratedSource, ReportState};
+use super::checkpoint::{CheckpointKey, checkpoint_input_id, InputCheckpoint, InputRecovery, ReportState};
 use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
 use super::passwords::CandidateSet;
@@ -9,14 +9,12 @@ use super::shell_updates::{ShellNotifier, ShellUpdates};
 use super::worker::{self, Process};
 use super::{
     ArchiveResult, BusyConflict, Cancellation, CleanupResult, CleanupStatus, DiscoverySource,
-    Event, Failure, FailureEvidence, FailureKind, FailureRead, InputError, InputErrorKind, Mode,
+    Event, Failure, FailureEvidence, FailureKind, FailureRead, GeneratedSource, InputError, InputErrorKind, Mode,
     Observer, Origin, Outcome as PublicOutcome, Request, ScanTaskFailure, Segment, TaskId,
 };
 use crate::collections::{CacheOrder, SmallOrderedSet};
 use crate::core::config::{CleanupMode, ContentRequirement, ProcessMode, Recursion, WorkerConfig};
-use crate::io::archive_state::{
-    ArchiveInput, VolumeCompleteness, VolumeSelection,
-};
+use crate::io::archive_state::{ArchiveInput, VolumeCompleteness};
 #[cfg(test)]
 use crate::io::archive_state::OpenMode;
 use crate::io::cancellation::{is_cancellation, Subscription};
@@ -29,17 +27,13 @@ use crate::io::reader::release_reader_resources_under_roots;
 use crate::io::resource_lifecycle::Promotion;
 use crate::path_keys::{descendant_key_range, normalize_windows_extended_prefix, path_ancestors, path_key, relative_to, resolved_path_key as output_key};
 use crate::postprocess::{
-    discover_flatten_leaf, flatten_single_branch_directories, remove_owned_tree,
-    watch_candidate_with_generation, FlattenLeaf, FlattenOutcome, WatchCandidateRow,
+    discover_flatten_leaf, remove_owned_tree,
+    watch_candidate_with_generation, Flatten, FlattenPhase, WatchCandidateRow,
 };
 use crate::scan::directory::{
     scan_output_stats, NativeDirectoryScanOptions, NativeOutputInventory,
 };
-use crate::scan::worker_event::WorkerFrame;
-use serde::Deserialize;
-#[cfg(test)]
-use serde_json::json;
-use serde_json::Value;
+use crate::scan::worker_event::WorkerResult;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -50,6 +44,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, mpsc};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
+
+#[cfg(debug_assertions)]
+macro_rules! resolution_trace {
+    ($($key:literal : $value:expr),+ $(,)?) => {{
+        use serde::{Serializer, ser::SerializeMap};
+        use std::io::Write;
+        // Build only the output line, then emit it atomically across concurrent scans.
+        let mut line = b"sunpack-resolution ".to_vec();
+        let mut serializer = serde_json::Serializer::new(&mut line);
+        let mut fields = serializer.serialize_map(None).unwrap();
+        $(fields.serialize_entry($key, &$value).unwrap();)+
+        fields.end().unwrap();
+        line.push(b'\n');
+        let _ = io::stderr().lock().write_all(&line);
+    }};
+}
 
 #[derive(Clone)]
 pub struct Engine(Arc<EngineState>);
@@ -160,10 +170,10 @@ impl Engine {
         if output_is_gone(&output, true) { return Ok((None, Vec::new())); }
         let id = self.next_id();
         let names = OutputReservationGuard { registry: Arc::clone(&self.output_names), owner: id };
-        let mut result = ArchiveResult { path: source.to_owned(), output: Some(output), ..ArchiveResult::default() };
+        let mut output = Some(output);
         let mut outcome = Outcome::default();
-        super::block_on(flatten_result(observer, id, &mut result, &mut outcome, None, &names, naming, None))?;
-        Ok((result.output, outcome.cleanup_results.into_vec()))
+        super::block_on(flatten_result(observer, id, source, &mut output, &mut outcome, None, &names, naming, None))?;
+        Ok((output, outcome.cleanup_results.into_vec()))
     }
 
     pub(crate) fn submit<O: Observer + 'static, T: Send + 'static>(
@@ -233,16 +243,14 @@ impl Engine {
         );
         let options = OnceLock::new();
         let deep_options = request.deep.then(|| discovery::scan_options(&request.config, true)).transpose()?;
-        let output_base = request
-            .output_root
-            .as_ref()
-            .filter(|_| request.origin == Origin::Foreground)
-            .and_then(|_| {
-                request
-                    .output_base
-                    .take()
-                    .or_else(|| common_output_base(&request.inputs))
-            });
+        if request.mode == Mode::Extract && request.origin == Origin::Foreground
+            && request.start_depth == 1 && request.output_root.is_some() && !request.config.output.fixed_root {
+            if request.output_base.is_none() {
+                request.output_base = common_output_base(&request.inputs);
+            }
+        } else {
+            request.output_base = None;
+        }
         let mut checkpoints: RecoveryCheckpointIndex = HashMap::new();
         let mut position = 0;
         for rows in request.checkpoints.chunk_by(|a, b| a.carrier() == b.carrier()) {
@@ -262,6 +270,7 @@ impl Engine {
             .map(|(index, source)| (path_key(&source.path().to_string_lossy()), index))
             .collect();
         let cleanup_boundaries = cleanup_boundaries(&request);
+        request.cleanup_boundaries = Vec::new();
         Ok(Arc::new(Run {
             engine: self.clone(),
             request: Arc::new(request),
@@ -273,7 +282,6 @@ impl Engine {
             recursion: RecursivePrompts::default(),
             output_names: OutputReservationGuard { registry: Arc::clone(&self.output_names), owner: request_id },
             created_outputs: Mutex::default(),
-            output_base,
             checkpoints,
             checkpoint_anchors: OnceLock::new(),
             watch_input_positions: OnceLock::new(),
@@ -478,7 +486,6 @@ struct Run<'a, O> {
     recursion: RecursivePrompts,
     output_names: OutputReservationGuard,
     created_outputs: Mutex<CreatedOutputs>,
-    output_base: Option<PathBuf>,
     checkpoints: RecoveryCheckpointIndex,
     checkpoint_anchors: OnceLock<RecoveryAnchorIndex>,
     watch_input_positions: OnceLock<HashMap<String, SmallOrderedSet<usize>>>,
@@ -557,16 +564,24 @@ impl CleanupOwner {
         // Acquire the entire key set atomically, including intersecting split families.
         let settlement = Cancellation::default();
         let guard = registry.acquire_paths(keys, None, &settlement).await?;
-        Stage::Work.resume(&settlement).await?;
+        Stage::Work.enter(&settlement).await?;
         Ok(Some(guard))
     }
 
-    fn allowed(&self) -> HashSet<&str> {
+    /// Use the same physical list passed to new/refresh. Only shared, vetoed
+    /// or aliased paths need a second index to select a unique subset.
+    fn allowed<'a>(&'a self, paths: &'a [String]) -> impl Iterator<Item = &'a str> {
         let refs = self.registry.lock().unwrap();
-        self.paths.iter().filter(|&key| {
+        let eligible = |key: &Arc<str>| {
             let (count, veto, _) = refs.paths[key];
             count == 1 && !veto
-        }).map(AsRef::as_ref).collect()
+        };
+        let mut subset = (self.paths.len() != paths.len() || !self.paths.iter().all(eligible)).then(|| {
+            self.paths.iter().filter(|key| eligible(key)).map(AsRef::as_ref).collect::<HashSet<&str>>()
+        });
+        drop(refs);
+        paths.iter().map(String::as_str).filter(move |path| subset.as_mut().is_none_or(|allowed|
+            allowed.remove(namespace_key(Path::new(path)).as_str())))
     }
 }
 
@@ -1281,7 +1296,9 @@ impl CreatedOutputs {
         }
     }
 
-    fn rollback(&mut self, observer: &impl Observer, outcome: &mut Outcome) -> io::Result<()> {
+    fn rollback(
+        &mut self, observer: &impl Observer, outcome: &mut Outcome, shell: &mut ShellUpdates<'_>,
+    ) -> io::Result<()> {
         if self.0.is_empty() { return Ok(()); }
         // Parents precede children. A failed removal also covers its tree:
         // don't retry the descendants or discard their recovery records.
@@ -1291,9 +1308,10 @@ impl CreatedOutputs {
                 continue;
             }
             let result = cleanup_owned_output(&output.path);
+            shell.parent(&output.path);
             roots.insert(key.clone(), result.is_ok());
             if let Err(error) = result {
-                record_cleanup(outcome, &output.path, "rollback", Err(error));
+                record_cleanup(outcome, &output.path, "rollback", error);
             }
         }
         if !roots.values().any(|&removed| removed) { return Ok(()); }
@@ -1470,7 +1488,7 @@ impl<'run, O: Observer> Run<'run, O> {
             }
             early = Some(spawner.spawn(Box::pin(async move {
                 owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await?;
-                Stage::Work.resume(&owner.request.cancel).await?;
+                Stage::Work.enter(&owner.request.cancel).await?;
                 owner.execute_batch(Discovered { tasks, ..Default::default() }, owner.request.start_depth,
                     scope, None, children, None, sources).await
             })));
@@ -1501,7 +1519,7 @@ impl<'run, O: Observer> Run<'run, O> {
         // A completed handshake may have resumed this request on the control
         // driver. Generations, leases and batch planning can all touch disk.
         let discovered = match worker.and(discovered) {
-            Ok(batch) => Stage::Work.resume(&self.request.cancel).await.map(|()| batch),
+            Ok(batch) => Stage::Work.enter(&self.request.cancel).await.map(|()| batch),
             Err(error) => Err(error),
         };
         let discovered = match discovered {
@@ -1588,7 +1606,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 Stage::Cleanup.enter(&Cancellation::default()).await?;
                 let mut discarded = Outcome::default();
                 self.created_outputs.lock().unwrap().rollback(
-                    &*self.observer, executed.as_mut().unwrap_or(&mut discarded),
+                    &*self.observer, executed.as_mut().unwrap_or(&mut discarded), &mut self.engine.shell.branch(),
                 )?;
             }
             Ok::<_, io::Error>(())
@@ -1762,7 +1780,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 };
                 let id = this.queue_task(task.entry(), parent_id, || None);
                 let mut result = match ready {
-                    Ok(()) => this.execute_task((task, sources, keys, requested), id, depth, scope, children).await,
+                    Ok(()) => this.execute_task((task, sources, keys, requested), &path, id, depth, scope, children).await,
                     Err(error) => Err(error),
                 };
                 let unowned_errors = match (&mut result, root_errors) {
@@ -1953,36 +1971,27 @@ impl<'run, O: Observer> Run<'run, O> {
         true
     }
 
-    #[cfg(test)]
-    fn register_task(&self, task: Task) -> (Task, Option<CleanupOwner>, Option<HashSet<Arc<str>>>, Option<WatchTaskGenerations>) {
-        let sources = self.cleanup_owners(std::slice::from_ref(&task)).and_then(|mut owners| owners.pop());
-        (task, sources, None, None)
-    }
-
-    fn execute_task(
-        self: &Arc<Self>,
+    fn execute_task<'task>(
+        self: &'task Arc<Self>,
         (mut task, mut sources, keys, requested): (Task, Option<CleanupOwner>, Option<HashSet<Arc<str>>>, Option<WatchTaskGenerations>),
+        owner_path: &'task Path,
         task_id: TaskId,
         depth: usize,
         inherited_scope: Option<CandidateSet>,
         spawner: Spawner<'run>,
-    ) -> super::scheduling::Task<'run, io::Result<Outcome>> {
-        let owner = Arc::clone(self);
+    ) -> super::scheduling::Task<'task, io::Result<Outcome>> {
+        let this = self;
         Box::pin(async move {
-            let this = &owner;
             let cancel = &this.request.cancel;
-            cancel.check_io()?;
             Stage::Preflight.enter(cancel).await?;
-            let watch_root = depth == this.request.start_depth
-                && this.request.origin == Origin::Watch
-                && this.request.mode == Mode::Extract;
+            let extraction_root = depth == this.request.start_depth && this.request.mode == Mode::Extract;
+            let watch_root = extraction_root && this.request.origin == Origin::Watch;
             let captured = requested.is_none().then(|| this.requested_generation(&task, watch_root)).flatten();
             let mut lease = this.claim_task(&task, keys).await?;
-            Stage::Preflight.resume(cancel).await?;
+            Stage::Preflight.enter(cancel).await?;
             // Stage and lease waiters keep the planned input, without the execution frame.
             let execution = boxed_phase(move || async move {
                 let mut outcome = Outcome::default();
-                let mut shell = this.engine.shell.branch();
                 let (mut generations, mut missing, observations) = this.capture_generations(&task, watch_root);
                 let admission = this.task_admission(&task, &generations, &missing, watch_root,
                     |path| requested.as_ref().and_then(|(members, _)| members.get(path))
@@ -2020,9 +2029,8 @@ impl<'run, O: Observer> Run<'run, O> {
                 // Claims belong to the dispatched request. Archive depth still
                 // belongs to the original recursive tree.
                 let dispatch_depth = depth - this.request.start_depth + 1;
-                this.observer.claim_sources(Path::new(&task.entry().entry_path), &task.owned_paths,
+                this.observer.claim_sources(owner_path, &task.owned_paths,
                     dispatch_depth, task.inputs.iter().map(|logical| &logical.input), observations)?;
-                let owner_path = PathBuf::from(&task.entry().entry_path);
                 let discovery_blocked = task.inputs.iter().all(failed_discovery);
                 // A shared admission failure belongs to the carrier. Preserve the
                 // original segment failures for display and scan receipts. Only a
@@ -2075,7 +2083,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     };
                     let discovery_scope = discovery_scope.as_deref()
                         .filter(|_| this.request.mode == Mode::Extract)
-                        .map(|scope| Arc::new(super::FailureScope::from_scope(scope)));
+                        .map(|scope| Arc::new(super::ScopeRecord::from(scope)));
                     for result in &mut completed {
                         result.failure.get_or_insert_with(|| failure.clone());
                         if this.request.mode == Mode::Extract {
@@ -2097,7 +2105,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     });
                     if this.request.mode == Mode::Scan {
                         outcome.scan_failures.push(ScanTaskFailure {
-                            path: owner_path,
+                            path: owner_path.to_owned(),
                             archives: 0..completed.len(),
                             preflight: Some(Box::new(failure)),
                         });
@@ -2113,7 +2121,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 // A writer can resume before cleanup. Watch decides which receipts
                 // to persist once cleanup has finished and the source is known.
                 let keep_ranges = watch_root && depth == 1 && O::PUBLISHES_ROOTS;
-                let positions = this.checkpoint_positions(&owner_path, &task.inputs);
+                let positions = this.checkpoint_positions(owner_path, &task.inputs);
                 let mut had_checkpoints = positions.iter().any(Option::is_some);
                 let preferred_carrier = (this.request.mode == Mode::Extract && (multi || had_checkpoints))
                     .then(|| this.preferred_output(task.entry(), depth));
@@ -2124,7 +2132,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     let Some(p) = position else { return SegmentRecovery::None };
                     let logical = &task.inputs[index];
                     // A new suffix can turn an old ZIP end into an unfinished continuation.
-                    if logical.failure.is_some() && this.request.checkpoints[p].bound_segment(&owner_path) {
+                    if logical.failure.is_some() && this.request.checkpoints[p].bound_segment(owner_path) {
                         return SegmentRecovery::None;
                     }
                     if this.request.mode == Mode::Extract && !logical.failure.as_ref().is_some_and(|failure|
@@ -2156,10 +2164,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             .any(|(index, input)| !matches!(recovery.get(index), Some(SegmentRecovery::Retained(_))) && input.failure.is_none()) => {
                             let receipt = receipt(task.entry(), task.source, depth);
                             match this.reserve_output(preferred_carrier.expect("carrier has a preferred output"), &receipt, None).await? {
-                                Ok(path) => {
-                                    shell.output(&path);
-                                    Some(path)
-                                }
+                                Ok(path) => Some(path),
                                 Err(failure) => {
                                     for logical in &mut task.inputs {
                                         logical.failure.get_or_insert_with(|| failure.clone());
@@ -2239,6 +2244,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 });
                 let mut executed_inputs = Vec::new();
                 let mut physical_complete = true;
+                let mut retain_siblings = multi && this.request.origin == Origin::Watch;
                 let single = if multi {
                     let run = Arc::clone(this);
                     let carrier: Option<Arc<Path>> = carrier.as_deref().map(Arc::from);
@@ -2252,35 +2258,43 @@ impl<'run, O: Observer> Run<'run, O> {
                         let children = children.clone();
                         let versions = versions.clone();
                         Box::pin(async move {
-                            let mut created = None;
-                            let result = run.execute_segment(logical, slot, source, depth, true, carrier.as_deref(),
-                                versions.as_deref(), &candidates, &children, |path| created = Some(path.to_owned())).await;
-                            (result, created)
+                            run.execute_segment(logical, slot, source, depth, true, carrier.as_deref(),
+                                versions.as_deref(), &candidates, &children).await
                         })
                     }).await;
-                    for (segment, path) in &mut executed_inputs {
-                        if let Some(path) = path.take() { shell.output(&path); }
-                        physical_complete &= segment.as_ref().is_ok_and(|s| {
-                            let result = &s.executed.result;
-                            result.failure.is_none() && !result.partial
-                        });
+                    for segment in &executed_inputs {
+                        let Ok(segment) = segment else { physical_complete = false; continue; };
+                        let result = &segment.executed.result;
+                        physical_complete &= result.failure.is_none() && !result.partial;
+                        // Foreground segments finish their descendants before joining.
+                        // Keep the entire carrier only if some branch may resume.
+                        if !retain_siblings {
+                            retain_siblings = !physical_complete || match &segment.subtree {
+                                SegmentState::Settled(None) => false,
+                                SegmentState::Settled(Some(branch)) =>
+                                    !branch.0.subtree_complete() || !branch.0.checkpoints.is_empty(),
+                                _ => true,
+                            };
+                        }
                     }
                     if executed_inputs.len() != count { cancel.check_io()?; }
-                    Stage::Work.resume(&Cancellation::default()).await?;
+                    Stage::Work.enter(&Cancellation::default()).await?;
                     None
                 } else {
                     let (logical, slot) = inputs.next().expect("a physical task has an input");
                     Some(this.execute_segment(logical, slot, source, depth, false, None,
                         completed_family.as_ref().map(|(members, _)| members.as_ref()),
-                        &candidates, &spawner, |path| shell.output(path)).await)
+                        &candidates, &spawner).await)
                 };
                 // Successful siblings need report IDs and pre-cleanup paths only
                 // when another segment failed. A single input can still be replanned.
-                let report_enabled = this.request.mode == Mode::Extract && (!multi || !physical_complete)
+                let report_enabled = this.request.mode == Mode::Extract
+                    && (!physical_complete || single.as_ref().is_some_and(|segment|
+                        segment.as_ref().is_ok_and(|s| s.executed.result.failure.is_some())))
                     && physical_sources.iter().all(|path| generations.contains_key(&path_key(path)));
                 let mut parent_outputs = Vec::with_capacity(count);
                 let mut segment_outputs = Vec::new();
-                for (index, segment) in single.into_iter().chain(executed_inputs.into_iter().map(|(segment, _)| segment)).enumerate() {
+                for (index, segment) in single.into_iter().chain(executed_inputs).enumerate() {
                     let SegmentOutput { slot, mut executed, before_worker, mut attempted, subtree, mut cleanup } = segment?;
                     outcome.cleanup_results.append(&mut cleanup);
                     let previous = slot.recovery.previous(&this.request);
@@ -2330,7 +2344,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             // in main. Capture the first attempt with its own lease
                             // generation, not the generation of the replacement.
                             let first_checkpoint = if report_enabled && !before_worker {
-                                InputCheckpoint::create(&owner_path, Arc::clone(&executed.input), &executed.result, &generations, carrier.as_deref())
+                                InputCheckpoint::create(owner_path, Arc::clone(&executed.input), &executed.result, &generations, carrier.as_deref())
                                     .and_then(|mut checkpoint| {
                                         let state = InputCheckpoint::report_state(&executed.input,
                                             &executed.result, retry_output,
@@ -2352,7 +2366,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 drop(lease);
                                 let requested = this.requested_generation(&replacement, watch_root);
                                 lease = this.claim_task(&replacement, None).await?;
-                                Stage::Preflight.resume(cancel).await?;
+                                Stage::Preflight.enter(cancel).await?;
                                 let (current_generations, missing, observations) = this.capture_generations(&replacement, watch_root);
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
@@ -2404,7 +2418,6 @@ impl<'run, O: Observer> Run<'run, O> {
                                         retry_output.as_deref().map(RetryOutput::Recreate),
                                         completed_family.as_ref().map(|(members, _)| members.as_ref()),
                                         &candidates,
-                                        |path| shell.output(path),
                                         &mut outcome,
                                     )
                                     .await?;
@@ -2476,15 +2489,15 @@ impl<'run, O: Observer> Run<'run, O> {
                     this.apply_complete_content_policy(&mut result, &mut inventory, &mut report,
                         replacement_retained.as_mut(), &mut outcome)?;
                     if this.request.mode == Mode::Extract
-                        && (multi || result.failure.is_some() || keeps_replaced
+                        && (retain_siblings || result.failure.is_some() || keeps_replaced
                             || keep_ranges && InputCheckpoint::can_append(&input))
                     {
                         if index == 0 { parent_checkpoints.reserve_exact(count); }
                         let container = carrier.as_deref().filter(|root| result.output.as_deref()
                             .is_none_or(|output| output.starts_with(root)));
-                        let mut receipt = match checkpoint.filter(|c| result.retained && c.bound_segment(&owner_path)) {
+                        let mut receipt = match checkpoint.filter(|c| result.retained && c.bound_segment(owner_path)) {
                             Some(saved) => Some(saved.retained(input)),
-                            None => InputCheckpoint::create(&owner_path, input, &result, &generations, container),
+                            None => InputCheckpoint::create(owner_path, input, &result, &generations, container),
                         };
                         if let Some(c) = &mut receipt {
                             c.install_report(report);
@@ -2497,7 +2510,6 @@ impl<'run, O: Observer> Run<'run, O> {
                     if multi { segment_outputs.push(subtree); }
                 }
                 let postprocess = boxed_phase(move || async move {
-                    let _shell = shell;
                     let replacement_result = replacement_retained.map(|checkpoint| {
                         let mut retained = checkpoint.result(depth);
                         if this.request.mode == Mode::Scan || this.watch_view_layout() {
@@ -2571,7 +2583,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             })
                         }).await;
                         if results.len() != count { cancel.check_io()?; }
-                        Stage::Work.resume(&Cancellation::default()).await?;
+                        Stage::Work.enter(&Cancellation::default()).await?;
                         for entry in results {
                             let (index, result, state) = entry?;
                             parent_outputs[index].0 = result;
@@ -2614,7 +2626,7 @@ impl<'run, O: Observer> Run<'run, O> {
                                 if let Some(output) = result.output.as_deref() {
                                     this.drain_cleanup(Some(output), &mut descendants).await;
                                 }
-                                Stage::Commit.resume(cancel).await?;
+                                Stage::Commit.enter(cancel).await?;
                             }
                         }
                         let source = sources.as_mut().filter(|_| !multi && cleanup_eligible && !cancel.cancelled());
@@ -2627,7 +2639,8 @@ impl<'run, O: Observer> Run<'run, O> {
                         let delete_receipt = plan.as_ref().and_then(|p| p.receipt(task_id));
                         if flatten && children_complete {
                             layout_complete = flatten_result(
-                                &*this.observer, task_id, &mut result, &mut descendants, Some(&this.created_outputs), &this.output_names,
+                                &*this.observer, task_id, &result.path, &mut result.output, &mut descendants,
+                                Some(&this.created_outputs), &this.output_names,
                                 this.request.config.post_extract.flatten_directory_name, delete_receipt,
                             ).await?;
                             children_complete &= descendants.subtree_complete();
@@ -2696,12 +2709,11 @@ impl<'run, O: Observer> Run<'run, O> {
                         && !continued_output
                         && this.request.config.post_extract.flatten_single_directory
                         && !cancel.cancelled();
-                    let flatten_root = if flatten && carrier_children_complete {
-                        carrier.clone().filter(|_| completed.iter().any(|result| result.output.is_some()))
-                    } else { None };
-                    if let Some(root) = &flatten_root {
+                    let flatten_root = carrier.as_deref().filter(|_| flatten && carrier_children_complete
+                        && completed.iter().any(|result| result.output.is_some()));
+                    if let Some(root) = flatten_root {
                         this.drain_cleanup(Some(root), &mut children).await;
-                        Stage::Commit.resume(cancel).await?;
+                        Stage::Commit.enter(cancel).await?;
                     }
                     {
                     let source = sources.as_mut().filter(|_| multi && cleanup_eligible && !cancel.cancelled());
@@ -2712,22 +2724,19 @@ impl<'run, O: Observer> Run<'run, O> {
                     let plan = source.as_ref().map(|s| this.plan_cleanup(s, &physical_sources,
                         &generations, cleanup_mode, watch_root, depth));
                     let delete_receipt = plan.as_ref().and_then(|p| p.receipt(task_id));
-                    if let Some(root) = flatten_root {
+                    if flatten_root.is_some() {
                             children.archives.append(&mut std::mem::take(&mut completed).into());
-                            let has_local_checkpoints = outcome.checkpoints.len() != 0;
+                            let has_local_checkpoints = !outcome.checkpoints.is_empty();
                             children.checkpoints.append(&mut outcome.checkpoints);
-                            let input = ArchiveInput::file(owner_path.to_string_lossy().into_owned(), String::new(), String::new());
-                            let mut container = receipt(&input, task.source, depth);
-                            container.output = Some(root.clone());
                             let flattened = flatten_result(
-                                &*this.observer, task_id, &mut container, &mut children, Some(&this.created_outputs), &this.output_names,
+                                &*this.observer, task_id, owner_path, &mut carrier, &mut children,
+                                Some(&this.created_outputs), &this.output_names,
                                 this.request.config.post_extract.flatten_directory_name, delete_receipt,
                             ).await;
                             completed = children.archives.take_tail();
                             if has_local_checkpoints {
                                 outcome.checkpoints = children.checkpoints.take_tail().into();
                             }
-                            carrier = container.output;
                             layout_complete = flattened?;
                     } else if flatten && this.request.origin == Origin::Watch {
                         if let Some(root) = &carrier { outcome.deferred_flatten.push_back(root.clone()); }
@@ -2786,7 +2795,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             let mut report_scope = None;
                             for failure in completed.iter_mut().filter_map(|result| result.failure.as_mut()) {
                                 failure.discovery_scope.get_or_insert_with(|| Arc::clone(
-                                    report_scope.get_or_insert_with(|| Arc::new(super::FailureScope::from_scope(scope)))
+                                    report_scope.get_or_insert_with(|| Arc::new(super::ScopeRecord::from(scope)))
                                 ));
                             }
                         }
@@ -2797,7 +2806,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         let retry_output = continued_output || ((multi || had_checkpoints) && completed.iter().any(|result|
                             result.output.is_some() && (result.failure.is_none() || result.partial)));
                         if let Some(recovery) = InputRecovery::capture(&outcome.checkpoints,
-                            &owner_path, completed.first().map(|result| result.path.as_path()),
+                            owner_path, completed.first().map(|result| result.path.as_path()),
                             carrier.as_deref(), report_count, had_checkpoints, retry_output)
                         {
                             for failure in completed.iter_mut().filter_map(|result| result.failure.as_mut()) {
@@ -2808,10 +2817,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Cleanup belongs to this physical source family, not its output
                     // descendants. A failed/partial inner archive must keep its own
                     // source, but does not revoke a fully extracted outer source.
-                    let sources_complete = layout_complete && completed
-                        .iter()
-                        .all(|result| result.failure.is_none() && !result.partial)
-                        && !cancel.cancelled();
+                    let sources_complete = layout_complete && cleanup_eligible && !cancel.cancelled();
                     let mut root_cleanup = None;
                     if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
                         if let Some((family, layout)) = completed_family {
@@ -2837,11 +2843,11 @@ impl<'run, O: Observer> Run<'run, O> {
                                 let _sources = lease;
                                 let mut failures = Vec::new();
                                 if Stage::Background.enter(&cleanup.request.cancel).await.is_ok() {
-                                    let mut shell = cleanup.engine.shell.branch();
+                                    let mut shell = extraction_root.then(|| cleanup.engine.shell.branch());
                                     if cleanup.engine.cleanup_sources(&actions, cleanup.request.origin == Origin::Watch,
                                         |parent| !cleanup.cleanup_boundaries.is_empty()
-                                            && cleanup.cleanup_boundaries.contains(&resolved_key(parent)), &mut shell,
-                                        |source, error| failures.extend(cleanup_failure(&source.path, if source.recycle { "recycle" } else { "delete" }, Err(error))),
+                                            && cleanup.cleanup_boundaries.contains(&resolved_key(parent)), shell.as_mut(),
+                                        |source, error| failures.extend(cleanup_failure(&source.path, if source.recycle { "recycle" } else { "delete" }, error)),
                                     ) {
                                         cleanup.observer.source_cleanup_done(task_id);
                                     }
@@ -2873,7 +2879,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             this.generated_source(path, &generations, watch_root, depth)));
                         drop(lease);
                     }
-                    if this.request.mode == Mode::Extract {
+                    if this.request.mode == Mode::Extract && !cleanup_eligible {
                         project_possible_missing_volume(&mut completed, split_input);
                     }
                     // Refresh segment rows after carrier policy and flattening,
@@ -2897,7 +2903,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     if let Some(result) = completed.first() {
                         if this.request.mode == Mode::Scan && completed.iter().any(|result| result.failure.is_some()) {
                             outcome.scan_failures.push(ScanTaskFailure {
-                                path: if multi { owner_path.clone() } else { result.path.clone() },
+                                path: if multi { owner_path.to_owned() } else { result.path.clone() },
                                 archives: 0..completed.len(),
                                 preflight: None,
                             });
@@ -2918,12 +2924,11 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Recovery is local to a physical carrier. Successful, committed
                     // subtrees need no input plans retained by their ancestors; blocked
                     // descendants and same-carrier success siblings still keep theirs.
-                    if outputs_committed && !cancel.cancelled()
-                        && completed.iter().all(|result| result.failure.is_none() && !result.partial)
-                        && children.subtree_complete() && children.checkpoints.len() == 0
+                    if outputs_committed && !cancel.cancelled() && cleanup_eligible
+                        && children.subtree_complete() && children.checkpoints.is_empty()
                     {
                         if keep_ranges {
-                            outcome.checkpoints.retain_mut(|checkpoint| checkpoint.bound_segment(&owner_path));
+                            outcome.checkpoints.retain_mut(|checkpoint| checkpoint.bound_segment(owner_path));
                         } else {
                             outcome.checkpoints = Default::default();
                         }
@@ -2946,6 +2951,17 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     if depth == 1 && this.request.mode == Mode::Extract && !cancel.cancelled() {
                         this.observer.scope_finished(task_id, outcome.archives.iter()).await?;
+                    }
+                    // Child output and source names can still move when an ancestor
+                    // flattens. Even probing those names from a shell callback can
+                    // block a directory rename on Windows. Publish the final paths
+                    // once, at the request root, including relocated descendants.
+                    if extraction_root && !cancel.cancelled() {
+                        let mut shell = this.engine.shell.branch();
+                        if let Some(root) = carrier.as_deref() { shell.output(root); }
+                        for archive in outcome.archives.iter().filter(|entry| !entry.retained) {
+                            if let Some(output) = archive.output.as_deref() { shell.output(output); }
+                        }
                     }
                     Ok(outcome)
                 });
@@ -3314,7 +3330,7 @@ impl<'run, O: Observer> Run<'run, O> {
     async fn execute_segment(
         self: &Arc<Self>, logical: LogicalInput, slot: SegmentSlot, source: DiscoverySource,
         depth: usize, multi: bool, carrier: Option<&Path>, versions: Option<&SourceGenerations>,
-        candidates: &CandidateSet, spawner: &Spawner<'run>, created: impl FnOnce(&Path) + Send,
+        candidates: &CandidateSet, spawner: &Spawner<'run>,
     ) -> io::Result<SegmentOutput> {
         let id = slot.id;
         if multi { self.notify(|| Event::Started { id }); }
@@ -3370,7 +3386,6 @@ impl<'run, O: Observer> Run<'run, O> {
                 retry_output,
                 versions,
                 candidates,
-                created,
                 &mut outcome,
             )
             .await?
@@ -3397,12 +3412,12 @@ impl<'run, O: Observer> Run<'run, O> {
     }
 
     async fn settle_output_tree(&self, result: &mut ArchiveResult, descendants: &mut Outcome, scanned: bool) -> io::Result<()> {
-        Stage::Work.resume(&Cancellation::default()).await?;
+        Stage::Work.enter(&Cancellation::default()).await?;
         if result.failure.is_none() && descendants.subtree_complete() && !self.request.cancel.cancelled() {
             if let Some(output) = result.output.as_deref() {
                 if scanned {
                     self.drain_cleanup(Some(output), descendants).await;
-                    Stage::Commit.resume(&self.request.cancel).await?;
+                    Stage::Commit.enter(&self.request.cancel).await?;
                 }
                 if output_is_gone(output, scanned) {
                     self.observer.discard_output(&result.path, &result.source_paths, output)?;
@@ -3465,7 +3480,6 @@ impl<'run, O: Observer> Run<'run, O> {
         retry_output: Option<RetryOutput<'_>>,
         versions: Option<&SourceGenerations>,
         candidates: &CandidateSet,
-        created: impl FnOnce(&Path) + Send,
         outcome: &mut Outcome,
     ) -> io::Result<Executed> {
         let LogicalInput {
@@ -3490,9 +3504,7 @@ impl<'run, O: Observer> Run<'run, O> {
             result.failure = Some(Failure::new(FailureKind::Cancelled, "Operation interrupted"));
             return Ok(Executed { planned_output: None, result, inventory: None, input: Arc::new(input) });
         }
-        if !super::scheduling::in_stage() {
-            Stage::Preflight.enter(&self.request.cancel).await?;
-        }
+        Stage::Preflight.enter(&self.request.cancel).await?;
         self.notify(|| Event::Extracting { id });
         let mut output = if self.request.mode == Mode::Extract {
             let reserved = match retry_output {
@@ -3506,10 +3518,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
             };
             match reserved {
-                Ok(path) => {
-                    created(&path);
-                    Some(path)
-                }
+                Ok(path) => Some(path),
                 Err(failure) => {
                     let planned_output = match failure.context.as_deref() {
                         Some(super::FailureContext::OutputCreate { path, .. }) => path.clone(),
@@ -3564,7 +3573,7 @@ impl<'run, O: Observer> Run<'run, O> {
             if self.request.mode == Mode::Scan && !truncated && complete_verified_scan_layout(&mut input, &mut result) {
                 #[cfg(debug_assertions)]
                 if let Some((ready_at, _, _, _)) = resolution_plan {
-                    eprintln!("sunpack-resolution {}", serde_json::json!({
+                    resolution_trace!(
                         "task": id, "rust_plan_qpc_seconds": ready_at,
                         "rust_scan_resolve_qpc_seconds": crate::runtime::monotonic_seconds(),
                         "rust_scan_return": true,
@@ -3573,7 +3582,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         "volume_complete": !input.mode.structured()
                             || input.analysis.volume_completeness == Some(VolumeCompleteness::Complete),
                         "resolved_extents": resolution_extents(&input)
-                    }));
+                    );
                 }
                 self.request.cancel.check_io()?;
                 result.encrypted = plan.encrypted;
@@ -3610,7 +3619,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let mut input = Arc::new(input);
         let native = match self.engine.worker(&self.request.config.performance.worker, &self.request.cancel).await {
             Ok(worker) => {
-                Stage::Work.resume(&self.request.cancel).await?;
+                Stage::Work.enter(&self.request.cancel).await?;
                 // Materialize the worker request only when it can be sent.
                 // Pending jobs keep their plans without a second JSON copy.
                 let volume_key = if output_string.is_empty() {
@@ -3665,61 +3674,45 @@ impl<'run, O: Observer> Run<'run, O> {
         self.notify(|| Event::Finalizing { id });
         let mut inventory = None;
         match native {
-            Ok(mut frame) => {
-                let manifest = frame.take_manifest();
-                let value = &frame.summary;
-                let format = worker::string(value, "archive_type");
-                if !format.is_empty()
+            Ok(mut value) => {
+                let manifest = value.take_manifest();
+                if !value.archive_type.is_empty()
                     && (self.request.mode == Mode::Extract || result.format.is_empty())
                 {
-                    result.format = format.to_owned();
+                    result.format = std::mem::take(&mut value.archive_type);
                 }
-                result.encrypted = value
-                    .get("encrypted")
-                    .and_then(Value::as_bool)
-                    .or(plan.encrypted);
-                let matched_index = value
-                    .get("matched_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|index| usize::try_from(index).ok());
-                let success = worker::string(value, "status") == "ok";
-                let scan_selection = self.request.mode == Mode::Scan && value.get("volume_selection").is_some();
+                result.encrypted = value.encrypted.or(plan.encrypted);
+                // The worker sends -1 when no candidate was selected.
+                let matched_index = value.matched_index.and_then(|index| usize::try_from(index).ok());
+                let success = value.status == "ok";
+                let scan_selection = self.request.mode == Mode::Scan && value.volume_selection.is_some();
                 // A selected composition already replaces the plan. Resolve
                 // its source IDs against the request before any compaction.
                 if self.request.mode == Mode::Scan && !scan_selection {
-                    if flag(value, "volume_candidates_exhausted")
-                        && worker::string(value, "failure_kind") == "missing_volume"
-                    {
+                    if value.volume_candidates_exhausted && value.failure_kind == "missing_volume" {
                         if let Some(plan) = &input.volume_attempts {
                             let empty = plan.with_remaining(Vec::new(), Vec::new());
                             Arc::make_mut(&mut input).volume_attempts = Some(Arc::new(empty));
                         }
                     } else if let Some(plan) = &input.volume_attempts {
-                        let first = value.get("first_remaining_volume").map(VolumeSelection::deserialize).transpose()?;
-                        let paths: Vec<_> = value.get("discarded_volume_paths").map(Vec::deserialize).transpose()?.unwrap_or_default();
-                        let prefixes: Vec<_> = value.get("discarded_volume_prefixes").map(Vec::deserialize).transpose()?.unwrap_or_default();
-                        let layouts: Vec<_> = value.get("discarded_volume_layouts").map(Vec::deserialize).transpose()?.unwrap_or_default();
-                        if first.is_some() || !paths.is_empty() || !prefixes.is_empty() || !layouts.is_empty() {
-                            let remaining = crate::password::evidence::remove_scan_paths(plan, paths, prefixes, layouts, first.as_ref())?;
+                        let first = value.first_remaining_volume.as_ref();
+                        if first.is_some() || !value.discarded_volume_paths.is_empty()
+                            || !value.discarded_volume_prefixes.is_empty() || !value.discarded_volume_layouts.is_empty() {
+                            let remaining = crate::password::evidence::remove_scan_paths(plan,
+                                std::mem::take(&mut value.discarded_volume_paths),
+                                std::mem::take(&mut value.discarded_volume_prefixes),
+                                std::mem::take(&mut value.discarded_volume_layouts), first)?;
                             Arc::make_mut(&mut input).volume_attempts = Some(Arc::new(remaining));
                         }
                     }
                 }
                 if input.volume_attempts.is_some()
                     && (scan_selection || (success && self.request.mode == Mode::Extract)) {
-                    let selected = value
-                        .get("volume_selection")
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "worker omitted successful volume selection",
-                            )
-                        })
-                        .and_then(|raw| {
-                            VolumeSelection::deserialize(raw).map_err(io::Error::from)
-                        });
+                    let selected = value.volume_selection.as_ref().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "worker omitted successful volume selection")
+                    });
                     let completeness = input.analysis.volume_completeness;
-                    match selected.and_then(|selected| Arc::make_mut(&mut input).select_volumes(&selected)) {
+                    match selected.and_then(|selected| Arc::make_mut(&mut input).select_volumes(selected)) {
                         Ok(()) => {
                             record_selected_layout(&input, &mut result);
                             if scan_selection {
@@ -3737,14 +3730,14 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
                 let succeeded = success && result.failure.is_none();
                 if succeeded && result.encrypted == Some(true) && (self.request.mode == Mode::Extract
-                    || plan.verified_password.is_some() || flag(value, "password_verified"))
+                    || plan.verified_password.is_some() || value.password_verified)
                 {
                     result.password = plan.resolved_password(matched_index);
                 }
                 #[cfg(debug_assertions)]
                 if let Some((ready_at, fixed_complete, password_verified, encrypted)) = resolution_plan {
                     let resolved = succeeded && !truncated && input.volume_attempts.is_none();
-                    eprintln!("sunpack-resolution {}", serde_json::json!({
+                    resolution_trace!(
                         "task": id, "rust_plan_qpc_seconds": ready_at,
                         "rust_fixed_complete": fixed_complete, "rust_password_verified": password_verified,
                         "rust_encrypted": encrypted, "worker_ok": succeeded,
@@ -3752,17 +3745,18 @@ impl<'run, O: Observer> Run<'run, O> {
                         "password_confirmed": result.password.is_some(),
                         "volume_complete": fixed_complete
                             || result.volume_completeness == Some(VolumeCompleteness::Complete),
-                        "worker_job": value.get("job_id"), "worker_volume_selection": value.get("volume_selection"),
-                        "worker_matched_index": matched_index, "worker_password_verified": flag(value, "password_verified"),
-                        "worker_scan_qpc": value.get("resolution_scan_qpc"),
-                        "worker_probe_qpc": value.get("resolution_probe_qpc"),
-                        "worker_member_qpc": value.get("resolution_member_qpc"),
-                        "worker_decode_qpc": value.get("resolution_decode_qpc"),
-                        "worker_extract_calls": value.get("resolution_extract_calls"),
-                        "worker_volume_compositions_prepared": value.get("resolution_volume_compositions"),
-                        "worker_volume_probes_scheduled": value.get("resolution_volume_probes"),
+                        "worker_job": value.job_id,
+                        "worker_volume_selection": value.volume_selection,
+                        "worker_matched_index": matched_index, "worker_password_verified": value.password_verified,
+                        "worker_scan_qpc": value.resolution_scan_qpc,
+                        "worker_probe_qpc": value.resolution_probe_qpc,
+                        "worker_member_qpc": value.resolution_member_qpc,
+                        "worker_decode_qpc": value.resolution_decode_qpc,
+                        "worker_extract_calls": value.resolution_extract_calls,
+                        "worker_volume_compositions_prepared": value.resolution_volume_compositions,
+                        "worker_volume_probes_scheduled": value.resolution_volume_probes,
                         "resolved_extents": resolved.then(|| resolution_extents(&input))
-                    }));
+                    );
                 }
                 if succeeded {
                     if self.request.mode == Mode::Extract && input.analysis.zip_spanned
@@ -3792,18 +3786,18 @@ impl<'run, O: Observer> Run<'run, O> {
                 } else if result.failure.is_none() {
                     let split = input.mode.structured() || input.physical_paths().nth(1).is_some()
                         || looks_like_split_archive_name(&input.entry_path);
-                    let mut failure = classify_worker_failure(value, plan.evidence, split);
+                    let mut failure = classify_worker_failure(&mut value, plan.evidence, split);
                     if matches!(failure.kind, FailureKind::WrongPassword | FailureKind::PasswordInconclusive) {
                         result.password = None;
                     }
                     let proven_on_scan = self.request.mode == Mode::Scan && failure.kind == FailureKind::MissingVolume
-                        && flag(value, "password_verified");
-                    if proven_on_scan || (failure.kind == FailureKind::Damaged && worker::number(value, "password_crc_proven_items") != 0) {
+                        && value.password_verified;
+                    if proven_on_scan || (failure.kind == FailureKind::Damaged && value.password_crc_proven_items != 0) {
                         result.password = plan.resolved_password(matched_index);
                     }
                     if let Some((_, verified_files)) = output.as_ref().zip(
                         (failure.kind != FailureKind::PasswordInconclusive)
-                            .then(|| recoverable_file_count(&frame)).flatten(),
+                            .then(|| recoverable_file_count(&value)).flatten(),
                     ) {
                         let complete_files = recovery_complete_files(&failure, verified_files);
                         let partial = accepts_partial_content(
@@ -3828,7 +3822,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             result.output = output.take();
                         }
                     }
-                    failure.evidence = worker_evidence(value, plan.evidence);
+                    failure.evidence = worker_evidence(*value, plan.evidence);
                     let context = if failure.kind == FailureKind::Unknown {
                         super::FailureContext::WorkerWarning
                     } else {
@@ -3880,7 +3874,7 @@ impl<'run, O: Observer> Run<'run, O> {
         if let Err(error) = cleanup_owned_output(path) {
             // Physical deletion is local to this failed archive. Keep its
             // durable guard, but do not discard the other logical results.
-            record_cleanup(outcome, path, "delete", Err(error));
+            record_cleanup(outcome, path, "delete", error);
             return Ok(false);
         }
         self.observer.discard_output(&result.path, &result.source_paths, path)?;
@@ -3957,7 +3951,7 @@ impl<'run, O: Observer> Run<'run, O> {
         if self.request.origin == Origin::Foreground && !self.request.config.output.fixed_root {
             if let Some(relative) = relative_to(parent, output_root) {
                 root.push(relative);
-            } else if let Some(base) = &self.output_base {
+            } else if let Some(base) = &self.request.output_base {
                 if let Some(relative) = relative_to(parent, base) {
                     root.push(relative);
                 } else {
@@ -4019,10 +4013,8 @@ impl<'run, O: Observer> Run<'run, O> {
         {
             return plan;
         }
-        let mut allowed = owner.allowed();
-        for path in paths {
+        for path in owner.allowed(paths) {
             let source = Path::new(path);
-            if !allowed.remove(namespace_key(source).as_str()) { continue; }
             let delete = mode == CleanupMode::Delete || self.generated_source(path, generations, watch_root, depth).is_some();
             if delete || mode == CleanupMode::Recycle {
                 if let Some(generation) = generations.get(&path_key(path)) {
@@ -4067,7 +4059,7 @@ impl Engine {
                 Lease { owner: Arc::clone(&self.leases), keys },
             )
         };
-        self.cleanup_sources(sources, true, protected, &mut self.shell.branch(), failure)
+        self.cleanup_sources(sources, true, protected, Some(&mut self.shell.branch()), failure)
     }
 
     fn cleanup_sources(
@@ -4075,7 +4067,7 @@ impl Engine {
         sources: &[CleanupSource],
         durable: bool,
         protected: impl Fn(&Path) -> bool,
-        shell: &mut ShellUpdates<'_>,
+        mut shell: Option<&mut ShellUpdates<'_>>,
         mut failure: impl FnMut(&CleanupSource, io::Error),
     ) -> bool {
         if sources.is_empty() { return true; }
@@ -4121,108 +4113,90 @@ impl Engine {
             for (index, source) in sources.iter().enumerate() { record((index, clean(source))); }
         }
         // Descendants precede ancestors. A split family usually has one parent.
-        for parent in parents.into_iter().rev() { source_directory_changed(parent, &protected, shell); }
+        for parent in parents.into_iter().rev() { source_directory_changed(parent, &protected, shell.as_deref_mut()); }
         settled
     }
 }
 
-fn source_directory_changed(parent: &Path, protected: impl FnOnce(&Path) -> bool, shell: &mut ShellUpdates<'_>) {
-    shell.directory(parent);
+fn source_directory_changed(
+    parent: &Path, protected: impl FnOnce(&Path) -> bool, shell: Option<&mut ShellUpdates<'_>>,
+) {
     // RemoveDirectory checks emptiness atomically. Never recurse.
-    if parent.parent().is_some() && !protected(parent) && fs::remove_dir(parent).is_ok() { shell.parent(parent); }
+    let removed = parent.parent().is_some() && !protected(parent) && fs::remove_dir(parent).is_ok();
+    if let Some(shell) = shell {
+        if removed { shell.parent(parent); } else { shell.directory(parent); }
+    }
 }
 
 async fn flatten_result(
     observer: &impl Observer,
     id: TaskId,
-    result: &mut ArchiveResult,
+    source: &Path,
+    directory: &mut Option<PathBuf>,
     children: &mut Outcome,
     created: Option<&Mutex<CreatedOutputs>>,
     names: &OutputReservationGuard,
     naming: crate::core::config::FlattenDirectoryName,
     cleanup: Option<CleanupReceipt<'_>>,
 ) -> io::Result<bool> {
-    let Some(output) = result.output.as_ref() else {
+    let Some(output) = directory.as_ref() else {
         return Ok(true);
     };
     let Some(leaf) = discover_flatten_leaf(output) else {
         return Ok(true);
     };
-    let mut destination_claim = None;
-    let attempted: io::Result<_> = async {
-        use crate::core::config::FlattenDirectoryName;
-        let mut destination = output.as_path();
-        let mut alias = None;
-        if naming == FlattenDirectoryName::Inner {
-            let preferred = output.with_file_name(leaf.file_name().expect("flatten leaf has a name"));
-            if path_key(&preferred.to_string_lossy()) == path_key(&output.to_string_lossy()) {
-                destination = alias.insert(preferred);
-            } else {
-                destination_claim = Some(OutputNames::plan_checked(
-                    &names.registry, &preferred, &result.path, names.owner, Some(output), Path::try_exists,
-                )?.map_err(|failure| io::Error::other(failure.message))?);
-                destination = &destination_claim.as_ref().unwrap().0;
-            }
-        }
-        let mut work = output.as_os_str().to_os_string();
-        work.push(".__sunpack_flatten_work__");
-        let work = PathBuf::from(work);
-        let (available, available_key) = OutputNames::plan_checked(&names.registry,
-            &work, &result.path, names.owner, Some(output), Path::try_exists,
-        )?.map_err(|failure| io::Error::other(failure.message))?;
-        let attempt: io::Result<_> = async {
-            let _promotion = Promotion::begin(std::iter::once(output.to_owned())
-                .chain(destination_claim.as_ref().map(|(path, _)| path.clone())))?;
-            match observer.before_flatten(output, &available, &leaf, destination, cleanup).await {
-                Ok(()) => Ok(flatten_single_branch_directories(output, &available, FlattenLeaf::Prepared(&leaf), destination)),
-                Err(error) => Ok(FlattenOutcome::Unmoved(format!("{}: {error}", available.display()))),
-            }
-        }.await;
-        names.registry.lock().unwrap().release_path(&available_key, names.owner);
-        attempt.map(|outcome| (outcome, available, alias))
-    }.await;
-    if let Some((_, key)) = &destination_claim {
-        if !matches!(attempted, Ok((FlattenOutcome::Published { .. }, _, _))) {
-            names.registry.lock().unwrap().release_path(key, names.owner);
-        }
-    }
-    let (outcome, work, alias) = match attempted {
-        Ok(parts) => parts,
-        Err(error) if is_cancellation(&error) || error.kind() == io::ErrorKind::Interrupted => {
-            return Err(error);
-        }
+    let mut preferred = (naming == crate::core::config::FlattenDirectoryName::Inner)
+        .then(|| output.with_file_name(leaf.file_name().expect("flatten leaf has a name")));
+    let direct = preferred.as_ref().is_some_and(|path|
+        path_key(&path.to_string_lossy()) != path_key(&output.to_string_lossy()));
+    // Reserve exactly one new name. Appending to the original stem can
+    // exceed the volume's component limit even when both final names fit.
+    let candidate = if direct {
+        preferred.take().unwrap()
+    } else {
+        output.with_file_name(format!(".__sunpack_flatten_work__{id}"))
+    };
+    let reservation = OutputNames::plan_checked(&names.registry, &candidate,
+        source, names.owner, Some(output), Path::try_exists,
+    ).and_then(|result| result.map_err(|failure| io::Error::other(failure.message)));
+    let (reserved, key) = match reservation {
+        Ok(slot) => slot,
         Err(error) => {
-            record_cleanup(children, output, "flatten", Err(io::Error::other(error)));
+            record_cleanup(children, output, "flatten", error);
             return Ok(false);
         }
     };
-    let published = matches!(outcome, FlattenOutcome::Published { .. });
-    let (old, new) = match outcome {
-        FlattenOutcome::Unmoved(error) => {
-            record_cleanup(children, output, "flatten", Err(io::Error::other(error)));
+    let mut plan = if direct {
+        Flatten::new(output, &leaf, &reserved, None)
+    } else {
+        Flatten::new(output, &leaf, preferred.as_deref().unwrap_or(output), Some(&reserved))
+    };
+    let result: io::Result<()> = async {
+        let _promotion = Promotion::begin([output.clone(), reserved.clone()])?;
+        observer.before_flatten(plan, cleanup).await?;
+        plan.publish()
+    }.await;
+    let published = plan.phase == FlattenPhase::Published;
+    let keep_reserved = if direct { published } else { plan.phase == FlattenPhase::Staged };
+    if !keep_reserved { names.registry.lock().unwrap().release_path(&key, names.owner); }
+    if let Err(error) = result {
+        if plan.phase == FlattenPhase::Prepared {
+            if is_cancellation(&error) || error.kind() == io::ErrorKind::Interrupted { return Err(error); }
+            record_cleanup(children, output, "flatten", error);
             return Ok(false);
         }
-        FlattenOutcome::Staged(error) => {
-            record_cleanup(children, &work, "flatten", Err(io::Error::other(error)));
-            (output.as_path(), work)
-        }
-        FlattenOutcome::Published { cleanup_error } => {
-            let destination = destination_claim.map(|(path, _)| path).or(alias)
-                .unwrap_or_else(|| output.clone());
-            if let Some(error) = cleanup_error {
-                record_cleanup(children, &destination, "flatten", Err(io::Error::other(error)));
-            }
-            (leaf.as_path(), destination)
-        }
-    };
+        record_cleanup(children, plan.payload(), "flatten", error);
+    }
+    let old = plan.leaf;
+    let new = plan.payload();
     // Rollback follows the payload even if durable publication fails.
     if let Some(created) = created {
-        CreatedOutputs::relocate_flatten(created, output, old, &new);
+        CreatedOutputs::relocate_flatten(created, output, old, new);
     }
-    crate::io::atomic_file::sync_parent(&new)?;
-    observer.after_flatten(id, output, old, &new).await?;
+    crate::io::atomic_file::sync_parent(new)?;
+    observer.after_flatten(id, plan).await?;
     for checkpoint in &mut children.checkpoints {
-        checkpoint.relocate_flatten(output, old, &new);
+        checkpoint.relocate_flatten(output, old, new);
     }
     let mut relocated_recoveries = HashMap::new();
     for child in &mut children.archives {
@@ -4231,14 +4205,14 @@ async fn flatten_result(
                 let key = Arc::as_ptr(recovery);
                 let relocated = relocated_recoveries.entry(key).or_insert_with(|| {
                     let mut snapshot = recovery.as_ref().clone();
-                    snapshot.relocate_flatten(output, old, &new);
+                    snapshot.relocate_flatten(output, old, new);
                     Arc::new(snapshot)
                 });
                 *recovery = Arc::clone(relocated);
             }
         }
         if let Some(path) = child.output.as_mut() {
-            super::relocate_flatten_output(path, output, old, &new);
+            super::relocate_flatten_output(path, output, old, new);
         }
     }
     for receipt in &mut children.cleanup_results {
@@ -4246,19 +4220,18 @@ async fn flatten_result(
             receipt.path = new.join(suffix);
         }
     }
-    result.output = Some(new);
+    if keep_reserved { *directory = Some(reserved); }
+    else if preferred.is_some() { *directory = preferred; }
     Ok(published)
 }
 
-fn record_cleanup(outcome: &mut Outcome, path: &Path, mode: &'static str, removed: io::Result<()>) {
-    if let Some(failure) = cleanup_failure(path, mode, removed) {
-        outcome.cleanup_results.push(failure);
-    }
+fn record_cleanup(outcome: &mut Outcome, path: &Path, mode: &'static str, error: io::Error) {
+    outcome.cleanup_results.extend(cleanup_failure(path, mode, error));
 }
 
-fn cleanup_failure(path: &Path, mode: &'static str, removed: io::Result<()>) -> Option<CleanupResult> {
-    let error = removed.err()?;
-    if error.kind() == io::ErrorKind::NotFound {
+fn cleanup_failure(path: &Path, mode: &'static str, error: io::Error) -> Option<CleanupResult> {
+    // Missing is success for deletion, but an unpublished leaf is a failure.
+    if mode != "flatten" && error.kind() == io::ErrorKind::NotFound {
         return None;
     }
     Some(CleanupResult {
@@ -4277,12 +4250,14 @@ fn resolution_trace_enabled() -> bool {
 }
 
 #[cfg(debug_assertions)]
-fn resolution_extents(input: &ArchiveInput) -> Vec<Value> {
-    let mut extents: Vec<_> = input.physical_extents().map(|extent| {
-        serde_json::json!({"path": extent.path, "start": extent.start, "end": extent.end})
+fn resolution_extents(input: &ArchiveInput) -> Vec<impl serde::Serialize + '_> {
+    #[derive(serde::Serialize)]
+    struct Extent<'a> { path: &'a str, start: u64, end: Option<u64> }
+    let mut extents: Vec<_> = input.physical_extents().map(|extent| Extent {
+        path: &extent.path, start: extent.start, end: extent.end,
     }).collect();
     if extents.is_empty() {
-        extents.push(serde_json::json!({"path": input.entry_path, "start": 0, "end": null}));
+        extents.push(Extent { path: &input.entry_path, start: 0, end: None });
     }
     extents
 }
@@ -4499,25 +4474,18 @@ fn file_failure(error: io::Error) -> Failure {
     }
 }
 
-fn flag(result: &Value, name: &str) -> bool {
-    result.get(name).and_then(Value::as_bool) == Some(true)
-}
-
 fn worker_evidence(
-    result: &Value,
+    result: WorkerResult,
     password_evidence: Option<&str>,
 ) -> Option<Box<FailureEvidence>> {
-    let field = |name: &str| {
-        let text = worker::string(result, name);
-        (!text.is_empty()).then(|| text.to_owned())
-    };
-    let hresult = result["hresult"].as_i64();
+    let field = |text: String| (!text.is_empty()).then_some(text);
+    let hresult = result.hresult;
     // Keep the scalar proof behind the classification, not passwords or the
     // complete worker payload. Main exposes these in its failure details.
     // Explicit rejection takes precedence over fallback evidence in main.
-    let weak_failure = !flag(result, "password_candidates_all_rejected")
-        && weak_password_failure(result, password_evidence);
-    let proof_count = weak_failure.then(|| worker::number(result, "password_crc_proven_items"))
+    let weak_failure = !result.password_candidates_all_rejected
+        && weak_password_failure(&result, password_evidence);
+    let proof_count = weak_failure.then_some(result.password_crc_proven_items)
         .filter(|count| *count != 0);
     let (classification_evidence, password_crc_proven_items, backend_operation_result) =
         if let Some(count) = proof_count {
@@ -4528,24 +4496,23 @@ fn worker_evidence(
                 Some("zip_pkware_strong_padding") => "pkware_strong_failure_without_password_proof",
                 _ => "zipcrypto_failure_without_password_proof",
             }.to_owned()),
-             None, Some(worker::string(result, "operation_result_name").to_owned()))
+             None, Some(result.operation_result_name))
         } else { (None, None, None) };
-    let stage = field("failure_stage");
-    let native_kind = field("failure_kind");
-    let missing_volume_suspected = flag(result, "missing_volume_suspected");
-    let missing_volume_name = field("missing_volume_name");
-    let missing_volume_evidence = field("missing_volume_evidence");
-    let input = &result["input_trace"];
-    let last = &input["last_read"];
-    let path = worker::string(last, "source_path");
-    let read_error = flag(input, "read_error");
-    let read = (!path.is_empty() || read_error).then(|| FailureRead {
-        source_path: path.to_owned(),
-        source_offset: worker::number(last, "source_offset"),
-        virtual_offset: worker::number(last, "virtual_offset"),
-        requested: worker::number(last, "requested"),
-        win32_error: input["last_win32_error"].as_i64().unwrap_or_default(),
-        read_error,
+    let stage = field(result.failure_stage);
+    let native_kind = field(result.failure_kind);
+    let missing_volume_suspected = result.missing_volume_suspected;
+    let missing_volume_name = field(result.missing_volume_name);
+    let missing_volume_evidence = field(result.missing_volume_evidence);
+    let read = result.input_trace.and_then(|trace| {
+        let last = trace.last_read;
+        (!last.source_path.is_empty() || trace.read_error).then_some(FailureRead {
+            source_path: last.source_path,
+            source_offset: last.source_offset,
+            virtual_offset: last.virtual_offset,
+            requested: last.requested,
+            win32_error: trace.last_win32_error,
+            read_error: trace.read_error,
+        })
     });
     (hresult.is_some() || classification_evidence.is_some() || missing_volume_suspected
         || stage.is_some()
@@ -4567,11 +4534,11 @@ fn worker_evidence(
     })
 }
 
-fn weak_password_failure(result: &Value, evidence: Option<&str>) -> bool {
+fn weak_password_failure(result: &WorkerResult, evidence: Option<&str>) -> bool {
     (matches!(evidence, Some("zipcrypto_header_byte" | "zip_pkware_strong_padding"))
-        || (evidence == Some("empty_password_direct") && flag(result, "encrypted")))
-        && (matches!(worker::string(result, "operation_result_name"), "wrong_password" | "data_error" | "crc_error")
-            || matches!(worker::string(result, "failure_kind"),
+        || (evidence == Some("empty_password_direct") && result.encrypted == Some(true)))
+        && (matches!(result.operation_result_name.as_str(), "wrong_password" | "data_error" | "crc_error")
+            || matches!(result.failure_kind.as_str(),
                 "encrypted_or_wrong_password" | "data_error" | "checksum_error" | "crc_error"))
 }
 
@@ -4605,33 +4572,31 @@ fn looks_like_split_archive_name(path: &str) -> bool {
 }
 
 fn classify_worker_failure(
-    result: &Value,
+    result: &mut WorkerResult,
     password_evidence: Option<&str>,
     split: bool,
 ) -> Failure {
-    let native = worker::string(result, "native_status");
-    let failure = worker::string(result, "failure_kind");
-    let operation = worker::string(result, "operation_result_name");
-    let hresult = result["hresult"]
-        .as_i64()
-        .map(|value| value as u32);
-    let payload_damage = flag(result, "checksum_error")
-        || flag(result, "damaged")
+    let native = result.native_status.as_str();
+    let failure = result.failure_kind.as_str();
+    let operation = result.operation_result_name.as_str();
+    let hresult = result.hresult.map(|value| value as u32);
+    let payload_damage = result.checksum_error
+        || result.damaged
         || native == "damaged"
         || matches!(failure, "corrupted_data" | "data_error" | "checksum_error" | "crc_error");
     let kind = if failure == "resource_unavailable"
         || matches!(hresult, Some(0x80070008 | 0x8007000e | 0x800705af))
     {
         FailureKind::ResourceUnavailable
-    } else if flag(result, "missing_volume") {
+    } else if result.missing_volume {
         FailureKind::MissingVolume
     } else if failure == "password_or_volume_inconclusive" {
         FailureKind::PasswordInconclusive
-    } else if flag(result, "password_candidates_all_rejected") {
+    } else if result.password_candidates_all_rejected {
         return Failure::password();
     } else if weak_password_failure(result, password_evidence)
     {
-        if worker::number(result, "password_crc_proven_items") != 0 {
+        if result.password_crc_proven_items != 0 {
             FailureKind::Damaged
         } else if password_evidence == Some("empty_password_direct") {
             return Failure::password();
@@ -4640,29 +4605,29 @@ fn classify_worker_failure(
         }
     } else if split && payload_damage {
         FailureKind::Damaged
-    } else if flag(result, "wrong_password")
-        || flag(result, "password_rejected")
+    } else if result.wrong_password
+        || result.password_rejected
         || native == "wrong_password"
         || operation == "wrong_password"
         || matches!(failure, "wrong_password" | "encrypted_or_wrong_password")
     {
         return Failure::password();
-    } else if payload_damage || flag(result, "missing_volume_suspected") {
+    } else if payload_damage || result.missing_volume_suspected {
         FailureKind::Damaged
-    } else if flag(result, "unsupported_method") || native == "unsupported" {
+    } else if result.unsupported_method || native == "unsupported" {
         FailureKind::Unsupported
     } else if native == "cancelled" {
         FailureKind::Cancelled
     } else {
         FailureKind::Unknown
     };
-    let message = worker::string(result, "message");
+    let message = std::mem::take(&mut result.message);
     let mut classified = Failure::new(
         kind,
         if message.is_empty() {
             format!("{kind:?}")
         } else {
-            message.to_owned()
+            message
         },
     );
     classified.password_retry = kind == FailureKind::PasswordInconclusive
@@ -4705,9 +4670,9 @@ fn accepts_partial_content(requirement: ContentRequirement, failure: FailureKind
         && complete_files > 0
 }
 
-fn recoverable_file_count(frame: &WorkerFrame) -> Option<u64> {
-    let kind = frame.summary["failure_kind"].as_str().unwrap_or_default();
-    let stage = frame.summary["failure_stage"].as_str().unwrap_or_default();
+fn recoverable_file_count(frame: &WorkerResult) -> Option<u64> {
+    let kind = frame.failure_kind.as_str();
+    let stage = frame.failure_stage.as_str();
     if matches!(
         kind,
         "output_filesystem"
@@ -4728,7 +4693,7 @@ fn recoverable_file_count(frame: &WorkerFrame) -> Option<u64> {
     {
         return None;
     }
-    Some(worker::number(&frame.summary, "recovered_complete_files"))
+    Some(frame.recovered_complete_files)
 }
 
 fn output_is_gone(output: &Path, prune_empty: bool) -> bool {

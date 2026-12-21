@@ -16,6 +16,7 @@ pub(crate) use worker::coalesced_wait_batches;
 use crate::core::{config::Config, passwords::{BuiltinStore, PasswordSnapshot}};
 use crate::io::archive_state::VolumeCompleteness;
 use crate::io::reader::PhysicalFileGeneration;
+use crate::scan::scope::ScopeRecord;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::sync::Arc;
 
 pub(crate) use crate::io::cancellation::Cancellation;
 pub use checkpoint::InputCheckpoint;
-pub(crate) use checkpoint::{InputRecovery, GeneratedSource, StoredCheckpoints};
+pub(crate) use checkpoint::{InputRecovery, SourceGeneration as GeneratedSource, StoredCheckpoints};
 pub use coordinator::Engine;
 pub(crate) use coordinator::{CommonAncestor, common_ancestor, common_output_base};
 pub(crate) use discovery::scan_options;
@@ -82,7 +83,7 @@ impl std::error::Error for BusyConflict {}
 
 #[derive(Clone)]
 pub struct Request {
-    pub inputs: Vec<PathBuf>,
+    pub inputs: Arc<[PathBuf]>,
     pub mode: Mode,
     pub origin: Origin,
     pub output_root: Option<PathBuf>,
@@ -114,11 +115,11 @@ pub(crate) struct PreparedVolume(std::sync::Mutex<Option<discovery::PreparedVolu
 impl Request {
     #[cfg(test)]
     pub(crate) fn new(inputs: Vec<PathBuf>, mode: Mode) -> Self {
-        Self::with_config(inputs, mode, Arc::new(Config::default()), Arc::default(), Cancellation::new())
+        Self::with_config(inputs.into(), mode, Arc::new(Config::default()), Arc::default(), Cancellation::new())
     }
 
     pub(crate) fn with_config(
-        inputs: Vec<PathBuf>,
+        inputs: Arc<[PathBuf]>,
         mode: Mode,
         config: Arc<Config>,
         passwords: Arc<[Arc<str>]>,
@@ -208,28 +209,13 @@ pub enum FailureContext {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FailureScope {
-    pub root: String,
-    pub max_depth: Option<usize>,
-    pub excluded_subtrees: Vec<String>,
-}
-
-impl FailureScope {
-    pub(crate) fn from_scope(scope: &crate::scan::scope::NativeDiscoveryScope) -> Self {
-        let mut excluded_subtrees = scope.excluded_subtrees();
-        excluded_subtrees.sort();
-        Self { root: scope.root.clone(), max_depth: scope.max_depth, excluded_subtrees }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Failure {
     pub kind: FailureKind,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<Arc<FailureContext>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovery_scope: Option<Arc<FailureScope>>,
+    pub discovery_scope: Option<Arc<ScopeRecord>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) recovery: Option<Arc<checkpoint::InputRecovery>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -808,14 +794,14 @@ pub(crate) trait Observer: Send + Sync {
         Ok(())
     }
 
-    fn before_flatten(&self, _root: &Path, _work: &Path, _leaf: &Path, _destination: &Path,
+    fn before_flatten(&self, _plan: crate::postprocess::Flatten<'_>,
         _cleanup: Option<cleanup::CleanupReceipt<'_>>) -> impl std::future::Future<Output = io::Result<()>> + Send {
         std::future::ready(Ok(()))
     }
 
     fn source_cleanup_done(&self, _id: TaskId) {}
 
-    fn after_flatten(&self, _id: TaskId, _root: &Path, _old: &Path, _output: &Path)
+    fn after_flatten(&self, _id: TaskId, _plan: crate::postprocess::Flatten<'_>)
         -> impl std::future::Future<Output = io::Result<()>> + Send {
         std::future::ready(Ok(()))
     }

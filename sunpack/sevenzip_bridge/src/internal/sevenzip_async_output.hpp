@@ -212,35 +212,6 @@ namespace sunpack::sevenzip
         // writer 是否已停止接收/推进工作，供 gate 的 terminal predicate 在非 atomic 上下文使用。
         bool stopping() const noexcept { return stopping_.load(std::memory_order_acquire); }
 
-        struct WorkItem
-        {
-            enum class Kind
-            {
-                Data,
-                Close
-            };
-
-            static WorkItem data(Buffer *value)
-            {
-                WorkItem item;
-                item.kind = Kind::Data;
-                item.buffer = value;
-                return item;
-            }
-
-            static WorkItem close(FileStatePtr value)
-            {
-                WorkItem item;
-                item.kind = Kind::Close;
-                item.file = std::move(value);
-                return item;
-            }
-
-            Kind kind = Kind::Data;
-            Buffer *buffer = nullptr;
-            FileStatePtr file;
-        };
-
         struct FileState
         {
             FileState(
@@ -312,7 +283,6 @@ namespace sunpack::sevenzip
             std::vector<unsigned char> magic;
             std::atomic<bool> closed{false};
             bool close_requested = false;
-            bool close_enqueued = false;
             std::size_t active_index = 0;
             // Only open attempts for this file serialize. Never acquire this
             // mutex while holding the writer mutex (including on close).
@@ -391,7 +361,8 @@ namespace sunpack::sevenzip
         AsyncFileWriter(
             VolumeSpaceGatePtr gate,
             AsyncWriterConfig config = {})
-            : gate_(std::move(gate)),
+            : buffers_((std::max)(std::size_t{4}, config.buffer_count)),
+              gate_(std::move(gate)),
 #ifdef SUP7Z_DEBUG
               writer_count_((std::max)(std::size_t{1}, config.threads_per_volume)),
               queue_limit_((std::max)(std::size_t{1}, config.queue_limit)),
@@ -399,7 +370,7 @@ namespace sunpack::sevenzip
 #endif
               write_through_(config.write_through)
         {
-            initialize((std::max)(std::size_t{4}, config.buffer_count));
+            initialize();
         }
 
 #ifdef SUP7Z_DEBUG
@@ -511,16 +482,12 @@ namespace sunpack::sevenzip
             }
             trim_free_payloads_locked(kDefaultFileInFlightBytes,
                 now < large_window_deadline_ ? kStreamBufferSize : kSmallBufferSize);
-            // Close requests can exceed the data queue limit. Retire that
-            // burst's file slots and empty queue blocks while keeping the
-            // writer warm. Releasing these blocks must not hold up a new lease.
-            if (active_files_.capacity() > queue_limit_ && work_queue_.empty() &&
-                pending_closes_.empty() && retry_queue_.empty()) {
+            // A burst of closes can exceed the data queue limit. Release
+            // those file slots and empty close blocks outside the lock.
+            if (active_files_.capacity() > queue_limit_) {
                 try {
-                    decltype(work_queue_) work;
                     decltype(pending_closes_) closes;
                     decltype(active_files_) files;
-                    work.swap(work_queue_);
                     closes.swap(pending_closes_);
                     files.swap(active_files_);
                     lock.unlock();
@@ -726,10 +693,7 @@ namespace sunpack::sevenzip
                 {
                     wake_producers = !enqueue_staging_locked(file, true);
                 }
-                if (file->outstanding_data == 0)
-                {
-                    enqueue_close_locked(file, &direct_close);
-                }
+                if (file->outstanding_data == 0) direct_close = !enqueue_close_locked(file);
             }
             if (direct_close)
             {
@@ -849,7 +813,7 @@ namespace sunpack::sevenzip
         bool is_quiescent() const noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            return work_queue_.empty() && active_files_.empty() && !has_active_jobs_locked();
+            return active_files_.empty() && !has_active_jobs_locked();
         }
 
         std::size_t active_file_slots_for_test() const noexcept
@@ -920,12 +884,12 @@ namespace sunpack::sevenzip
             seal_job_files(nullptr);
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                producer_cv_.wait(lock, [this] { return work_queue_.empty() && active_files_.empty(); });
+                producer_cv_.wait(lock, [this] { return active_files_.empty(); });
             }
             // No packet can reference a recycled buffer or a closed file now.
             disable_space_wake();
             for (std::size_t i = 0; i < workers_.size(); ++i)
-                PostQueuedCompletionStatus(completion_port_, 0, kStopPacket, nullptr);
+                PostQueuedCompletionStatus(completion_port_, kStopPacket, 0, nullptr);
             for (auto &worker : workers_) if (worker.joinable()) worker.join();
             CloseHandle(completion_port_);
             completion_port_ = nullptr;
@@ -972,19 +936,13 @@ namespace sunpack::sevenzip
 
         std::size_t queued_work_count_locked() const noexcept
         {
-            return work_queue_.size() + pending_closes_.size();
+            return queued_work_ + pending_closes_.size();
         }
 
-        void initialize(std::size_t buffer_count)
+        void initialize()
         {
-            buffers_.reserve(buffer_count);
-            free_buffers_.reserve(buffer_count);
-            for (std::size_t index = 0; index < buffer_count; ++index)
-            {
-                auto buffer = std::make_unique<Buffer>();
-                free_buffers_.push_back(buffer.get());
-                buffers_.push_back(std::move(buffer));
-            }
+            free_buffers_.reserve(buffers_.size());
+            for (auto &buffer : buffers_) free_buffers_.push_back(&buffer);
             completion_port_ = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0,
                                                        static_cast<DWORD>(io_thread_count()));
             if (!completion_port_) throw std::bad_alloc();
@@ -1006,7 +964,7 @@ namespace sunpack::sevenzip
                     stopping_.store(true, std::memory_order_release);
                 }
                 for (std::size_t i = 0; i < workers_.size(); ++i)
-                    PostQueuedCompletionStatus(completion_port_, 0, kStopPacket, nullptr);
+                    PostQueuedCompletionStatus(completion_port_, kStopPacket, 0, nullptr);
                 for (auto &worker : workers_)
                 {
                     if (worker.joinable())
@@ -1196,24 +1154,11 @@ namespace sunpack::sevenzip
                 fail_file_locked(file, E_FAIL);
                 return false;
             }
-            try
-            {
-                buffer->output_offset = output_offset;
-                buffer->transferred = 0;
-                work_queue_.emplace_back(WorkItem::data(buffer));
-                const DWORD error = post_work_locked();
-                if (error != ERROR_SUCCESS)
-                {
-                    work_queue_.pop_back();
-                    discard_staging_locked(file);
-                    fail_file_locked(file, HRESULT_FROM_WIN32(error));
-                    return false;
-                }
-            }
-            catch (...)
+            buffer->output_offset = output_offset;
+            buffer->transferred = 0;
+            if (!post_work_locked(file, kDataPacket, buffer))
             {
                 discard_staging_locked(file);
-                fail_file_locked(file, E_OUTOFMEMORY);
                 return false;
             }
             file->staging_buffer = nullptr;
@@ -1226,41 +1171,21 @@ namespace sunpack::sevenzip
             return true;
         }
 
-        bool enqueue_close_locked(const FileStatePtr &file, bool *direct_close) noexcept
+        bool enqueue_close_locked(const FileStatePtr &file) noexcept
         {
-            if (!file || !file->close_requested || file->close_enqueued ||
-                file->outstanding_data != 0)
-            {
-                return false;
-            }
-            file->close_enqueued = true;
-            try
-            {
-                work_queue_.push_back(WorkItem::close(file));
-                const DWORD error = post_work_locked();
-                if (error != ERROR_SUCCESS)
-                {
-                    work_queue_.pop_back();
-                    fail_file_locked(file, HRESULT_FROM_WIN32(error));
-                    if (direct_close) *direct_close = true;
-                    return false;
-                }
-                return true;
-            }
-            catch (...)
-            {
-                fail_file_locked(file, E_OUTOFMEMORY);
-                if (direct_close)
-                {
-                    *direct_close = true;
-                }
-                return false;
-            }
+            // Under mutex_ only the first close request or the last buffer
+            // release, whichever comes second, can make this transition.
+            assert(file->close_requested && file->outstanding_data == 0);
+            return post_work_locked(file, kClosePacket, file.get());
         }
 
-        static constexpr ULONG_PTR kWorkPacket = 1;
-        static constexpr ULONG_PTR kStopPacket = 2;
-        static constexpr ULONG_PTR kRetryPacket = 3;
+        // Only WriteFile completions have an OVERLAPPED. For control
+        // packets the byte count identifies the operation and the key
+        // points to its owner, so IOCP is the only ready queue.
+        static constexpr DWORD kDataPacket = 1;
+        static constexpr DWORD kClosePacket = 2;
+        static constexpr DWORD kStopPacket = 3;
+        static constexpr DWORD kRetryPacket = 4;
 
         class CompletionWake final : public SpaceWakeTarget
         {
@@ -1270,7 +1195,7 @@ namespace sunpack::sevenzip
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (port_ && !posted_)
-                    posted_ = PostQueuedCompletionStatus(port_, 0, kRetryPacket, nullptr) != FALSE;
+                    posted_ = PostQueuedCompletionStatus(port_, kRetryPacket, 0, nullptr) != FALSE;
             }
             void acknowledge() noexcept { std::lock_guard<std::mutex> lock(mutex_); posted_ = false; }
             void disable() noexcept { std::lock_guard<std::mutex> lock(mutex_); port_ = nullptr; }
@@ -1280,11 +1205,15 @@ namespace sunpack::sevenzip
             bool posted_ = false;
         };
 
-        DWORD post_work_locked() noexcept
+        bool post_work_locked(const FileStatePtr &file, DWORD kind, void *owner) noexcept
         {
-            // The live port is owned by this facility until all files drain.
-            if (PostQueuedCompletionStatus(completion_port_, 0, kWorkPacket, nullptr)) return ERROR_SUCCESS;
-            return GetLastError();
+            if (!PostQueuedCompletionStatus(completion_port_, kind, reinterpret_cast<ULONG_PTR>(owner), nullptr))
+            {
+                fail_file_locked(file, HRESULT_FROM_WIN32(GetLastError()));
+                return false;
+            }
+            ++queued_work_;
+            return true;
         }
 
         void writer_loop() noexcept
@@ -1296,39 +1225,46 @@ namespace sunpack::sevenzip
                 OVERLAPPED *overlapped = nullptr;
                 const BOOL ok = GetQueuedCompletionStatus(completion_port_, &bytes, &key, &overlapped, INFINITE);
                 const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-                if (key == kRetryPacket)
-                {
-                    space_wake_->acknowledge();
-                    dispatch_space_retries();
-                    continue;
-                }
                 if (overlapped)
                 {
                     auto *request = reinterpret_cast<IoRequest *>(overlapped);
                     complete_data_write(request->buffer, bytes, error);
                     continue;
                 }
-                if (key == kStopPacket || (!ok && error == ERROR_ABANDONED_WAIT_0)) break;
-                if (key != kWorkPacket) continue;
-                WorkItem item;
-                bool wake_producers = false;
+                if (!ok)
+                {
+                    if (error == ERROR_ABANDONED_WAIT_0) break;
+                    continue;
+                }
+                if (bytes == kStopPacket) break;
+                if (bytes == kRetryPacket)
+                {
+                    space_wake_->acknowledge();
+                    dispatch_space_retries();
+                    continue;
+                }
+                FileStatePtr closing;
+                bool wake_producers;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    if (work_queue_.empty()) continue;
-                    item = std::move(work_queue_.front());
-                    work_queue_.pop_front();
-                    wake_producers = queued_work_count_locked() == queue_limit_ - 1 ||
-                        (work_queue_.empty() && active_files_.empty());
+                    assert(queued_work_ && (bytes == kDataPacket || bytes == kClosePacket));
+                    --queued_work_;
+                    wake_producers = queued_work_count_locked() == queue_limit_ - 1;
+                    // The pool owns a buffer until completion returns it.
+                    // Even on cancellation, active_files_ owns each file
+                    // until its sole close finishes. Its index can move.
+                    if (bytes == kClosePacket)
+                    {
+                        auto *file = reinterpret_cast<FileState *>(key);
+                        closing = active_files_[file->active_index];
+                        assert(closing.get() == file);
+                    }
                 }
                 // Dequeue changes only queue capacity. Data completion wakes
                 // producers when it returns buffers or releases byte budgets.
                 if (wake_producers) producer_cv_.notify_all();
-                if (item.kind == WorkItem::Kind::Close)
-                {
-                    dispatch_close(item.file);
-                    continue;
-                }
-                dispatch_data(item.buffer);
+                if (closing) dispatch_close(std::move(closing));
+                else dispatch_data(reinterpret_cast<Buffer *>(key));
             }
         }
 
@@ -1405,7 +1341,7 @@ namespace sunpack::sevenzip
             settle_space_attempt(buffer->probe_lease, result, file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
-                defer_space_work(WorkItem::data(buffer), held_probe ? 0 : result.win32_error);
+                defer_space_work({buffer, {}}, held_probe ? 0 : result.win32_error);
                 return;
             }
             release_buffer(buffer, file, result.kind);
@@ -1450,12 +1386,19 @@ namespace sunpack::sevenzip
                 finish_data_attempt(buffer, result);
         }
 
+        struct Retry
+        {
+            Buffer *buffer = nullptr;
+            FileStatePtr closing;
+            const FileStatePtr &file() const noexcept { return buffer ? buffer->file : closing; }
+        };
+
         // No waiter thread: the monitor/gate posts one coalesced IOCP packet.
         // Queue publication and admission share mutex_, so a transition cannot
         // be lost between testing Pending and leaving the item in this queue.
-        void defer_space_work(WorkItem item, unsigned long retry_error) noexcept
+        void defer_space_work(Retry item, unsigned long retry_error) noexcept
         {
-            const auto file = item.kind == WorkItem::Kind::Data ? item.buffer->file : item.file;
+            const auto file = item.file();
             if (retry_error)
                 gate_->report_space_failure(retry_error, file->path.native());
             bool wake = false;
@@ -1472,7 +1415,7 @@ namespace sunpack::sevenzip
             catch (...)
             {
                 record_failure(file, E_OUTOFMEMORY);
-                if (item.kind == WorkItem::Kind::Data)
+                if (item.buffer)
                     finish_data_attempt(item.buffer, {AttemptResult::Kind::PermanentFailure, ERROR_OUTOFMEMORY});
                 else process_close(file);
                 return;
@@ -1484,24 +1427,24 @@ namespace sunpack::sevenzip
 
         void dispatch_space_retries() noexcept
         {
-            const auto dispatch = [this](WorkItem &item, ProbeLease lease = {}) noexcept {
-                if (item.kind == WorkItem::Kind::Data)
+            const auto dispatch = [this](Retry &item, ProbeLease lease = {}) noexcept {
+                if (item.buffer)
                 {
                     item.buffer->probe_lease = std::move(lease);
                     dispatch_data(item.buffer);
                 }
-                else dispatch_close(std::move(item.file), std::move(lease));
+                else dispatch_close(std::move(item.closing), std::move(lease));
             };
             for (;;)
             {
-                WorkItem item;
+                Retry item;
                 ProbeLease lease;
-                std::forward_list<WorkItem> terminal;
+                std::forward_list<Retry> terminal;
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     if (retry_queue_.empty()) return;
                     auto &front = retry_queue_.front();
-                    const auto &file = front.kind == WorkItem::Kind::Data ? front.buffer->file : front.file;
+                    const auto &file = front.file();
                     synchronize_cancellation_locked(file->job);
                     auto decision = gate_->try_wait(writer_terminal_predicate(file->job));
                     if (decision.kind != VolumeSpaceGate::WaitResult::Kind::Pending)
@@ -1519,7 +1462,7 @@ namespace sunpack::sevenzip
                         auto previous = retry_queue_.begin();
                         for (auto next = std::next(previous); next != retry_queue_.end(); next = std::next(previous))
                         {
-                            const auto &waiting = next->kind == WorkItem::Kind::Data ? next->buffer->file : next->file;
+                            const auto &waiting = next->file();
                             synchronize_cancellation_locked(waiting->job);
                             if (terminal_result(waiting->job) == S_OK)
                             {
@@ -1532,7 +1475,7 @@ namespace sunpack::sevenzip
                         }
                     }
                 }
-                if (!item.buffer && !item.file)
+                if (!item.buffer && !item.closing)
                 {
                     for (auto &cancelled : terminal) dispatch(cancelled);
                     return;
@@ -1946,15 +1889,11 @@ namespace sunpack::sevenzip
             settle_space_attempt(lease, result, file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
-                defer_space_work(WorkItem::close(file), held_probe ? 0 : result.win32_error);
+                defer_space_work({nullptr, file}, held_probe ? 0 : result.win32_error);
                 return;
             }
             if (result.kind == AttemptResult::Kind::PermanentFailure)
                 record_failure(file, HRESULT_FROM_WIN32(result.win32_error));
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                file->handle = INVALID_HANDLE_VALUE;
-            }
             std::optional<UInt64> mtime_ns;
             if (handle != INVALID_HANDLE_VALUE)
             {
@@ -1972,17 +1911,12 @@ namespace sunpack::sevenzip
                     }
                 }
 
-                const BOOL closed = CloseHandle(handle);
-                const DWORD close_error = closed ? ERROR_SUCCESS : GetLastError();
-                if (!closed)
-                {
-                    const DWORD error = close_error;
-                    record_failure(file, HRESULT_FROM_WIN32(error));
-                }
+                if (!CloseHandle(handle)) record_failure(file, HRESULT_FROM_WIN32(GetLastError()));
             }
             bool job_drained = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                file->handle = INVALID_HANDLE_VALUE;
 #ifdef SUP7Z_DEBUG
                 file->metadata_errors = metadata_errors;
 #endif
@@ -2016,8 +1950,8 @@ namespace sunpack::sevenzip
                     account_discarded_locked(buffer->size - buffer->transferred);
 #endif
                 file->inflight_bytes -= buffer->size;
-                if (file->outstanding_data != 0)
-                    --file->outstanding_data;
+                assert(file->outstanding_data != 0);
+                --file->outstanding_data;
                 file->job->inflight_bytes -= buffer->size;
                 large_payload_used_ |= buffer->size > kSmallBufferSize;
                 buffer->file.reset();
@@ -2025,7 +1959,7 @@ namespace sunpack::sevenzip
                 free_buffers_.push_back(buffer);
                 if (file->close_requested && file->outstanding_data == 0)
                 {
-                    enqueue_close_locked(file, &direct_close);
+                    direct_close = !enqueue_close_locked(file);
                 }
             }
             if (direct_close)
@@ -2052,13 +1986,14 @@ namespace sunpack::sevenzip
             set_job_error_locked(file->job, hr);
         }
 
-        std::vector<std::unique_ptr<Buffer>> buffers_;
+        // Fixed at construction. IOCP packets and OVERLAPPEDs rely on stable addresses.
+        std::vector<Buffer> buffers_;
         // Every entry belongs to buffers_; returning one must never allocate.
         std::vector<Buffer *> free_buffers_;
         std::chrono::steady_clock::time_point large_window_deadline_{};
         bool large_payload_used_ = false;
         std::vector<std::thread> workers_;
-        std::deque<WorkItem> work_queue_;
+        std::size_t queued_work_ = 0;
         struct PendingClose
         {
             FileStatePtr file;
@@ -2072,7 +2007,7 @@ namespace sunpack::sevenzip
         std::condition_variable producer_cv_;
         HANDLE completion_port_ = nullptr;
         std::mutex finish_mutex_;
-        std::forward_list<WorkItem> retry_queue_;
+        std::forward_list<Retry> retry_queue_;
         decltype(retry_queue_)::iterator retry_tail_ = retry_queue_.before_begin();
         std::shared_ptr<CompletionWake> space_wake_;
         const VolumeSpaceGatePtr gate_;

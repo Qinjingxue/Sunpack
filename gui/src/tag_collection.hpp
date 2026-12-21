@@ -1,4 +1,5 @@
 #pragma once
+#include "model.hpp"
 #include <ui/controls.h>
 #include <ui/measure_context.h>
 #include <vector>
@@ -28,7 +29,7 @@ private:
     D2D1_RECT_F bounds(size_t index) const;
 public:
     std::function<void(bool,size_t,const std::wstring&,bool)> onAction;
-    void SetItems(const std::string& source);
+    void SetItems(const std::string& source, const Json* draft);
     void SetHighlights(std::vector<Highlight> highlights,int active_tag);
     void SetActiveHighlight(size_t tag,size_t range,bool active);
     D2D1_RECT_F TagBounds(size_t index) const { return index<tags_.size()?bounds(index):rect; }

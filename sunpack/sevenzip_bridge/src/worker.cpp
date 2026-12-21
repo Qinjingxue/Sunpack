@@ -1244,15 +1244,11 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
     PasswordTestResult probe;
     bool tested = false;
     bool verified = request.verified_password.has_value();
-    bool ok = true;
+    const char* missing_evidence = input.missing_volume_number ? "structured_volume_gap" : nullptr;
+    const char* failure_kind = nullptr;
+    bool ok = !missing_evidence;
     std::string fields;
     std::string discarded_paths, discarded_prefixes, discarded_layouts;
-    if (input.missing_volume_number) {
-        ok = false;
-        fields += wire::key("missing_volume") + wire::boolean(true) +
-            wire::key("missing_volume_evidence") + wire::text("structured_volume_gap") +
-            wire::key("failure_kind") + wire::text("missing_volume");
-    }
     if ((!verified || ambiguous) && request.encrypted != 0) {
         const auto& candidates = request.password_candidates;
         if (ambiguous) {
@@ -1263,6 +1259,14 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
             bool rejected_prefix = false;
             bool password_rejected = false;
             bool frontier_found = false;
+            const auto record_frontier = [&](const PreparedAttempt& candidate) {
+                if (frontier_found) return;
+                frontier_found = true;
+                if (rejected_prefix) {
+                    wire::append_text(fields, "first_remaining_volume");
+                    append_volume_selection(fields, candidate.layout, candidate.sources);
+                }
+            };
             VolumeProbeCache proof_cache(plan);
             std::optional<std::size_t> skipped_layout;
             while (!tested) {
@@ -1276,16 +1280,10 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                     if (skipped_prefix && skipped_prefix->layout == candidate.layout &&
                         same_volume_prefix(skipped_prefix->sources, candidate.sources, skipped_slots)) continue;
                     if (!candidate.probe && verified) {
-                        if (rejected_prefix) {
-                            fields += wire::key("first_remaining_volume");
-                            append_volume_selection(fields, candidate.layout, candidate.sources);
-                        }
+                        record_frontier(candidate);
                         if (candidate.missing_without_probe) {
                             ok = false;
-                            if (!input.missing_volume_number)
-                                fields += wire::key("missing_volume") + wire::boolean(true) +
-                                    wire::key("missing_volume_evidence") + wire::text("structured_volume_gap") +
-                                    wire::key("failure_kind") + wire::text("missing_volume");
+                            missing_evidence = "structured_volume_gap";
                         } else {
                             fields += wire::key("volume_selection");
                             append_volume_selection(fields, candidate.layout, candidate.sources);
@@ -1319,13 +1317,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                         append_volume_selection(discarded_paths, candidate.layout, candidate.sources);
                     }
                     if (!frontier_found && rejected) rejected_prefix = true;
-                    if (!frontier_found && !rejected) {
-                        frontier_found = true;
-                        if (rejected_prefix) {
-                            fields += wire::key("first_remaining_volume");
-                            append_volume_selection(fields, candidate.layout, candidate.sources);
-                        }
-                    }
+                    if (!rejected) record_frontier(candidate);
                     if (probe.status == PasswordTestStatus::Ok) { tested = true; break; }
                 }
                 if (cancelled()) break;
@@ -1333,9 +1325,8 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
             // Unavailable evidence leaves the corresponding scan input pending.
             if (!tested && !frontier_found && rejected_prefix) {
                 ok = false;
-                fields += wire::key("failure_kind") + wire::text(verified || !password_rejected
-                    ? "missing_volume" : "password_or_volume_inconclusive") +
-                    wire::key("volume_candidates_exhausted") + wire::boolean(true);
+                failure_kind = verified || !password_rejected ? "missing_volume" : "password_or_volume_inconclusive";
+                fields += wire::key("volume_candidates_exhausted") + wire::boolean(true);
             }
         } else {
             probe = probe_input(request, request.archive_input);
@@ -1352,8 +1343,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
             ok = ok && (probe.status == PasswordTestStatus::Ok || probe.weak_match || ambiguous);
             if (!ambiguous && !input.missing_volume_number && probe.status == PasswordTestStatus::Ok && probe.missing_volume) {
                 ok = false;
-                fields += wire::key("missing_volume") + wire::boolean(true) + wire::key("failure_kind") + wire::text("missing_volume") +
-                    wire::key("missing_volume_evidence") + wire::text("open_volume_callback_not_found");
+                missing_evidence = "open_volume_callback_not_found";
             } else if (!ok && !ambiguous && !input.missing_volume_number) {
                 fields += wire::key("native_status") + wire::text(status_name(probe.status)) +
                     wire::key("message") + wire::text(probe.message) +
@@ -1361,11 +1351,23 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                 if (probe.missing_volume)
                     fields += wire::key("missing_volume_suspected") + wire::boolean(true);
                 if (probe.status == PasswordTestStatus::Error && probe.encrypted)
-                    fields += wire::key("failure_kind") + wire::text("password_or_volume_inconclusive");
+                    failure_kind = "password_or_volume_inconclusive";
             }
             if (probe.status == PasswordTestStatus::Ok && !candidates.empty())
                 fields += wire::key("matched_index") + wire::number(probe.matched_index);
         }
+    }
+    // Exhaustion can refine the original gap diagnosis. Emit a single field
+    // per key only once all evidence is available.
+    if (missing_evidence) {
+        fields += wire::key("missing_volume") + wire::boolean(true);
+        wire::append_text(fields, "missing_volume_evidence");
+        wire::append_text(fields, missing_evidence);
+        if (!failure_kind) failure_kind = "missing_volume";
+    }
+    if (failure_kind) {
+        wire::append_text(fields, "failure_kind");
+        wire::append_text(fields, failure_kind);
     }
     if (request.encrypted >= 0 || verified || (tested && (probe.encrypted || probe.status == PasswordTestStatus::Ok)))
         fields += wire::key("encrypted") + wire::boolean(request.encrypted == 1 || verified || probe.encrypted);
@@ -3002,8 +3004,8 @@ int main() {
             (wire::key("memory_management") + wire::text("commitment_replay")) +
             wire::key("memory_reserve_bytes") + wire::number(memory_reserve_bytes) +
 #endif
-            wire::key("process_mode") + wire::text(requested_process_mode) +
-            wire::key("process_mode_applied") + wire::boolean(process_mode_applied) + wire::end());
+            wire::key("mode") + wire::text(requested_process_mode) +
+            wire::key("applied") + wire::boolean(process_mode_applied) + wire::end());
         wire::RequestReader reader(std::cin);
         bool shutdown = false;
         for (;;) {

@@ -3,11 +3,11 @@ use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
 use crate::scan::path_filter::{PathRule as CompiledPathRule, RuleEntry};
 use serde_json::{Map, Value};
 use std::{
-    borrow::Cow,
     collections::VecDeque,
     env, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
+    time::Duration,
 };
 
 const SIMPLE: &str = "sunpack_config.json";
@@ -75,7 +75,6 @@ pub struct WatchConfig {
     pub deduplication: WatchDeduplication,
     pub deduplication_scope: WatchDeduplicationScope,
     pub boundary_confirmation_seconds: f64,
-    pub runtime_cache_cleanup_idle_seconds: f64,
     pub clipboard_monitor_enabled: bool,
     pub clipboard_builtin_max_entries: usize,
     pub tray_enabled: bool,
@@ -200,7 +199,7 @@ impl PartialEq for PathRule {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct PerformanceConfig {
-    pub persistent_server_idle_seconds: Option<f64>,
+    pub(crate) idle: IdlePolicy,
     pub worker: WorkerConfig,
 }
 
@@ -236,8 +235,9 @@ impl ConfigSources {
     }
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
-    pub config: Config,
+    pub config: Arc<Config>,
     pub sources: ConfigSources,
 }
 
@@ -250,16 +250,35 @@ fn defaults() -> &'static Value {
     DEFAULT.get_or_init(|| serde_json::from_str(DEFAULTS).expect("valid built-in configuration"))
 }
 
-pub(crate) fn default_idle_seconds() -> f64 {
-    defaults()["performance"]["persistent_server_idle_seconds"]
-        .as_f64()
-        .expect("valid built-in idle timeout")
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IdlePolicy {
+    pub(crate) exit: Option<Duration>,
+    pub(crate) caches: Duration,
 }
 
-pub(crate) fn default_cache_idle_seconds() -> f64 {
-    defaults()["watch"]["runtime_cache_cleanup_idle_seconds"]
-        .as_f64()
-        .expect("valid built-in cache idle timeout")
+impl IdlePolicy {
+    fn parse(value: &Value) -> io::Result<Self> {
+        let duration = |seconds: f64| Duration::try_from_secs_f64(seconds.max(0.0)).ok();
+        // Only explicit null disables expiry. Missing or malformed optional
+        // tuning must not keep the previous request's lifetime policy.
+        let exit_key = &["performance", "persistent_server_idle_seconds"];
+        let exit = match at(value, exit_key) {
+            Some(Value::Null) => None,
+            setting => Some(setting.and_then(Value::as_f64).and_then(duration)
+                .unwrap_or_else(|| Duration::from_secs_f64(
+                    at(defaults(), exit_key).and_then(Value::as_f64).expect("valid built-in idle timeout")
+                ))),
+        };
+        let caches = duration(number_field(value, &["watch", "runtime_cache_cleanup_idle_seconds"])?)
+            .ok_or_else(|| invalid("watch.runtime_cache_cleanup_idle_seconds is out of range"))?;
+        Ok(Self { exit, caches })
+    }
+}
+
+impl Default for IdlePolicy {
+    fn default() -> Self {
+        Self::parse(defaults()).expect("valid built-in idle policy")
+    }
 }
 
 // Include absent candidates: a deletion must not unsubscribe its recreation,
@@ -520,6 +539,18 @@ pub(crate) struct ConfigRead {
     raw: Option<Value>,
 }
 
+pub(crate) struct Inspection {
+    pub(crate) path: PathBuf,
+    pub(crate) raw: Option<Value>,
+    current: Arc<Generation>,
+}
+
+impl Inspection {
+    pub(crate) fn config(&self) -> &Config {
+        &self.current.snapshot.config
+    }
+}
+
 fn inspection_path(sources: &ConfigSources) -> PathBuf {
     let path = sources.primary();
     std::fs::canonicalize(path)
@@ -532,22 +563,22 @@ impl ConfigRead {
         self.language
     }
 
-    pub(crate) fn normalized(self, keep_previous: bool) -> io::Result<Config> {
+    pub(crate) fn normalized(self, keep_previous: bool) -> io::Result<Arc<Config>> {
         let current = self.observed?;
         if !keep_previous {
             current.check_reload()?;
         }
-        Ok(current.snapshot.config.clone())
+        Ok(Arc::clone(&current.snapshot.config))
     }
 
-    pub(crate) fn into_inspection(self) -> io::Result<(PathBuf, Value, Config)> {
+    pub(crate) fn into_inspection(self) -> io::Result<Inspection> {
         let current = self.observed?;
         current.check_reload()?;
-        Ok((
-            inspection_path(&current.snapshot.sources),
-            self.raw.expect("inspection reads the raw configuration"),
-            current.snapshot.config.clone(),
-        ))
+        Ok(Inspection {
+            path: inspection_path(&current.snapshot.sources),
+            raw: self.raw,
+            current,
+        })
     }
 }
 
@@ -607,10 +638,10 @@ pub(crate) fn read_generation(cwd: &Path, sources: ConfigSources, mode: ReadMode
     })();
     let observed = (|| {
         let (snapshot, stamp, reload_error) = match read {
-            Ok(config) => (Snapshot { config, sources }, stamp, None),
+            Ok(config) => (Snapshot { config: Arc::new(config), sources }, stamp, None),
             Err(error) if matches!(mode, ReadMode::Observe | ReadMode::CheckStamp) => {
                 let Some(previous) = previous.as_ref() else { return Err(error); };
-                (Snapshot { config: previous.snapshot.config.clone(), sources }, None, Some(Arc::new(error)))
+                (Snapshot { config: Arc::clone(&previous.snapshot.config), sources }, None, Some(Arc::new(error)))
             }
             Err(error) => return Err(error),
         };
@@ -676,13 +707,10 @@ pub(crate) fn reload_snapshot(cwd: &Path) -> io::Result<Snapshot> {
 fn snapshot(read: ConfigRead) -> io::Result<Snapshot> {
     let generation = read.observed?;
     generation.check_reload()?;
-    Ok(Snapshot {
-        config: generation.snapshot.config.clone(),
-        sources: generation.snapshot.sources.clone(),
-    })
+    Ok(generation.snapshot.clone())
 }
 
-pub fn load(cwd: &Path) -> io::Result<Config> {
+pub fn load(cwd: &Path) -> io::Result<Arc<Config>> {
     generation(cwd).normalized(false)
 }
 
@@ -718,78 +746,17 @@ fn string_field<'a>(value: &'a Value, path: &[&str]) -> &'a str {
         .trim()
 }
 
-fn selection_field<'a>(value: &'a Value, path: &[&str], default: &'a str) -> &'a str {
-    let value = field(value, path);
-    if !json_truthy(value) {
-        return default;
-    }
-    // Python stringifies truthy non-strings before checking the enum. None
-    // can match these string choices; let the enum emit its normal diagnostic.
-    value.as_str().unwrap_or_default().trim()
-}
-
 fn number_field(value: &Value, path: &[&str]) -> io::Result<f64> {
-    number_value(field(value, path))
+    field(value, path)
+        .as_f64()
         .ok_or_else(|| invalid(format!("{} must be a number", path.join("."))))
 }
 
-// Normalize only Python's decimal digits and digit separators; leave the
-// numeric grammar to Rust. Ordinary ASCII settings need no allocation.
-fn numeric_string(value: &str) -> Option<Cow<'_, str>> {
-    let value = value.trim();
-    if value.is_ascii() && !value.contains('_') {
-        return Some(Cow::Borrowed(value));
-    }
-    let mut normalized = String::with_capacity(value.len());
-    let mut characters = value.chars().peekable();
-    let mut digit_before = false;
-    while let Some(character) = characters.next() {
-        if character == '_' {
-            if !digit_before || characters.peek().and_then(|&next| decimal_digit(next)).is_none() {
-                return None;
-            }
-            digit_before = false;
-        } else if let Some(digit) = decimal_digit(character) {
-            normalized.push((b'0' + digit as u8) as char);
-            digit_before = true;
-        } else {
-            normalized.push(character);
-            digit_before = false;
-        }
-    }
-    Some(Cow::Owned(normalized))
-}
-
-fn number_value(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .or_else(|| numeric_string(value.as_str()?)?.parse().ok())
-        .or_else(|| value.as_bool().map(|value| f64::from(u8::from(value))))
-}
-
-fn integer_field(value: &Value, path: &[&str], min: u64) -> io::Result<u64> {
-    integer_value(field(value, path))
-        .map(|n| n.max(min))
-        .ok_or_else(|| invalid(format!("{} must be an integer", path.join("."))))
-}
-
-fn integer_value(value: &Value) -> Option<u64> {
-    value
-        .as_i64()
-        .map(|n| n.max(0) as u64)
-        .or_else(|| value.as_u64())
-        .or_else(|| value.as_bool().map(u64::from))
-        .or_else(|| {
-            let number = numeric_string(value.as_str()?)?;
-            if let Some(negative) = number.strip_prefix('-') {
-                // The field clamps negatives to zero, including Python ints
-                // whose magnitude is larger than the native unsigned field.
-                return (!negative.is_empty() && negative.bytes().all(|byte| byte.is_ascii_digit()))
-                    .then_some(0);
-            }
-            number.parse::<u64>().ok()
-        })
-        .or_else(|| value.as_f64().map(|n| n.max(0.0) as u64))
+fn count_field(value: &Value, path: &[&str]) -> io::Result<u64> {
+    field(value, path)
+        .as_u64()
+        .map(|n| n.max(1))
+        .ok_or_else(|| invalid(format!("{} must be a nonnegative integer", path.join("."))))
 }
 
 fn check_section(value: &Value, section: &str, strict: bool) -> io::Result<()> {
@@ -835,46 +802,21 @@ impl Config {
             check_section(value, section, true)?;
         }
         let watch = WatchConfig {
-            deduplication: WatchDeduplication::parse(selection_field(
-                value, &["watch", "deduplication"], "none",
-            ))?,
-            deduplication_scope: WatchDeduplicationScope::parse(selection_field(
-                value, &["watch", "deduplication_scope"], "root",
-            ))?,
+            deduplication: WatchDeduplication::parse(string_field(value, &["watch", "deduplication"]))?,
+            deduplication_scope: WatchDeduplicationScope::parse(string_field(value, &["watch", "deduplication_scope"]))?,
             boundary_confirmation_seconds: number_field(
                 value,
                 &["watch", "boundary_confirmation_seconds"],
             )?
             .max(0.0),
-            runtime_cache_cleanup_idle_seconds: number_field(
-                value,
-                &["watch", "runtime_cache_cleanup_idle_seconds"],
-            )?
-            .max(0.0),
             clipboard_monitor_enabled: bool_field(value, &["watch", "clipboard_monitor_enabled"])?,
-            clipboard_builtin_max_entries: integer_field(
-                value,
-                &["watch", "clipboard_builtin_max_entries"],
-                1,
-            )? as usize,
+            clipboard_builtin_max_entries: count_field(value, &["watch", "clipboard_builtin_max_entries"])? as usize,
             tray_enabled: bool_field(value, &["watch", "tray_enabled"])?,
             toast_enabled: bool_field(value, &["watch", "toast_enabled"])?,
-            toast_report_retention_days: integer_field(
-                value,
-                &["watch", "toast_report_retention_days"],
-                1,
-            )?,
-            event_log_retention_days: integer_field(
-                value,
-                &["watch", "event_log_retention_days"],
-                1,
-            )?,
+            toast_report_retention_days: count_field(value, &["watch", "toast_report_retention_days"])?,
+            event_log_retention_days: count_field(value, &["watch", "event_log_retention_days"])?,
         };
-        let process_mode = ProcessMode::parse(selection_field(
-            value,
-            &["runtime", "process_mode"],
-            "normal",
-        ))?;
+        let process_mode = ProcessMode::parse(string_field(value, &["runtime", "process_mode"]))?;
         let view_tags = field(value, &["filesystem", "read_views"]).as_array()
             .ok_or_else(|| invalid("filesystem.read_views must be an array"))?;
         let read_views = crate::io::view::ConfiguredViews::parse(view_tags.iter().map(Value::as_str))
@@ -935,7 +877,9 @@ impl Config {
             output: OutputConfig {
                 root: field(value, &["output", "root"]).as_str()
                     .filter(|root| !root.is_empty()).map(std::path::PathBuf::from),
-                fixed_root: json_truthy(field(value, &["output", "fixed_root"])),
+                fixed_root: optional(
+                    &value["output"]["fixed_root"], Value::as_bool, "output.fixed_root must be boolean",
+                )?.unwrap_or(false),
             },
             watch,
             passwords: PasswordConfig {
@@ -947,11 +891,7 @@ impl Config {
                     value,
                     &["passwords", "recent_success_enabled"],
                 )?,
-                recent_success_max_entries: integer_field(
-                    value,
-                    &["passwords", "recent_success_max_entries"],
-                    1,
-                )? as usize,
+                recent_success_max_entries: count_field(value, &["passwords", "recent_success_max_entries"])? as usize,
             },
             recursive_extract,
             recursive_authorization,
@@ -960,11 +900,7 @@ impl Config {
                 recursive_candidate_ratio,
             },
             extraction: ExtractionConfig {
-                content_requirement: ContentRequirement::parse(selection_field(
-                    value,
-                    &["extraction", "content_requirement"],
-                    "complete",
-                ))?,
+                content_requirement: ContentRequirement::parse(string_field(value, &["extraction", "content_requirement"]))?,
             },
             post_extract: PostExtractConfig {
                 archive_cleanup_mode: CleanupMode::parse(string_field(
@@ -987,24 +923,19 @@ impl Config {
                 scan_filters,
             },
             performance: PerformanceConfig {
-                persistent_server_idle_seconds: at(
-                    value,
-                    &["performance", "persistent_server_idle_seconds"],
-                )
-                .and_then(number_value)
-                .map(|seconds| seconds.max(0.0)),
+                idle: IdlePolicy::parse(value)?,
                 worker: WorkerConfig {
                     space_poll_interval_ms: at(
                         value,
                         &["performance", "worker", "space_poll_interval_ms"],
                     )
-                    .and_then(integer_value)
+                    .and_then(Value::as_u64)
                     .filter(|&interval| interval >= 50),
                     space_status_report_interval_ms: at(
                         value,
                         &["performance", "worker", "space_status_report_interval_ms"],
                     )
-                    .and_then(integer_value)
+                    .and_then(Value::as_u64)
                     .filter(|&interval| interval >= 1000),
                 },
             },
@@ -1012,17 +943,7 @@ impl Config {
     }
 }
 
-fn json_truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => value.as_f64() != Some(0.0),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-    }
-}
-
+#[cfg(test)]
 impl Default for Config {
     fn default() -> Self {
         static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -1046,9 +967,8 @@ fn invalid_recursion() -> io::Error {
     invalid(Language::En.text("cli.parser.invalid_recursion"))
 }
 
-// Python int accepts Unicode decimal digits and single underscores between
-// digits. Use the existing Unicode property database, not a second hand-kept
-// digit table. Saturation preserves the effective "deeper than any task" limit.
+// Accept localized decimal digits in the CLI and in textual recursion limits.
+// Saturate depths larger than any possible task.
 fn positive_decimal(value: &str) -> Option<usize> {
     let value = value.strip_prefix('+').unwrap_or(value);
     let mut result = 0usize;
@@ -1066,7 +986,7 @@ fn positive_decimal(value: &str) -> Option<usize> {
     (digit_before && result > 0).then_some(result)
 }
 
-// Reuse the existing Unicode property database for Python decimal syntax.
+// Also used for numeric volume suffixes and localized CLI arguments.
 pub(crate) fn decimal_digit(character: char) -> Option<u32> {
     use regex_syntax::hir::{Class, HirKind};
     static DECIMAL_RANGES: OnceLock<Vec<(u32, u32)>> = OnceLock::new();
@@ -1077,8 +997,8 @@ pub(crate) fn decimal_digit(character: char) -> Option<u32> {
         class.iter().map(|range| (range.start() as u32, range.end() as u32)).collect()
     });
     let code = character as u32;
-    let &(start, _) = ranges.iter().find(|&&(start, end)| start <= code && code <= end)?;
-    Some((code - start) % 10)
+    let &(start, _) = ranges.get(ranges.partition_point(|&(_, end)| end < code))?;
+    Some(code.checked_sub(start)? % 10)
 }
 
 impl WatchDeduplicationScope {
@@ -1271,15 +1191,7 @@ impl ScanFilter {
                     "Unknown range filter",
                 )?;
                 let parse_time = |key: &str| {
-                    if value[key].is_null() { return Ok(None); }
-                    let text = value[key].as_str().filter(|text| {
-                        let b = text.as_bytes();
-                        b.len() == 17 && b.iter().enumerate().all(|(index, byte)| match index {
-                            4 | 7 => *byte == b'-', 10 => *byte == b'T',
-                            13 => *byte == b':', 16 => *byte == b'Z', _ => byte.is_ascii_digit(),
-                        })
-                    }).ok_or_else(|| invalid("Time bounds must be null or UTC minutes: YYYY-MM-DDTHH:mmZ"))?;
-                    utc_minute(text).map(Some).ok_or_else(|| invalid("Invalid UTC minute"))
+                    optional(&value[key], |v| utc_minute(v.as_str()?), "Invalid UTC minute (expected YYYY-MM-DDTHH:mmZ)")
                 };
                 let (start, end) = (parse_time("start_utc")?, parse_time("end_utc")?);
                 if start.zip(end).is_some_and(|(start, end)| start >= end) {

@@ -121,18 +121,9 @@ fn validates_only_volume_guid_device_paths() {
 }
 
 #[test]
-fn compares_v2_and_zero_extended_v3_file_ids() {
-    let mut expected = [0u8; FILE_ID_BYTES];
-    expected[..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
-    let mut record = [0u8; FILE_ID_BYTES];
-    record[..8].copy_from_slice(&expected[..8]);
-    assert_eq!(file_id_value(&record), file_id_value(&expected[..8]));
-}
-
-#[test]
 fn scans_v2_and_v3_reasons_between_usn_bounds() {
     for major in [2u16, 3] {
-        let expected = if major == 2 { 0x1234 } else { (7u128 << 64) | 0x1234 };
+        let expected = if major == 2 { 0x0807060504030201 } else { (7u128 << 64) | 0x1234 };
         let mut page = 104i64.to_le_bytes().to_vec();
         page.extend(record(major, expected, 100, 0x01));
         page.extend(record(major, expected ^ 1, 101, 0x08));
@@ -141,7 +132,8 @@ fn scans_v2_and_v3_reasons_between_usn_bounds() {
         page.extend(record(major, expected, 103, 0x04));
         // The rest of a kernel page belongs to later changes.
         page.push(0);
-        let reasons = scan_change_reasons(expected, 100, 102, |start, output| {
+        // FILE_ID_INFO presents the 64-bit NTFS ID zero-extended even for a V2 record.
+        let reasons = scan_change_reasons(file_id_value(&expected.to_le_bytes()), 100, 102, |start, output| {
             assert_eq!(start, 100);
             assert_eq!(output.len(), SMALL_JOURNAL_BYTES);
             output[..page.len()].copy_from_slice(&page);
@@ -172,6 +164,10 @@ fn directory_recovery_dispatches_ids_and_requires_reliable_names() {
         let other_width = if high == 0 { 7u128 << 64 } else { 0 };
         let parents = directory_parents([(high | 11, 0), (high | 22, 1), (other_width | 11, 2)]);
         let width = if major == 2 { 8 } else { 16 };
+        let mut single = DirectoryParents::default();
+        single.insert_fragment(&[(high | 11).to_le_bytes()], 0, 1);
+        assert_eq!(single.get(&(high | 11).to_le_bytes()[..width]), Some(0));
+        assert_eq!(single.get(&(other_width | 11).to_le_bytes()), None);
         let base = if major == 2 { 60 } else { 76 };
         let length_offset = if major == 2 { 56 } else { 72 };
         for name in ["Old.opaque", "New.001", "新🔐.002"] {

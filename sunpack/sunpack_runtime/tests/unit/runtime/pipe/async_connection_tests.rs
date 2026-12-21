@@ -18,17 +18,21 @@ fn read_field(input: &mut impl Read, len: usize) -> io::Result<Vec<u8>> {
 #[test]
 fn persistent_idle_can_be_disabled_and_reenabled_by_configuration() {
     let host = Host::new();
-    let mut raw = serde_json::json!({"performance": {}});
+    let defaults = host.idle_policy();
+    let mut raw = serde_json::json!({"performance": {}, "watch": {"runtime_cache_cleanup_idle_seconds":0.25}});
     for (setting, idle) in [
         (serde_json::json!(0), Some(Duration::ZERO)),
-        (serde_json::json!("+inf"), None),
-        (serde_json::json!("invalid"), None),
+        (serde_json::Value::Null, None),
+        (serde_json::json!("invalid"), defaults.exit),
         (serde_json::json!(3), Some(Duration::from_secs(3))),
     ] {
         raw["performance"]["persistent_server_idle_seconds"] = setting;
         host.configure_idle(&config::Config::parse(&raw).unwrap());
         assert_eq!(host.idle_policy().exit, idle);
+        assert_eq!(host.idle_policy().caches, Duration::from_millis(250));
     }
+    host.configure_idle(&config::Config::parse(&serde_json::json!({})).unwrap());
+    assert!(host.idle_policy() == defaults);
 }
 
 #[test]

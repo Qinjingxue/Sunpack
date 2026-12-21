@@ -31,7 +31,8 @@ pub(crate) fn central_directory_complete<E, B: AsRef<[u8]>>(
 }
 
 // APPNOTE 4.3.16: fixed EOCD (22) plus a u16-sized comment.
-pub(crate) const EOCD_SEARCH_BYTES: u64 = 22 + u16::MAX as u64;
+const EOCD_MIN_SIZE: u64 = 22;
+pub(crate) const EOCD_SEARCH_BYTES: u64 = EOCD_MIN_SIZE + u16::MAX as u64;
 
 /// Read the standard EOCD search window, reusing an existing prefix.
 /// The common comment-free case needs only the final 22 bytes.
@@ -55,7 +56,6 @@ pub(crate) fn read_eocd_tail(
         ));
     }
 
-    const EOCD_MIN_SIZE: u64 = 22;
     let fast_len = tail_len.min(EOCD_MIN_SIZE);
     let fast_start = file_size - fast_len;
     let fast = read(fast_start, fast_len as usize)?;

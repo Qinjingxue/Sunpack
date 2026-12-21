@@ -236,6 +236,39 @@ fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
 }
 
 #[test]
+fn stage_switches_reuse_the_poll_slot_and_restore_cancellation_after_parking() {
+    let scheduler = single_slot();
+    let request = Cancellation::new();
+    scheduler.run(1, Origin::Watch, &request, |_| Box::pin(async {
+        Stage::Preflight.enter(&request).await.unwrap();
+        let switch = |stage: Stage, token: &Cancellation| {
+            let mut next = std::pin::pin!(stage.enter(token));
+            assert!(matches!(next.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready(Ok(()))));
+        };
+        let settlement = Cancellation::default();
+        switch(Stage::Work, &request);
+        switch(Stage::Cleanup, &settlement);
+        request.cancel();
+        Cancellation::check_current_io().unwrap();
+        assert!(Stage::Commit.enter(&request).await.is_err());
+        Cancellation::check_current_io().unwrap();
+
+        let mut parked = false;
+        poll_fn(|cx| {
+            if parked { return Poll::Ready(()); }
+            parked = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }).await;
+        assert!(in_control_poll());
+        assert!(Cancellation::check_current_io().is_err());
+        Stage::Cleanup.enter(&settlement).await.unwrap();
+        assert!(in_stage());
+        Cancellation::check_current_io().unwrap();
+    }));
+}
+
+#[test]
 fn owned_panic_cancels_and_joins_other_request_writers() {
     let scheduler = single_slot();
     let cancel = Cancellation::new();

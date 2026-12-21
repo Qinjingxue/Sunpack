@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::{json, Value};
 use crate::pipeline::FailureEvidence;
 
 fn collect(archives: &[ArchiveResult], language: Language) -> Vec<Report<'_>> {
@@ -28,9 +29,7 @@ fn missing_volume_wrapper_borrows_recovery_and_streams_both_receipts() {
     }];
     let report = archive_report(&[&archives[0]], Language::En).unwrap();
     let original = &report.causes[0];
-    assert!(std::ptr::eq(report.recovery.unwrap().0, original.recovery.unwrap().0));
-    assert!(report.details.get("input_recovery").is_none());
-    assert!(original.details.get("input_recovery").is_none());
+    assert!(std::ptr::eq(report.details.recovery.unwrap().0, original.details.recovery.unwrap().0));
     let mut bytes = Vec::new();
     serde_json::to_writer(&mut bytes, &report).unwrap();
     let streamed: Value = serde_json::from_slice(&bytes).unwrap();
@@ -62,7 +61,7 @@ fn read_error_projection_does_not_change_native_evidence() {
         volume_number: None, possible_missing_volume: true, missing_volume_hint: true,
         io_kind: "UnexpectedEof".into(), os_error: None, detail: "short".into(),
     };
-    let report = read_error(&fault);
+    let report = serde_json::to_value(ReadError(&fault)).unwrap();
     assert_eq!(report["io_kind"], "unexpectedeof");
     assert!(report.get("missing_volume_hint").is_none());
     assert_eq!(report["possible_missing_volume"], true);
@@ -116,9 +115,13 @@ fn input_admission_receipt_preserves_missing_paths_without_guessing() {
 
 #[test]
 fn single_discovery_failure_remains_a_leaf() {
-    let failure = Failure::new(FailureKind::MissingVolume, "internal discovery text")
+    let mut failure = Failure::new(FailureKind::MissingVolume, "internal discovery text")
         .with_context(FailureContext::Discovery { discovery: DiscoverySource::Embedded,
             reason: "missing_volume".into(), path: "carrier.bin".into() });
+    let scope = crate::scan::scope::NativeDiscoveryScope::new(
+        r"C:\watched".into(), None, vec![r"C:\watched\Z".into(), r"C:\watched\A".into()],
+    );
+    failure.discovery_scope = Some(std::sync::Arc::new((&scope).into()));
     let leaf = Report::from_failure(&failure, Language::En);
     assert_eq!(leaf.stage, "embedded_boundary");
     assert_eq!(leaf.message, Language::En.text("failure.possible_missing_volume"));
@@ -138,4 +141,6 @@ fn single_discovery_failure_remains_a_leaf() {
     assert_eq!(reports[0]["message"], Language::En.text("failure.possible_missing_volume"));
     assert_eq!(reports[0]["causes"], json!([]));
     assert_eq!(reports[0]["details"]["reason"], "missing_volume");
+    assert_eq!(reports[0]["details"]["discovery_scope"]["excluded_subtrees"],
+        json!([r"c:\watched\a", r"c:\watched\z"]));
 }

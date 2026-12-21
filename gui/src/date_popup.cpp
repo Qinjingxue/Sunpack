@@ -179,9 +179,9 @@ std::string DatePopup::value() const {
     if(!range_datetime(text,parsed)) throw std::runtime_error("rangeDate");
     return text;
 }
-void DatePopup::error(const std::string& key) {
+void DatePopup::error(const std::exception& reason) {
     if(state_==State::confirming) state_=State::editing;
-    set(page_,"error",tr(key,language_));
+    set(page_,"error",translated_error(reason,language_));
 }
 LRESULT CALLBACK DatePopup::subclass(HWND hwnd,UINT message,WPARAM wp,LPARAM lp,UINT_PTR,DWORD_PTR data) {
     auto* self=reinterpret_cast<DatePopup*>(data);
@@ -218,7 +218,7 @@ LRESULT CALLBACK DatePopup::subclass(HWND hwnd,UINT message,WPARAM wp,LPARAM lp,
         if(message==WM_DPICHANGED) {
             auto result=DefSubclassProc(hwnd,message,wp,lp); self->position(); return result;
         }
-    } catch(const std::exception& e) { self->error(e.what()); return 0; }
+    } catch(const std::exception& e) { self->error(e); return 0; }
     return DefSubclassProc(hwnd,message,wp,lp);
 }
 }

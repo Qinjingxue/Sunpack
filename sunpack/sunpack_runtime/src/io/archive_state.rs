@@ -939,6 +939,7 @@ pub(crate) struct TailTotal {
     pub total: u64,
 }
 
+#[cfg_attr(debug_assertions, derive(serde::Serialize))]
 #[derive(Deserialize)]
 pub(crate) struct VolumeSelection {
     pub layout: usize,

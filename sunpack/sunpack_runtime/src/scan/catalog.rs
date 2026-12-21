@@ -2,8 +2,6 @@
 use super::directory::DirectoryEntryRecord;
 use crate::postprocess::FileBaseline;
 use crate::analysis_native::volume_anchor::CheapAnchorCell;
-use serde::ser::SerializeMap;
-use serde::Serialize;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -34,17 +32,16 @@ impl QuietSummary {
 }
 
 /// Accepted-event metadata, independent of a newer directory scan.
-#[derive(Clone, PartialEq, Serialize, serde::Deserialize)]
-#[serde(transparent)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct NativeWatchObservation {
     pub baseline: FileBaseline,
-    #[serde(skip)]
     pub quiet: QuietSummary,
 }
 
 pub(super) struct CatalogRow {
     parent: Arc<str>,
-    name: Box<str>,
+    // The normalized map key already owns the name for most files.
+    spelling: Option<Box<str>>,
     size: u64,
     mtime_ns: u64,
     flags: u8,
@@ -53,13 +50,15 @@ pub(super) struct CatalogRow {
 }
 
 impl CatalogRow {
-    pub fn name(&self) -> &str { &self.name }
+    fn name<'a>(&'a self, key: &'a str) -> &'a str {
+        self.spelling.as_deref().unwrap_or_else(|| key_name(key))
+    }
 
-    pub fn remember_observation(&mut self, baseline: FileBaseline, phase_boundary: bool) -> bool {
+    pub fn remember_observation(&mut self, key: &str, baseline: FileBaseline, phase_boundary: bool) -> bool {
         let changed = self.observation.as_ref().is_none_or(|old| old.baseline != baseline);
         if changed {
             self.cheap_anchor = None;
-            crate::io::reader::invalidate_reader_path(|| self.path());
+            crate::io::reader::invalidate_reader_path(|| self.path(key));
         }
         let observation = match self.observation.as_mut() {
             Some(observation) => {
@@ -75,14 +74,15 @@ impl CatalogRow {
         }
         changed
     }
-    pub fn path(&self) -> String {
-        let mut path = String::with_capacity(self.parent.len() + self.name.len());
+    pub fn path(&self, key: &str) -> String {
+        let name = self.name(key);
+        let mut path = String::with_capacity(self.parent.len() + name.len());
         path.push_str(&self.parent);
-        path.push_str(&self.name);
+        path.push_str(name);
         path
     }
-    pub fn matches_path(&self, path: &str) -> bool {
-        path.strip_prefix(self.parent.as_ref()) == Some(self.name.as_ref())
+    pub fn matches_path(&self, key: &str, path: &str) -> bool {
+        path.strip_prefix(self.parent.as_ref()) == Some(self.name(key))
     }
     pub fn is_dir(&self) -> bool {
         self.flags & DIRECTORY != 0
@@ -99,8 +99,8 @@ impl CatalogRow {
     pub fn unseen(&self) -> bool {
         self.flags & UNSEEN != 0
     }
-    pub fn same_entry(&self, record: &DirectoryEntryRecord) -> bool {
-        self.persistent() && self.is_dir() == record.is_dir && self.matches_path(&record.path)
+    pub fn same_entry(&self, key: &str, record: &DirectoryEntryRecord) -> bool {
+        self.persistent() && self.is_dir() == record.is_dir && self.matches_path(key, &record.path)
     }
     fn metadata_flags(record: &DirectoryEntryRecord) -> u8 {
         (u8::from(record.is_dir) * DIRECTORY)
@@ -122,9 +122,9 @@ impl CatalogRow {
         self.flags = (self.flags & READY_MEMBER) | Self::metadata_flags(record);
         changed
     }
-    pub fn record(&self) -> DirectoryEntryRecord {
+    pub fn record(&self, key: &str) -> DirectoryEntryRecord {
         DirectoryEntryRecord {
-            path: self.path(),
+            path: self.path(key),
             is_dir: self.is_dir(),
             size: self.size(),
             mtime_ns: self.mtime_ns(),
@@ -134,26 +134,7 @@ impl CatalogRow {
     }
 }
 
-pub(super) struct CatalogRowView<'a>(pub &'a CatalogRow, pub Option<&'a FileBaseline>);
-
-impl Serialize for CatalogRowView<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let Self(row, generated) = *self;
-        let len = 4 + usize::from(row.observation.is_some()) + usize::from(generated.is_some());
-        let mut map = serializer.serialize_map(Some(len))?;
-        map.serialize_entry("path", &row.path())?;
-        map.serialize_entry("is_dir", &row.is_dir())?;
-        map.serialize_entry("size", &row.size())?;
-        map.serialize_entry("mtime_ns", &row.mtime_ns())?;
-        if let Some(o) = &row.observation {
-            map.serialize_entry("observed", o)?;
-        }
-        if let Some(baseline) = generated {
-            map.serialize_entry("generated", baseline)?;
-        }
-        map.end()
-    }
-}
+pub(super) struct CatalogRowView<'a>(pub &'a str, pub &'a CatalogRow, pub Option<&'a FileBaseline>);
 
 enum BucketRows {
     One(Arc<str>),
@@ -219,6 +200,14 @@ pub(super) struct ScopeCatalog {
     pub persistent_len: usize,
 }
 
+fn key_name(key: &str) -> &str {
+    key.rsplit('\\').next().unwrap_or(key)
+}
+
+pub(super) fn key_stem(key: &str) -> &str {
+    crate::relations::first_dot_stem(key_name(key))
+}
+
 pub(crate) fn catalog_stem(path: &str) -> String {
     crate::path_keys::case_key(catalog_stem_source(path))
 }
@@ -277,6 +266,11 @@ impl ScopeCatalog {
         self.generated.insert(Arc::clone(stored_key), baseline);
     }
 
+    pub fn generated_baseline(&self, key: &Arc<str>) -> Option<super::directory::GeneratedBaseline> {
+        let baseline = *self.generated.get(key)?;
+        Some((Arc::clone(key), self.rows[key].path(key), baseline))
+    }
+
     pub fn generated_keys_under(&self, mut key: String) -> impl Iterator<Item = &Arc<str>> {
         use std::ops::Bound::{Included, Unbounded};
         let exact = if key.ends_with('\\') {
@@ -292,7 +286,7 @@ impl ScopeCatalog {
     }
 
     pub fn row_view(&self, key: &str) -> Option<CatalogRowView<'_>> {
-        self.rows.get(key).map(|row| CatalogRowView(row, self.generated.get(key)))
+        self.rows.get_key_value(key).map(|(key, row)| CatalogRowView(key, row, self.generated.get(key)))
     }
 
     pub fn invalidate_member(&mut self, key: &str, sealed_empty: bool) {
@@ -325,8 +319,7 @@ impl ScopeCatalog {
         if row.flags & (DIRECTORY | READY_MEMBER) != 0 { return false; }
         row.flags |= READY_MEMBER;
         if !newly_available { return false; }
-        let stem = catalog_stem(row.name());
-        self.buckets.get_mut(stem.as_str()).expect("indexed file").advance();
+        self.buckets.get_mut(key_stem(key)).expect("indexed file").advance();
         true
     }
 
@@ -340,10 +333,10 @@ impl ScopeCatalog {
         let slot = match self.rows.entry(key) {
             RowEntry::Vacant(slot) => slot,
             RowEntry::Occupied(mut slot) => {
-                let old = slot.get_mut();
+                let old = slot.get();
                 reuse_indexes = !transient && old.persistent() && old.is_dir() == record.is_dir;
-                if reuse_indexes && old.matches_path(&record.path) {
-                    old.refresh(&record, input);
+                if reuse_indexes && old.matches_path(slot.key(), &record.path) {
+                    slot.get_mut().refresh(&record, input);
                     return;
                 }
                 let (key, mut old) = slot.remove_entry();
@@ -374,12 +367,14 @@ impl ScopeCatalog {
             self.parents.insert(Arc::clone(&value));
             value
         };
+        let normalized = key_name(slot.key());
+        let spelling = (name != normalized).then(|| Box::from(name));
         if !transient && !reuse_indexes {
             self.persistent_len += 1;
             if !record.is_dir {
-                let stem = catalog_stem(name).into_boxed_str();
+                let stem = crate::relations::first_dot_stem(normalized);
                 let key = Arc::clone(slot.key());
-                match self.buckets.entry(stem) {
+                match self.buckets.entry(stem.into()) {
                     Entry::Occupied(mut bucket) => bucket.get_mut().rows.push(key),
                     Entry::Vacant(bucket) => { bucket.insert(CatalogBucket::new(key)); }
                 }
@@ -387,7 +382,7 @@ impl ScopeCatalog {
         }
         slot.insert(CatalogRow {
             parent,
-            name: name.into(),
+            spelling,
             size: record.size.unwrap_or(0),
             mtime_ns: record.mtime_ns.unwrap_or(0),
             flags: flags | ready,
@@ -395,19 +390,19 @@ impl ScopeCatalog {
             cheap_anchor: None,
         });
     }
-    fn remove_indexes(&mut self, key: &str, row: &CatalogRow, dirty: Option<&mut HashSet<String>>) {
+    fn remove_indexes<'a>(&mut self, key: &'a str, row: &CatalogRow, dirty: Option<&mut HashSet<&'a str>>) {
         if row.persistent() {
             self.persistent_len -= 1;
             if !row.is_dir() {
-                let stem = catalog_stem(&row.name);
-                if let Some(bucket) = self.buckets.get_mut(stem.as_str()) {
+                let stem = key_stem(key);
+                if let Some(bucket) = self.buckets.get_mut(stem) {
                     if row.flags & READY_MEMBER != 0 {
                         bucket.advance();
                     }
                     if let Some(dirty) = dirty.filter(|_| matches!(&bucket.rows, BucketRows::Many(_))) {
                         dirty.insert(stem);
                     } else if bucket.rows.retain(|value| value.as_ref() != key) {
-                        self.buckets.remove(stem.as_str());
+                        self.buckets.remove(stem);
                     }
                 }
             }
@@ -436,14 +431,16 @@ impl ScopeCatalog {
         for stem in dirty {
             if self
                 .buckets
-                .get_mut(stem.as_str())
+                .get_mut(stem)
                 .is_some_and(|bucket| bucket.rows.retain(|key| self.rows.contains_key(key)))
             {
-                self.buckets.remove(stem.as_str());
+                self.buckets.remove(stem);
             }
         }
     }
     pub fn trim_capacity(&mut self) {
+        if self.generated.is_empty() { self.generated = BTreeMap::new(); }
+        if self.rows.is_empty() { self.rows = BTreeMap::new(); }
         if self.buckets.is_empty() {
             self.buckets = HashMap::new();
         } else if self.buckets.capacity() > self.buckets.len().saturating_mul(2).max(16) {

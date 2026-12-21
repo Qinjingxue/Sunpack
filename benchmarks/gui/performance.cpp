@@ -661,11 +661,8 @@ int wmain(int argc,wchar_t** argv) {
         }
         auto password_document=read_json(dir/"builtin_passwords.json");
         auto original=password_document["passwords"].at(0);
-        Json edit={{"operation","replace"},{"original",original.dump()},{"value","perf-direct-file-write"},{"scopes",original.value("scopes",Json::array())}};
-        measure("password_model_write_existing_3000_records",[&]{
-            auto result=save_changes(dir,Json(),Json::array({edit}),Json::array());
-            ensure(result.value("error",std::string()).empty(),"direct password write failed");
-        });
+        PasswordEdit edit{"perf-direct-file-write",original.contains("scopes")?original.at("scopes").front().get<std::string>():std::string(),std::move(original)};
+        measure("password_model_write_existing_3000_records",[&]{ save_password(dir,edit); });
         report["password_file_bytes"]=fs::file_size(dir/"builtin_passwords.json");
         // Backend projection cost for one full refresh, measured without the UI
         // so the startup budget can be split into file->model vs model->pixels.
@@ -677,18 +674,17 @@ int wmain(int argc,wchar_t** argv) {
         measure("model_log_refresh",[&]{
             ensure(backend_log.refresh(),"event log refresh failed");
         });
-        View backend_view;
+        TaskFilter backend_view;
         Json first_page;
         measure("model_task_rows",[&]{ first_page=backend_log.query(backend_roots,backend_view,"en"); });
         measure("model_task_rows_warm",[&]{ (void)backend_log.query(backend_roots,backend_view,"en"); });
         if(first_page.value("hasMore",false)) {
-            backend_view.task_cursor=first_page["next"].get<std::string>();
-            measure("model_task_rows_next_page",[&]{ (void)backend_log.query(backend_roots,backend_view,"en"); });
-            backend_view.task_cursor.clear();
+            const auto cursor=first_page["next"].get<std::string>();
+            measure("model_task_rows_next_page",[&]{ (void)backend_log.query(backend_roots,backend_view,"en",cursor); });
         }
         report["task_display_cache_bytes"]=0; // No resident all-history model.
         measure("model_password_rows",[&]{
-            ensure(password_rows(backend_passwords,backend_view).at("rows").size()==options.passwords,"password projection count");
+            ensure(password_rows(backend_passwords,{}).at("rows").size()==options.passwords,"password projection count");
         });
         measure("model_config_fields",[&]{
             ensure(config_fields(backend_config,backend_config_text,"en").size()==report["config_field_count"].get<size_t>(),"config projection count");

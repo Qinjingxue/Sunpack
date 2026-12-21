@@ -7,6 +7,7 @@ use crate::{
     ChangeReasons, PIPE_NAME, PIPE_NAME_ENV, SERVICE_NAME, SERVICE_NAME_ENV, TEST_PIPE_NAME_PREFIX,
     TEST_SERVICE_NAME_PREFIX,
 };
+use std::borrow::Cow;
 use std::env;
 use std::io;
 use std::ptr::{null, null_mut};
@@ -35,6 +36,8 @@ use windows_sys::Win32::System::Services::{
 };
 
 static REQUEST_IDS: AtomicU64 = AtomicU64::new(1);
+static DEFAULT_PIPE: [u16; PIPE_NAME.len() + 1] = crate::wide_ascii(PIPE_NAME);
+static DEFAULT_SERVICE: [u16; SERVICE_NAME.len() + 1] = crate::wide_ascii(SERVICE_NAME);
 static STATE: Mutex<ClientState> = Mutex::new(ClientState {
     idle: None,
     leases: 0,
@@ -343,11 +346,7 @@ fn is_transient_broker_io(error: &io::Error) -> bool {
 }
 
 fn connect_and_hello(generation: Option<u64>) -> io::Result<BrokerConnection> {
-    let pipe_name = wide(&configured_name(
-        PIPE_NAME_ENV,
-        PIPE_NAME,
-        TEST_PIPE_NAME_PREFIX,
-    ));
+    let pipe_name = configured_name(PIPE_NAME_ENV, &DEFAULT_PIPE, TEST_PIPE_NAME_PREFIX);
     if generation.is_none() {
         start_service()?;
     }
@@ -434,11 +433,7 @@ fn start_service_once() -> io::Result<()> {
     if manager.is_null() {
         return Err(io::Error::last_os_error());
     }
-    let service_name = wide(&configured_name(
-        SERVICE_NAME_ENV,
-        SERVICE_NAME,
-        TEST_SERVICE_NAME_PREFIX,
-    ));
+    let service_name = configured_name(SERVICE_NAME_ENV, &DEFAULT_SERVICE, TEST_SERVICE_NAME_PREFIX);
     let service = unsafe {
         OpenServiceW(
             manager,
@@ -669,11 +664,11 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn configured_name(variable: &str, default: &str, test_prefix: &str) -> String {
+fn configured_name(variable: &str, default: &'static [u16], test_prefix: &str) -> Cow<'static, [u16]> {
     env::var(variable)
         .ok()
         .filter(|value| value.starts_with(test_prefix))
-        .unwrap_or_else(|| default.to_owned())
+        .map_or(Cow::Borrowed(default), |value| Cow::Owned(wide(&value)))
 }
 
 #[cfg(test)]

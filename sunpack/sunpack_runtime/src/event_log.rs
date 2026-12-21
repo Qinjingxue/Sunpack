@@ -1,10 +1,11 @@
 //! Best-effort display history. Business state remains in the existing task store.
 use crate::collections::SmallOrderedSet;
-use crate::io::display_store::{utc_us, EventField, HistoryRecord, LiveEvent, Store, DAY_US};
+use crate::io::display_store::{utc_us, DisplayRecord, Store, DAY_US};
 use crate::io::display_wake::Wake;
 use crate::path_keys::path_key as key;
 use crate::watch_store::NativeWatchState;
-use serde_json::{json, Value};
+mod task;
+pub(crate) use task::{CompletionSuccessCounts, TaskEvent, TaskGroup, TaskKind, TaskSegment};
 use serde::ser::SerializeMap;
 use std::collections::{HashMap, HashSet};
 
@@ -14,7 +15,7 @@ use std::thread::JoinHandle;
 
 /// Per-archive evidence never walks the shared carrier recovery receipts.
 /// Complete recovery data retains its ordinary serializer for durable state/reports.
-struct DiagnosticFailure<'a>(pub &'a crate::pipeline::Failure);
+pub(crate) struct DiagnosticFailure<'a>(pub &'a crate::pipeline::Failure);
 impl serde::Serialize for DiagnosticFailure<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let failure = self.0;
@@ -32,97 +33,54 @@ impl serde::Serialize for DiagnosticFailure<'_> {
         object.end()
     }
 }
+// Borrow fields only when the sink is enabled. The store serializes this
+// record straight into the queue, with the timestamp assigned in queue order.
+macro_rules! history {
+    ($event:expr $(, $field:ident: $value:expr)* $(,)?) => {
+        |stamp| $crate::io::display_store::DisplayRecord::diagnostic(
+            stamp, $event, <[&str]>::len(&[$(stringify!($field)),*]), |_fields| {
+                $(serde::ser::SerializeStruct::serialize_field(_fields, stringify!($field), &$value)?;)*
+                Ok(())
+            })
+    };
+}
+pub(crate) use history;
+
 const QUEUE_BYTES: usize = 4 * 1024 * 1024;
-type Record = Arc<Vec<u8>>;
-fn encode(value: &Value) -> Record {
-    Arc::new(serde_json::to_vec(value).expect("JSON value"))
-}
-fn field<'a>(v: &'a Value, name: &str) -> &'a str {
-    v[name].as_str().unwrap_or("")
-}
-
-fn take_segments(value: &mut Value) -> Option<Vec<Value>> {
-    match value.as_object_mut()?.remove("segments")? {
-        Value::Array(segments) if !segments.is_empty() => Some(segments),
-        _ => None,
-    }
-}
-
-pub(crate) fn retain_waiting_members(value: &mut Value, mut present: impl FnMut(&str) -> bool) {
-    if let Some(segments) = value.get_mut("segments").and_then(Value::as_array_mut) {
-        for row in segments.iter_mut().filter(|row|
-            matches!(field(row, "event"), "failed_password" | "suspended_missing_volume")) {
-            if let Some(members) = row.get_mut("members").and_then(Value::as_array_mut) {
-                members.retain(|member| member.as_str().is_some_and(&mut present));
-            }
-        }
-    }
-}
-
-fn segment_id(id: &Arc<str>, index: usize) -> Arc<str> {
+pub(crate) fn segment_id(id: &Arc<str>, index: usize) -> Arc<str> {
     // Keep the first slot on the physical ID so retention expires the group.
     if index == 0 { Arc::clone(id) } else { format!("{id}|segment:{index}").into() }
 }
 
-fn segment_row(parent: &Value, id: &str, mut row: Value) -> Value {
-    if row.get("event").is_none() {
-        row["event"] = parent["event"].clone();
-    }
-    row["owner"] = parent["owner"].clone();
-    row["ts"] = parent["ts"].clone();
-    row["task_id"] = json!(id);
-    row
-}
-
-fn state_event(event: &str) -> bool {
-    matches!(
-        event,
-        "pipeline_sources_claimed"
-            | "failed_password"
-            | "suspended_missing_volume"
-            | "done"
-            | "watch_deduplicated"
-            | "failed_terminal"
-            | "partial_rejected"
-            | "task_retired"
-            | "blocker_cleared"
-            | "candidate_departed"
-            | "no_tasks_found"
-            | "pipeline_request_coalesced"
-            | "pipeline_sources_released"
-    )
-}
-
-#[derive(Default)]
 enum TaskStatus {
-    Published { record: Record, segmented: bool },
-    #[default]
-    Expired,
-}
-impl TaskStatus {
-    fn publish(value: &Value) -> Self {
-        Self::Published { record: encode(value), segmented: value.get("segments").is_some() }
-    }
+    Published(Arc<TaskEvent>),
+    // Once expired, only the routing information can be needed by in-flight owners.
+    Expired(Option<Arc<TaskGroup>>),
 }
 
-#[derive(Default)]
 struct Task {
-    group: Option<Arc<Value>>,
     members: HashSet<Arc<str>>,
     status: TaskStatus,
-    stamp: i64,
     blocked: bool,
+    // The active submitter and the set of outstanding claims differ after a transfer.
     owner: Option<Arc<str>>,
     owners: HashSet<Arc<str>>,
 }
-fn group_members(group: &Value) -> HashSet<Arc<str>> {
-    group["members"].as_array().into_iter().flatten().filter_map(Value::as_str)
-        .filter(|s| !s.is_empty()).map(key).map(Arc::from).collect()
+
+fn group_members(group: &TaskGroup) -> HashSet<Arc<str>> {
+    group.members.iter().filter(|s| !s.is_empty()).map(|s| Arc::from(key(s))).collect()
 }
 
 impl Task {
+    fn group(&self) -> Option<&Arc<TaskGroup>> {
+        match &self.status {
+            TaskStatus::Published(event) => event.group.as_ref(),
+            TaskStatus::Expired(group) => group.as_ref(),
+        }
+    }
+
     fn addresses(&self, path: &str) -> bool {
-        self.group.as_ref().is_none_or(|group| key(field(group, "path")) == path)
+        self.group().is_none_or(|group| key(&group.path) == path)
     }
 
     fn owner_name(&self) -> &str {
@@ -130,7 +88,7 @@ impl Task {
     }
 
     fn additional_group_path(&self) -> Option<String> {
-        let path = key(field(self.group.as_ref()?, "path"));
+        let path = key(&self.group()?.path);
         (!self.members.contains(path.as_str())).then_some(path)
     }
 }
@@ -205,15 +163,17 @@ impl Projection {
     }
     fn release_task_owner(&mut self, id: &Arc<str>, owner: &str, path: Option<&str>) {
         if let Some(task) = self.tasks.get_mut(id) {
-            if path.is_none_or(|path| task.group.as_ref().is_some_and(|group| key(field(group, "path")) == path))
+            if path.is_none_or(|path| task.group().is_some_and(|group| key(&group.path) == path))
                 && task.owners.remove(owner)
             {
-                if matches!(task.status, TaskStatus::Expired) {
+                if matches!(task.status, TaskStatus::Expired(_)) {
                     if task.owners.is_empty() {
                         self.drop_expired(id);
                     }
                 } else if !task.blocked && task.owner_name() == owner {
                     self.remove(id);
+                } else {
+                    crate::collections::trim_set(&mut task.owners);
                 }
             }
         }
@@ -253,7 +213,7 @@ impl Projection {
         let present = |member: &str| member != path && !(recursive && crate::watch_store::is_path_under(member, path));
         // A different head may now own any surviving alias. Only unlink
         // departing members, keeping the canonical route until the last one.
-        let primary = task.group.as_ref().map(|group| key(field(group, "path")));
+        let primary = task.group().map(|group| key(&group.path));
         let mut unlink = |member: &str| {
             if primary.as_deref() != Some(member) {
                 Self::unbind_alias(&mut self.aliases, member, &id, false);
@@ -280,16 +240,17 @@ impl Projection {
             crate::path_keys::path_key_into(member, &mut normalized);
             present(&normalized)
         };
-        if let TaskStatus::Published { record, segmented: true } = &task.status {
-            let mut status: Value = serde_json::from_slice(record).expect("encoded status");
-            retain_waiting_members(&mut status, &mut keep);
-            task.status = TaskStatus::publish(&status);
-        }
-        if let Some(group) = task.group.as_mut() {
-            // A queued publication may still own the previous group.
-            if let Some(members) = Arc::make_mut(group)["members"].as_array_mut() {
-                members.retain(|m| m.as_str().is_some_and(&mut keep));
+        let group = match &mut task.status {
+            TaskStatus::Published(event) => {
+                // Only clone data that an outstanding writer snapshot still owns.
+                let event = Arc::make_mut(event);
+                event.retain_waiting_members(&mut keep);
+                event.group.as_mut()
             }
+            TaskStatus::Expired(group) => group.as_mut(),
+        };
+        if let Some(group) = group {
+            Arc::make_mut(group).members.retain(|member| keep(member));
         }
         self.mark(&id);
     }
@@ -302,10 +263,10 @@ impl Projection {
     fn expire_live(&mut self, ids: Vec<Arc<str>>, cutoff: i64) {
         for id in ids {
             if let Some(task) = self.tasks.get_mut(id.as_ref()) {
-                if task.stamp > cutoff {
+                if matches!(&task.status, TaskStatus::Published(event) if event.timestamp() > cutoff) {
                     continue;
                 }
-                task.status = TaskStatus::Expired;
+                task.status = TaskStatus::Expired(task.group().cloned());
                 if task.owners.is_empty() {
                     self.drop_expired(&id);
                 }
@@ -315,7 +276,7 @@ impl Projection {
     }
     fn remove(&mut self, id: &str) -> Option<Task> {
         let (owned_id, task) = self.tasks.remove_entry(id)?;
-        if !matches!(task.status, TaskStatus::Expired) {
+        if !matches!(task.status, TaskStatus::Expired(_)) {
             self.mark(&owned_id);
         }
         self.unbind(id, &task.owners);
@@ -352,11 +313,6 @@ impl Projection {
         crate::collections::trim_map(&mut self.retiring);
         crate::collections::trim_map(&mut self.owner_tasks);
     }
-    fn owner_key(&self, owner: &str) -> Option<Arc<str>> {
-        (!owner.is_empty()).then(|| self.owner_tasks.get_key_value(owner)
-            .map_or_else(|| Arc::from(owner), |(key, _)| Arc::clone(key)))
-    }
-
     fn instance_id(&self, owner: &str, physical: &str) -> Arc<str> {
         // Watch supplies a UUID per submission. Ownerless recovery must also
         // avoid IDs already present in history from an earlier writer.
@@ -370,256 +326,212 @@ impl Projection {
             format!("{owner}|{physical}").into()
         }
     }
-    /// Update the live projection and report whether to persist this event in history.
-    fn apply(&mut self, value: &mut Value) -> bool {
-        self.order += 1;
-        let event = field(value, "event");
-        if event == "pipeline_sources_claimed" {
-            let Some(mut group) = value.as_object_mut().and_then(|fields| fields.remove("group")) else {
-                return false;
-            };
-            let path = field(&group, "path");
-            let members = group_members(&group);
-            if path.is_empty() || members.is_empty() { return false; }
-            let owner = self.owner_key(field(value, "owner"));
-            let mut owners = HashSet::new();
-            let mut previous = None;
-            // Only a head or provisional card can transfer. A shared middle
-            // volume does not transfer ownership between two heads.
-            for member in &members {
-                let Some(id) = self.alias_id(member)
-                    .filter(|id| self.tasks.get(*id).is_some_and(|task| task.addresses(member)))
-                    .cloned() else { continue; };
-                let task = self.remove(&id).unwrap();
-                owners.extend(task.owners);
-                // Prefer an established group over a provisional member, then
-                // use the lowest ID independently of member iteration order.
-                let candidate = (task.group.is_none(), id);
-                previous = Some(match previous {
-                    Some(old) => std::cmp::min(old, candidate),
-                    None => candidate,
-                });
-            }
-            let id = previous.map(|(_, id)| id)
-                .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(path)));
-            owners.extend(owner.iter().cloned());
-            value["event"] = json!("processing_started");
-            value["path"] = group["path"].clone();
-            value["task_id"] = json!(id);
-            if let Some(segments) = take_segments(&mut group) {
-                value["segments"] = Value::Array(segments);
-            }
-            self.insert(id, Task {
-                group: Some(Arc::new(group)), members, owner, owners, blocked: false,
-                stamp: timestamp(value), status: TaskStatus::publish(value),
-            });
-            return false;
-        }
-        let path = field(value, "path");
-        if event == "pipeline_sources_released" {
-            let owner = field(value, "owner");
-            if path.is_empty() {
-                self.release_owner(owner);
-                return false;
-            }
-            // A root completion can arrive while sibling roots still own
-            // claims. Find the routes by canonical path before releasing them.
-            let physical = key(path);
-            if let Some(alias) = self.aliases.get(physical.as_str()) {
-                let current = alias.current.clone();
-                let retired: Vec<_> = alias.retiring.iter().flat_map(|ids| ids.iter())
-                    .filter(|id| current.as_ref() != Some(*id)).cloned().collect();
-                for id in current.into_iter().chain(retired) {
-                    self.release_task_owner(&id, owner, Some(&physical));
-                }
-            }
-            return false;
-        }
-        if event == "blocker_cleared" {
-            let path = if field(value, "task_path").is_empty() {
-                path
-            } else {
-                field(value, "task_path")
-            };
-            let head = key(path);
-            if let Some(id) = self.alias_id(&head).cloned() {
-                if self.tasks.get(&id).is_some_and(|t| t.blocked && t.addresses(&head)) {
-                    self.remove(&id);
-                }
-            }
-            return false;
-        }
+    fn release(&mut self, owner: &str, path: Option<&str>) {
+        let Some(path) = path else {
+            self.release_owner(owner);
+            return;
+        };
+        // Sibling roots may still own claims. Release only the canonical route.
         let physical = key(path);
-        if event == "candidate_departed" || event == "task_retired" {
-            // Source cleanup does not end an in-flight execution. Its original
-            // members still route completion until the request releases them.
-            let recursive = value["recursive"].as_bool().unwrap_or(false);
-            if recursive {
-                let affected: Vec<_> = self.tasks.iter()
-                    .filter(|(_, t)| t.blocked && t.members.iter().any(|m|
-                        m.as_ref() == physical || crate::watch_store::is_path_under(m, &physical)))
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                for id in affected {
-                    self.depart(id, &physical, true);
-                }
-            } else if let Some(id) = self.alias_id(&physical).filter(|id| self.tasks.get(*id).is_some_and(|t| t.blocked)) {
-                self.depart(id.clone(), &physical, false);
+        if let Some(alias) = self.aliases.get(physical.as_str()) {
+            let current = alias.current.clone();
+            let retired: Vec<_> = alias.retiring.iter().flat_map(|ids| ids.iter())
+                .filter(|id| current.as_ref() != Some(*id)).cloned().collect();
+            for id in current.into_iter().chain(retired) {
+                self.release_task_owner(&id, owner, Some(&physical));
             }
-            return false;
         }
-        if event == "no_tasks_found" || event == "pipeline_request_coalesced" {
+    }
+
+    fn clear_blocker(&mut self, path: &str) {
+        let head = key(path);
+        if let Some(id) = self.alias_id(&head).cloned() {
+            if self.tasks.get(&id).is_some_and(|t| t.blocked && t.addresses(&head)) {
+                self.remove(&id);
+            }
+        }
+    }
+
+    fn departed(&mut self, path: &str, recursive: bool) {
+        // Source cleanup does not end an in-flight execution.
+        let physical = key(path);
+        if recursive {
+            let affected: Vec<_> = self.tasks.iter()
+                .filter(|(_, t)| t.blocked && t.members.iter().any(|m|
+                    m.as_ref() == physical || crate::watch_store::is_path_under(m, &physical)))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in affected {
+                self.depart(id, &physical, true);
+            }
+        } else if let Some(id) = self.alias_id(&physical).filter(|id| self.tasks.get(*id).is_some_and(|t| t.blocked)) {
+            self.depart(id.clone(), &physical, false);
+        }
+    }
+
+    fn claim(&mut self, event: TaskEvent) {
+        let Some(group) = &event.group else { return; };
+        let members = group_members(group);
+        if group.path.is_empty() || members.is_empty() { return; }
+        let owner = event.owner.clone();
+        let mut owners = HashSet::new();
+        let mut previous = None;
+        // A shared middle volume does not transfer ownership between two heads.
+        for member in &members {
+            let Some(id) = self.alias_id(member)
+                .filter(|id| self.tasks.get(*id).is_some_and(|task| task.addresses(member)))
+                .cloned() else { continue; };
+            let task = self.remove(&id).unwrap();
+            let candidate = (task.group().is_none(), id);
+            owners.extend(task.owners);
+            previous = Some(match previous { Some(old) => std::cmp::min(old, candidate), None => candidate });
+        }
+        let id = previous.map(|(_, id)| id)
+            .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(&group.path)));
+        owners.extend(owner.iter().cloned());
+        self.insert(id, Task {
+            members, owner, owners, blocked: false, status: TaskStatus::Published(Arc::new(event)),
+        });
+    }
+
+    fn retire(&mut self, id: &Arc<str>, mut task: Task, path: &str) {
+        if task.owners.is_empty() { return; }
+        if let Some(previous) = self.retiring.remove(id) {
+            self.unbind(id, &previous.owners);
+            for path in previous.members.iter() {
+                Self::unbind_alias(&mut self.aliases, path, id, true);
+            }
+        }
+        let primary = key(path);
+        let primary = task.members.take(primary.as_str()).unwrap_or_else(|| primary.into());
+        // Store the canonical route first for a scoped release.
+        let members: Box<[_]> = std::iter::once(primary).chain(task.members).collect();
+        for member in members.iter() {
+            let alias = self.aliases.entry(member.clone()).or_default();
+            match &mut alias.retiring {
+                Some(ids) => ids.insert(id.clone()),
+                None => alias.retiring = Some(SmallOrderedSet::One(id.clone())),
+            }
+        }
+        self.bind_owners(id, &task.owners);
+        self.retiring.insert(id.clone(), Retiring { members, owners: task.owners });
+    }
+
+    /// Only terminal events leave the projection for the history queue.
+    fn apply(&mut self, mut event: TaskEvent) -> Option<(Arc<str>, TaskEvent)> {
+        self.order += 1;
+        if event.event == TaskKind::ProcessingStarted {
+            self.claim(event);
+            return None;
+        }
+        let owner = event.owner.as_deref().unwrap_or_default();
+        let physical = key(&event.path);
+        if event.event == TaskKind::NoTasksFound {
             if let Some(id) = self.alias_id(&physical).cloned() {
-                if self.tasks.get(&id).is_some_and(|t| {
-                    !t.blocked && t.addresses(&physical)
-                        && (field(value, "owner").is_empty() || t.owner_name() == field(value, "owner"))
-                        && (t.group.is_none() || event == "no_tasks_found")
-                }) {
+                if self.tasks.get(&id).is_some_and(|t| !t.blocked && t.addresses(&physical)
+                    && (owner.is_empty() || t.owner_name() == owner))
+                {
                     self.remove(&id);
                 }
             }
-            return false;
+            return None;
         }
-        if !path.is_empty()
-            && matches!(
-                event,
-                "failed_password"
-                    | "suspended_missing_volume"
-                    | "done"
-                    | "watch_deduplicated"
-                    | "failed_terminal"
-                    | "partial_rejected"
-            )
+        let terminal = event.event.terminal();
+        if !terminal && !event.event.blocked() {
+            return Some((self.instance_id(owner, &physical), event));
+        }
+        if terminal && self.aliases.get(physical.as_str()).and_then(|alias| alias.retiring.as_ref())
+            .is_some_and(|ids| ids.iter().any(|id| self.retiring[id].owners.contains(owner)))
         {
-            let terminal = matches!(
-                event,
-                "done" | "watch_deduplicated" | "failed_terminal" | "partial_rejected"
-            );
-            let owner = field(value, "owner");
-            if terminal
-                && self.aliases.get(physical.as_str()).and_then(|alias| alias.retiring.as_ref())
-                    .is_some_and(|ids| ids.iter().any(|id| self.retiring[id].owners.contains(owner)))
-            {
-                // A transferred request can finish after the real owner. Keep
-                // only routing metadata until those in-flight owners release.
-                return false;
-            }
-            let id = self.alias_id(&physical)
-                .filter(|id| self.tasks.get(*id).is_some_and(|task|
-                    (terminal && value.get("group").is_none() && !task.blocked) || task.addresses(&physical)))
-                .cloned()
-                .unwrap_or_else(|| self.instance_id(owner, &physical));
-            if let Some(current) = self.tasks.get_mut(&id).filter(|task| {
-                !owner.is_empty() && task.owner.as_deref().is_some_and(|active| active != owner)
-            }) {
-                // A new claim can take the live card between output commit and
-                // root reporting. Consume the earlier claim exactly once, keeping
-                // its delivery in history without touching the new live status.
-                if event != "done" || !value["success_count"].as_u64().is_some_and(|n| n > 0)
-                    || !value["output_dirs"].as_array().is_some_and(|dirs| !dirs.is_empty())
-                    || !current.owners.remove(owner)
-                {
-                    return false;
-                }
-                self.unbind_owner(&id, owner);
-                value["task_id"] = json!(format!("{owner}|{physical}|{}", self.order));
-                return true;
-            }
-            let blocked = matches!(event, "failed_password" | "suspended_missing_volume");
-            let deduplicated = event == "watch_deduplicated";
-            value["task_id"] = json!(id);
-            let mut task = self.remove(&id).unwrap_or_default();
-            // The same committed record drives live updates and WAL replay.
-            // Replace provisional aliases even if the processing card is gone.
-            if let Some(group) = value.as_object_mut().filter(|_| blocked).and_then(|fields| fields.remove("group")) {
-                task.members = group_members(&group);
-                task.group = Some(Arc::new(group));
-            } else if !terminal && task.group.is_none() {
-                task.members.insert(physical.into());
-            }
-            // Snapshot status always addresses its canonical group, even when
-            // the original event named a member retired by a later regrouping.
-            // A completed extraction owns its final layout. The live card
-            // may already have lost a volume or been regrouped.
-            if let Some(group) = task.group.as_ref().filter(|_| value.get("group").is_none()) {
-                value["path"] = group["path"].clone();
-            }
-            if terminal {
-                if deduplicated {
-                    if let TaskStatus::Published { record, segmented: true } = &task.status {
-                        let mut processing: Value = serde_json::from_slice(record).expect("encoded status");
-                        if field(&processing, "event") == "processing_started" {
-                            value["segments"] = processing["segments"].take();
-                        }
-                    }
-                }
-                // Only a source claim owns a route that can receive a later completion.
-                if !task.owners.is_empty() {
-                    if let Some(previous) = self.retiring.remove(&id) {
-                        self.unbind(&id, &previous.owners);
-                        for path in previous.members.iter() {
-                            Self::unbind_alias(&mut self.aliases, path, &id, true);
-                        }
-                    }
-                    let primary = key(field(value, "path"));
-                    let primary = task.members.take(primary.as_str()).unwrap_or_else(|| primary.into());
-                    // Store the canonical route first for a scoped release.
-                    let members: Box<[_]> = std::iter::once(primary).chain(task.members)
-                        .collect();
-                    for member in members.iter() {
-                        let alias = self.aliases.entry(member.clone()).or_default();
-                        match &mut alias.retiring {
-                            Some(ids) => ids.insert(id.clone()),
-                            None => alias.retiring = Some(SmallOrderedSet::One(id.clone())),
-                        }
-                    }
-                    self.bind_owners(&id, &task.owners);
-                    self.retiring.insert(
-                        id.clone(),
-                        Retiring {
-                            members,
-                            owners: task.owners,
-                        },
-                    );
-                }
-                if let Some(group) = task.group.filter(|_| value.get("group").is_none() && value.get("segments").is_none()) {
-                    value["group"] = Arc::unwrap_or_clone(group);
-                }
-                return true;
-            }
-            task.stamp = timestamp(value);
-            task.blocked = blocked;
-            if !field(value, "owner").is_empty() {
-                task.owner = self.owner_key(field(value, "owner"));
-            }
-            task.status = TaskStatus::publish(value);
-            self.insert(id, task);
-            return false;
+            // The real owner may finish before a transferred request.
+            return None;
         }
-        true
+        let id = self.alias_id(&physical)
+            .filter(|id| self.tasks.get(*id).is_some_and(|task|
+                (terminal && event.group.is_none() && !task.blocked) || task.addresses(&physical)))
+            .cloned()
+            .unwrap_or_else(|| self.instance_id(owner, &physical));
+        if let Some(current) = self.tasks.get_mut(&id).filter(|task| {
+            !owner.is_empty() && task.owner.as_deref().is_some_and(|active| active != owner)
+        }) {
+            // Keep the previous owner's committed delivery exactly once, without
+            // replacing a newer live claim on the same physical source.
+            if event.event != TaskKind::Done || event.counts.is_none_or(|counts| counts.success_count == 0)
+                || event.output.is_none() || !current.owners.remove(owner)
+            {
+                return None;
+            }
+            self.unbind_owner(&id, owner);
+            return Some((format!("{owner}|{physical}|{}", self.order).into(), event));
+        }
+        if let Some(current) = self.tasks.get_mut(&id) {
+            if let Some(group) = current.group() {
+                if event.group.is_none() {
+                    event.path.clone_from(&group.path);
+                    if !terminal || event.segments.is_none() {
+                        event.group = Some(Arc::clone(group));
+                    }
+                }
+                // Keep the routes in place unless the group changed or another
+                // head took one of its aliases while this claim was active.
+                if !terminal && event.group.as_ref() == Some(group)
+                    && current.members.iter().all(|member|
+                        self.aliases.get(member).and_then(|alias| alias.current.as_ref()) == Some(&id))
+                {
+                    event.group = Some(Arc::clone(group));
+                    if event.owner.is_some() { current.owner = event.owner.clone(); }
+                    current.blocked = true;
+                    current.status = TaskStatus::Published(Arc::new(event));
+                    self.mark(&id);
+                    return None;
+                }
+            }
+        }
+        let task = self.remove(&id);
+        if terminal {
+            if let Some(task) = task {
+                if event.event == TaskKind::WatchDeduplicated {
+                    if let TaskStatus::Published(processing) = &task.status {
+                        if processing.event == TaskKind::ProcessingStarted && processing.segments.is_some() {
+                            event.segments = processing.segments.clone();
+                            event.group = None;
+                        }
+                    }
+                }
+                self.retire(&id, task, &event.path);
+            }
+            return Some((id, event));
+        }
+        let (mut members, owner, owners) = match task {
+            Some(task) => (task.members, task.owner, task.owners),
+            None => (HashSet::new(), None, HashSet::new()),
+        };
+        if let Some(group) = &event.group {
+            members = group_members(group);
+        } else {
+            members.insert(physical.into());
+        }
+        self.insert(id, Task {
+            members, owner: event.owner.clone().or(owner), owners, blocked: true,
+            status: TaskStatus::Published(Arc::new(event)),
+        });
+        None
     }
-    fn updates(&mut self) -> (Vec<(Arc<str>, Option<(Record, Option<Arc<Value>>)>)>, bool) {
+
+    fn updates(&mut self) -> (Vec<(Arc<str>, Option<Arc<TaskEvent>>)>, bool) {
         let reset = std::mem::take(&mut self.full_dirty);
         self.dirty_bytes = 0;
-        let dirty = std::mem::take(&mut self.dirty);
-        let project_status = |task: &Task| match &task.status {
-            TaskStatus::Published { record, .. } => Some((Arc::clone(record), task.group.clone())),
-            TaskStatus::Expired => None,
+        let project = |task: &Task| match &task.status {
+            TaskStatus::Published(event) => Some(Arc::clone(event)),
+            TaskStatus::Expired(_) => None,
         };
         let rows = if reset {
-            drop(dirty);
-            self.tasks
-                .iter()
-                .filter_map(|(id, task)| project_status(task).map(|row| (id.clone(), Some(row))))
-                .collect()
+            self.tasks.iter().filter_map(|(id, task)| project(task).map(|row| (id.clone(), Some(row)))).collect()
         } else {
-            dirty
-                .into_iter()
-                .map(|id| {
-                    let row = self.tasks.get(&id).and_then(project_status);
-                    (id, row)
-                })
-                .collect()
+            std::mem::take(&mut self.dirty).into_iter().map(|id| {
+                let row = self.tasks.get(&id).and_then(project);
+                (id, row)
+            }).collect()
         };
         (rows, reset)
     }
@@ -627,7 +539,7 @@ impl Projection {
 
 struct State {
     projection: Projection,
-    queue: Vec<HistoryRecord>,
+    queue: Vec<DisplayRecord>,
     queue_bytes: usize,
     rebuild: bool,
     revision: u64,
@@ -661,78 +573,81 @@ impl Shared {
         }
     }
 
-    pub(crate) fn submit(&self, value: Value) -> std::io::Result<()> {
-        self.submit_event(value, None)
-    }
-
-    fn submit_event(&self, mut value: Value, failure: Option<&crate::pipeline::Failure>) -> std::io::Result<()> {
-        let fields = value.as_object_mut().ok_or_else(|| std::io::Error::other("event must be an object"))?;
-        if failure.is_some() {
-            fields.remove("failure");
-        }
+    fn enqueue(&self, history: bool, apply: impl FnOnce(&mut State) -> std::io::Result<()>) -> std::io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        // Drain asynchronously in bounded batches. Keep events in order and
-        // let the producer wait for the writer only when the queue is full.
-        while state.queue_bytes >= QUEUE_BYTES && !state.stopping {
+        // Only rows going to history consume queue capacity. Control changes
+        // and coalesced live updates need no writer round trip.
+        while history && state.queue_bytes >= QUEUE_BYTES && !state.stopping {
             state = self.drained.wait(state).unwrap();
         }
         if state.stopping {
             return Err(std::io::Error::other("display writer stopped"));
         }
-        if !value["ts"].as_f64().is_some_and(|ts| ts.is_finite()) {
-            value["ts"] = json!(utc_us() as f64 / 1_000_000.0);
+        let result = apply(&mut state);
+        if history || state.projection.changed() {
+            self.schedule(&mut state);
         }
-        let mut history = true;
-        if self.stateful && state_event(field(&value, "event")) {
-            history = state.projection.apply(&mut value);
-            let changed = state.projection.changed();
-            state.projection.trim();
-            if !history && !changed {
-                return Ok(());
-            }
-        }
-        let result = if history {
-            let segments = take_segments(&mut value);
-            let ts = timestamp(&value);
-            if let Some(segments) = segments {
-                state.push_segment_history(&value, ts, segments)
-            } else {
-                let row = match failure {
-                    Some(failure) => HistoryRecord::new(&value, ts, &EventField {
-                        fields: value.as_object().unwrap(),
-                        name: "failure",
-                        value: DiagnosticFailure(failure),
-                    }),
-                    None => HistoryRecord::new(&value, ts, &value),
-                };
-                row.map(|row| state.push_history(row))
-            }
-        } else {
-            Ok(())
-        };
-        self.schedule(&mut state);
         result
     }
+
+    fn update(&self, change: impl FnOnce(&mut Projection)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state.projection);
+        state.projection.trim();
+        if state.projection.changed() {
+            self.schedule(&mut state);
+        }
+    }
+
+    pub(crate) fn release(&self, owner: &str, path: Option<&str>) {
+        self.update(|projection| projection.release(owner, path));
+    }
+
+    pub(crate) fn departed(&self, path: &str, recursive: bool) {
+        self.update(|projection| projection.departed(path, recursive));
+    }
+
+    pub(crate) fn clear_blocker(&self, path: &str) {
+        self.update(|projection| projection.clear_blocker(path));
+    }
+
+    pub(crate) fn submit(&self, mut event: TaskEvent) -> std::io::Result<()> {
+        let history = event.event.terminal()
+            || matches!(event.event, TaskKind::Interrupted | TaskKind::PipelineRequestInterrupted);
+        self.enqueue(history, |state| {
+            if event.ts == 0.0 {
+                event.ts = utc_us() as f64 / 1_000_000.0;
+            }
+            let row = state.projection.apply(event);
+            state.projection.trim();
+            if let Some((id, event)) = row {
+                state.push_task(&id, &event)?;
+            }
+            Ok(())
+        })
+    }
 }
+
 impl State {
-    fn push_history(&mut self, row: HistoryRecord) {
+    fn push_history(&mut self, row: DisplayRecord) {
         self.queue_bytes += row.memory_bytes();
         self.queue.push(row);
     }
 
-    fn push_segment_history(&mut self, summary: &Value, ts: i64, segments: Vec<Value>) -> std::io::Result<()> {
-        let id: Arc<str> = field(summary, "task_id").into();
-        let diagnostic = HistoryRecord::diagnostic(ts, summary)?;
+    fn push_task(&mut self, id: &Arc<str>, event: &TaskEvent) -> std::io::Result<()> {
+        let summary = DisplayRecord::task(event, id, None)?;
+        let Some(segments) = event.segments.as_deref() else {
+            self.push_history(summary);
+            return Ok(());
+        };
         let (previous_len, previous_bytes) = (self.queue.len(), self.queue_bytes);
         self.queue.reserve(segments.len() + 1);
-        self.push_history(diagnostic);
-        let result = segments.into_iter().enumerate().try_for_each(|(index, segment)| {
-            let segment = segment_row(summary, &segment_id(&id, index), segment);
-            self.push_history(HistoryRecord::new(&segment, ts, &segment)?);
+        self.push_history(summary);
+        let result = segments.iter().enumerate().try_for_each(|(index, segment)| {
+            self.push_history(DisplayRecord::task(event, &segment_id(id, index), Some(segment))?);
             Ok(())
         });
         if result.is_err() {
-            // A partly serialized carrier must not enter the writer's batch.
             self.queue.truncate(previous_len);
             self.queue_bytes = previous_bytes;
         }
@@ -767,48 +682,9 @@ fn owners() -> &'static (Mutex<HashMap<String, Weak<Owner>>>, Condvar) {
     static OWNERS: OnceLock<(Mutex<HashMap<String, Weak<Owner>>>, Condvar)> = OnceLock::new();
     OWNERS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
 }
-fn timestamp(value: &Value) -> i64 {
-    (value["ts"].as_f64().unwrap_or(0.0) * 1_000_000.0) as i64
-}
-
-type LiveChange = (Arc<str>, Option<LiveEvent>);
-
-fn live_changes(
-    id: Arc<str>, row: Option<(Record, Option<Arc<Value>>)>,
-    counts: &mut HashMap<Arc<str>, usize>,
-) -> std::io::Result<impl Iterator<Item = LiveChange> + use<>> {
-    let previous = counts.remove(&id).unwrap_or(1);
-    let mut parent = row.map(|(status, group)| {
-        let value = serde_json::from_slice(&status)?;
-        Ok::<_, serde_json::Error>(LiveEvent { ts: timestamp(&value), value, group })
-    }).transpose()?;
-    let segments = parent.as_mut().and_then(|event| take_segments(&mut event.value));
-    let next = segments.as_ref().map_or(1, Vec::len);
-    if next > 1 {
-        counts.insert(Arc::clone(&id), next);
-    }
-    let split = segments.is_some();
-    let mut segments = segments.into_iter().flatten();
-    Ok((0..next.max(previous)).map(move |index| {
-        let id = segment_id(&id, index);
-        let value = if split {
-            segments.next().map(|segment| {
-                let parent = parent.as_ref().expect("segments have a task status");
-                LiveEvent { ts: parent.ts, value: segment_row(&parent.value, &id, segment), group: None }
-            })
-        } else if index == 0 {
-            parent.take()
-        } else {
-            None
-        };
-        (id, value)
-    }))
-}
-
 fn writer(shared: Arc<Shared>, path: PathBuf) {
     let mut store = None;
     let mut deadline = None;
-    let mut live_segments = HashMap::new();
     loop {
         let now = utc_us();
         let (rows, live, days, revision, rebuild) = {
@@ -868,16 +744,7 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
                 }
             }
             if let Some((live, reset)) = live {
-                if reset { live_segments = HashMap::new(); }
-                let values = live.into_iter().flat_map(|(id, row)| {
-                    let (error, rows) = match live_changes(id, row, &mut live_segments) {
-                        Ok(rows) => (None, Some(rows)),
-                        Err(error) => (Some(Err(error)), None),
-                    };
-                    error.into_iter().chain(rows.into_iter().flatten().map(Ok))
-                });
-                store.update_live(values, reset, cutoff)?;
-                crate::collections::trim_map(&mut live_segments);
+                store.update_live(live, reset, cutoff)?;
             }
             deadline = store.expire(cutoff)?.map(|ts| ts.saturating_add(retention));
             Ok(())
@@ -892,8 +759,6 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
             .unwrap_or_default();
         let mut state = shared.state.lock().unwrap();
         if records_written && !expired.is_empty() {
-            for id in &expired { live_segments.remove(id); }
-            crate::collections::trim_map(&mut live_segments);
             state.projection.expire_live(
                 expired,
                 now.saturating_sub(i64::from(days).saturating_mul(DAY_US)),
@@ -968,26 +833,27 @@ impl NativeEventLog {
     pub(crate) fn configure_retention(&self, retention_days: u32) {
         self.shared().configure_retention(retention_days);
     }
-    pub(crate) fn write(&self, value: Value) -> std::io::Result<()> {
-        self.shared().submit(value)
+    pub(crate) fn record(&self, build: impl FnOnce(i64) -> std::io::Result<DisplayRecord>) -> std::io::Result<()> {
+        self.shared().enqueue(true, |state| {
+            state.push_history(build(utc_us())?);
+            Ok(())
+        })
     }
-    pub(crate) fn write_failure(&self, value: Value, failure: &crate::pipeline::Failure) -> std::io::Result<()> {
-        self.shared().submit_event(value, Some(failure))
-    }
+
     pub(crate) fn recover(&self, watch: &NativeWatchState) {
         watch.with_event_projection(|rows| {
             let shared = self.shared();
             let mut state = shared.state.lock().unwrap();
             state.projection = Projection { full_dirty: true, ..Projection::default() };
-            for mut value in rows {
-                let _ = state.projection.apply(&mut value);
+            for event in rows {
+                state.projection.apply(event);
             }
             shared.schedule(&mut state);
         });
     }
     pub(crate) fn rebuild(&self, watch: Option<&NativeWatchState>) {
         let shared = self.shared();
-        let rebuild = |rows: Option<Vec<Value>>| {
+        let rebuild = |rows: Option<Vec<TaskEvent>>| {
             let mut state = shared.state.lock().unwrap();
             if let Some(rows) = rows {
                 // The WAL owns settled blockers. In-flight claims and late
@@ -998,12 +864,12 @@ impl NativeEventLog {
                     .filter(|(_, task)| task.blocked && task.owners.is_empty())
                     .map(|(id, _)| Arc::clone(id)).collect();
                 for id in settled { projection.remove(&id); }
-                for mut row in rows {
+                for row in rows {
                     let claimed = |path: &str| !path.is_empty() && projection.alias_id(&key(path))
                         .and_then(|id| projection.tasks.get(id))
                         .is_some_and(|task| !task.blocked || !task.owners.is_empty());
-                    if !claimed(field(&row, "path")) && !claimed(field(&row["group"], "path")) {
-                        projection.apply(&mut row);
+                    if !claimed(&row.path) && !row.group.as_ref().is_some_and(|group| claimed(&group.path)) {
+                        projection.apply(row);
                     }
                 }
             }

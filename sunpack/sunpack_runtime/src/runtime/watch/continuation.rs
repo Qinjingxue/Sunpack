@@ -1,29 +1,8 @@
 //! Durable completion of a Watch task whose recursive inputs are blocked.
 use super::*;
 use crate::watch_store::{continuation_output_key, NativeWatchOperations, CONTINUATION_PREFIX};
-use serde::Serialize;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Parent {
-    pub id: String,
-    pub depth: usize,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-pub(super) struct Continuation {
-    remaining: usize,
-    abandoned: bool,
-    root: String,
-    event: Value,
-    #[serde(skip)]
-    new_blockers: Vec<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Directory {
-    path: PathBuf,
-    identity: String,
-}
+pub(super) use crate::watch_store::{ContinuationParent as Parent, runtime_records::Continuation};
+use crate::watch_store::runtime_records::Directory;
 
 impl Continuation {
     pub(super) fn id(batch: &str, owner: &str) -> String {
@@ -31,16 +10,16 @@ impl Continuation {
     }
 
     pub(super) fn load(journal: &journal::Journal, id: &str) -> io::Result<Option<Self>> {
-        journal
-            .state()
-            .runtime_record(id)
-            .map(|value| Self::deserialize(value.as_ref()).map_err(io::Error::other))
-            .transpose()
+        match journal.state().runtime_record(id) {
+            Some(RuntimeRecord::Continuation(record)) if record.event.is_some() => Ok(Some(Arc::unwrap_or_clone(record))),
+            None => Ok(None),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "missing continuation event")),
+        }
     }
 
-    pub(super) fn begin(&mut self, root: &str, event: Value) {
+    pub(super) fn begin(&mut self, root: &str, event: TaskEvent) {
         self.root = root.to_owned();
-        self.event = event;
+        self.event = Some(Arc::new(event));
     }
 
     pub(super) fn block(&mut self, path: String) {
@@ -53,17 +32,17 @@ impl Continuation {
     }
 
     pub(super) fn defer(
-        &self,
+        &mut self,
         journal: &journal::Journal,
         id: &str,
         paths: &std::collections::LinkedList<PathBuf>,
         operations: &mut NativeWatchOperations,
     ) {
-        if paths.is_empty() || self.new_blockers.is_empty() {
+        let added = std::mem::take(&mut self.new_blockers);
+        if paths.is_empty() || added.is_empty() {
             return;
         }
-        let blockers: HashSet<_> = self
-            .new_blockers
+        let blockers: HashSet<_> = added
             .iter()
             .flat_map(|path| crate::path_keys::path_ancestors(path).skip(1))
             .collect();
@@ -79,79 +58,64 @@ impl Continuation {
             if let Ok(identity) = output_identity(&path) {
                 operations.set_runtime(
                     key,
-                    Some(json!(Directory {
-                        path: path.clone(),
-                        identity
-                    })),
+                    Some(RuntimeRecord::Directory(Arc::new(Directory { path: path.clone(), identity }))),
                 );
             }
         }
     }
 
-    pub(super) fn settle(&mut self, event: &Value, counts: CompletionSuccessCounts) {
+    pub(super) fn settle(&mut self, event: TaskEvent) {
         self.remaining -= 1;
-        if event["path"] == self.event["path"] {
-            if let Some(segments) = event.get("segments") {
-                self.event["segments"] = segments.clone();
+        let parent = Arc::make_mut(self.event.as_mut().expect("begun continuation"));
+        if event.path == parent.path {
+            if event.segments.is_some() {
+                parent.segments = event.segments;
             }
-        } else if matches!(event["event"].as_str(), Some("failed_terminal" | "partial_rejected")) {
-            if let (Some(path), Some(segments)) =
-                (event["path"].as_str(), self.event.get_mut("segments").and_then(Value::as_array_mut))
-            {
-                let path = key(path);
-                for segment in segments.iter_mut().filter(|segment| segment["event"] == "done") {
-                    let inside = segment["output_dirs"].as_array().into_iter().flatten().filter_map(Value::as_str)
-                        .any(|output| crate::watch_store::is_path_under(&path, &key(output)));
-                    if inside {
-                        segment["event"] = json!("failed_terminal");
-                        segment["error"] = event["error"].clone();
-                        segment["error_kind"] = event["error_kind"].clone();
-                        break;
-                    }
+        } else if event.event == TaskKind::FailedTerminal {
+            if let Some(segments) = &mut parent.segments {
+                let path = key(&event.path);
+                let index = segments.iter().position(|segment| segment.event == Some(TaskKind::Done)
+                    && segment.output.as_ref().is_some_and(|output| is_path_under(&path, &key(output))));
+                if let Some(index) = index {
+                    let segment = &mut Arc::make_mut(segments)[index];
+                    segment.event = Some(TaskKind::FailedTerminal);
+                    segment.error.clone_from(&event.error);
+                    segment.error_kind = event.error_kind;
                 }
             }
         }
-        if event["event"] == "done" {
-            for (field, value) in [
-                ("success_count", counts.success_count),
-                ("partial_success_count", counts.partial_success_count),
-            ] {
-                self.event[field] =
-                    json!(self.event[field].as_u64().unwrap_or_default() + value as u64);
-            }
-        } else if event["event"] != "watch_deduplicated" && self.event["event"] != "failed_terminal"
-        {
-            self.event["event"] = json!("failed_terminal");
-            self.event["error"] = event["error"].clone();
-            self.event["error_kind"] = event["error_kind"].clone();
-            if let Some(failures) = event.get("failures") {
-                self.event["failures"] = failures.clone();
-            }
+        if event.event == TaskKind::Done {
+            let added = event.counts.unwrap_or_default();
+            let totals = parent.counts.get_or_insert_default();
+            totals.success_count += added.success_count;
+            totals.partial_success_count += added.partial_success_count;
+        } else if event.event != TaskKind::WatchDeduplicated && parent.event != TaskKind::FailedTerminal {
+            parent.event = TaskKind::FailedTerminal;
+            parent.error = event.error;
+            parent.error_kind = event.error_kind;
+            if event.failure.is_some() { parent.failure = event.failure; }
         }
     }
 
-    pub(super) fn store(&self, id: String, operations: &mut NativeWatchOperations) {
-        operations.set_runtime(
-            id,
-            Some(serde_json::to_value(self).expect("serializable continuation")),
-        );
+    pub(super) fn store(self, id: String, operations: &mut NativeWatchOperations) {
+        debug_assert!(self.new_blockers.is_empty());
+        operations.set_runtime(id, Some(RuntimeRecord::Continuation(Arc::new(self))));
     }
 
     fn relocate(&mut self, from: &Path, to: Option<&Path>) {
-        let relocate = |event: &mut Value| {
-            if let Some(outputs) = event.get_mut("output_dirs").and_then(Value::as_array_mut) {
-                outputs.retain_mut(|output| {
-                    if output.as_str().is_some_and(|path| Path::new(path) == from) {
-                        let Some(to) = to else { return false; };
-                        *output = json!(to);
-                    }
-                    true
-                });
+        if to == Some(from) { return; }
+        let event = self.event.as_mut().expect("begun continuation");
+        let first = event.segments.as_ref()
+            .and_then(|rows| rows.iter().position(|row| row.output.as_deref() == Some(from)));
+        if first.is_none() && event.output.as_deref() != Some(from) { return; }
+        let event = Arc::make_mut(event);
+        if event.output.as_deref() == Some(from) {
+            event.output = to.map(Path::to_owned);
+        }
+        if let Some(first) = first {
+            for row in &mut Arc::make_mut(event.segments.as_mut().unwrap())[first..] {
+                if row.output.as_deref() == Some(from) { row.output = to.map(Path::to_owned); }
             }
-        };
-        relocate(&mut self.event);
-        if let Some(segments) = self.event.get_mut("segments").and_then(Value::as_array_mut) {
-            segments.iter_mut().for_each(relocate);
         }
     }
 }
@@ -165,21 +129,16 @@ impl Scheduler {
         debug_assert!(continuation.ready());
         self.journal.wait_before_mutation()?;
         let publish = !continuation.abandoned && self.roots.contains_key(&continuation.root);
-        if publish
-            && continuation.event["event"] == "done"
-            && continuation.event["partial_success_count"]
-                .as_u64()
-                .unwrap_or_default()
-                == 0
+        let event = continuation.event.as_ref().expect("begun continuation");
+        if publish && event.event == TaskKind::Done
+            && event.counts.is_none_or(|counts| counts.partial_success_count == 0)
             && self.settings.post_extract.flatten_single_directory
         {
-            let mut directories = self
-                .journal
-                .state()
-                .project_runtime(&continuation_output_key(id, ""), |_, value| Some(Arc::clone(value)))
-                .into_iter()
-                .map(|value| Directory::deserialize(value.as_ref()).map_err(io::Error::other))
-                .collect::<io::Result<Vec<_>>>()?;
+            let mut directories = self.journal.state().project_runtime(
+                &continuation_output_key(id, ""), |_, value| match value {
+                    RuntimeRecord::Directory(directory) => Some(Arc::clone(directory)),
+                    _ => None,
+                });
             directories.sort_unstable_by_key(|directory| {
                 std::cmp::Reverse(directory.path.components().count())
             });
@@ -187,13 +146,15 @@ impl Scheduler {
                 journal: &self.journal,
                 continuation: id,
             };
-            for Directory { path, identity } in directories {
+            for directory in directories {
+                let Directory { path, identity } = directory.as_ref();
                 let current = identity_if_present(&path.to_string_lossy())?;
-                if current.as_deref() != Some(&identity) {
-                    continuation.relocate(&path, None);
+                if current.as_deref() != Some(identity) {
+                    continuation.relocate(path, None);
                     continue;
                 }
-                let source = Path::new(continuation.event["path"].as_str().unwrap());
+                let event = continuation.event.as_ref().unwrap();
+                let source = Path::new(&event.path);
                 let (output, cleanup) = self.engine.finalize_directory(
                     &publication,
                     source,
@@ -201,24 +162,16 @@ impl Scheduler {
                     self.settings.post_extract.flatten_directory_name,
                 )?;
                 for failure in cleanup {
-                    self.journal.log(
-                        json!({"event":"pipeline_cleanup_failed","path":failure.path,
-                        "owner":continuation.event["owner"],"cleanup":failure}),
-                    );
+                    self.journal.log(history!("pipeline_cleanup_failed", path: failure.path,
+                        owner: event.owner, cleanup: failure));
                 }
-                continuation.relocate(&path, output.as_deref());
+                continuation.relocate(path, output.as_deref());
             }
         }
         if publish {
-            let paths = continuation.event["output_dirs"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            self.publish_recovered_outputs(&paths, Some(&continuation.root))?;
-            self.journal.log(continuation.event);
+            let event = Arc::unwrap_or_clone(continuation.event.unwrap());
+            self.publish_recovered_outputs(event.output.as_slice(), OutputOrigin::Watch(&continuation.root))?;
+            self.journal.task(event);
         }
         self.journal.commit(true, |_| {
             let mut operations = NativeWatchOperations::empty();
@@ -252,27 +205,13 @@ struct FlattenPublication<'a> {
 impl Observer for FlattenPublication<'_> {
     fn notify(&self, _: Event) {}
 
-    async fn before_flatten(
-        &self,
-        root: &Path,
-        work: &Path,
-        leaf: &Path,
-        destination: &Path,
-        _: Option<CleanupReceipt<'_>>,
-    ) -> io::Result<()> {
-        FlattenPlan::new(root, work, leaf, destination)?
-            .prepare(self.journal, "", Some(self.continuation), None)
+    async fn before_flatten(&self, plan: crate::postprocess::Flatten<'_>, _: Option<CleanupReceipt<'_>>) -> io::Result<()> {
+        FlattenPlan::new(plan)?.prepare(self.journal, "", Some(self.continuation), None)
     }
 
-    async fn after_flatten(
-        &self,
-        _: crate::pipeline::TaskId,
-        root: &Path,
-        old: &Path,
-        _: &Path,
-    ) -> io::Result<()> {
-        if root != old {
-            finish_flatten(self.journal, &root.to_string_lossy())?;
+    async fn after_flatten(&self, _: crate::pipeline::TaskId, plan: crate::postprocess::Flatten<'_>) -> io::Result<()> {
+        if plan.phase == crate::postprocess::FlattenPhase::Published {
+            finish_flatten(self.journal, &plan.root.to_string_lossy())?;
         }
         Ok(())
     }
@@ -285,9 +224,11 @@ pub(super) fn relocate_output(
     to: &Path,
     operations: &mut NativeWatchOperations,
 ) -> io::Result<()> {
-    if let Some(value) = state.runtime_record(id) {
-        let mut continuation =
-            Continuation::deserialize(value.as_ref()).map_err(io::Error::other)?;
+    if let Some(RuntimeRecord::Continuation(value)) = state.runtime_record(id) {
+        let mut continuation = Arc::unwrap_or_clone(value);
+        if continuation.event.is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "missing continuation event"));
+        }
         operations.set_runtime(continuation_output_key(id, &key(from)), None);
         continuation.relocate(from, Some(to));
         continuation.store(id.to_owned(), operations);

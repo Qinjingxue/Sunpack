@@ -47,7 +47,7 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     assert_eq!(owner.sample_count(), WINDOW);
     let deadline = owner.deadline().unwrap();
     assert_eq!(owner.content_deadline(&candidate, after(now, 100.0), 100.0,
-        false, false, None), deadline);
+        false, false, None), (deadline, before.seconds));
     assert_eq!(owner.summary(), before); // scheduler drain does not relearn
     // An older scheduler probe cannot overwrite a newer callback sample.
     candidate.baseline.size -= 1;
@@ -72,7 +72,7 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     assert_eq!(owner.deadline(), latest);
     let cadence = owner.summary();
     assert_eq!(owner.content_deadline(&candidate, after(now, 103.0), 103.0,
-        false, true, Some(true)), after(now, 103.0));
+        false, true, Some(true)), (after(now, 103.0), cadence.seconds));
     assert_eq!(owner.deadline(), Some(after(now, 103.0)));
     assert_eq!(owner.summary(), cadence);
     drop(signal);

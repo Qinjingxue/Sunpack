@@ -3,6 +3,13 @@ use crate::io::cancellation::{is_cancellation, Cancellation};
 use serde_json::{json, Value};
 use std::io::Write;
 
+pub(crate) fn decode_request(bytes: &[u8]) -> Value {
+    let mut decoder = Decoder::new(frame_payload(bytes).unwrap());
+    let request = Value::deserialize(&mut decoder).unwrap();
+    assert!(decoder.data.is_empty());
+    request
+}
+
 #[test]
 fn framing_keeps_complete_events_across_fragmentation_and_errors() {
     let expected = json!({
@@ -10,12 +17,15 @@ fn framing_keeps_complete_events_across_fragmentation_and_errors() {
         "values": [null, true, false, 0, 255, 256, u64::MAX, i64::MIN, 0.125]
     });
     let frame = encode_worker_frame(&expected).unwrap();
+    assert_eq!(decode_request(&frame), expected);
     let tail = [frame.as_slice(), b"broken frame"].concat();
     for offset in 0..=frame.len() {
         let mut decoder = NativeWorkerFrameDecoder::default();
         let mut events = 0;
-        let mut dispatch = |event: crate::scan::worker_event::WorkerFrame| {
-            assert_eq!(event.summary, expected);
+        let mut dispatch = |frame: crate::scan::worker_event::WorkerFrame<'_>| {
+            let crate::scan::worker_event::WorkerFrame::Event(event) = frame else { panic!("expected progress"); };
+            assert_eq!(event.kind, "progress");
+            assert_eq!(event.job_id, expected["job_id"]);
             events += 1;
             Ok(())
         };

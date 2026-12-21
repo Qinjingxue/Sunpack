@@ -31,9 +31,19 @@ class Application {
     Handle service_refresh_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::mutex mutex_;
     std::condition_variable cv_;
-    using Save = std::shared_ptr<const Json>;
-    using Command = std::variant<Json, Save>;
+    using SaveJob = std::variant<ConfigEdit,PasswordEdit,PasswordSelection,RootEdits>;
+    using Save = std::shared_ptr<const SaveJob>;
+    struct TaskWindow { std::vector<std::string> cursors; uint64_t revision; };
+    struct TaskPage { std::vector<std::string> cursors; std::string cursor; };
+    using CliArgs = std::vector<std::wstring>;
+    using Command = std::variant<Save, TaskFilter, PasswordFilter, TaskWindow, TaskPage, ContextMenuAction, CliArgs>;
     std::deque<Command> commands_;
+    struct SaveAck {
+        Json error, original, rebases;
+        std::vector<RootReceipt> roots;
+        bool delta=false;
+    };
+    std::optional<SaveAck> pending_ack_;
     Json pending_ = Json::object();
     bool notified_ = false, stopping_ = false, choosing_directory_ = false, shown_ = false;
     bool task_range_pending_ = false;
@@ -61,14 +71,14 @@ class Application {
     void navigate(const std::string& tab);
     void work();
     void request_stop();
-    void publish(Json patch);
+    void publish(Json patch,std::optional<SaveAck> ack={});
     void changed(unsigned flags);
     void dispatch();
-    void handle_command(Json command);
+    void handle_command(const std::string& op, Json& payload);
     void apply_pending();
     void reveal();
     // UI-thread queue: one write in flight, latest completed edit per key.
-    std::deque<Json> saves_;
+    std::deque<SaveJob> saves_;
     Save active_save_;
     std::unique_ptr<DatePopup> date_popup_;
     std::unique_ptr<FindController> find_;
@@ -76,12 +86,12 @@ class Application {
     void finish_date_popup(UINT_PTR generation);
     bool field_pending(const std::string& id) const;
     void save_field(const std::string& id, Json draft, const std::string& type, bool datetime_range = false);
-    void queue_save(Json job);
-    void start_save();
-    void acknowledge_save(const Json& ack);
-    Json localized_error(const std::string& message) const;
-    void save_error(const std::string& key, const std::string& message);
-    void set_error(const char* field, const std::string& message);
+    void queue_save(SaveJob job);
+    void start_save(bool refresh_fields);
+    void acknowledge_save(SaveAck& ack);
+    Json localized_error(const std::exception& error) const;
+    void save_error(const std::string& key, const Json& message);
+    void action_error(const Json& message);
     void refresh_error_texts();
     static LRESULT CALLBACK subclass(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 public:

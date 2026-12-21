@@ -3,13 +3,14 @@
 #[cfg(not(panic = "unwind"))]
 compile_error!("SunPack Watch Broker requires panic unwinding for connection and service cleanup");
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{c_void, OsString};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 use sunpack_usn_core::protocol::{
@@ -58,19 +59,19 @@ const MAX_CONNECTED_CLIENTS: u32 = 64;
 const MAX_VOLUME_CONTEXTS: usize = 64;
 const VOLUME_CONTEXT_IDLE_TTL: Duration = Duration::from_secs(60);
 const PIPE_SDDL: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)";
-static CONFIG: OnceLock<BrokerConfig> = OnceLock::new();
+static CONFIG: LazyLock<BrokerConfig> =
+    LazyLock::new(|| BrokerConfig::from_args(std::env::args().skip(1)));
 
-#[derive(Debug)]
 struct BrokerConfig {
-    service_name: String,
-    pipe_name: String,
+    service_name: Cow<'static, str>,
+    pipe_name: Cow<'static, str>,
 }
 
 impl BrokerConfig {
     fn from_args(mut arguments: impl Iterator<Item = String>) -> Self {
         let mut config = Self {
-            service_name: SERVICE_NAME.to_owned(),
-            pipe_name: PIPE_NAME.to_owned(),
+            service_name: Cow::Borrowed(SERVICE_NAME),
+            pipe_name: Cow::Borrowed(PIPE_NAME),
         };
         while let Some(argument) = arguments.next() {
             let target = match argument.as_str() {
@@ -81,26 +82,17 @@ impl BrokerConfig {
             *target = arguments
                 .next()
                 .filter(|value| !value.trim().is_empty())
-                .unwrap_or_else(|| panic!("missing value for Watch Broker argument: {argument}"));
+                .unwrap_or_else(|| panic!("missing value for Watch Broker argument: {argument}"))
+                .into();
         }
         config
     }
 }
 
-fn broker_config() -> &'static BrokerConfig {
-    CONFIG
-        .get()
-        .expect("Watch Broker configuration was not initialized")
-}
-
 define_windows_service!(ffi_service_main, service_main);
 
 fn main() -> windows_service::Result<()> {
-    let config = BrokerConfig::from_args(std::env::args().skip(1));
-    CONFIG
-        .set(config)
-        .expect("Watch Broker configuration was initialized twice");
-    service_dispatcher::start(&broker_config().service_name, ffi_service_main)
+    service_dispatcher::start(CONFIG.service_name.as_ref(), ffi_service_main)
 }
 
 fn service_main(_arguments: Vec<OsString>) {
@@ -120,9 +112,8 @@ fn run_service() -> windows_service::Result<()> {
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
-    let config = broker_config();
-    let status_handle = service_control_handler::register(&config.service_name, event_handler)?;
-    let result = match PipeListener::new(&config.pipe_name) {
+    let status_handle = service_control_handler::register(CONFIG.service_name.as_ref(), event_handler)?;
+    let result = match PipeListener::new(&CONFIG.pipe_name) {
         Ok(listener) => {
             // A client that observes RUNNING can already connect to the first pipe.
             status_handle.set_service_status(ServiceStatus {

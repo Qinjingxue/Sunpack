@@ -64,6 +64,16 @@ impl Cancellation {
         operation()
     }
 
+    /// The scheduler already owns a slot and a run() scope for this poll.
+    /// Its guard restores the caller's token, including nested Rayon polls.
+    pub(crate) fn switch_stage(&self) {
+        CURRENT.with_borrow_mut(|current| match (&current.0, &self.0) {
+            (None, None) => {}
+            (Some(active), Some(next)) if Arc::ptr_eq(active, next) => {}
+            _ => *current = self.clone(),
+        });
+    }
+
     pub(crate) fn new() -> Self {
         Self(Some(Arc::new(State::default())))
     }

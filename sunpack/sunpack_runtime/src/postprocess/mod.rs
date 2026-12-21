@@ -165,57 +165,68 @@ fn watch_candidate<T>(
     Ok(Some((candidate, snapshot.captured)))
 }
 
-#[cfg_attr(test, derive(Debug))]
-pub(crate) enum FlattenOutcome {
-    Unmoved(String),
-    Staged(String),
-    Published { cleanup_error: Option<String> },
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FlattenPhase { Prepared, Staged, Published }
+
+/// A leaf moves directly to a free name. Only an occupied outer name
+/// (including a case-only change) requires a separate reservation.
+#[derive(Clone, Copy)]
+pub(crate) struct Flatten<'a> {
+    pub root: &'a Path,
+    pub leaf: &'a Path,
+    pub destination: &'a Path,
+    pub staging: Option<&'a Path>,
+    pub phase: FlattenPhase,
 }
 
-pub(crate) enum FlattenLeaf<'a> {
-    Prepared(&'a Path),
-    Resume { leaf: &'a Path, published: bool },
-}
+impl<'a> Flatten<'a> {
+    pub fn new(root: &'a Path, leaf: &'a Path, destination: &'a Path, staging: Option<&'a Path>) -> Self {
+        Self { root, leaf, destination, staging, phase: FlattenPhase::Prepared }
+    }
 
-pub(crate) fn flatten_single_branch_directories(
-    root: &Path,
-    work: &Path,
-    leaf: FlattenLeaf<'_>,
-    destination: &Path,
-) -> FlattenOutcome {
-    let (leaf, resume, published) = match leaf {
-        FlattenLeaf::Prepared(path) => (path, false, false),
-        FlattenLeaf::Resume { leaf, published } => (leaf, true, published),
-    };
-    let leaf_relative = match leaf.strip_prefix(root) {
-        Ok(relative) if !relative.as_os_str().is_empty() => relative,
-        _ => {
-            return FlattenOutcome::Unmoved(format!(
-                "{}: flatten leaf is not below output root",
-                normalize_path(root)
-            ));
-        }
-    };
-
-    if !resume {
-        if let Err(error) = rename_no_replace(root, work) {
-            return FlattenOutcome::Unmoved(format!("{}: {error}", normalize_path(work)));
+    pub fn payload(&self) -> &'a Path {
+        match self.phase {
+            FlattenPhase::Prepared => self.leaf,
+            FlattenPhase::Staged => self.staging.expect("staged leaf has a reservation"),
+            FlattenPhase::Published => self.destination,
         }
     }
-    let leaf_in_work = work.join(leaf_relative);
-    if !published {
-        if let Err(error) = rename_no_replace(&leaf_in_work, destination) {
-            // Keep the complete payload under work if exclusive publication fails.
-            return FlattenOutcome::Staged(format!(
-                "{} -> {}: {}",
-                normalize_path(&leaf_in_work),
-                normalize_path(destination),
-                error
-            ));
+
+    pub fn publish(&mut self) -> io::Result<()> {
+        use FlattenPhase::*;
+        if !self.leaf.starts_with(self.root) || self.leaf == self.root {
+            return Err(io::Error::other("flatten leaf is not below output root"));
         }
-    }
-    FlattenOutcome::Published {
-        cleanup_error: remove_empty_flatten_wrappers(work, &leaf_in_work).err(),
+        // Move only the leaf. A directory enumerator can hold it open
+        // with delete sharing and still prevent renaming its parent.
+        let prepared = self.phase == Prepared;
+        if prepared {
+            rename_no_replace(self.leaf, self.staging.unwrap_or(self.destination))?;
+            self.phase = if self.staging.is_some() { Staged } else { Published };
+        }
+        // On replay the published outer name is now the payload itself.
+        if self.staging.is_some() && self.phase == Published { return Ok(()); }
+        for directory in self.leaf.ancestors().skip(1) {
+            match fs::remove_dir(directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    // If the first wrapper is still intact, restore the
+                    // original layout without replacing a concurrent entry.
+                    if prepared && self.phase == Staged && Some(directory) == self.leaf.parent()
+                        && rename_no_replace(self.payload(), self.leaf).is_ok() {
+                        self.phase = Prepared;
+                    }
+                    return Err(error);
+                }
+            }
+            if directory == self.root { break; }
+        }
+        if self.phase == Staged {
+            rename_no_replace(self.payload(), self.destination)?;
+            self.phase = Published;
+        }
+        Ok(())
     }
 }
 
@@ -235,37 +246,6 @@ fn only_child_directory(dir: &Path) -> Option<PathBuf> {
     }
     first.metadata().ok()?.is_dir().then(|| first.path())
 }
-
-
-fn remove_empty_flatten_wrappers(work: &Path, leaf: &Path) -> Result<(), String> {
-    for directory in leaf.ancestors().skip(1) {
-        if !directory.starts_with(work) {
-            break;
-        }
-        match fs::remove_dir(directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(format!("{}: {}", normalize_path(directory), error));
-            }
-        }
-        if directory == work {
-            break;
-        }
-    }
-
-    Ok(())
-}
-
-fn normalize_path(path: &Path) -> String {
-    let text = path
-        .canonicalize()
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string();
-    crate::path_keys::normalize_windows_extended_prefix(text)
-}
-
 #[cfg(test)]
 #[path = "../../tests/unit/postprocess/tests.rs"]
 mod tests;

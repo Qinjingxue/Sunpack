@@ -1,38 +1,139 @@
-//! Stable CLI report envelope; nested objects use their native JSON representation.
-use super::{ArchiveResult, CommandResult, Language, failure_message, password_failure};
+//! One public envelope. Borrow the native receipts only while the session is writing.
+use super::{ArchiveResult, ArchiveSummary, CommandResult, InputError, Language, PasswordSources, failure_message, password_failure, watch};
 use serde::{Serialize, Serializer};
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Inputs {
+    Empty {},
+    Paths { paths: Arc<[PathBuf]> },
+    Scan { paths: Arc<[PathBuf]>, deep_detect: bool },
+    Extract(Box<ExtractInputs>),
+    Action { action: &'static str },
+    Startup { action: &'static str, startup_action: String },
+    Add {
+        action: &'static str, paths: Arc<[PathBuf]>, output_dir: Option<String>,
+        deep_detect: bool, recursive: bool,
+    },
+    Remove { action: &'static str, paths: Arc<[PathBuf]> },
+}
+
+#[derive(Serialize)]
+pub(super) struct ExtractInputs {
+    pub paths: Arc<[PathBuf]>,
+    pub common_root: Option<PathBuf>,
+    pub verbose: bool,
+    pub deep_detect: bool,
+    pub config_overrides: Overrides,
+}
+
+impl Serialize for super::Recursion {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Infinite => serializer.serialize_str("*"),
+            Self::Prompt => serializer.serialize_str("?"),
+            Self::Fixed(rounds) => serializer.collect_str(rounds),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct Overrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recursive_extract: Option<super::Recursion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub archive_cleanup_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flatten_single_directory: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub(super) enum Summary {
+    Empty {},
+    Interrupted { interrupted: bool, cleanup_complete: bool },
+    Busy { status: &'static str, conflicts: Vec<PathBuf> },
+    Scan { archive_count: usize, failed_count: usize, scan_error_count: usize, input_error_count: usize },
+    Edit { path: PathBuf, opened: bool },
+    Saved { added: bool },
+    Passwords {
+        user_password_count: usize, recent_password_count: usize, clipboard_password_count: usize,
+        builtin_password_count: usize, combined_password_count: usize,
+    },
+    Rule { valid: bool },
+    Config { config_path: PathBuf },
+    Doctor { checks: usize, ok: usize, warnings: usize, skipped: usize, failed: usize },
+    Started { running: bool, started: bool, generation: u64 },
+    Startup { enabled: bool, command: String },
+    Disabled { enabled: bool, changed: bool },
+    Status {
+        #[serde(flatten)]
+        status: Box<watch::Status>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        count: Option<usize>,
+    },
+    Reload(watch::Reload),
+    Added(Box<watch::RootChange<watch::Added>>),
+    Removed(Box<watch::RootChange<watch::Removed>>),
+    Roots { roots_path: PathBuf, count: usize },
+    Rebuild { rebuilt: bool },
+}
+
+pub(super) enum Items {
+    Empty,
+    Passwords(Box<PasswordSources>),
+    Scan(Box<ScanReport>),
+    Extract(Box<Extract>),
+    Config(serde_json::Value),
+    Validation(Vec<String>),
+    Checks(Vec<super::super::doctor::Check>),
+    Roots(Vec<PathBuf>),
+}
+
+pub(super) struct Extract {
+    pub archives: Vec<ArchiveResult>,
+    pub errors: Vec<InputError>,
+    pub language: Language,
+    pub cleanup_results: Vec<crate::pipeline::CleanupResult>,
+    pub passwords: PasswordSources,
+}
 
 impl Serialize for CommandResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut result = serializer.serialize_struct("CliCommandResult", 7)?;
         result.serialize_field("command", &self.command)?;
         result.serialize_field("inputs", &self.inputs)?;
-        if let Some(report) = &self.extract {
-            #[derive(Serialize)]
-            struct Summary<'a> {
-                #[serde(flatten)]
-                totals: &'a super::ExtractTotals,
-                cleanup_results: &'a [crate::pipeline::CleanupResult],
-                scan_failures: &'a [serde_json::Value],
-                password_retry_count: usize,
-            }
-            result.serialize_field("summary", &Summary {
-                totals: &report.totals, cleanup_results: &report.cleanup_results,
-                scan_failures: &report.scan_failures, password_retry_count: 0,
-            })?;
+        if let Items::Extract(output) = &self.items {
+            let mut counts = ArchiveSummary::collect(&output.archives, &output.errors, output.language, true);
+            counts.totals.cleanup_results = &output.cleanup_results;
+            result.serialize_field("summary", &counts.totals)?;
+            result.serialize_field("errors", &counts.errors)?;
+            result.serialize_field("items", &[output.passwords.item()])?;
+            result.serialize_field("tasks", &[counts.task])?;
         } else {
             result.serialize_field("summary", &self.summary)?;
+            result.serialize_field("errors", &self.errors)?;
+            match &self.items {
+                Items::Passwords(sources) => result.serialize_field("items", &[sources.item()])?,
+                Items::Scan(report) => result.serialize_field("items", report)?,
+                Items::Config(document) => result.serialize_field("items", std::slice::from_ref(document))?,
+                Items::Validation(errors) => {
+                    #[derive(Serialize)]
+                    struct Validation<'a> { ok: bool, errors: &'a [String] }
+                    result.serialize_field("items", &[Validation { ok: errors.is_empty(), errors }])?;
+                }
+                Items::Checks(checks) => result.serialize_field("items", checks)?,
+                Items::Roots(roots) => result.serialize_field("items", roots)?,
+                Items::Empty => result.serialize_field("items", &[(); 0])?,
+                Items::Extract(_) => unreachable!(),
+            }
+            result.serialize_field("tasks", &[(); 0])?;
         }
-        result.serialize_field("errors", &self.errors)?;
-        if let Some(sources) = &self.password_sources {
-            result.serialize_field("items", &[sources.item()])?;
-        } else if let Some(report) = &self.scan_report {
-            result.serialize_field("items", report)?;
-        } else {
-            result.serialize_field("items", &self.items)?;
-        }
-        result.serialize_field("tasks", self.extract.as_slice())?;
         result.serialize_field("logs", &self.logs)?;
         result.end()
     }

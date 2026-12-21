@@ -15,20 +15,18 @@ fn empty_operations() -> JournalPayload {
 
 #[test]
 fn journal_frontiers_do_not_revive_closed_streams() {
-    let runtime = runtime();
     let segment = Arc::new(JournalSegment { start: 2, path: unique_path("flush_retire") });
     let stream = segment.path.to_string_lossy().into_owned();
-    let owner = runtime.open(stream.clone()).unwrap();
-    runtime.seed(&stream, 1).unwrap();
-    let ticket = runtime.submit_append(owner.id(), Arc::clone(&segment), 2, empty_operations(), false).unwrap();
+    let owner = NativeJournalStream::open(stream.clone(), 1).unwrap();
+    let ticket = owner.submit_append(Arc::clone(&segment), 2, empty_operations(), false).unwrap();
+    assert!(NativeJournalStream::open(stream.clone(), 3).is_err());
     owner.close().unwrap();
 
-    assert!(runtime.request_flush(&ticket.stream, 2).is_err());
-    assert!(runtime.seed(&stream, 1).is_err());
-    assert!(!lock_state(&runtime.shared)
+    assert!(!lock_state(&SHARED)
         .streams
         .contains_key(stream.as_str()));
-    ticket.wait_for(TicketGoal::Durable).unwrap();
+    assert_eq!(ticket.stream.retired.get().unwrap().durable_seq, 2);
+    ticket.wait().unwrap();
     fs::remove_file(&segment.path).unwrap();
 }
 
@@ -39,33 +37,33 @@ fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
     struct Notify(mpsc::Sender<()>);
     impl Wake for Notify { fn wake(self: Arc<Self>) { self.0.send(()).unwrap(); } }
     for failed in [false, true] {
-        let shared = Arc::new(Shared::new());
-        let key: Arc<str> = "stream".into();
+        let shared = &*SHARED;
+        let key: Arc<str> = unique_path("retired").to_string_lossy().as_ref().into();
         let mut old = StreamState::new(Arc::clone(&key));
-        let mut ticket = NativeJournalTicket::new(Arc::clone(&shared), Arc::clone(&old.id), 1, TicketGoal::Durable);
+        let mut ticket = NativeJournalTicket { stream: Arc::clone(&old.id), seq: 1, goal: TicketGoal::Durable };
         old.frontier = StreamFrontier {
             written_seq: 1,
             written_bytes: 37,
             ..Default::default()
         };
-        let mut abandoned = NativeJournalTicket::new(Arc::clone(&shared), Arc::clone(&old.id), 2, TicketGoal::Durable);
+        let mut abandoned = NativeJournalTicket { stream: Arc::clone(&old.id), seq: 2, goal: TicketGoal::Durable };
         let (tx, rx) = mpsc::channel();
         let wake = Waker::from(Arc::new(Notify(tx)));
         let mut cx = Context::from_waker(&wake);
-        let mut state = lock_state(&shared);
+        let mut state = lock_state(shared);
         state.streams.insert(Arc::clone(&key), old);
         drop(state);
         let mut pending = Box::pin(ticket.wait_durable_append());
         assert!(pending.as_mut().poll(&mut cx).is_pending());
         assert!(Box::pin(abandoned.wait_durable_append()).as_mut().poll(&mut cx).is_pending());
-        let mut state = lock_state(&shared);
+        let mut state = lock_state(shared);
         let old = state.streams.get_mut(&key).unwrap();
         assert_eq!(old.durable_waiters.len(), 1);
         old.frontier.durable_seq = u64::from(!failed);
         old.frontier.error = failed.then(|| "old stream failed".into());
         publish_frontier(state, &key);
         rx.try_recv().expect("flush or failure wakes its pending append");
-        let mut state = lock_state(&shared);
+        let mut state = lock_state(shared);
         let mut next = StreamState::new(Arc::clone(&key));
         next.frontier = StreamFrontier {
             written_seq: 1,
@@ -74,58 +72,57 @@ fn retired_flush_tickets_keep_the_original_outcome_after_reopen() {
             error: (!failed).then(|| "new stream failed".into()),
             ..Default::default()
         };
-        state.streams.insert(key, next);
+        state.streams.insert(Arc::clone(&key), next);
         drop(state);
         assert_eq!(crate::pipeline::block_on(pending).map_err(|e| e.to_string()),
             if failed { Err("old stream failed".into()) } else { Ok(37) });
-        assert_eq!(ticket.wait_for(TicketGoal::Durable),
+        lock_state(shared).streams.remove(&key);
+        assert_eq!(ticket.wait().map_err(|error| error.to_string()),
             if failed { Err("old stream failed".into()) } else { Ok(37) });
     }
 }
 
 #[test]
 fn clean_flush_does_not_issue_another_physical_sync() {
-    let runtime = runtime();
     let segment = Arc::new(JournalSegment { start: 1, path: unique_path("clean_flush") });
     let next_segment = Arc::new(JournalSegment { start: 2, path: unique_path("dirty_flush") });
     let stream = segment.path.to_string_lossy().to_string();
-    let owner = runtime.open(stream.clone()).unwrap();
-    let ticket = runtime
-        .submit_append(owner.id(), Arc::clone(&segment), 1, empty_operations(), false)
+    let owner = NativeJournalStream::open(stream.clone(), 0).unwrap();
+    let ticket = owner
+        .submit_append(Arc::clone(&segment), 1, empty_operations(), false)
         .unwrap();
-    ticket.wait_for(TicketGoal::Written).unwrap();
+    ticket.wait().unwrap();
     owner
         .request_flush(1)
         .unwrap()
-        .wait_for(TicketGoal::Durable)
+        .wait()
         .unwrap();
     let first = {
-        let state = lock_state(&runtime.shared);
+        let state = lock_state(&SHARED);
         state.streams.get(stream.as_str()).unwrap().flush_calls
     };
     owner
         .request_flush(1)
         .unwrap()
-        .wait_for(TicketGoal::Durable)
+        .wait()
         .unwrap();
     let second = {
-        let state = lock_state(&runtime.shared);
+        let state = lock_state(&SHARED);
         state.streams.get(stream.as_str()).unwrap().flush_calls
     };
     assert_eq!(first, second);
-    runtime
+    owner
         .submit_append(
-            owner.id(),
             Arc::clone(&next_segment),
             2,
             empty_operations(),
             true,
         )
         .unwrap()
-        .wait_for(TicketGoal::Durable)
+        .wait()
         .unwrap();
     let third = {
-        let state = lock_state(&runtime.shared);
+        let state = lock_state(&SHARED);
         state.streams.get(stream.as_str()).unwrap().flush_calls
     };
     assert_eq!(third, second + 1);
@@ -136,17 +133,16 @@ fn clean_flush_does_not_issue_another_physical_sync() {
 
 #[test]
 fn seal_waits_for_durable_boundary_and_releases_segment() {
-    let runtime = runtime();
     let segment = Arc::new(JournalSegment { start: 1, path: unique_path("seal") });
     let stream = segment.path.to_string_lossy().to_string();
-    let owner = runtime.open(stream.clone()).unwrap();
-    let append = runtime
-        .submit_append(owner.id(), Arc::clone(&segment), 1, empty_operations(), false)
+    let owner = NativeJournalStream::open(stream.clone(), 0).unwrap();
+    let append = owner
+        .submit_append(Arc::clone(&segment), 1, empty_operations(), false)
         .unwrap();
-    append.wait_for(TicketGoal::Written).unwrap();
-    let seal = runtime.submit_seal(owner.id(), Arc::clone(&segment), 1).unwrap();
-    seal.wait_for(TicketGoal::Sealed).unwrap();
-    let state = lock_state(&runtime.shared);
+    append.wait().unwrap();
+    let seal = owner.submit_seal(Arc::clone(&segment), 1).unwrap();
+    seal.wait().unwrap();
+    let state = lock_state(&SHARED);
     let stream_state = state.streams.get(stream.as_str()).unwrap();
     assert!(stream_state.frontier.durable_seq >= 1);
     assert!(stream_state.frontier.sealed_seq >= 1);
@@ -158,7 +154,7 @@ fn seal_waits_for_durable_boundary_and_releases_segment() {
 
 #[test]
 fn queued_appends_batch_by_stream_and_share_flush_turns() {
-    let shared = Arc::new(Shared::new());
+    let shared = Shared::default();
     let (tx, rx) = mpsc::channel();
     let paths = [unique_path("writer_a"), unique_path("writer_b")];
     for path in &paths {
@@ -176,13 +172,13 @@ fn queued_appends_batch_by_stream_and_share_flush_turns() {
         lock_state(&shared).streams.insert(stream.id.key.clone(), stream);
     }
     drop(tx);
-    writer_loop(shared.clone(), rx);
+    writer_loop(&shared, rx);
 
     let state = lock_state(&shared);
     for stream in state.streams.values() {
         assert_eq!(stream.frontier.written_seq, 32);
         assert_eq!(stream.frontier.written_bytes, fs::metadata(stream.id.key.as_ref()).unwrap().len() - wal::FILE_HEADER_BYTES);
-        assert_eq!(stream.write_calls, 1);
+        assert_eq!(stream.write_batches, 1);
         assert!(stream.flush_ready());
     }
     drop(state);

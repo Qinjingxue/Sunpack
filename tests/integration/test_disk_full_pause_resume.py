@@ -72,8 +72,9 @@ def _volume_label(root):
 
 
 @contextmanager
-def _vhd(tmp_path, filesystem="ntfs"):
-    directory = Path(os.environ.get("SUNPACK_SPACE_TEST_VHD_DIR") or tmp_path).resolve()
+def _vhd(filesystem="ntfs"):
+    directory = Path(os.environ.get("SUNPACK_SPACE_TEST_VHD_DIR") or
+                     Path(__file__).resolve().parents[2] / ".cache" / "test-vhd").resolve()
     directory.mkdir(parents=True, exist_ok=True)
     # The partition must remain big enough for FAT32 after VHD alignment.
     image_mib = 64 if filesystem == "fat32" else VHD_MIB
@@ -81,7 +82,7 @@ def _vhd(tmp_path, filesystem="ntfs"):
         pytest.skip(f"not enough host space for a private {image_mib} MiB VHD and 32 MiB reserve")
     nonce = uuid.uuid4().hex
     label = f"SP{nonce[:9].upper()}"
-    image = directory / f"SP{nonce}.vhdx"
+    image = directory / f"SunPackTest_{os.getpid()}_{nonce}.vhdx"
     select = f'select vdisk file="{image}"'
     try:
         with _diskpart_lock():
@@ -194,7 +195,7 @@ def test_full_volumes_resume_independently(package, tmp_path):
     # path. Two inputs in one request force parallel-iterator dispatch on the
     # old implementation; a single input could run on the request thread.
     package.env["RAYON_NUM_THREADS"] = "1"
-    with _vhd(tmp_path) as a, _vhd(tmp_path) as b, _runtime(package):
+    with _vhd() as a, _vhd() as b, _runtime(package):
         archive_a, payload_a = _archive(a, "resume-a", 17)
         archive_b, payload_b = _archive(b, "resume-b", 29)
         filler_a, filler_b = _fill(a), _fill(b)
@@ -220,7 +221,7 @@ def test_cli_output_does_not_require_usn(package, tmp_path, filesystem, watching
     with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("wrapper/payload.txt", payload)
     package.configure(post_extract={"flatten_directory_name": "inner"})
-    with _vhd(tmp_path, filesystem) as root, _runtime(package):
+    with _vhd(filesystem) as root, _runtime(package):
         if watching:
             watched = tmp_path / "unrelated"
             watched.mkdir()
@@ -244,7 +245,7 @@ def test_cli_output_does_not_require_usn(package, tmp_path, filesystem, watching
 @pytest.mark.parametrize("stop", ["launcher-disconnect", "runtime-shutdown"])
 def test_full_disk_cancellation_removes_owned_output_without_freeing_space(package, tmp_path, stop):
     archive, _ = _archive(tmp_path, "interrupted", 37)
-    with _vhd(tmp_path) as root, _runtime(package) as owner:
+    with _vhd() as root, _runtime(package) as owner:
         output = root / "out"
         output.mkdir()
         filler = _fill(root)

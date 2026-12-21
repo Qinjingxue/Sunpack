@@ -3,7 +3,8 @@ use crate::event_log::NativeEventLog;
 use crate::pipeline::scheduling::current_task_identity;
 use crate::watch_journal::{JournalSegment, NativeJournalStream, NativeJournalTicket};
 use crate::watch_store::{NativeWatchOperations, NativeWatchState};
-use serde_json::Value;
+use crate::event_log::{history, TaskEvent};
+use crate::io::display_store::DisplayRecord;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -21,31 +22,12 @@ thread_local! {
 struct Deferred {
     journal: *const Journal,
     task: *const (),
-    tickets: PendingCommits,
+    tickets: Option<NativeJournalTicket>,
 }
 
 impl Deferred {
     fn owns(&self, journal: &Journal) -> bool {
         std::ptr::eq(self.journal, journal) && self.task == current_task_identity()
-    }
-}
-
-#[derive(Default)]
-pub(super) struct PendingCommits {
-    last: Option<NativeJournalTicket>,
-    durable: Option<NativeJournalTicket>,
-}
-
-impl PendingCommits {
-    fn push(&mut self, ticket: NativeJournalTicket) {
-        // One deferred scope belongs to one journal stream. The most recent
-        // durable append covers every earlier durability requirement.
-        if ticket.requires_durability() {
-            self.durable = None;
-        } else if self.last.as_ref().is_some_and(NativeJournalTicket::requires_durability) {
-            self.durable = self.last.take();
-        }
-        self.last = Some(ticket);
     }
 }
 
@@ -191,8 +173,7 @@ impl Journal {
             frontier.retirement = Some(retirement_boundary);
         }
         frontier.open = Some(OpenJournal {
-            stream: NativeJournalStream::open_seeded(key(&snapshot), frontier.seq)
-                .map_err(io::Error::other)?,
+            stream: NativeJournalStream::open(key(&snapshot), frontier.seq)?,
             segment: journal_segment(dir, segment_start),
         });
         Ok(frontier)
@@ -224,7 +205,7 @@ impl Journal {
         // Foreground work can append between flush and acquiring the lock.
         // Preserve the resident projection if that prefix cannot be flushed.
         active.stream.request_flush(frontier.seq)?.wait()?;
-        let released = frontier.open.take().unwrap().stream.close().map_err(io::Error::other);
+        let released = frontier.open.take().unwrap().stream.close();
         self.suspended.store(true, Ordering::Release);
         self.state.unload();
         released
@@ -265,16 +246,18 @@ impl Journal {
         &self.log
     }
 
-    pub(super) fn log(&self, value: Value) {
+    pub(super) fn log(&self, build: impl FnOnce(i64) -> io::Result<DisplayRecord>) {
         #[cfg(test)]
         if super::quiet_replay::now().is_some() { return; }
-        if self.log.write(value).is_err() {
+        if self.log.record(build).is_err() {
             let _ = self.rebuild_log();
         }
     }
 
-    pub(super) fn log_failure(&self, value: Value, failure: &crate::pipeline::Failure) {
-        if self.log.write_failure(value, failure).is_err() {
+    pub(super) fn task(&self, event: TaskEvent) {
+        #[cfg(test)]
+        if super::quiet_replay::now().is_some() { return; }
+        if self.log.shared().submit(event).is_err() {
             let _ = self.rebuild_log();
         }
     }
@@ -335,21 +318,18 @@ impl Journal {
         let ticket = DEFERRED.with(|slot| {
             let mut slot = slot.borrow_mut();
             if let Some(scope) = slot.as_mut().filter(|scope| scope.owns(self)) {
-                scope.tickets.push(ticket);
+                ticket.defer(&mut scope.tickets);
                 None
             } else { Some(ticket) }
         });
-        match ticket {
-            Some(ticket) => self.wait_commits(&ticket, None),
-            None => Ok(()),
-        }
+        self.wait_prepared(ticket)
     }
 
-    pub(super) fn prepare_waits<T>(&self, prepare: impl FnOnce() -> T) -> (T, PendingCommits) {
+    pub(super) fn prepare_waits<T>(&self, prepare: impl FnOnce() -> T) -> (T, Option<NativeJournalTicket>) {
         let scope = DeferredScope(DEFERRED.with(|slot| slot.replace(Some(Deferred {
             journal: self,
             task: current_task_identity(),
-            tickets: PendingCommits::default(),
+            tickets: None,
         }))));
         let result = prepare();
         let tickets = DEFERRED.with(|slot| slot.take().unwrap().tickets);
@@ -357,11 +337,9 @@ impl Journal {
         (result, tickets)
     }
 
-    pub(super) fn wait_prepared(&self, tickets: PendingCommits) -> io::Result<()> {
-        match tickets.last {
-            Some(last) => self.wait_commits(&last, tickets.durable.as_ref()),
-            None => Ok(()),
-        }
+    pub(super) fn wait_prepared(&self, ticket: Option<NativeJournalTicket>) -> io::Result<()> {
+        let Some(last) = ticket else { return Ok(()); };
+        self.account_commit(&last, last.wait())
     }
 
     // Prepare and apply a publication under the caller's gate. Only its WAL
@@ -371,10 +349,9 @@ impl Journal {
         -> impl std::future::Future<Output = io::Result<()>> + Send + '_ {
         let (prepared, tickets) = self.prepare_waits(prepare);
         async move {
-            let Some(mut last) = tickets.last else { return prepared; };
-            debug_assert!(tickets.durable.is_none() && last.requires_durability());
+            let Some(mut last) = tickets else { return prepared; };
             let written = last.wait_durable_append().await;
-            continuation.resume(&crate::pipeline::Cancellation::default()).await?;
+            continuation.enter(&crate::pipeline::Cancellation::default()).await?;
             let durable = self.account_commit(&last, written);
             prepared.and(durable)
         }
@@ -384,17 +361,13 @@ impl Journal {
     pub(super) fn wait_before_mutation(&self) -> io::Result<()> {
         let tickets = DEFERRED.with(|slot| slot.borrow_mut().as_mut()
             .filter(|scope| scope.owns(self))
-            .map(|scope| std::mem::take(&mut scope.tickets)).unwrap_or_default());
+            .and_then(|scope| scope.tickets.take()));
         self.wait_prepared(tickets)
     }
 
     pub(super) fn defer_waits<T>(&self, prepare: impl FnOnce() -> T) -> (T, io::Result<()>) {
         let (result, tickets) = self.prepare_waits(prepare);
         (result, self.wait_prepared(tickets))
-    }
-
-    fn wait_commits(&self, last: &NativeJournalTicket, durable: Option<&NativeJournalTicket>) -> io::Result<()> {
-        self.account_commit(last, last.wait_append(durable))
     }
 
     fn account_commit(&self, last: &NativeJournalTicket, result: io::Result<u64>) -> io::Result<()> {
@@ -576,7 +549,7 @@ impl Journal {
     fn record_checkpoint_error(&self, error: io::Error) -> io::Result<()> {
         // The sealed WAL remains replayable. Keep it until a durable
         // snapshot is published, even if snapshot publication must retry.
-        self.log(serde_json::json!({"event":"watch_checkpoint_failed","error":error.to_string()}));
+        self.log(history!("watch_checkpoint_failed", error: error.to_string()));
         ensure_healthy(&self.frontier.lock().unwrap())
     }
 }

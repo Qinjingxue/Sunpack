@@ -1029,13 +1029,6 @@ constexpr Message ui_messages[] = {
         "監視フォルダー",
         "모니터링 폴더",
     }},
-    {"rootsEmpty", {
-        "请至少输入一个目录。",
-        "Enter at least one folder.",
-        "請至少輸入一個資料夾。",
-        "フォルダーを 1 つ以上入力してください。",
-        "폴더를 하나 이상 입력하세요.",
-    }},
     {"rootsLineInvalid", {
         "监控目录格式为 输入 | 输出 | deep_detect | initial_scanned | recursive | enabled",
         "Expected input | output | deep_detect | initial_scanned | recursive | enabled.",

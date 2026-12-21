@@ -1365,75 +1365,75 @@ fn primary_numbered_volume(filename: &str, regexes: &RelationRegexes) -> Option<
         })
 }
 
-/// Return the exact split-family identities a path can participate in.
-///
-/// This is the sole naming seam exposed to the filesystem scanner. The
-/// scanner may retain a size-rejected row when one of these identities has a
-/// normally accepted anchor; relations still decides whether the resulting
-/// group is a valid archive.
-pub(crate) fn relations_size_filter_split_family_keys(path: &str) -> Vec<String> {
+// One stem can anchor more than one numbering scheme (notably .zip).
+// Keep one normalized key per stem and combine its eligible families.
+const SIZE_ARCHIVE_NUMERIC: u8 = 1;
+const SIZE_ZIP_ZERO: u8 = 1 << 1;
+const SIZE_ZIP_SPANNED: u8 = 1 << 2;
+const SIZE_RAR_OLD: u8 = 1 << 3;
+const SIZE_RAR_PART: u8 = 1 << 4;
+const SIZE_PLAIN_NUMERIC: u8 = 1 << 5;
+const SIZE_PART_NUMBERED: u8 = 1 << 6;
+
+/// The scanner can retain a size-rejected row when one of these exact
+/// families has an accepted anchor. Relations still validates the layout.
+pub(crate) fn size_filter_families(path: &str) -> impl Iterator<Item = (String, u8)> + '_ {
     let path = basename(path);
     let (base, ext) = split_ext(path);
-    let canonical = [".7z", ".zip", ".zipx", ".rar"]
-        .into_iter()
-        .find(|candidate| ext.eq_ignore_ascii_case(candidate));
-    if canonical.is_none() && !may_have_size_deferred_split_identity(path) {
-        return Vec::new();
-    }
-    let mut keys = Vec::new();
-    if let Some(parsed) = parse_relation_numbered_volume(path) {
-        let scheme = match parsed.style {
-            "rar_part" | "rar_sfx_part" => "rar:part",
-            "rar_oldstyle" => "rar:oldstyle",
-            "zip_spanned" => "zip:spanned",
-            "zip_zero_numbered" => "zip:zero-numbered",
-            "numeric_suffix" => "archive:numeric",
-            "plain_numeric_suffix" => "generic:numeric",
-            other => other,
-        };
-        keys.push(split_size_family_key(scheme, &parsed.prefix));
-    }
-
-    // Canonical heads/tails do not themselves carry a numeric suffix, but
-    // they can anchor these exact filename families.
-    match canonical {
-        Some(".7z") => keys.push(split_size_family_key("archive:numeric", path)),
-        Some(".zip") => {
-            keys.push(split_size_family_key("archive:numeric", path));
-            keys.push(split_size_family_key("zip:zero-numbered", path));
-            keys.push(split_size_family_key("zip:spanned", base));
-        }
-        Some(".zipx") => keys.push(split_size_family_key("zip:spanned", base)),
-        Some(".rar") => {
-            keys.push(split_size_family_key("archive:numeric", path));
-            keys.push(split_size_family_key("rar:oldstyle", base));
-        }
-        _ => {}
-    }
-    keys
+    let (full, stem) = if ext.eq_ignore_ascii_case(".7z") {
+        (SIZE_ARCHIVE_NUMERIC, 0)
+    } else if ext.eq_ignore_ascii_case(".zip") {
+        (SIZE_ARCHIVE_NUMERIC | SIZE_ZIP_ZERO, SIZE_ZIP_SPANNED)
+    } else if ext.eq_ignore_ascii_case(".zipx") {
+        (0, SIZE_ZIP_SPANNED)
+    } else if ext.eq_ignore_ascii_case(".rar") {
+        (SIZE_ARCHIVE_NUMERIC, SIZE_RAR_OLD)
+    } else {
+        (0, 0)
+    };
+    let numbered = if (full | stem) != 0 {
+        // A canonical .7z extension is not itself a volume number.
+        has_numbered_suffix(base)
+    } else {
+        has_numbered_suffix(path) && may_have_size_deferred_split_identity(path)
+    };
+    let numbered = numbered.then(|| primary_numbered_volume(path, &regex_cache().acquire()))
+        .flatten().map(|parsed| {
+            let family = match parsed.style {
+                "rar_part" | "rar_sfx_part" => SIZE_RAR_PART,
+                "rar_oldstyle" => SIZE_RAR_OLD,
+                "zip_spanned" => SIZE_ZIP_SPANNED,
+                "zip_zero_numbered" => SIZE_ZIP_ZERO,
+                "numeric_suffix" => SIZE_ARCHIVE_NUMERIC,
+                "plain_numeric_suffix" => SIZE_PLAIN_NUMERIC,
+                "part_numbered" => SIZE_PART_NUMBERED,
+                _ => unreachable!("unknown numbering style"),
+            };
+            (case_key(&parsed.prefix), family)
+        });
+    numbered.into_iter().chain([(path, full), (base, stem)].into_iter()
+        .filter_map(|(name, family)| (family != 0).then(|| (case_key(name), family))))
 }
 
 fn may_have_size_deferred_split_identity(name: &str) -> bool {
-    // Without a numeral, the numbered parser cannot yield a family.
-    if !has_numbered_suffix(name) { return false; }
-    let name = name.to_ascii_lowercase();
     let suffix = name.rsplit('.').next().unwrap_or_default();
-    if (suffix.len() == 3 || suffix.len() == 4) && suffix.as_bytes().iter().all(u8::is_ascii_digit)
-    {
+    // The numbering parser accepts any positive width, e.g. x.7z.1.
+    if !suffix.is_empty() && suffix.as_bytes().iter().all(u8::is_ascii_digit) {
         return true;
     }
     if suffix.len() >= 3
-        && matches!(suffix.as_bytes().first(), Some(b'z' | b'r'))
+        && matches!(suffix.as_bytes().first(), Some(b'z' | b'r' | b'Z' | b'R'))
         && suffix.as_bytes()[1..].iter().all(u8::is_ascii_digit)
     {
         return true;
     }
     if suffix.len() >= 4
-        && suffix.starts_with("zx")
+        && suffix.as_bytes()[..2].eq_ignore_ascii_case(b"zx")
         && suffix.as_bytes()[2..].iter().all(u8::is_ascii_digit)
     {
         return true;
     }
+    let name = name.to_ascii_lowercase();
     let has_family_token = ["7z", "zip", "rar", "exe"]
         .iter()
         .any(|token| name.contains(token));
@@ -1448,11 +1448,6 @@ fn may_have_size_deferred_split_identity(name: &str) -> bool {
         let end = tail.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(tail.len());
         tail[..end].parse::<u32>().is_ok_and(|number| number > 0)
     })
-}
-
-fn split_size_family_key(scheme: &str, prefix: &str) -> String {
-    // Both standard heads and numbered prefixes come from a basename.
-    format!("{}\u{001f}{}", scheme, case_key(prefix))
 }
 
 fn has_numbered_suffix(filename: &str) -> bool {

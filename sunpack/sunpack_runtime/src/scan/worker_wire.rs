@@ -1,7 +1,6 @@
 //! Binary worker frames. The matching C++ codec is internal/worker_wire.hpp.
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{fmt, io};
 
 #[derive(Debug)]
@@ -37,18 +36,18 @@ impl<'a> Decoder<'a> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, depth: 0 }
     }
-    pub fn routing_job_id(&mut self) -> Result<String, Error> {
+    pub fn routing_text(&mut self, field: &str) -> Result<&'a str, Error> {
         if self.byte()? != 10 {
             return Err(invalid("worker object expected"));
         }
         while self.data.first() != Some(&0) {
             let key = <&str>::deserialize(&mut *self)?;
-            if key == "job_id" {
-                return String::deserialize(&mut *self);
+            if key == field {
+                return <&str>::deserialize(&mut *self);
             }
             de::IgnoredAny::deserialize(&mut *self)?;
         }
-        Err(invalid("worker job_id missing"))
+        Err(Error(format!("worker {field} missing")))
     }
     fn take(&mut self, count: usize) -> Result<&'a [u8], Error> {
         if count > self.data.len() {
@@ -145,13 +144,13 @@ impl<'de> MapAccess<'de> for &mut Decoder<'de> {
     }
 }
 
-pub(crate) fn encode_worker_frame(value: &Value) -> io::Result<Vec<u8>> {
-    if !value.is_object() {
-        return Err(protocol_error("worker object expected"));
-    }
-    let mut frame = Vec::with_capacity(1024);
+pub(crate) fn encode_worker_frame(value: &impl serde::Serialize) -> io::Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(96);
     frame.extend_from_slice(&HEADER);
     request::encode(&mut frame, value)?;
+    if frame.get(HEADER.len()) != Some(&10) {
+        return Err(protocol_error("worker object expected"));
+    }
     finish_frame(&mut frame, false)?;
     Ok(frame)
 }
@@ -198,7 +197,7 @@ impl NativeWorkerFrameDecoder {
     pub(crate) fn feed(
         &mut self,
         mut data: &[u8],
-        mut dispatch: impl FnMut(super::worker_event::WorkerFrame) -> io::Result<()>,
+        mut dispatch: impl FnMut(super::worker_event::WorkerFrame<'_>) -> io::Result<()>,
     ) -> io::Result<()> {
         use super::worker_event::parse_worker_transport_event;
 
@@ -226,9 +225,9 @@ impl NativeWorkerFrameDecoder {
             self.pending.extend_from_slice(&data[..count]);
             data = &data[count..];
             if self.pending.len() == size {
-                // Drop the backing allocation before dispatch or an idle wait.
-                let frame = parse_worker_transport_event(&std::mem::take(&mut self.pending))?;
-                dispatch(frame)?;
+                // A borrowed event lives only through this call. Do not retain
+                // the peak frame allocation while the worker is idle.
+                dispatch(parse_worker_transport_event(&std::mem::take(&mut self.pending))?)?;
             }
         }
         Ok(())
@@ -245,3 +244,6 @@ impl NativeWorkerFrameDecoder {
 #[cfg(test)]
 #[path = "../../tests/unit/scan/worker_wire/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::decode_request;

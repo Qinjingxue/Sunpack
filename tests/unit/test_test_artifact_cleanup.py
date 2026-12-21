@@ -7,7 +7,7 @@ import subprocess
 import uuid
 
 
-def test_vhd_cleanup_recovers_current_and_legacy_names_only(tmp_path, repo_root):
+def test_vhd_cleanup_preserves_active_sessions_and_unrelated_images(tmp_path, repo_root):
     # Existing disk-full tests clean up through their finally blocks, so they
     # cannot detect a naming mismatch in the recovery path after a hard kill.
     # Run that real recovery function with only disk dismount mocked out.
@@ -15,15 +15,20 @@ def test_vhd_cleanup_recovers_current_and_legacy_names_only(tmp_path, repo_root)
         return "'" + str(value).replace("'", "''") + "'"
 
     root = tmp_path / "test artifacts 中文"
-    nested = root / "nested"
-    nested.mkdir(parents=True)
+    root.mkdir()
     external = tmp_path / "custom vhd directory"
     external.mkdir()
-    current = nested / f"SP{uuid.uuid4().hex[:12]}.vhdx"
-    legacy = root / "space-interrupted.vhdx"
-    custom = external / f"SP{uuid.uuid4().hex[:12]}.vhdx"
-    unrelated = [nested / name for name in ("personal.vhdx", "SP01234.vhdx", "SPnot-a-test00.vhdx")]
-    for path in [current, legacy, custom, *unrelated]:
+    # A finished process gives us a genuine owner PID whose lifetime is over.
+    with subprocess.Popen(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "exit 0"]) as owner:
+        assert owner.wait(timeout=30) == 0
+    current = root / f"SunPackTest_{owner.pid}_{uuid.uuid4().hex}.vhdx"
+    custom = external / f"SunPackTest_{owner.pid}_{uuid.uuid4().hex}.vhdx"
+    unrelated = [
+        root / f"SunPackTest_{os.getpid()}_{uuid.uuid4().hex}.vhdx",
+        root / "personal.vhdx", root / "space-other.vhdx",
+        external / f"SunPackTest_{owner.pid}_other.vhdx",
+    ]
+    for path in [current, custom, *unrelated]:
         path.write_bytes(b"not a mounted disk")
     result_path = tmp_path / "dismounted.json"
     harness = tmp_path / "cleanup.ps1"
@@ -51,7 +56,7 @@ if ($script:CleanupFailures) {{ throw 'Cleanup failed' }}
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert set(json.loads(result_path.read_text(encoding="utf-8-sig"))) == {
-        str(current), str(legacy), str(custom),
+        str(current), str(custom),
     }
-    assert not any(path.exists() for path in (current, legacy, custom))
+    assert not any(path.exists() for path in (current, custom))
     assert all(path.exists() for path in unrelated)

@@ -1,5 +1,7 @@
 use super::super::{scheduling::Scheduler, Origin};
 use super::*;
+use crate::scan::worker_wire::decode_request;
+use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -37,8 +39,8 @@ fn native_worker_accepts_chunked_request_then_an_ordinary_request() {
             };
             assert_eq!(small_request(&request)?.is_some(), count == 1);
             let result = process.submit(request, &cancellation, WorkerUpdates::None, |_| {}).await?;
-            assert_eq!(result.summary["status"], "ok", "{}", result.summary);
-            assert_eq!(result.summary["archive_type"], "gzip");
+            assert_eq!(result.status, "ok", "{}", result.message);
+            assert_eq!(result.archive_type, "gzip");
         }
         Ok::<_, io::Error>(())
     });
@@ -82,7 +84,7 @@ fn native_extraction_requests_inventory_rows_only_for_recursion() {
             };
             let mut frame = process.submit(request, &cancellation, WorkerUpdates::None, |_| {}).await?;
             std::fs::remove_dir_all(output)?;
-            assert_eq!(frame.summary["status"], "ok", "{}", frame.summary);
+            assert_eq!(frame.status, "ok", "{}", frame.message);
             let manifest = frame.take_manifest().expect("verified output");
             assert_eq!(manifest.records().is_some(), output_inventory);
             if output_inventory {
@@ -218,13 +220,11 @@ fn slow_ready_shares_waiters_cancellation_and_startup_mode_without_host_slots() 
         assert_eq!(state.startup_mode, Some(ProcessMode::High));
     }
     process.test_event(json!({
-        "type": "worker_ready", "process_mode": "normal", "process_mode_applied": true,
+        "type": "worker_ready", "mode": "normal", "applied": true,
         "thread_capacity": 7,
     }));
     let mode_write = writing.recv_timeout(timeout).unwrap();
-    assert_eq!(mode_write, encode_worker_frame(&json!({
-        "worker_command": "set_process_mode", "mode": "high",
-    })).unwrap());
+    assert_eq!(decode_request(&mode_write), json!({"worker_command": "set_process_mode", "mode": "high"}));
     assert!(!process.shared.state.lock().unwrap().ready);
     let (during_mode, mode_finished) = foreground(&scheduler, 5);
     let mode_responsive = mode_finished.recv_timeout(timeout);
@@ -480,10 +480,7 @@ fn job_protocol_errors_cancel_once_and_wait_for_native_completion() {
         assert!(mailbox.updates.lock().unwrap().result.is_none());
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         let cancel = writing.recv_timeout(Duration::from_secs(10)).unwrap();
-        let expected = encode_worker_frame(
-            &json!({"worker_command": "cancel", "job_id": "bad"}),
-        ).unwrap();
-        assert_eq!(cancel, expected);
+        assert_eq!(decode_request(&cancel), json!({"worker_command": "cancel", "job_id": "bad"}));
         // Neither repeated broken events nor user cancellation duplicate it.
         dispatch(&process.shared, malformed);
         cancellation.cancel();
@@ -502,7 +499,7 @@ fn job_protocol_errors_cancel_once_and_wait_for_native_completion() {
         drop(waiting);
         drop(process);
         let shutdown = encode_worker_frame(&json!({"worker_command": "shutdown"})).unwrap();
-        assert_eq!(*bytes.lock().unwrap(), [expected, shutdown].concat());
+        assert_eq!(*bytes.lock().unwrap(), [cancel, shutdown].concat());
     }
 }
 
@@ -571,13 +568,11 @@ fn blocked_submit_and_cancel_release_the_only_host_slot_and_drain_in_order() {
         "cancellation returned before native job_finished",
     );
     assert_eq!(submitted, expected);
-    let expected_cancel =
-        encode_worker_frame(&json!({"worker_command": "cancel", "job_id": "slow"})).unwrap();
-    assert_eq!(cancel, expected_cancel);
+    assert_eq!(decode_request(&cancel), json!({"worker_command": "cancel", "job_id": "slow"}));
     let shutdown = encode_worker_frame(&json!({"worker_command": "shutdown"})).unwrap();
     assert_eq!(
         *bytes.lock().unwrap(),
-        [expected, expected_cancel, shutdown].concat(),
+        [expected, cancel, shutdown].concat(),
     );
     assert!(shared.state.lock().unwrap().writes.is_empty());
     assert_eq!(
@@ -672,7 +667,7 @@ fn worker_transport_diagnostic_survives_unrelated_results() {
     let history = pump_stderr(io::Cursor::new(text.as_bytes()));
     finish(&shared, "unrelated", false);
     let frame = job.updates.lock().unwrap().result.take().unwrap().unwrap();
-    assert!(frame.summary.get("stderr_tail").is_none());
+    assert!(frame.message.is_empty());
 
     // Structured errors use the regular worker frame and keep the entire
     // message, even when a child process could not report it through stderr.

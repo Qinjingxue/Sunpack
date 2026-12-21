@@ -1,4 +1,5 @@
 use super::*;
+use crate::event_log::TaskKind;
 use super::super::crash_boundaries::{kill_test_journal_owner, wait_for_test_process_death};
 
 #[test]
@@ -53,8 +54,7 @@ fn reentrant_output_waits_for_its_own_wal_and_restores_completion() {
         assert!(failed.is_err());
     });
     // Neither nested scope may replace the completion's mixed durability prefix.
-    assert!(outer.durable.is_some());
-    assert!(!outer.last.as_ref().unwrap().requires_durability());
+    assert_eq!(outer.as_ref().unwrap().durable_through(), 1);
     journal.wait_prepared(outer).unwrap();
     assert!(DEFERRED.with(|slot| slot.borrow().is_none()));
     drop(journal);
@@ -116,8 +116,8 @@ fn configured_retention_applies_before_first_writer_pass() {
     let old = utc_us() - 10 * DAY_US;
     {
         let mut store = Store::open(path.clone()).unwrap();
-        let row = serde_json::json!({"event":"done", "path":"old.zip", "ts":old as f64 / 1_000_000.0});
-        store.append(&crate::io::display_store::HistoryRecord::new(&row, old, &row).unwrap()).unwrap();
+        let row = TaskEvent { ts: old as f64 / 1_000_000.0, ..TaskEvent::new(TaskKind::Done, "old.zip") };
+        store.append(&crate::io::display_store::DisplayRecord::task(&row, "old", None).unwrap()).unwrap();
         store.publish().unwrap();
     }
     for (days, expected) in [(30, 1), (7, 0)] {
@@ -137,13 +137,13 @@ fn configured_retention_applies_before_first_writer_pass() {
 #[test]
 fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
     use super::super::{admission_tests::audit_scheduler, CandidateAdmission};
-    use crate::watch_store::Cursor;
     use std::collections::BTreeMap;
 
     const CHILD: &str = "SUNPACK_JOURNAL_CRASH_CHILD";
     const PHASE: &str = "SUNPACK_JOURNAL_CRASH_PHASE";
-    let before = Cursor { journal_id: 3, next_usn: 41 };
-    let after = Cursor { next_usn: 42, ..before };
+    let before = (3, 41);
+    let after = (3, 42);
+    let other = (u64::MAX, 97);
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
         let dir = base.join("state");
@@ -158,13 +158,14 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
             Ok(operations)
         }).unwrap();
         let input = base.join("input");
-        let mut observe = |name: &str, cursor| {
+        let other_volume = crate::filesystem::resolve_output_volume_key(input.to_str().unwrap()).unwrap();
+        let mut observe = |name: &str, cursors| {
             let path = input.join(name);
             fs::write(&path, name.as_bytes()).unwrap();
             scheduler.enqueue(&key(&input), path.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
-            scheduler.persist_candidates(BTreeMap::from([("volume".into(), cursor)]), true).unwrap();
+            scheduler.persist_candidates(cursors, true).unwrap();
         };
-        observe("earlier.zip", before);
+        observe("earlier.zip", BTreeMap::from([("volume".into(), before), (other_volume, other)]));
         let phase = std::env::var(PHASE).unwrap();
         // Hold SHARE_DELETE closed only in the published/pre-retirement
         // case. Snapshot publication succeeds while its covered WAL stays.
@@ -182,7 +183,7 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
             assert!(!dir.join("state.snapshot").exists());
         }
         // Exercise the actual admission transaction following the checkpoint.
-        observe("trial.zip", after);
+        observe("trial.zip", BTreeMap::from([("volume".into(), after)]));
         assert_eq!(journal.frontier_seq_for_test(), 3);
         wait_for_test_process_death();
     }
@@ -196,10 +197,12 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
         kill_test_journal_owner(module_path!(), "hard_process_death_replays_checkpoint_and_retirement_boundaries", |command| {
             command.env(CHILD, &base.0).env(PHASE, phase);
         });
+        let other_volume = crate::filesystem::resolve_output_volume_key(base.0.join("input").to_str().unwrap()).unwrap();
         for _ in 0..2 {
             let journal = Journal::open(&dir, 7).unwrap();
             assert_eq!(journal.state().password_generation(), 1, "{phase}");
             assert_eq!(journal.state().watch_cursor("volume"), Some(after));
+            assert_eq!(journal.state().watch_cursor(&other_volume), Some(other));
             assert!(journal.state().pending_by_key(&earlier).is_some());
             assert_eq!(journal.state().pending_by_key(&source).unwrap().baseline.size, b"trial.zip".len() as u64);
             assert!(journal.state().active_output_keys().is_empty());
@@ -222,6 +225,12 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
             assert!(journal.state().pending_by_key(&earlier).is_some());
             assert!(journal.state().pending_by_key(&source).is_none());
             assert_eq!(fs::metadata(path).unwrap().len(), crate::wal::FILE_HEADER_BYTES);
+            // Remaining pending work keeps its own volume, even with no configured roots.
+            journal.commit(true, |state| Ok(state.scope_retirement_operations(&[]))).unwrap();
+            drop(journal);
+            let journal = Journal::open(&dir, 7).unwrap();
+            assert_eq!(journal.state().watch_cursor("volume"), None);
+            assert_eq!(journal.state().watch_cursor(&other_volume), Some(other));
         }
     }
 }
@@ -243,8 +252,7 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
         let path = dir.join("events.json");
         let source = dir.join("disguised.bin");
         let interrupted = dir.join("interrupted.zip");
-        journal.log(json!({"event":"pipeline_sources_claimed","owner":"interrupted",
-            "group":{"path":interrupted,"members":[interrupted]}}));
+        journal.task(TaskEvent::claim("interrupted", &interrupted, &[&interrupted]));
         journal.event_log().flush().unwrap();
         let live = project(&binary, &path, "", "", "", "");
         let rows = live["rows"].as_array().unwrap();
@@ -255,7 +263,7 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
         // path still fsyncs its WAL when the display writer cannot publish.
         // Leave a staged history append on disk at the same time.
         let _held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
-        journal.log(json!({"event":"done","path":dir.join("unpublished.zip"),"owner":"unpublished"}));
+        journal.task(TaskEvent::fixture(TaskKind::Done, "unpublished", dir.join("unpublished.zip")));
         journal.event_log().flush().unwrap_err();
         journal.commit(true, |_| {
             let mut operations = NativeWatchOperations::empty();
@@ -273,13 +281,15 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
     let source = dir.0.join("disguised.bin");
     let member = dir.0.join("disguised.002");
     let journal = Journal::open(&dir.0, 7).unwrap();
-    journal.log(json!({"event":"pipeline_sources_claimed","owner":"completed",
-        "group":{"path":source,"name":"retained.rar","members":[source,member]}}));
+    journal.task(TaskEvent::claim("completed", &source, &[&source, &member]));
     // A live rebuild must preserve the in-flight claim until completion
     // supplies the history row with both physical members.
     assert!(journal.rebuild_log().unwrap());
-    journal.log(json!({"event":"done","owner":"completed","path":source,"output_dirs":["previous-output"]}));
-    journal.log(json!({"event":"failed_terminal","owner":"failed","path":dir.0.join("failed.zip")}));
+    journal.task(TaskEvent {
+        output: Some("previous-output".into()),
+        ..TaskEvent::fixture(TaskKind::Done, "completed", &source)
+    });
+    journal.task(TaskEvent::fixture(TaskKind::FailedTerminal, "failed", dir.0.join("failed.zip")));
     journal.event_log().flush().unwrap();
     drop(journal);
     let previous = project(&binary, &path, "", "", "", "");
@@ -328,8 +338,7 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
 
     let journal = Journal::open(&dir.0, 7).unwrap();
     let running = dir.0.join("running.zip");
-    journal.log(json!({"event":"pipeline_sources_claimed","owner":"running",
-        "group":{"path":running,"members":[running]}}));
+    journal.task(TaskEvent::claim("running", &running, &[&running]));
     assert!(journal.rebuild_log().unwrap());
     let rebuilt = project(&binary, &path, "", "", "", "");
     let rows = rebuilt["rows"].as_array().unwrap();
@@ -447,7 +456,7 @@ fn display_flush_failure_does_not_replace_durable_journal_result() {
     let saved = dir.join("events.saved");
     fs::rename(&manifest, &saved).unwrap();
     fs::create_dir(&manifest).unwrap();
-    journal.log(serde_json::json!({"event":"service_reload_skipped","reason":"test"}));
+    journal.log(history!("service_reload_skipped", reason: "test"));
     journal.commit(true, |_| Ok(NativeWatchOperations::password_generation(2, "two".into()))).unwrap();
     assert!(journal.flush().is_ok());
     assert!(journal.log.error().is_some());
@@ -544,14 +553,14 @@ fn observer_filter_waits_for_output_publication_without_advancing_the_journal() 
     }).unwrap();
     assert_eq!(filtered.recv_timeout(Duration::from_secs(5)).unwrap(), vec![directory.clone()]);
     worker.join().unwrap();
-    assert!(journal.state().watch_cursors().is_empty());
+    assert_eq!(journal.frontier_seq_for_test(), 0);
     drop(journal);
     let journal = Journal::open(&state_directory, 7).unwrap();
     let mut paths = vec![output.join("nested.blob"), physical.join("nested.blob")];
     journal.filter_owned_events(&mut paths, &directory);
     assert_eq!(paths.len(), 2);
     assert!(journal.state().active_output_keys().is_empty());
-    assert!(journal.state().watch_cursors().is_empty());
+    assert_eq!(journal.frontier_seq_for_test(), 0);
     drop(journal);
     fs::remove_dir(alias).unwrap();
     fs::remove_dir_all(directory).unwrap();

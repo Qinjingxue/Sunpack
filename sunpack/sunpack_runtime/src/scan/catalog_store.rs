@@ -14,12 +14,12 @@ use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct Stamp {
     pub identity: String,
     pub depth: Option<usize>,
-    pub excluded: Vec<String>,
-    pub cursor: Option<(String, u64, i64)>,
+    pub excluded: super::scope::ExcludedSubtrees,
+    pub cursor: (String, u64, i64),
 }
 #[derive(Deserialize)]
 struct Delta {
@@ -28,15 +28,32 @@ struct Delta {
     pub rows: Vec<StoredRow>,
     pub stamp: Option<Stamp>,
 }
-#[derive(Deserialize)]
+// The catalog is a private, versioned MessagePack stream. Serialize a fixed
+// sequence and never duplicate an accepted generation in an output snapshot.
+// A later ordinary observation can diverge from the original output receipt.
+#[derive(Serialize, Deserialize)]
 struct StoredRow {
     path: String,
     is_dir: bool,
     size: Option<u64>,
     mtime_ns: Option<u64>,
-    observed: Option<Box<NativeWatchObservation>>,
-    generated: Option<Box<FileBaseline>>,
+    observed: Option<FileBaseline>,
+    generated: Option<FileBaseline>,
+    shared: bool,
 }
+
+impl Serialize for CatalogRowView<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Self(key, row, generated) = *self;
+        let observed = row.observation.as_ref().map(|o| o.baseline);
+        let shared = observed.is_some() && observed.as_ref() == generated;
+        StoredRow {
+            path: row.path(key), is_dir: row.is_dir(), size: row.size(), mtime_ns: row.mtime_ns(),
+            observed, generated: if shared { None } else { generated.copied() }, shared,
+        }.serialize(serializer)
+    }
+}
+
 impl StoredRow {
     fn insert(self, catalog: &mut ScopeCatalog) {
         let key: Arc<str> = Arc::from(path_key(&self.path));
@@ -46,9 +63,12 @@ impl StoredRow {
             size: self.size,
             mtime_ns: self.mtime_ns,
             ..DirectoryEntryRecord::default()
-        }, CatalogInput::Replay(self.observed));
-        if let Some(baseline) = self.generated {
-            catalog.set_generated(&key, *baseline);
+        }, CatalogInput::Replay(self.observed.map(|baseline| Box::new(NativeWatchObservation {
+            baseline, quiet: Default::default(),
+        }))));
+        let generated = if self.shared { self.observed } else { self.generated };
+        if let Some(baseline) = generated {
+            catalog.set_generated(&key, baseline);
         } else {
             catalog.generated.remove(key.as_ref());
         }
@@ -200,13 +220,9 @@ impl CatalogStore {
                 store.wal_bytes = 0;
             }
         }
-        store.handle = Some(
-            NativeJournalStream::open_seeded(
-                store.segment.path.to_string_lossy().into_owned(),
-                store.seq,
-            )
-            .map_err(io::Error::other)?,
-        );
+        store.handle = Some(NativeJournalStream::open(
+            store.segment.path.to_string_lossy().into_owned(), store.seq,
+        )?);
         Ok(store)
     }
     pub fn append(&mut self, delta: DeltaView<'_>) -> io::Result<()> {
@@ -220,10 +236,7 @@ impl CatalogStore {
             return Err(wal::invalid(error));
         }
         self.edits += delta.rows.len() + delta.removed.len() + 1;
-        let cursor_barrier = delta
-            .stamp
-            .as_ref()
-            .is_some_and(|stamp| stamp.cursor.is_some());
+        let cursor_barrier = delta.stamp.is_some();
         if let Some(stamp) = delta.stamp {
             self.stamps.insert(delta.scope.to_owned(), stamp);
         }
@@ -281,7 +294,9 @@ impl CatalogStore {
         let temp = self.folder.join("catalog.snapshot.bin.tmp");
         let snapshot = (|| {
             let mut file = File::create(&temp)?;
-            let bytes = wal::write_snapshot(&mut file, Kind::CatalogSnapshot, self.seq, &view)?;
+            let bytes = wal::write_snapshot(&mut file, Kind::CatalogSnapshot, self.seq, |out| {
+                rmp_serde::encode::write(out, &view).map_err(wal::invalid)
+            })?;
             file.sync_all()?;
             drop(file);
             // Publish only after the older WAL is durable. Serialization and
@@ -293,17 +308,14 @@ impl CatalogStore {
         if snapshot.is_err() { let _ = fs::remove_file(&temp); }
         let snapshot_bytes = snapshot?;
         if let Some(handle) = self.handle.take() {
-            handle.close().map_err(io::Error::other)?;
+            handle.close()?;
         }
         let wal = &self.segment.path;
         if let Err(error) = fs::remove_file(wal) {
             if error.kind() != io::ErrorKind::NotFound { return Err(error); }
         }
         if reopen {
-            self.handle = Some(
-                NativeJournalStream::open_seeded(wal.to_string_lossy().into_owned(), self.seq)
-                    .map_err(io::Error::other)?,
-            );
+            self.handle = Some(NativeJournalStream::open(wal.to_string_lossy().into_owned(), self.seq)?);
         }
         self.edits = 0;
         self.wal_bytes = 0;
@@ -353,7 +365,7 @@ impl Serialize for ScopeRows<'_> {
                 generated.next();
             }
             let baseline = generated.next_if(|(candidate, _)| *candidate == key).map(|(_, baseline)| baseline);
-            rows.serialize_element(&CatalogRowView(row, baseline))?;
+            rows.serialize_element(&CatalogRowView(key, row, baseline))?;
         }
         rows.end()
     }
