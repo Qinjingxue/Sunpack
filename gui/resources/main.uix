@@ -1158,8 +1158,8 @@ export default {
             <!-- This Core UI version binds inner loops through a conditional
                  scope. Groups are always nonempty; visibility uses v-show. -->
             <div v-if="true" class="block-fields">
-            <div v-for="f in g.fields" :key="f.key" :id="'field-'+f.id" class="setting-item">
-            <div v-show="f.id!==g.fields[0].id" class="setting-divider"/>
+            <div v-for="(f,i) in g.fields" :key="f.key" :id="'field-'+f.id" class="setting-item">
+            <div v-show="i>0 &amp;&amp; !(f.editor==='rule_list' &amp;&amp; g.fields[i-1].primary &amp;&amp; g.fields[i-1].block===f.block)" class="setting-divider"/>
             <div class="settings-row" :class="isRuleList(f)?'tag-setting':''">
               <div class="setting-copy">
                 <label :id="'field-title-'+f.id" :class="f.primary?'subheading':'setting-title'">{{ f.label }}</label>

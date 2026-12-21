@@ -806,11 +806,11 @@ constexpr Message ui_messages[] = {
         "유효한 현지 날짜와 시간을 입력하세요(YYYY-MM-DD HH:mm).",
     }},
     {"rangeEnd", {
-        "结束时间（包含整分钟）",
-        "End time (full minute included)",
-        "結束時間（含整分鐘）",
-        "終了日時（指定した分の末尾まで）",
-        "종료 시간(해당 분 전체 포함)",
+        "结束时间（包含）",
+        "End time (inclusive)",
+        "結束時間（含）",
+        "終了日時（含む）",
+        "종료 시간(포함)",
     }},
     {"rangeFormat", {
         "范围配置只能包含启用状态和结构化上下限。",

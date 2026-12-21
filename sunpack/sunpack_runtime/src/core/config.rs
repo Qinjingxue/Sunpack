@@ -1196,9 +1196,9 @@ impl ScanFilter {
                 if start.zip(end).is_some_and(|(start, end)| start > end) {
                     return Err(invalid("start_utc must not be later than end_utc"));
                 }
-                // Include the entire end minute before clipping to the timestamp domain.
+                // Clip both inclusive timestamps before narrowing to u64.
                 let min = start.unwrap_or(0).max(0);
-                let max = end.map_or(u64::MAX as i128, |t| (t + NS_PER_MINUTE - 1).min(u64::MAX as i128));
+                let max = end.unwrap_or(i128::from(u64::MAX)).min(i128::from(u64::MAX));
                 let bounds = if min > max {
                     NumericBounds { min: 1, max: 0 }
                 } else {

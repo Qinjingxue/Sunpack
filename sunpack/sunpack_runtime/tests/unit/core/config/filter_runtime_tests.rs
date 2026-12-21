@@ -91,7 +91,7 @@ fn disabled_rules_validate_shape_without_compiling_expressions() {
 }
 
 #[test]
-fn scan_filter_intersections_include_sizes_and_whole_utc_minutes() {
+fn scan_filter_intersections_include_exact_size_and_time_bounds() {
     let options = |start, end| {
         let config = Config::parse(&serde_json::json!({"filesystem":{
             "scan_filters_enabled":true, "scan_filters":[
@@ -106,13 +106,13 @@ fn scan_filter_intersections_include_sizes_and_whole_utc_minutes() {
     let size = scan.size_range.unwrap();
     assert_eq!((size.min, size.max), (15, 20));
     let time = scan.mtime_range.unwrap();
-    assert_eq!((time.min, time.max), (60_000_000_000, 179_999_999_999));
-    let minute = options("1970-01-01T23:59Z", "1970-01-01T23:59Z").mtime_range.unwrap();
-    assert!(minute.contains(86_340_000_000_000));
-    assert!(minute.contains(86_399_999_999_999));
-    assert!(!minute.contains(86_400_000_000_000));
+    assert_eq!((time.min, time.max), (60_000_000_000, 120_000_000_000));
+    let instant = options("1970-01-01T23:59Z", "1970-01-01T23:59Z").mtime_range.unwrap();
+    assert!(!instant.contains(86_339_999_999_999));
+    assert!(instant.contains(86_340_000_000_000));
+    assert!(!instant.contains(86_340_000_000_001));
     let epoch = options("1969-12-31T23:59Z", "1970-01-01T00:00Z").mtime_range.unwrap();
-    assert_eq!((epoch.min, epoch.max), (0, 59_999_999_999));
+    assert_eq!((epoch.min, epoch.max), (0, 0));
     for (start, end) in [
         ("1969-12-31T00:00Z", "1969-12-31T23:59Z"),
         ("3000-01-01T00:00Z", "3001-01-01T00:00Z"),
