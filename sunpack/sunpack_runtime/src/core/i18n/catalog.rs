@@ -1580,13 +1580,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "SunPack で展開中",
         "SunPack 압축 푸는 중",
     ]),
-    ("toast.progress.value", [
-        "{percent}% · {completed_bytes} / {total_bytes}",
-        "{percent}% · {completed_bytes} / {total_bytes}",
-        "{percent}% · {completed_bytes} / {total_bytes}",
-        "{percent}% · {completed_bytes} / {total_bytes}",
-        "{percent}% · {completed_bytes} / {total_bytes}",
-    ]),
     ("toast.report.details", [
         "Details: {details}",
         "详情：{details}",

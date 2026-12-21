@@ -74,7 +74,7 @@ fn terminal_progress_and_rollback_failure_keep_main_presentation() {
     group.summary.succeeded = 1;
     let snapshot = Snapshot::progress(&group);
     assert_eq!(snapshot.progress, Some(1.0));
-    assert_eq!(snapshot.value, "100% · 0 B / 0 B");
+    assert_eq!(snapshot.value, "100%");
     group.active_roots = 1;
     assert_eq!(Snapshot::progress(&group).progress, None);
     group.totals.planned = 100;
@@ -184,7 +184,7 @@ fn overlapping_requests_share_progress_stop_and_cleanup_result() {
     let initial = current(&publisher);
     assert_eq!(initial.progress, Some(0.4));
     assert_eq!(initial.label, "2 archives");
-    assert_eq!(initial.value, "40% · 200 B / 500 B");
+    assert_eq!(initial.value, "40%");
 
     a.event(Event::ResourceWait {
         id: 2,
@@ -219,6 +219,7 @@ fn overlapping_requests_share_progress_stop_and_cleanup_result() {
     let snapshot = current(&publisher);
     assert_eq!(snapshot.status, "0/2 finished");
     assert_eq!(snapshot.progress, Some(0.56));
+    assert_eq!(snapshot.value, "56%");
 
     let mut stopped = publisher.stop_group(&snapshot.action.unwrap().2);
     stopped.sort_unstable();

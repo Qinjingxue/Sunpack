@@ -142,17 +142,7 @@ impl Snapshot {
                 "report.status.disk_paused"
             }).to_owned()
         } else if let Some(progress) = progress {
-            language.translate(
-                "toast.progress.value",
-                &[
-                    (
-                        "percent",
-                        &((progress * 100.0) as u64).to_string(),
-                    ),
-                    ("completed_bytes", &format_bytes(completed)),
-                    ("total_bytes", &format_bytes(total)),
-                ],
-            )
+            format!("{}%", (progress * 100.0) as u64)
         } else {
             language.text("toast.progress.indeterminate").to_owned()
         };
@@ -304,23 +294,6 @@ impl Snapshot {
             push_text(&mut result, target);
         }
         Ok(result)
-    }
-}
-
-fn format_bytes(bytes: u128) -> String {
-    let mut divisor = 1;
-    let mut unit = "B";
-    for candidate in ["KiB", "MiB", "GiB", "TiB"] {
-        if bytes / divisor < 1024 {
-            break;
-        }
-        divisor *= 1024;
-        unit = candidate;
-    }
-    if divisor == 1 {
-        format!("{bytes} {unit}")
-    } else {
-        format!("{:.1} {unit}", bytes as f64 / divisor as f64)
     }
 }
 
