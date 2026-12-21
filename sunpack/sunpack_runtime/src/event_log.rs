@@ -547,7 +547,7 @@ struct State {
     stopping: bool,
     working: bool,
     error: Option<String>,
-    retention_days: u32,
+    retention_days: u64,
 }
 pub(crate) struct Shared {
     state: Mutex<State>,
@@ -564,8 +564,7 @@ impl Shared {
         }
     }
 
-    fn configure_retention(&self, retention_days: u32) {
-        let retention_days = retention_days.max(1);
+    fn configure_retention(&self, retention_days: u64) {
         let mut state = self.state.lock().unwrap();
         if state.retention_days != retention_days {
             state.retention_days = retention_days;
@@ -727,6 +726,8 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
                 rebuild,
             )
         };
+        let retention = i64::try_from(days).unwrap_or(i64::MAX).saturating_mul(DAY_US);
+        let cutoff = (days != 0).then(|| now.saturating_sub(retention));
         let result = (|| -> std::io::Result<()> {
             if rebuild {
                 store = None; // Release all handles before deleting the log.
@@ -736,17 +737,18 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
                 store = Some(Store::open(path.clone())?);
             }
             let store = store.as_mut().unwrap();
-            let retention = i64::from(days).saturating_mul(DAY_US);
-            let cutoff = now.saturating_sub(retention);
             for row in rows {
-                if row.timestamp() > cutoff {
+                if cutoff.is_none_or(|ts| row.timestamp() > ts) {
                     store.append(&row)?;
                 }
             }
             if let Some((live, reset)) = live {
                 store.update_live(live, reset, cutoff)?;
             }
-            deadline = store.expire(cutoff)?.map(|ts| ts.saturating_add(retention));
+            deadline = match cutoff {
+                Some(ts) => store.expire(ts)?.map(|first| first.saturating_add(retention)),
+                None => None,
+            };
             Ok(())
         })();
         // A failed manifest replacement or obsolete-run cleanup does not
@@ -758,11 +760,8 @@ fn writer(shared: Arc<Shared>, path: PathBuf) {
             .map(|store| std::mem::take(&mut store.expired_live))
             .unwrap_or_default();
         let mut state = shared.state.lock().unwrap();
-        if records_written && !expired.is_empty() {
-            state.projection.expire_live(
-                expired,
-                now.saturating_sub(i64::from(days).saturating_mul(DAY_US)),
-            );
+        if let Some(ts) = cutoff.filter(|_| records_written && !expired.is_empty()) {
+            state.projection.expire_live(expired, ts);
         }
         state.working = false;
         state.error = result.err().map(|error| error.to_string());
@@ -788,7 +787,7 @@ impl NativeEventLog {
     pub(crate) fn shared(&self) -> &Arc<Shared> {
         &self.owner.shared
     }
-    pub(crate) fn new(path: PathBuf, retention_days: u32, stateful: bool) -> std::io::Result<Self> {
+    pub(crate) fn new(path: PathBuf, retention_days: u64, stateful: bool) -> std::io::Result<Self> {
         let path = std::path::absolute(path)?;
         let (registry, retired) = owners();
         let mut owners = registry.lock().unwrap();
@@ -812,7 +811,7 @@ impl NativeEventLog {
                 stopping: false,
                 working: false,
                 error: None,
-                retention_days: retention_days.max(1),
+                retention_days,
             }),
             wake: Wake::new()?,
             drained: Condvar::new(),
@@ -830,7 +829,7 @@ impl NativeEventLog {
         owners.insert(id, Arc::downgrade(&owner));
         Ok(Self { owner })
     }
-    pub(crate) fn configure_retention(&self, retention_days: u32) {
+    pub(crate) fn configure_retention(&self, retention_days: u64) {
         self.shared().configure_retention(retention_days);
     }
     pub(crate) fn record(&self, build: impl FnOnce(i64) -> std::io::Result<DisplayRecord>) -> std::io::Result<()> {

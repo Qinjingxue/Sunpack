@@ -1487,12 +1487,11 @@ impl Reports {
     }
 
     fn trim(&self, now: SystemTime, shared: &Shared, cancellation: &Cancellation) {
-        let age = Duration::from_secs(
-            self.retention
-                .load(Ordering::Relaxed)
-                .max(1)
-                .saturating_mul(86_400),
-        );
+        let days = self.retention.load(Ordering::Relaxed);
+        if days == 0 {
+            return;
+        }
+        let age = Duration::from_secs(days.saturating_mul(86_400));
         let Ok(entries) = fs::read_dir(&self.directory) else {
             return;
         };

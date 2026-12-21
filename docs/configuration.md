@@ -26,10 +26,11 @@ sunpack.exe config show
 | `watch.deduplication`                   | `"file_id"`for hard links, `"none"` for no deduplication, or `"hash"` for identical logical archive contents.                |
 | `watch.deduplication_scope`             | `"root"` compares within one monitored root; `"global"` compares across all monitored roots.                                 |
 | `watch.clipboard_monitor_enabled`       | `true` lets a running Watch save clipboard password history.                                                                 |
-| `watch.clipboard_builtin_max_entries`   | Keep the newest 30 clipboard history entries by default, minimum 1.                                                          |
+| `watch.clipboard_builtin_max_entries` | Keep the latest 30 clipboard entries by default. `0` removes the entry limit. |
 | `passwords.recent_success_enabled` | Defaults to enabled. Turning it off stops recording successful passwords and keeps existing history available. |
-| `passwords.recent_success_max_entries` | Retains up to 30 recently successful passwords by default, minimum 1. |
-| `watch.toast_report_retention_days`     | Keep failure reports for 30 days by default, minimum 1.                                                                      |
+| `passwords.recent_success_max_entries` | Keep the latest 30 successful passwords by default. `0` removes the entry limit. |
+| `watch.toast_report_retention_days` | Keep Watch failure reports for 7 days by default. `0` disables age-based cleanup. |
+| `watch.event_log_retention_days` | Keep shared CLI and Watch task history and events for 7 days by default. `0` disables age-based cleanup. |
 | `extraction.content_requirement`        | `"complete"` to require a complete result, or `"allow_partial"` to accept partial recovery.                                  |
 
 For example, add these fields to the main configuration to keep original archives:
@@ -177,7 +178,7 @@ When Watch is inactive, the CLI runtime exits after 15 idle seconds by default. 
 
 The two clipboard switches and history limit are exposed in the ordinary configuration and remain in the advanced template. They are independent: disabling current clipboard use does not disable Watch history collection; disabling both does not erase saved history. Clipboard history is saved as plaintext in `builtin_passwords.json`.
 
-The runtime streams failure reports to disk with a fixed buffer. It reads the existing failure tree as needed and holds no notification lock during writes. Cancellation waits for the write to finish and removes incomplete files. The traversal stack grows with nesting depth. When writing a report, SunPack removes expired reports according to `watch.toast_report_retention_days` and cleans up leftover temporary files.
+The runtime streams failure reports to disk with a fixed buffer. It reads the existing failure tree as needed and holds no notification lock during writes. Cancellation waits for the write to finish and removes incomplete files. The traversal stack grows with nesting depth. If `watch.toast_report_retention_days` is positive, writing a new report removes reports and leftover temporary files older than that limit. Set it to `0` to skip the directory scan.
 
 State always lives in `.sunpack_watch` under the writable data directory (`%ProgramData%\SunPack` for installed copies). It is shared by CLI, Watch and the GUI. There is no state-directory setting or runtime directory-switch mechanism.
 

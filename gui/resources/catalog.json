@@ -202,12 +202,14 @@
     },
     "/watch/clipboard_builtin_max_entries": {
       "label": "fields/watch/clipboard_builtin_max_entries/label",
-      "min": 1,
+      "description": "descriptions/zero_unlimited",
+      "min": 0,
       "integer": true
     },
     "/watch/toast_report_retention_days": {
       "label": "fields/watch/toast_report_retention_days/label",
-      "min": 1,
+      "description": "descriptions/zero_unlimited",
+      "min": 0,
       "integer": true
     },
     "/passwords/recent_success_enabled": {
@@ -216,7 +218,8 @@
     },
     "/passwords/recent_success_max_entries": {
       "label": "fields/passwords/recent_success_max_entries/label",
-      "min": 1,
+      "description": "descriptions/zero_unlimited",
+      "min": 0,
       "integer": true
     },
     "/passwords/clipboard_passwords_enabled": {
@@ -249,7 +252,8 @@
     },
     "/watch/event_log_retention_days": {
       "label": "fields/watch/event_log_retention_days/label",
-      "min": 1,
+      "description": "descriptions/zero_unlimited",
+      "min": 0,
       "integer": true
     },
     "/filesystem/scan_filters/@blacklist/paths": {

@@ -593,7 +593,7 @@ impl Store {
         &mut self,
         rows: impl IntoIterator<Item = (Arc<str>, Option<Arc<TaskEvent>>)>,
         reset: bool,
-        cutoff: i64,
+        cutoff: Option<i64>,
     ) -> io::Result<()> {
         let mut changed = false;
         if reset {
@@ -608,7 +608,7 @@ impl Store {
                 .map_or(0, |row| row.group_len);
             let mut next = 0;
             if let Some(event) = event {
-                if event.timestamp() <= cutoff {
+                if cutoff.is_some_and(|ts| event.timestamp() <= ts) {
                     self.expired_live.push(Arc::clone(&id));
                 } else {
                     let segments = event.segments.as_deref().unwrap_or_default();

@@ -31,7 +31,7 @@ pub(super) struct Log {
 }
 impl Log {
     pub(super) fn open(path: PathBuf, days: u64, watch: &Arc<super::watch::Watch>) -> io::Result<Arc<Self>> {
-        let log = Arc::new(Self { events: NativeEventLog::new(path, days.min(u32::MAX as u64) as u32, false)?, watch: Arc::downgrade(watch) });
+        let log = Arc::new(Self { events: NativeEventLog::new(path, days, false)?, watch: Arc::downgrade(watch) });
         *CURRENT.lock().unwrap() = Arc::downgrade(&log);
         event!(@log log, "host_started");
         Ok(log)
@@ -47,7 +47,7 @@ impl Log {
     }
 }
 pub(super) fn retention(days: u64) {
-    if let Some(log) = current() { log.events.configure_retention(days.min(u32::MAX as u64) as u32); }
+    if let Some(log) = current() { log.events.configure_retention(days); }
 }
 pub(super) fn qos(mode: ProcessMode, worker_pid: impl FnOnce() -> u32, host: &io::Result<()>, worker: &io::Result<bool>) {
     let Some(log) = current() else { return; };

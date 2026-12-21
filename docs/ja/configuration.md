@@ -21,11 +21,11 @@ sunpack.exe config show
 | `post_extract.flatten_directory_name` | 平坦化する出力の名前に `"outer"`（既定、外側）または `"inner"`（内側）を使用。 |
 | `passwords.clipboard_passwords_enabled` | 既定は `true`。CLI で現在のクリップボードをパスワード候補にする。 |
 | `watch.clipboard_monitor_enabled` | 既定は `true`。Watch がクリップボード履歴を保存。 |
-| `watch.clipboard_builtin_max_entries` | クリップボード履歴の保持件数。既定は 30、最小 1。 |
+| `watch.clipboard_builtin_max_entries` | クリップボード履歴は既定で最新 30 件を保持します。`0` で件数無制限になります。 |
 | `passwords.recent_success_enabled` | 既定で有効。無効にすると新しい記録を保存せず、既存の履歴は使用できます。 |
-| `passwords.recent_success_max_entries` | 最近使用できたパスワードの保持件数。既定は 30、最小 1。 |
-| `watch.toast_report_retention_days` | 失敗レポートの保持日数。既定は 30、最小 1。 |
-| `watch.event_log_retention_days` | CLI と Watch が共有するタスク履歴とイベントの保持日数。 |
+| `passwords.recent_success_max_entries` | 最近使用できたパスワードは既定で 30 件を保持します。`0` で件数無制限になります。 |
+| `watch.toast_report_retention_days` | Watch の失敗レポートは既定で 7 日間保持します。`0` で保持期限がなくなります。 |
+| `watch.event_log_retention_days` | CLI と Watch が共有するタスク履歴とイベントは既定で 7 日間保持します。`0` で保持期限がなくなります。 |
 | `watch.deduplication` | `"none"`、`"file_id"`、`"hash"`。 |
 | `watch.deduplication_scope` | `"root"`（既定）または `"global"`。 |
 | `extraction.content_requirement` | `"complete"`（既定）は完全結果のみ、`"allow_partial"` は部分結果も保持。 |
@@ -130,7 +130,7 @@ sunpack.exe watch list
 
 ## 自動設定とアップグレード
 
-発見時に実行計画を一度作成します。深度検出は各ラウンドで Embedded を使い、通常検出と同じパスワード・分割巻の解決を使います。共有キャッシュは 64 MiB、worker のタスク別バッファー予算は 32 MiB、キューサイズは 4096 です。空き容量不足からの復旧とアイドル時のキャッシュ整理は自動です。 `watch.runtime_cache_cleanup_idle_seconds` の既定は 10 秒で、イベントと期限で起動します。失敗レポートは `watch.toast_report_retention_days` に従って保持し、新しいレポートを書き込むときに期限切れ分と残った一時レポートを整理します。状態は書き込み可能なデータフォルダーの `.sunpack_watch` に置きます。
+発見時に実行計画を一度作成します。深度検出は各ラウンドで Embedded を使い、通常検出と同じパスワード・分割巻の解決を使います。共有キャッシュは 64 MiB、worker のタスク別バッファー予算は 32 MiB、キューサイズは 4096 です。空き容量不足からの復旧とアイドル時のキャッシュ整理は自動です。 `watch.runtime_cache_cleanup_idle_seconds` の既定は 10 秒で、イベントと期限で起動します。`watch.toast_report_retention_days` が正の値の場合、新しいレポートの書き込み時に保持期限を過ぎたレポートと一時ファイルを削除します。`0` の場合はフォルダーの走査を省略します。状態は書き込み可能なデータフォルダーの `.sunpack_watch` に置きます。
 
 Watch が動作していないとき、CLI のプロセスは既定で 15 秒間アイドル状態が続くと終了します。`performance.persistent_server_idle_seconds` に秒数を指定できます。`0` で処理完了後すぐに終了し、`null` で常駐します。未設定の場合や形式が正しくない場合は既定値に戻ります。CLI と Watch のキャッシュの解放には共通の設定を使います。秒数は引用符を付けずに JSON 数値で指定してください。
 

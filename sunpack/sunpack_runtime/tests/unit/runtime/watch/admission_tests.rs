@@ -1318,7 +1318,7 @@ fn watch_display_reader_requires_a_committed_live_revision() {
     let mut store = Store::open(path.clone()).unwrap();
     let update = |store: &mut Store, ts| {
         let event = TaskEvent { ts: ts as f64, ..TaskEvent::new(TaskKind::ProcessingStarted, "task.zip") };
-        store.update_live([("task".into(), Some(Arc::new(event)))], false, 0).unwrap();
+        store.update_live([("task".into(), Some(Arc::new(event)))], false, None).unwrap();
     };
     update(&mut store, 1);
     store.publish().unwrap();

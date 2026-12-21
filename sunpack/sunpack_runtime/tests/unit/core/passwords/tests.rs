@@ -98,13 +98,17 @@ fn repeated_success_respects_a_new_file_generation_and_current_limit() {
     );
     let store = super::BuiltinStore::open(path.clone()).unwrap();
     store.observed_snapshot();
-    assert!(!store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
+    let added = [r"one\escaped", "last", "last"];
+    assert!(store.merge_history(History::RecentSuccess, &added, 0).unwrap());
+    assert!(store.observed_snapshot().recent_success().iter().map(AsRef::as_ref)
+        .eq(["other", r"one\escaped", "last"]));
+    assert!(!store.merge_history(History::RecentSuccess, &added[1..2], 0).unwrap());
 
     resources::publish_editable_file(&path, atomic_file::replace_once, |file| {
         file.write_all(br#"{"passwords":[],"recent_success_history":["last","other"]}"#)
     }).unwrap();
     // An external writer can replace the file before its notification arrives.
-    assert!(store.merge_history(History::RecentSuccess, &["last"], 2).unwrap());
+    assert!(store.merge_history(History::RecentSuccess, &["last"], 0).unwrap());
     store.observed_snapshot();
     assert!(store.merge_history(History::RecentSuccess, &["last"], 1).unwrap());
     assert_eq!(store.observed_snapshot().recent_success(), [Arc::<str>::from("last")]);
@@ -185,6 +189,9 @@ fn clipboard_merge_moves_repeated_values_to_the_end_in_copy_order() {
     let path = crate::test_support::temp_file("clipboard_merge_order", br#"{"recent_success_history":[],"passwords":[{"enabled":true,"value":"configured"}],"clipboard_history":["old","copied","old","retained"]}"#);
     let store = BuiltinStore { path: path.clone(), state: Default::default(), dirty: Default::default() };
     let copied = ["copied".to_owned(), "new".to_owned(), "copied".to_owned()];
+    assert!(store.merge_history(History::Clipboard, &copied, 0).unwrap());
+    assert!(store.reload().unwrap().global().iter().map(AsRef::as_ref)
+        .eq(["configured", "old", "retained", "copied", "new"]));
     assert!(store.merge_history(History::Clipboard, &copied, 3).unwrap());
     assert!(!store.merge_history(History::Clipboard, &copied, 3).unwrap());
     let snapshot = store.reload().unwrap();

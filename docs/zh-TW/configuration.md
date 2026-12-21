@@ -26,10 +26,11 @@ sunpack.exe config show
 | `watch.deduplication`                   | `"file_id"` 依硬連結去除重複；進階設定預設 `"none"` 不去除重複；`"hash"` 辨識內容相同的邏輯封存檔輸入。 |
 | `watch.deduplication_scope`             | 預設 `"root"` 僅比較目前監控目錄；`"global"` 比較全部監控目錄。                             |
 | `watch.clipboard_monitor_enabled`       | 預設 `true`，執行中的 Watch 儲存剪貼簿密碼歷史。                                            |
-| `watch.clipboard_builtin_max_entries`   | 預設保留最新 30 條剪貼簿歷史，最小 1。                                                      |
+| `watch.clipboard_builtin_max_entries` | 預設保留最新 30 筆剪貼簿記錄，設為 `0` 不限制筆數。 |
 | `passwords.recent_success_enabled` | 預設開啟。關閉後停止記錄成功密碼，既有記錄仍可使用。 |
-| `passwords.recent_success_max_entries` | 最近成功密碼預設保留 30 筆，最小 1。 |
-| `watch.toast_report_retention_days`     | 預設保留失敗報告 30 天，最小 1。                                                            |
+| `passwords.recent_success_max_entries` | 預設保留最近 30 筆成功密碼，設為 `0` 不限制筆數。 |
+| `watch.toast_report_retention_days` | Watch 失敗報告預設保留 7 天，設為 `0` 不依時間清除。 |
+| `watch.event_log_retention_days` | CLI 與 Watch 共用的工作歷程和事件預設保留 7 天，設為 `0` 不依時間清除。 |
 | `extraction.content_requirement`        | `"complete"` 要求完整結果；`"allow_partial"` 接受部分復原結果。                             |
 
 例如，在主設定中加入以下欄位，可保留原封存檔：
@@ -141,7 +142,7 @@ Watch 未執行時，CLI 處理程序預設閒置 15 秒後結束。`performance
 
 兩個剪貼簿開關和歷史上限已複製到一般設定，進階範本中也保留。這兩個開關獨立：關閉目前剪貼簿密碼使用不等於關閉 Watch 歷史擷取；兩者都關閉也不會刪除已儲存歷史。歷史以明文儲存在 `builtin_passwords.json`。
 
-執行階段會按需讀取既有的失敗記錄，用固定緩衝區將報告串流寫入磁碟。寫入期間不持有通知狀態鎖，取消時會等待寫入結束並清理未完成的檔案。走訪堆疊的用量隨巢狀深度增加。寫入新報告時，SunPack 會依 `watch.toast_report_retention_days` 清理過期報告和遺留的暫存檔。
+執行階段會按需讀取既有的失敗記錄，用固定緩衝區將報告串流寫入磁碟。寫入期間不持有通知狀態鎖，取消時會等待寫入結束並清理未完成的檔案。走訪堆疊的用量隨巢狀深度增加。`watch.toast_report_retention_days` 為正數時，寫入新報告會清除超過保留天數的報告和遺留的暫存檔。設為 `0` 時略過目錄掃描。
 
 狀態固定放在可寫資料目錄下的 `.sunpack_watch`，安裝版即 `%ProgramData%\SunPack\.sunpack_watch`，CLI、Watch、GUI 共用。不再提供狀態目錄設定或執行階段切換機制。
 

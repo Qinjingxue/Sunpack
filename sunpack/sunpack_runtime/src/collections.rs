@@ -78,7 +78,7 @@ impl<T: Ord + Clone> SmallOrderedSet<T> {
 // Slots form a ring. The predecessor of the oldest slot is the newest.
 // Eviction just rotates the ring. A hit changes only links,
 // with no key clone, allocation, ordered-tree operation, or growing timestamp.
-// Each cache has a fixed positive budget; eviction reuses the oldest slot.
+// A fixed limit of zero disables eviction. Otherwise reuse the oldest slot.
 pub(crate) struct CacheOrder<K, V> {
     entries: HashMap<K, usize>,
     slots: Vec<CacheEntry<K, V>>,
@@ -172,7 +172,7 @@ impl<K: Eq + Hash + Clone, V> CacheOrder<K, V> {
             self.touch(index);
             return None;
         }
-        let (index, evicted) = if self.slots.len() == limit {
+        let (index, evicted) = if limit != 0 && self.slots.len() == limit {
             let index = self.oldest;
             self.oldest = self.slots[index].next;
             self.entries.remove(&self.slots[index].key);

@@ -3966,13 +3966,21 @@ fn cancelled_carrier_cannot_replace_committed_password_with_rolled_back_segment(
     };
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let mut request = Request::new(Vec::new(), Mode::Extract);
-    Arc::make_mut(&mut request.config).passwords.recent_success_max_entries = 1;
     let observer = |_: Event| {};
-    let run = test_run(&engine, &request, &observer);
     let archives = [
         entry("committed", kept.clone()),
         entry("rolled-back", segment),
     ];
+    Arc::make_mut(&mut request.config).passwords.recent_success_max_entries = 0;
+    {
+        let run = test_run(&engine, &request, &observer);
+        CreatedOutputs::register(&run.created_outputs, &root, Some(&archives[1]));
+        run.record_completed_passwords(archives.iter());
+        let saved = std::mem::take(&mut *run.completed_passwords.lock().unwrap()).finish(false);
+        assert!(saved.keys().map(AsRef::as_ref).eq(["committed", "rolled-back"]));
+    }
+    Arc::make_mut(&mut request.config).passwords.recent_success_max_entries = 1;
+    let run = test_run(&engine, &request, &observer);
     CreatedOutputs::register(&run.created_outputs, &root, Some(&archives[1]));
     for (cancelled, expected) in [(false, "rolled-back"), (true, "committed")] {
         run.record_completed_passwords(archives.iter());

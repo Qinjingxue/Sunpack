@@ -71,6 +71,26 @@ fn history_expiration_trims_overlapping_runs_and_reopens_the_surviving_run() {
 }
 
 #[test]
+fn zero_retention_accepts_old_history_and_live_tasks_until_reconfigured() {
+    let root = crate::test_support::Directory::new("history_unlimited");
+    let path = root.0.join("events.json");
+    let log = NativeEventLog::new(path.clone(), 7, true).unwrap();
+    log.configure_retention(0);
+    log.record(|_| Ok(history_record(1_000_000))).unwrap();
+    log.shared().submit(TaskEvent {
+        ts: 1.0, ..TaskEvent::claim("run", "old.zip", &["old.zip"])
+    }).unwrap();
+    for days in [0, 7] {
+        log.configure_retention(days);
+        log.flush().unwrap();
+        let manifest: crate::io::display_store::Manifest =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(manifest.runs.len(), usize::from(days == 0));
+        assert_eq!(manifest.live.is_some(), days == 0);
+    }
+}
+
+#[test]
 fn a_failed_manifest_publication_preserves_appended_history() {
     let root = crate::test_support::Directory::new("manifest_retry");
     let path = root.0.join("events.json");

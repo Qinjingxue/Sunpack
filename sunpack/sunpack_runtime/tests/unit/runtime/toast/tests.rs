@@ -330,6 +330,20 @@ impl Drop for TestDirectory {
 }
 
 #[test]
+fn zero_retention_keeps_old_reports_until_a_limit_is_restored() {
+    let directory = crate::test_support::Directory::new("report_retention");
+    let publisher = publisher(directory.0.clone());
+    let path = directory.0.join("failed-old.txt");
+    fs::write(&path, "failure").unwrap();
+    let later = SystemTime::now() + Duration::from_secs(90 * 86_400);
+    for days in [0, 7] {
+        publisher.reports.retention.store(days, Ordering::Relaxed);
+        publisher.reports.trim(later, &publisher.shared, &Cancellation::new());
+        assert_eq!(path.exists(), days == 0);
+    }
+}
+
+#[test]
 fn failed_report_service_releases_completion_gate_without_publishing_partial_report() {
     let directory = TestDirectory::new();
     let publisher = publisher(directory.0.clone());

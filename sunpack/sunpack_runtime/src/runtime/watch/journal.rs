@@ -114,7 +114,7 @@ impl Journal {
         let mut state = NativeWatchState::new();
         state.outputs = outputs;
         let frontier = Self::restore_state(&state, dir)?;
-        let log = Arc::new(NativeEventLog::new(dir.join("events.json"), retention_days.min(u32::MAX.into()) as u32, true)?);
+        let log = Arc::new(NativeEventLog::new(dir.join("events.json"), retention_days, true)?);
         state.attach_events(&log);
         log.recover(&state);
         Ok(Self {
@@ -269,8 +269,7 @@ impl Journal {
     }
 
     pub(super) fn set_retention(&self, days: u64) {
-        self.log
-            .configure_retention(days.min(u32::MAX.into()) as u32)
+        self.log.configure_retention(days)
     }
 
     pub(super) fn commit(

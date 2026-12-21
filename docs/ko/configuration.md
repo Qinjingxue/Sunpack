@@ -21,11 +21,11 @@ sunpack.exe config show
 | `post_extract.flatten_directory_name` | 구조를 단순화한 출력 폴더에 외부 이름 `"outer"`(기본값) 또는 내부 이름 `"inner"`를 사용합니다. |
 | `passwords.clipboard_passwords_enabled` | 기본값은 `true`입니다. 현재 클립보드를 CLI 암호 후보에 포함합니다. |
 | `watch.clipboard_monitor_enabled` | 기본값은 `true`입니다. Watch가 클립보드 기록을 저장합니다. |
-| `watch.clipboard_builtin_max_entries` | 클립보드 기록 개수로, 기본값 30, 최솟값 1입니다. |
+| `watch.clipboard_builtin_max_entries` | 클립보드 기록은 기본적으로 최근 30개를 보관합니다. `0`으로 설정하면 개수 제한이 없습니다. |
 | `passwords.recent_success_enabled` | 기본값은 켜짐입니다. 끄면 새 기록을 저장하지 않으며 기존 기록은 사용할 수 있습니다. |
-| `passwords.recent_success_max_entries` | 최근 성공한 암호의 보관 개수로, 기본값 30, 최솟값 1입니다. |
-| `watch.toast_report_retention_days` | 실패 보고서 보관 일수로, 기본값 30일, 최솟값 1일입니다. |
-| `watch.event_log_retention_days` | CLI와 Watch가 공유하는 작업 내역과 이벤트의 보관 일수입니다. |
+| `passwords.recent_success_max_entries` | 최근 성공한 암호는 기본적으로 30개를 보관합니다. `0`으로 설정하면 개수 제한이 없습니다. |
+| `watch.toast_report_retention_days` | Watch 실패 보고서는 기본적으로 7일간 보관합니다. `0`으로 설정하면 보관 기한이 없습니다. |
+| `watch.event_log_retention_days` | CLI와 Watch가 공유하는 작업 내역과 이벤트는 기본적으로 7일간 보관합니다. `0`으로 설정하면 보관 기한이 없습니다. |
 | `watch.deduplication` | `"none"`, `"file_id"`, `"hash"` 중 하나를 지정합니다. |
 | `watch.deduplication_scope` | `"root"`(기본값) 또는 `"global"`을 지정합니다. |
 | `extraction.content_requirement` | `"complete"`는 완전한 결과만 허용하며 기본값입니다. `"allow_partial"`은 부분 결과도 보관합니다. |
@@ -130,7 +130,7 @@ sunpack.exe watch list
 
 ## 자동 설정과 업그레이드
 
-검색 과정에서 실행 계획을 한 번 생성합니다. 심층 검사는 각 단계에서 Embedded를 사용하며, 일반 모드와 같은 암호 및 볼륨 확인 경로를 재사용합니다. 공유 캐시는 64 MiB, worker의 작업당 버퍼 예산은 32 MiB, 대기열 용량은 4096입니다. 디스크 여유 공간 부족 시 중지·복구와 유휴 캐시 정리는 자동입니다. `watch.runtime_cache_cleanup_idle_seconds`의 기본값은 10초이며 이벤트와 기한에 따라 동작합니다. 실패 보고서는 `watch.toast_report_retention_days`만큼 보관하고 새 보고서 생성 시 만료된 보고서와 남은 임시 파일을 정리합니다. 상태 경로는 쓰기 가능한 데이터 폴더의 `.sunpack_watch`입니다.
+검색 과정에서 실행 계획을 한 번 생성합니다. 심층 검사는 각 단계에서 Embedded를 사용하며, 일반 모드와 같은 암호 및 볼륨 확인 경로를 재사용합니다. 공유 캐시는 64 MiB, worker의 작업당 버퍼 예산은 32 MiB, 대기열 용량은 4096입니다. 디스크 여유 공간 부족 시 중지·복구와 유휴 캐시 정리는 자동입니다. `watch.runtime_cache_cleanup_idle_seconds`의 기본값은 10초이며 이벤트와 기한에 따라 동작합니다. `watch.toast_report_retention_days`가 양수이면 새 보고서를 쓸 때 보관 기한이 지난 보고서와 임시 파일을 삭제합니다. `0`이면 폴더 검색을 건너뜁니다. 상태 경로는 쓰기 가능한 데이터 폴더의 `.sunpack_watch`입니다.
 
 Watch가 실행 중이 아닐 때 CLI 프로세스는 기본적으로 15초 동안 유휴 상태가 지속되면 종료됩니다. `performance.persistent_server_idle_seconds`에 초 단위로 설정하세요. `0`이면 작업 직후 종료하고 `null`이면 계속 실행합니다. 설정이 없거나 형식이 잘못되면 기본값을 사용합니다. CLI와 Watch는 유휴 캐시 정리 설정을 공유합니다. 시간은 따옴표 없이 JSON 숫자로 입력하세요.
 

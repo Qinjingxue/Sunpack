@@ -392,7 +392,13 @@ void editing(Fixture& f) {
     fails([&]{validate_setting("/watch/deduplication",Json("sha256"));});
     for(auto scope:{"root","global"}) validate_setting("/watch/deduplication_scope",Json(scope));
     fails([&]{validate_setting("/watch/deduplication_scope",Json("volume"));});
-    fails([&]{validate_setting("/watch/clipboard_builtin_max_entries",Json(0));});
+    for(auto pointer:{"/watch/clipboard_builtin_max_entries","/passwords/recent_success_max_entries",
+                      "/watch/event_log_retention_days","/watch/toast_report_retention_days"}) {
+        validate_setting(pointer,Json(0));
+        fails([&]{validate_setting(pointer,Json(-1));});
+        for(auto language:{"zh","en","zh-TW","ja","ko"})
+            assert(describe_setting(pointer,"",language)["description"].get<std::string>().find('0')!=std::string::npos);
+    }
     for(auto bounds:{std::make_tuple("/performance/worker/space_poll_interval_ms",50,60000),
                      std::make_tuple("/performance/worker/space_status_report_interval_ms",1000,600000)}) {
         const auto& [pointer,lower,upper]=bounds;
@@ -551,8 +557,10 @@ void batch_editing(Fixture& fixture) {
     const auto scope=utf8(dir.wstring());
     RootEdits root={RootEdit{{scope,{"new",true}},RootDraft{scope,{}}}};
     auto before_config=read_file(config), before_passwords=read_file(passwords), before_roots=read_file(roots);
-    fails([&]{save_setting(dir,{"/watch/clipboard_builtin_max_entries","1","number","0"});});
+    fails([&]{save_setting(dir,{"/watch/clipboard_builtin_max_entries","1","number","-1"});});
     assert(read_file(config)==before_config);
+    assert(save_setting(dir,{"/watch/clipboard_builtin_max_entries","1","number","0"})=="0");
+    assert(read_json(config)["watch"]["clipboard_builtin_max_entries"]==0);
     assert(save_setting(dir,{"/watch/toast_enabled","true","boolean",false})=="false");
     atomic_write(roots,utf8(dir.wstring())+" | external | false | false | false | true\n");
     try { save_roots(dir,root); assert(false); }

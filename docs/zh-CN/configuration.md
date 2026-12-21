@@ -26,10 +26,11 @@ sunpack.exe config show
 | `watch.deduplication`                   | `"file_id"` 硬链接去重；高级配置默认 `"none"` 不去重；`"hash"` 识别内容相同的逻辑归档输入。 |
 | `watch.deduplication_scope`             | 默认 `"root"` 仅比较当前监控目录；`"global"` 比较全部监控目录。                             |
 | `watch.clipboard_monitor_enabled`       | 默认 `true`，运行中的 Watch 保存剪贴板密码历史。                                            |
-| `watch.clipboard_builtin_max_entries`   | 默认保留最新 30 条剪贴板历史，最小 1。                                                      |
+| `watch.clipboard_builtin_max_entries` | 默认保留最新 30 条剪贴板历史，设为 `0` 不限制条数。 |
 | `passwords.recent_success_enabled` | 默认开启。关闭后停止记录成功密码，已有历史仍可使用。 |
-| `passwords.recent_success_max_entries` | 最近成功密码默认保留 30 条，最小 1。 |
-| `watch.toast_report_retention_days`     | 默认保留失败报告 30 天，最小 1。                                                            |
+| `passwords.recent_success_max_entries` | 默认保留最近 30 条成功密码，设为 `0` 不限制条数。 |
+| `watch.toast_report_retention_days` | Watch 失败报告默认保留 7 天，设为 `0` 不按时间清理。 |
+| `watch.event_log_retention_days` | CLI 与 Watch 共用的任务历史和事件默认保留 7 天，设为 `0` 不按时间清理。 |
 | `extraction.content_requirement`        | `"complete"` 要求完整结果；`"allow_partial"` 接受部分恢复结果。                             |
 
 例如，在主配置中加入以下字段，可保留原归档并扫描子目录：
@@ -143,7 +144,7 @@ Watch 未运行时，CLI 进程默认空闲 15 秒后退出。`performance.persi
 
 两个剪贴板开关和历史上限已复制到普通配置，高级模板中也保留。这两个开关独立：关闭当前剪贴板密码使用不等于关闭 Watch 历史采集；两者都关闭也不会删除已保存历史。历史以明文保存在 `builtin_passwords.json`。
 
-运行时按需读取已有的失败记录，用固定缓冲区将报告流式写入磁盘。写入期间不持有通知状态锁，取消时会等待写入退出并清理未完成文件。遍历栈占用随嵌套深度增加。写入新报告时，SunPack 按 `watch.toast_report_retention_days` 清理过期报告和遗留临时文件。
+运行时按需读取已有的失败记录，用固定缓冲区将报告流式写入磁盘。写入期间不持有通知状态锁，取消时会等待写入退出并清理未完成文件。遍历栈占用随嵌套深度增加。`watch.toast_report_retention_days` 为正数时，写入新报告会清理超过保留天数的报告和遗留临时文件。设为 `0` 时跳过目录扫描。
 
 状态固定放在可写数据目录下的 `.sunpack_watch`，安装版即 `%ProgramData%\SunPack\.sunpack_watch`，CLI、Watch、GUI 共用。不再提供状态目录配置或运行时切换机制。
 

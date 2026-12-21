@@ -120,7 +120,7 @@ fn configured_retention_applies_before_first_writer_pass() {
         store.append(&crate::io::display_store::DisplayRecord::task(&row, "old", None).unwrap()).unwrap();
         store.publish().unwrap();
     }
-    for (days, expected) in [(30, 1), (7, 0)] {
+    for (days, expected) in [(0, 1), (30, 1), (7, 0)] {
         let journal = Journal::open(&dir, days).unwrap();
         journal.flush().unwrap();
         let manifest: Manifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();

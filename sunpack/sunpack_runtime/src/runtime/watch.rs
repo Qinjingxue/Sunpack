@@ -3769,7 +3769,7 @@ impl Scheduler {
                             &roots_path(&cwd)?, &password_path, &hub)?;
                         settings = snapshot.config;
                         super::diagnostics::retention(settings.watch.event_log_retention_days);
-                        log.configure_retention(settings.watch.event_log_retention_days.min(u64::from(u32::MAX)) as u32);
+                        log.configure_retention(settings.watch.event_log_retention_days);
                         windows::configure_priority(&engine, settings.runtime.process_mode);
                         Self::reconcile_tray(&cwd, &settings, tray_enabled, &hub,
                             &log, &mut tray);

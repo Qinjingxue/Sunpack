@@ -1571,6 +1571,13 @@ constexpr Message setting_messages[] = {
         "入れ子のアーカイブの選別",
         "중첩 압축 파일 선택",
     }},
+    {"descriptions/zero_unlimited", {
+        "设为 0 表示无上限。",
+        "Set to 0 for no limit.",
+        "設為 0 表示無上限。",
+        "0 に設定すると無制限になります。",
+        "0으로 설정하면 제한이 없습니다.",
+    }},
     {"fields/cli/language/label", {
         "语言",
         "Language",

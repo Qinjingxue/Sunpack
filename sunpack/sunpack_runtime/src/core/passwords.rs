@@ -175,12 +175,18 @@ impl PasswordSnapshot {
         &self,
         manual: Option<Vec<Arc<str>>>,
         scoped: Arc<ScopedBuckets>,
-        clipboard: &[String],
-        recent: &[String],
+        clipboard: &[HistoryEntry<'_>],
+        recent: &[HistoryEntry<'_>],
     ) -> Option<Self> {
-        let recent_changed = !recent.iter().map(String::as_str).eq(self.recent_success.iter().map(AsRef::as_ref));
+        // Appending to an unlimited history leaves the previous entries in place.
+        fn reuse(previous: &[Arc<str>], index: usize, value: &str) -> Arc<str> {
+            previous.get(index).filter(|old| old.as_ref() == value)
+                .cloned().unwrap_or_else(|| Arc::from(value))
+        }
+        let recent_changed = recent.len() != self.recent_success.len()
+            || !recent.iter().map(HistoryEntry::as_str).eq(self.recent_success.iter().map(AsRef::as_ref));
         let recent_success: Arc<[Arc<str>]> = if recent_changed {
-            recent.iter().map(|value| Arc::from(value.as_str())).collect()
+            recent.iter().enumerate().map(|(i, value)| reuse(&self.recent_success, i, value.as_str())).collect()
         } else {
             Arc::clone(&self.recent_success)
         };
@@ -193,20 +199,21 @@ impl PasswordSnapshot {
             (Arc::clone(&self.manual), self.manual_digest)
         };
         let mut unseen = HashSet::with_capacity(clipboard.len() + recent.len());
-        unseen.extend(recent.iter().map(String::as_str));
+        unseen.extend(recent.iter().map(HistoryEntry::as_str));
         let recent_has_duplicates = unseen.len() != recent.len();
-        unseen.extend(clipboard.iter().map(String::as_str));
+        unseen.extend(clipboard.iter().map(HistoryEntry::as_str));
         if !unseen.is_empty() {
             for value in manual.iter() {
                 if unseen.remove(value.as_ref()) && unseen.is_empty() { break; }
             }
         }
         let mut history = Vec::with_capacity(unseen.len());
-        history.extend(clipboard.iter().map(String::as_str)
-            .filter(|value| unseen.remove(value)).map(Arc::from));
+        history.extend(clipboard.iter().map(HistoryEntry::as_str)
+            .filter(|value| unseen.remove(value)).enumerate().map(|(i, value)| reuse(&self.history, i, value)));
         let clipboard_len = history.len();
         history.extend(recent_success.iter().filter(|value| unseen.remove(value.as_ref())).cloned());
 
+        drop(unseen);
         let history_changed = clipboard_len != self.clipboard_len || history != *self.history;
         let scoped_changed = !Arc::ptr_eq(&self.scoped, &scoped);
         if Arc::ptr_eq(&self.manual, &manual) && !history_changed && !scoped_changed && !recent_changed {
@@ -291,6 +298,15 @@ impl PasswordSnapshot {
 fn scope_key(path: &Path) -> String {
     let absolute = std::path::absolute(path);
     path_key(&absolute.as_deref().unwrap_or(path).to_string_lossy())
+}
+
+// Borrow plain JSON strings until the document is dropped. Only escaped entries need a copy.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct HistoryEntry<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl HistoryEntry<'_> {
+    fn as_str(&self) -> &str { &self.0 }
 }
 
 #[derive(Deserialize)]
@@ -507,13 +523,13 @@ impl<'a> Document<'a> {
         }
     }
 
-    fn history(&self, history: History) -> io::Result<Vec<String>> {
+    fn history(&self, history: History) -> io::Result<Vec<HistoryEntry<'a>>> {
         let Some(raw) = self.history_value(history) else {
             return Ok(Vec::new());
         };
-        let values: Vec<String> = serde_json::from_str(raw.get()).map_err(invalid_json)?;
+        let values: Vec<HistoryEntry<'_>> = serde_json::from_str(raw.get()).map_err(invalid_json)?;
         for value in &values {
-            valid_text(value)
+            valid_text(value.as_str())
                 .map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
         }
         Ok(values)
@@ -713,7 +729,8 @@ impl BuiltinStore {
         let recent = state.snapshot.recent_success();
         if self.dirty.load(Ordering::Acquire) || !state.observed.is_some_and(|(_, valid)| valid)
             || state.snapshot.recent_has_duplicates
-            || recent.len() > max_entries || recent.last().is_none_or(|last| last.as_ref() != value)
+            || (max_entries != 0 && recent.len() > max_entries)
+            || recent.last().is_none_or(|last| last.as_ref() != value)
         {
             return false;
         }
@@ -729,7 +746,7 @@ impl BuiltinStore {
         values: &[impl AsRef<str>],
         max_entries: usize,
     ) -> io::Result<bool> {
-        if values.is_empty() || max_entries == 0 {
+        if values.is_empty() {
             return Ok(false);
         }
         if let (History::RecentSuccess, [last]) = (source, values) {
@@ -749,15 +766,16 @@ impl BuiltinStore {
                     recent.push(value);
                 }
             }
-            let mut updated: Vec<&str> = history.iter().map(String::as_str)
-                .filter(|value| seen.insert(*value))
-                .collect();
+            let mut updated = Vec::with_capacity(history.len() + recent.len());
+            updated.extend(history.iter().map(HistoryEntry::as_str).filter(|value| seen.insert(*value)));
+            drop(seen);
             updated.extend(recent);
-            let updated = &updated[updated.len().saturating_sub(max_entries)..];
+            let start = if max_entries == 0 { 0 } else { updated.len().saturating_sub(max_entries) };
+            let updated = &updated[start..];
             if updated
                 .iter()
                 .copied()
-                .eq(history.iter().map(String::as_str))
+                .eq(history.iter().map(HistoryEntry::as_str))
             {
                 return Ok(false);
             }

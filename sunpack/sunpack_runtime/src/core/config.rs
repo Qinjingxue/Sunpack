@@ -755,7 +755,6 @@ fn number_field(value: &Value, path: &[&str]) -> io::Result<f64> {
 fn count_field(value: &Value, path: &[&str]) -> io::Result<u64> {
     field(value, path)
         .as_u64()
-        .map(|n| n.max(1))
         .ok_or_else(|| invalid(format!("{} must be a nonnegative integer", path.join("."))))
 }
 
