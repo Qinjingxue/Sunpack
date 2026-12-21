@@ -197,8 +197,7 @@
       "integer": false
     },
     "/watch/clipboard_monitor_enabled": {
-      "label": "fields/watch/clipboard_monitor_enabled/label",
-      "description": "fields/watch/clipboard_monitor_enabled/description"
+      "label": "fields/watch/clipboard_monitor_enabled/label"
     },
     "/watch/clipboard_builtin_max_entries": {
       "label": "fields/watch/clipboard_builtin_max_entries/label",
@@ -213,8 +212,7 @@
       "integer": true
     },
     "/passwords/recent_success_enabled": {
-      "label": "fields/passwords/recent_success_enabled/label",
-      "description": "fields/passwords/recent_success_enabled/description"
+      "label": "fields/passwords/recent_success_enabled/label"
     },
     "/passwords/recent_success_max_entries": {
       "label": "fields/passwords/recent_success_max_entries/label",
@@ -223,8 +221,7 @@
       "integer": true
     },
     "/passwords/clipboard_passwords_enabled": {
-      "label": "fields/passwords/clipboard_passwords_enabled/label",
-      "description": "fields/passwords/clipboard_passwords_enabled/description"
+      "label": "fields/passwords/clipboard_passwords_enabled/label"
     },
     "/extraction/content_requirement": {
       "label": "fields/extraction/content_requirement/label",
