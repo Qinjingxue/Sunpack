@@ -131,6 +131,8 @@ def test_watch_delivers_interleaved_unnumbered_sets_when_one_middle_is_late(pack
     with package.watch_session():
         watch.await_event("done", path="independent.zip")
         watch.await_event("done", path=parts[1][0].name)
+        # The missing set can still be removing its partial output after its peers finish.
+        watch.await_event("suspended_missing_volume", path=parts[0][0].name)
         assert_extracted(ready, watch.output)
         assert not list(watch.output.rglob(waiting.marker_name))
         assert all((watch.root / p.name).is_file() for p in parts[0] if p != missing)
