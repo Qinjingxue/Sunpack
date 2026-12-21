@@ -16,6 +16,7 @@ fn observed_config_candidates_stop_at_selected_priority() {
 fn filter_validation_errors_match_public_main_messages() {
     let cases = [
         (serde_json::json!({"name":"mtime_range","start_utc":"2026-02-30T00:00Z"}), "Invalid UTC minute (expected YYYY-MM-DDTHH:mmZ)"),
+        (serde_json::json!({"name":"mtime_range","start_utc":"2026-01-01T00:01Z","end_utc":"2026-01-01T00:00Z"}), "start_utc must not be later than end_utc"),
         (serde_json::json!({"name":"blacklist","unexpected":true}), "Unsupported blacklist fields: unexpected"),
         (serde_json::json!({"name":"blacklist","paths":[{"value":"a","regex":1}]}), "paths[0] requires a nonempty value string and a regex boolean"),
         (serde_json::json!({"name":"blacklist","paths":[["a",false]]}), "paths[0] requires a nonempty value string and a regex boolean"),
@@ -90,7 +91,7 @@ fn disabled_rules_validate_shape_without_compiling_expressions() {
 }
 
 #[test]
-fn scan_filter_intersections_preserve_inclusive_sizes_and_exclusive_utc_end() {
+fn scan_filter_intersections_include_sizes_and_whole_utc_minutes() {
     let options = |start, end| {
         let config = Config::parse(&serde_json::json!({"filesystem":{
             "scan_filters_enabled":true, "scan_filters":[
@@ -105,9 +106,15 @@ fn scan_filter_intersections_preserve_inclusive_sizes_and_exclusive_utc_end() {
     let size = scan.size_range.unwrap();
     assert_eq!((size.min, size.max), (15, 20));
     let time = scan.mtime_range.unwrap();
-    assert_eq!((time.min, time.max), (60_000_000_000, 119_999_999_999));
+    assert_eq!((time.min, time.max), (60_000_000_000, 179_999_999_999));
+    let minute = options("1970-01-01T23:59Z", "1970-01-01T23:59Z").mtime_range.unwrap();
+    assert!(minute.contains(86_340_000_000_000));
+    assert!(minute.contains(86_399_999_999_999));
+    assert!(!minute.contains(86_400_000_000_000));
+    let epoch = options("1969-12-31T23:59Z", "1970-01-01T00:00Z").mtime_range.unwrap();
+    assert_eq!((epoch.min, epoch.max), (0, 59_999_999_999));
     for (start, end) in [
-        ("1969-12-31T00:00Z", "1970-01-01T00:00Z"),
+        ("1969-12-31T00:00Z", "1969-12-31T23:59Z"),
         ("3000-01-01T00:00Z", "3001-01-01T00:00Z"),
     ] {
         let time = options(start, end).mtime_range.unwrap();

@@ -442,9 +442,12 @@ void range_editing(Fixture& fixture) {
     auto time=range_editor(timeModule,&east);
     assert(time["lower"]=="2024-01-02 04:30");
     assert(range_configuration(time,true,&utc)==timeModule); // Untouched UTC survives a timezone change.
-    time["lower"]="2024-02-29 12:34"; assert(range_configuration(time,true,&east)["start_utc"]=="2024-02-29T04:34Z");
+    time["lower"]=time["upper"]="2024-02-29 12:34";
+    const auto minute=range_configuration(time,true,&east);
+    assert(minute["start_utc"]=="2024-02-29T04:34Z" && minute["end_utc"]==minute["start_utc"]);
+    assert(range_configuration(range_editor(minute,&east),true,&east)==minute);
     time["lower"]="2023-02-29 00:00"; fails([&]{range_configuration(time,true,&east);});
-    time["lower"]="2028-01-01 00:00"; fails([&]{range_configuration(time,true,&east);});
+    time["lower"]="2024-02-29 12:35"; fails([&]{range_configuration(time,true,&east);});
     DYNAMIC_TIME_ZONE_INFORMATION us{};wcscpy_s(us.TimeZoneKeyName,L"Eastern Standard Time"); us.Bias=300; us.DaylightBias=-60;
     us.DaylightDate.wMonth=3;us.DaylightDate.wDay=2;us.DaylightDate.wHour=2;
     us.StandardDate.wMonth=11;us.StandardDate.wDay=1;us.StandardDate.wHour=2;

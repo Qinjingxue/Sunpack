@@ -109,11 +109,12 @@ void validate_range_module(const Json& module,bool datetime) {
     if(module.contains("enabled") && !module["enabled"].is_boolean()) throw std::runtime_error("validation");
     Json lower=module.value(low,Json()),upper=module.value(high,Json());
     for(auto& value:{lower,upper}) if(!value.is_null()) {
-        if(datetime) { if(!value.is_string()) throw std::runtime_error("rangeDate"); range_utc_minutes(value.get<std::string>()); }
+        if(datetime) { if(!value.is_string()) throw std::runtime_error("rangeDate"); range_utc_minutes(value.get_ref<const std::string&>()); }
         else if(!value.is_number_unsigned() && !(value.is_number_integer() && value.get<int64_t>()>=0)) throw std::runtime_error("rangeNumber");
     }
     if(!lower.is_null() && !upper.is_null()) {
-        if(datetime?(range_utc_minutes(lower.get<std::string>())>=range_utc_minutes(upper.get<std::string>())):lower.get<uint64_t>()>upper.get<uint64_t>()) throw std::runtime_error("rangeOrder");
+        // Validated UTC minutes have a fixed width and sort chronologically.
+        if(datetime ? lower>upper : lower.get<uint64_t>()>upper.get<uint64_t>()) throw std::runtime_error("rangeOrder");
     }
 }
 Json range_editor(const Json& module,const DYNAMIC_TIME_ZONE_INFORMATION* zone) {

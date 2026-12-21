@@ -62,13 +62,13 @@ worker が復号・出力への書き込み・クローズを終えた結果で�
   "filesystem": {
     "scan_filters": [
       { "name": "size_range", "enabled": true, "min_bytes": 1, "max_bytes": null },
-      { "name": "mtime_range", "enabled": true, "start_utc": "2024-01-01T00:00Z", "end_utc": "2027-01-01T00:00Z" }
+      { "name": "mtime_range", "enabled": true, "start_utc": "2024-01-01T00:00Z", "end_utc": "2026-12-31T23:59Z" }
     ]
   }
 }
 ```
 
-GUI は日付を Windows のローカル時刻で入力し、UTC で保存します。サイズ単位に小数を使え、バイト単位に丸めます。比較式、旧フィールド名、秒・小数秒を含む時刻は使用できません。
+GUI は日付を Windows のローカル時刻で入力し、UTC で保存します。開始日時と終了日時はどちらも指定した分の全体を含みます。同じ日時を指定すると、その 1 分間だけが対象になります。サイズ単位に小数を使え、バイト単位に丸めます。比較式、旧フィールド名、秒・小数秒を含む時刻は使用できません。
 
 ブラックリストとホワイトリストの各レコードでは、`paths` はフォルダー、`files` は拡張子を除いた名前、`extensions` は拡張子、`full_names` は完全なファイル名に一致します。
 

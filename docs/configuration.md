@@ -131,7 +131,7 @@ component-boundary matching, using regex records when necessary. Legacy whitelis
 path groups are combined into one OR list instead of separate AND conditions.
 Runtime uses only the current schema.
 
-Size bounds are inclusive integer bytes from 0 to 18446744073709551615. Equal bounds select one exact size. Time bounds use UTC minute strings in `YYYY-MM-DDTHH:mmZ` format, including the start and excluding the end. `null` leaves that side unbounded; specify both bounds explicitly to override defaults. For example:
+Size bounds are inclusive integer bytes from 0 to 18446744073709551615. Equal bounds select one exact size. Time bounds use UTC minute strings in `YYYY-MM-DDTHH:mmZ` format. Both bounds include the entire specified minute. Equal bounds select exactly one minute. `null` leaves that side unbounded; specify both bounds explicitly to override defaults. For example:
 
 ```json
 {
@@ -147,7 +147,7 @@ Size bounds are inclusive integer bytes from 0 to 18446744073709551615. Equal bo
         "name": "mtime_range",
         "enabled": true,
         "start_utc": "2024-01-01T00:00Z",
-        "end_utc": "2027-01-01T00:00Z"
+        "end_utc": "2026-12-31T23:59Z"
       }
     ]
   }

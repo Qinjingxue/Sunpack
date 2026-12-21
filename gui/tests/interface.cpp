@@ -482,6 +482,18 @@ void range_config(Application& app,const fs::path& config_path) {
         ui_window_focus_widget(app.window(),0);
         pump([&]{return state(app.page(),"saveErrors").contains(id);},"Range validation");
     };
+    auto toggle_range=[&](const std::string& id) {
+        const auto button="range-enabled-"+id;
+        auto* title=window(app).Root()->FindById("field-title-"+id);
+        auto* toggle=window(app).Root()->FindById(button);
+        assert(title && toggle && toggle->rect.left>=title->rect.right);
+        assert(toggle->rect.top<title->rect.bottom && toggle->rect.bottom>title->rect.top);
+        auto expected=persisted(id);
+        expected["enabled"]=!expected["enabled"].get<bool>();
+        click(app,button.c_str());
+        finish_input(app);
+        assert(persisted(id)==expected);
+    };
     auto lower_bytes=[&](const Json& expected) {
         pump([&]{return parse_json(setting(app,size)["original"])["min_bytes"]==expected;},
             "Reload saved size bound");
@@ -499,6 +511,7 @@ void range_config(Application& app,const fs::path& config_path) {
     edit_text(app,"range-lower-"+size,L"2");
     finish_input(app);
     lower_bytes(2097152);
+    toggle_range(size);
     const auto valid_size=persisted(size);
     edit_text(app,"range-upper-"+size,L"1");
     rejected(size);
@@ -511,6 +524,10 @@ void range_config(Application& app,const fs::path& config_path) {
     rejected(date);
     edit_text(app,"range-lower-"+date,L"2024-01-31 12:34");
     finish_input(app);
+
+    toggle_range(date);
+    assert(persisted(size)==valid_size);
+    screenshot(app.window(),L"range-controls.png");
 
     // Opening and dismissing this popup are paced by successful presentations.
     if(!on_input_desktop()) {
@@ -585,6 +602,18 @@ void config_edits(Application& app,const fs::path& dir) {
     click(app,"category-watch");
     pump([&]{return state(app.page(),"configCategory")=="watch";},"Filter settings by category");
     assert(!state(app.page(),"matchingBlocks").empty());
+    click(app,"category-filesystem");
+    pump([&]{return state(app.page(),"configCategory")=="filesystem";},"Show file scanning card");
+    const auto scanning=state(app.page(),"matchingBlocks");
+    assert(scanning.size()==1 && scanning[0]["id"]=="/filesystem");
+    const auto& fields=scanning[0]["fields"];
+    assert(fields[0]["id"]=="/filesystem/read_views" && fields[1]["id"]=="/filesystem/scan_filters_enabled");
+    std::vector<std::string> modules;
+    for(const auto& field:fields) {
+        if(field["primary"]==true) modules.push_back(field["module"].get<std::string>());
+        if(field["module"]!="") assert(!modules.empty() && field["module"]==modules.back());
+    }
+    assert((modules==std::vector<std::string>{"blacklist","whitelist","size_range","mtime_range"}));
     click(app,"category-all");
     pump([&]{return state(app.page(),"configCategory")=="";},"Restore settings categories");
 

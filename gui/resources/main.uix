@@ -91,9 +91,22 @@ export default {
       return groups;
     },
     matchingBlocks() {
-      let category=this.configCategory,query=this.configQuery.trim().toLowerCase(),blocks=this.configBlocks;
-      if(!category&&!query) return blocks;
-      return blocks.filter(g=>(!category||g.category===category)&&(!query||[g.label,...g.fields.map(f=>this.configText(f))].join(' ').toLowerCase().includes(query)));
+      let category=this.configCategory,query=this.configQuery.trim().toLowerCase(),rows=[],scan;
+      // Match each module separately, then share one card without moving its switch away from its fields.
+      for(let g of this.configBlocks) {
+        if(category&&g.category!==category) continue;
+        if(query&&![g.label,...g.fields.map(f=>this.configText(f))].join(' ').toLowerCase().includes(query)) continue;
+        if(g.id!=='/filesystem'&&!g.id.startsWith('/filesystem/scan_filters/')) { rows.push(g); continue; }
+        if(!scan) {
+          scan={id:'/filesystem',key:g.key,label:g.fields[0].categoryLabel,category:g.category,fields:[],primary:false};
+          rows.push(scan);
+        }
+        if(g.id==='/filesystem') scan.fields.unshift(...g.fields);
+        else if(g.primary) scan.fields.push(...g.fields);
+        // A partial config can omit the switch that normally names the module.
+        else for(let f of g.fields) scan.fields.push({...f,label:g.label+' · '+f.label});
+      }
+      return rows;
     },
     showStartupSetting() { return !this.configCategory&&this.matchesConfig([this.texts.startup,this.startupEnabled?this.texts.startupOff:this.texts.startupOn].join(' ')); },
     showThemeSetting() { return !this.configCategory&&this.matchesConfig([this.texts.theme,this.texts.system,this.texts.light,this.texts.dark].join(' ')); },
@@ -161,7 +174,6 @@ export default {
       else if(f.editor==='readonly') add(t.readOnly,'readonly-label-'+f.id);
       if(this.isRange(f)) {
         let r=this.rangeValue(f),date=f.editor==='datetime_range';
-        add(t.rangeEnable,'range-enabled-label-'+f.id);
         add(date?t.rangeStart:t.rangeMin,'range-lower-label-'+f.id);add(date?t.rangeEnd:t.rangeMax,'range-upper-label-'+f.id);
         add(r.lower,'range-lower-'+f.id);add(r.upper,'range-upper-'+f.id);
         if(date) {add(t.rangePick,'range-lower-pick-'+f.id);add(t.rangePick,'range-upper-pick-'+f.id);}
@@ -975,7 +987,7 @@ export default {
   .setting-control.wide-control { width:220px; }
   .setting-control.choice-control { min-width:120px; flex-shrink:0; }
   .selector-host { min-width:120px; height:32px; flex-shrink:0; }
-  .range-editor { gap:8px; }
+  .settings-row > toggle { width:44px; height:26px; }
   .range-pair { flex-direction:row; flex-wrap:wrap; align-items:flex-start; gap:16px; }
   .range-group { width:194px; flex-shrink:0; gap:6px; }
   .range-group.range-time { width:246px; }
@@ -994,7 +1006,7 @@ export default {
   .block-fields { gap:0px; }
   .setting-item { gap:0px; }
   .setting-item > .settings-row { padding:16px 0px; min-height:32px; }
-  .setting-item > .range-editor, .setting-item > .error { margin-bottom:16px; }
+  .setting-item > .range-pair, .setting-item > .error { margin-bottom:16px; }
   .setting-item > textarea { width:100%; }
   .setting-divider { height:1px; background:var(--card-border); }
   .block-heading { padding:16px 0px 0px; font-size:14px; font-weight:600; }
@@ -1061,7 +1073,7 @@ export default {
       <div id="navigation" class="navigation">
         <div id="identity" class="identity">
           <img id="appIcon" class="app-icon" src="sunpack.png" width="40" height="40" object-fit="contain"/>
-          <div id="brand" class="column fill" style="gap:3px"><label class="brand">SunPack</label><label class="muted">{{ texts.manager }}</label></div>
+          <label id="brand" class="brand fill">SunPack</label>
           <div id="runtimeStatus" class="runtime-badge"><div id="runtimeDot" :class="runtime.known &amp;&amp; runtime.phase==='running'?'runtime-dot running':'runtime-dot'"/><label id="runtimeState" class="muted" v-show="runtime.known &amp;&amp; (runtime.phase==='stopped'||runtime.phase==='running'||runtime.phase==='disabled')">{{ runtime.phase==='stopped'?texts.runtimeStopped:runtime.phase==='disabled'?texts.runtimeDisabled:texts.runtimeRunning }}</label></div>
         </div>
         <div id="monitorControls" class="monitor-controls">
@@ -1163,6 +1175,7 @@ export default {
                 </div>
               </div>
               <ScrollView v-if="isRuleList(f)" :id="'tag-scroll-'+f.id" class="tag-region"><div :id="'tags-host-'+f.id"/></ScrollView>
+              <toggle v-if="isRange(f)" :id="'range-enabled-'+f.id" :checked="rangeValue(f).enabled" @change="v=>changeRange(f,'enabled',v,true)"/>
               <div v-if="!isRange(f) &amp;&amp; !isRuleList(f)" class="setting-control" :class="f.editor==='choice'||f.editor==='recursive'?'choice-control':f.editor==='text'?(f.type==='number'?'number-control':'wide-control'):''">
                 <div v-if="f.editor==='toggle'" :id="'toggle-host-'+f.id" class="toggle-host"/>
                 <div v-if="f.editor==='choice'||f.editor==='recursive'" :id="'choice-'+f.id" class="choice-host"/>
@@ -1172,26 +1185,21 @@ export default {
               </div>
             </div>
             <!-- Range modules have one draft and one atomic save target. -->
-            <div v-if="isRange(f)" class="range-editor">
-              <div class="action-row"><toggle :id="'range-enabled-'+f.id" :checked="rangeValue(f).enabled" @change="v=>changeRange(f,'enabled',v,true)"/><label :id="'range-enabled-label-'+f.id">{{ texts.rangeEnable }}</label></div>
-              <div class="column">
-                <div class="range-pair">
-                  <div :id="'range-lower-group-'+f.id" :class="f.editor==='datetime_range'?'range-group range-time':'range-group'">
-                    <label :id="'range-lower-label-'+f.id">{{ f.editor==='datetime_range'?texts.rangeStart:texts.rangeMin }}</label>
-                    <div class="range-bound">
-                      <input :id="'range-lower-'+f.id" :class="f.editor==='datetime_range'?'range-date':''" :value="rangeValue(f).lower" :placeholder="f.editor==='datetime_range'?'YYYY-MM-DD HH:mm':''" @input="v=>changeRange(f,'lower',v,false)" @blur="commitField(f)" @submit="commitField(f)"/>
-                      <select v-if="f.editor==='size_range'" class="range-unit" :id="'range-lower-unit-'+f.id" :value="rangeValue(f).lowerUnit" @change="v=>changeRange(f,'lowerUnit',v,true)"><option>B</option><option>KiB</option><option>MiB</option><option>GiB</option><option>TiB</option></select>
-                      <button v-if="f.editor==='datetime_range'" class="range-pick" focus-indicator="underline" :title="texts.rangeChoose" :id="'range-lower-pick-'+f.id" @click="send('pickRangeDate',{id:f.id,side:'lower',value:rangeValue(f).lower})">{{ texts.rangePick }}</button>
-                    </div>
-                  </div>
-                  <div :id="'range-upper-group-'+f.id" :class="f.editor==='datetime_range'?'range-group range-time':'range-group'">
-                    <label :id="'range-upper-label-'+f.id">{{ f.editor==='datetime_range'?texts.rangeEnd:texts.rangeMax }}</label>
-                    <div class="range-bound">
-                      <input :id="'range-upper-'+f.id" :class="f.editor==='datetime_range'?'range-date':''" :value="rangeValue(f).upper" :placeholder="f.editor==='datetime_range'?'YYYY-MM-DD HH:mm':''" @input="v=>changeRange(f,'upper',v,false)" @blur="commitField(f)" @submit="commitField(f)"/>
-                      <select v-if="f.editor==='size_range'" class="range-unit" :id="'range-upper-unit-'+f.id" :value="rangeValue(f).upperUnit" @change="v=>changeRange(f,'upperUnit',v,true)"><option>B</option><option>KiB</option><option>MiB</option><option>GiB</option><option>TiB</option></select>
-                      <button v-if="f.editor==='datetime_range'" class="range-pick" focus-indicator="underline" :title="texts.rangeChoose" :id="'range-upper-pick-'+f.id" @click="send('pickRangeDate',{id:f.id,side:'upper',value:rangeValue(f).upper})">{{ texts.rangePick }}</button>
-                    </div>
-                  </div>
+            <div v-if="isRange(f)" class="range-pair">
+              <div :id="'range-lower-group-'+f.id" :class="f.editor==='datetime_range'?'range-group range-time':'range-group'">
+                <label :id="'range-lower-label-'+f.id">{{ f.editor==='datetime_range'?texts.rangeStart:texts.rangeMin }}</label>
+                <div class="range-bound">
+                  <input :id="'range-lower-'+f.id" :class="f.editor==='datetime_range'?'range-date':''" :value="rangeValue(f).lower" :placeholder="f.editor==='datetime_range'?'YYYY-MM-DD HH:mm':''" @input="v=>changeRange(f,'lower',v,false)" @blur="commitField(f)" @submit="commitField(f)"/>
+                  <select v-if="f.editor==='size_range'" class="range-unit" :id="'range-lower-unit-'+f.id" :value="rangeValue(f).lowerUnit" @change="v=>changeRange(f,'lowerUnit',v,true)"><option>B</option><option>KiB</option><option>MiB</option><option>GiB</option><option>TiB</option></select>
+                  <button v-if="f.editor==='datetime_range'" class="range-pick" focus-indicator="underline" :title="texts.rangeChoose" :id="'range-lower-pick-'+f.id" @click="send('pickRangeDate',{id:f.id,side:'lower',value:rangeValue(f).lower})">{{ texts.rangePick }}</button>
+                </div>
+              </div>
+              <div :id="'range-upper-group-'+f.id" :class="f.editor==='datetime_range'?'range-group range-time':'range-group'">
+                <label :id="'range-upper-label-'+f.id">{{ f.editor==='datetime_range'?texts.rangeEnd:texts.rangeMax }}</label>
+                <div class="range-bound">
+                  <input :id="'range-upper-'+f.id" :class="f.editor==='datetime_range'?'range-date':''" :value="rangeValue(f).upper" :placeholder="f.editor==='datetime_range'?'YYYY-MM-DD HH:mm':''" @input="v=>changeRange(f,'upper',v,false)" @blur="commitField(f)" @submit="commitField(f)"/>
+                  <select v-if="f.editor==='size_range'" class="range-unit" :id="'range-upper-unit-'+f.id" :value="rangeValue(f).upperUnit" @change="v=>changeRange(f,'upperUnit',v,true)"><option>B</option><option>KiB</option><option>MiB</option><option>GiB</option><option>TiB</option></select>
+                  <button v-if="f.editor==='datetime_range'" class="range-pick" focus-indicator="underline" :title="texts.rangeChoose" :id="'range-upper-pick-'+f.id" @click="send('pickRangeDate',{id:f.id,side:'upper',value:rangeValue(f).upper})">{{ texts.rangePick }}</button>
                 </div>
               </div>
             </div>
