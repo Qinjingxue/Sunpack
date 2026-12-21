@@ -2110,8 +2110,9 @@ impl<'run, O: Observer> Run<'run, O> {
                 }
                 let candidates = inherited_scope.unwrap_or_else(|| this.candidates.with_scope(owner_path.parent()));
                 let multi = task.inputs.len() > 1;
-                let keep_ranges = watch_root && depth == 1 && O::PUBLISHES_ROOTS
-                    && this.request.config.post_extract.archive_cleanup_mode == CleanupMode::Keep;
+                // A writer can resume before cleanup. Watch decides which receipts
+                // to persist once cleanup has finished and the source is known.
+                let keep_ranges = watch_root && depth == 1 && O::PUBLISHES_ROOTS;
                 let positions = this.checkpoint_positions(&owner_path, &task.inputs);
                 let mut had_checkpoints = positions.iter().any(Option::is_some);
                 let preferred_carrier = (this.request.mode == Mode::Extract && (multi || had_checkpoints))

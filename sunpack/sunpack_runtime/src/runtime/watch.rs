@@ -7048,22 +7048,23 @@ impl Scheduler {
             let finish = |ops: &mut crate::watch_store::NativeWatchOperations, entry, settled| {
                 ops.complete_entry(&candidate.path, entry, settled, admitted.is_some());
             };
-            let stale = error.is_some()
-                // A retained terminal child may outlive its successfully
-                // consumed outer source. That is still this owner's failure.
+            // A retained terminal child may outlive its successfully consumed
+            // outer source. That is still this owner's failure.
+            let check_failure_source = error.is_some()
                 && !failed_archive.is_some_and(|archive| archive.depth > 1)
-                && (discovery_failure.is_none() || retryable)
-                && (recorded_file_is_absent(&canonical)
-                    || (!retryable
-                        && group.is_some_and(|group| {
-                            group.members.len() > 1
-                                && group.members.iter().any(|path| {
-                                    match filesystem::watch_file_is_ready(path) {
-                                        Ok(ready) => !ready,
-                                        Err(error) => error.kind() == io::ErrorKind::NotFound,
-                                    }
-                                })
-                        })));
+                && (discovery_failure.is_none() || retryable);
+            let save_ranges = has_receipts && candidate.baseline.change_usn > 0
+                && (error.is_none() || segments.is_some() && failed_archive.is_some_and(|archive| archive.depth == start_depth));
+            // Probe once after cleanup, before indexing or packing any ranges.
+            let absent = (check_failure_source || save_ranges) && recorded_file_is_absent(&canonical);
+            let stale = check_failure_source && (absent || !retryable && group.is_some_and(|group| {
+                group.members.len() > 1 && group.members.iter().any(|path| {
+                    match filesystem::watch_file_is_ready(path) {
+                        Ok(ready) => !ready,
+                        Err(error) => error.kind() == io::ErrorKind::NotFound,
+                    }
+                })
+            }));
             if stale {
                 // A sibling can trigger discovery while the selected head is
                 // being renamed or consumed by a different request. Its old
@@ -7153,9 +7154,7 @@ impl Scheduler {
                     if regrouped_recovery.is_some() { regrouped_recoveries.push(candidate.path.clone()); }
                     entry
                 })
-            } else if has_receipts && candidate.baseline.change_usn > 0
-                && (error.is_none() || segments.is_some() && failed_archive.is_some_and(|archive| archive.depth == start_depth))
-            {
+            } else if save_ranges && !absent {
                 // Both complete carriers and terminal failures can own closed
                 // segments. Use the same WAL entry and departure lifetime.
                 let path = Path::new(&candidate.path);
@@ -7167,7 +7166,7 @@ impl Scheduler {
                     let direct: Vec<_> = recovery_receipts().direct(path).filter(|c| c.bound_segment(path)).collect();
                     StoredCheckpoints::pack(&candidate.baseline, &direct)
                 };
-                (!receipts.is_empty() && !recorded_file_is_absent(&candidate.path)).then(|| {
+                (!receipts.is_empty()).then(|| {
                     let mut entry = observed_entry(&candidate, if error.is_some() { EntryStatus::FailedTerminal } else { EntryStatus::Done });
                     entry.input_checkpoints = receipts;
                     Arc::new(entry)

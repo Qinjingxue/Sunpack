@@ -134,6 +134,31 @@ def test_watch_completed_ranges_survive_single_to_multi_and_another_append(packa
 
 
 @pytest.mark.requires_watch_broker
+def test_watch_reuses_completed_range_when_source_deletion_was_blocked(package, tmp_path):
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    output = tmp_path / "out"
+    source = watched / "carrier.bin"
+    source.write_bytes(b"prefix" + zip_bytes({"first.txt": b"first"}) + b"gap")
+    package.configure(post_extract={"archive_cleanup_mode": "d"})
+    package.json("watch", "add", watched, "-d", "-o", output)
+
+    # A Windows reader permits extraction but denies deletion until it closes.
+    with source.open("rb"), package.watch_session():
+        done = package.await_watch_event("done", path=source.name)
+    first = _only_output(output, "first.txt", b"first").stat().st_ino
+    with source.open("r+b") as stream:
+        stream.seek(0, os.SEEK_END)
+        stream.write(zip_bytes({"second.txt": b"second"}))
+    with package.watch_session():
+        package.await_watch_event("done", path=source.name, after=done["ts"])
+
+    assert not source.exists()
+    assert _only_output(output, "first.txt", b"first").stat().st_ino == first
+    _only_output(output, "second.txt", b"second")
+
+
+@pytest.mark.requires_watch_broker
 def test_watch_appended_carrier_reuses_only_unchanged_segments_across_crash(package, tmp_path):
     watched = tmp_path / "watched"
     watched.mkdir()
