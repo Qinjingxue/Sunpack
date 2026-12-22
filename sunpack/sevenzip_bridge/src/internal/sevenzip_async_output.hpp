@@ -1273,7 +1273,7 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
             if (writer_count_ == 1)
             {
-                process_close(file, std::move(lease));
+                process_close(std::move(file), std::move(lease));
                 return;
             }
 #endif
@@ -1302,24 +1302,45 @@ namespace sunpack::sevenzip
                     }
                 }
             }
+            process_close(std::move(file), std::move(lease));
+            if (owns_slot) drain_pending_closes();
+        }
+
+        // Only group work already queued behind active closes. On NTFS,
+        // interleaving metadata updates and closes with each resident file's
+        // writeback is expensive. Never wait to fill a group or hold a probe.
+        void drain_pending_closes() noexcept
+        {
             for (;;)
             {
-                process_close(file, std::move(lease));
-                if (!owns_slot) return;
-                bool wake;
+                std::unique_lock<std::mutex> lock(mutex_);
+                if (pending_closes_.empty())
                 {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    if (pending_closes_.empty())
-                    {
-                        --active_closes_;
-                        return;
-                    }
-                    file = std::move(pending_closes_.front().file);
-                    lease = std::move(pending_closes_.front().lease);
-                    pending_closes_.pop_front();
-                    wake = queued_work_count_locked() == queue_limit_ - 1;
+                    --active_closes_;
+                    return;
                 }
+                constexpr std::size_t max_batch = 32;
+                ClosingFile batch[max_batch];
+                std::size_t count = 0;
+                const bool full = queued_work_count_locked() >= queue_limit_;
+                const auto &first = pending_closes_.front();
+                const auto bytes = first.file->next_write_offset;
+                // Size is a scheduling hint, never an assumption about allocation.
+                const auto limit = bytes && bytes < 1024 && !first.lease.valid() ? max_batch : 1;
+                do
+                {
+                    auto &next = pending_closes_.front();
+                    if (count && (next.lease.valid() || next.file->next_write_offset >= kBufferSize))
+                        break;
+                    batch[count].file = std::move(next.file);
+                    batch[count].lease = std::move(next.lease);
+                    pending_closes_.pop_front();
+                    ++count;
+                } while (count < limit && !pending_closes_.empty());
+                const bool wake = full && queued_work_count_locked() < queue_limit_;
+                lock.unlock();
                 if (wake) producer_cv_.notify_all();
+                close_files(batch, count);
             }
         }
 
@@ -1764,7 +1785,7 @@ namespace sunpack::sevenzip
             if (!write_through_)
             {
                 // Write back this file while its handle is available. The
-                // extraction callback fences the output volume after all
+                // extraction callback flushes the output directories after
                 // these writes and namespace updates have completed.
                 using Flush = LONG (NTAPI *)(HANDLE, ULONG, PVOID, ULONG, PIO_STATUS_BLOCK);
                 using ToWin32 = ULONG (NTAPI *)(LONG);
@@ -1817,15 +1838,48 @@ namespace sunpack::sevenzip
             return ERROR_SUCCESS;
         }
 
-        void process_close(const FileStatePtr &file, ProbeLease lease = {}) noexcept
+        struct ClosingFile
         {
-            if (!file)
+            FileStatePtr file;
+            ProbeLease lease;
+            HANDLE handle = INVALID_HANDLE_VALUE;
+            AttemptResult result;
+            bool flush = false;
+#ifdef SUP7Z_DEBUG
+            ArchiveMetadataErrors metadata_errors;
+#endif
+        };
+
+        void process_close(FileStatePtr file, ProbeLease lease = {}) noexcept
+        {
+            if (!file) return;
+            ClosingFile item{std::move(file), std::move(lease)};
+            close_files(&item, 1);
+        }
+
+        void close_files(ClosingFile *files, std::size_t count) noexcept
+        {
+            for (std::size_t i = 0; i < count; ++i) prepare_close(files[i]);
+            for (std::size_t i = 0; i < count; ++i)
             {
-                return;
+                auto &item = files[i];
+                DWORD error = ERROR_SUCCESS;
+                if (item.flush && !flush_file(item.handle, error))
+                {
+                    item.result = {is_space_exhaustion_error(error) ? AttemptResult::Kind::SpaceFailure
+                                    : AttemptResult::Kind::PermanentFailure, error};
+                }
             }
+            for (std::size_t i = 0; i < count; ++i) complete_close(files[i]);
+        }
+
+        void prepare_close(ClosingFile &item) noexcept
+        {
+            const auto &file = item.file;
+            auto &handle = item.handle;
+            auto &result = item.result;
             const auto job = file->job;
             HRESULT global_error;
-            HANDLE handle;
             bool ready_to_flush;
             bool should_open;
             {
@@ -1840,7 +1894,6 @@ namespace sunpack::sevenzip
                 if (global_error != S_OK) fail_file_locked(file, global_error);
             }
 
-            AttemptResult result;
             // This is a close-only open. The file has no outstanding data
             // and no future write can require a completion packet.
             if (should_open)
@@ -1854,9 +1907,6 @@ namespace sunpack::sevenzip
                     ready_to_flush = file->hresult == S_OK && terminal_result(job) == S_OK;
                 }
             }
-#ifdef SUP7Z_DEBUG
-            ArchiveMetadataErrors metadata_errors;
-#endif
             if (handle != INVALID_HANDLE_VALUE && file->padded_eof)
             {
                 const DWORD error = trim_output_tail(*file, handle);
@@ -1873,19 +1923,31 @@ namespace sunpack::sevenzip
                 // complete replay receipt can only be issued after this flush.
                 file->metadata.restore(handle
 #ifdef SUP7Z_DEBUG
-                                       , &metadata_errors
+                                       , &item.metadata_errors
 #endif
                 );
-                DWORD error = ERROR_SUCCESS;
-                if (!flush_file(handle, error))
-                {
-                    result = {is_space_exhaustion_error(error) ? AttemptResult::Kind::SpaceFailure
-                               : AttemptResult::Kind::PermanentFailure, error};
-                }
+                item.flush = true;
             }
+        }
+
+        void complete_close(ClosingFile &item) noexcept
+        {
+            const auto &file = item.file;
+            const auto &job = file->job;
+            auto &lease = item.lease;
+            auto &result = item.result;
+            const HANDLE handle = item.handle;
             const bool held_probe = lease.valid();
             // A terminal job cannot prove recovery even if its cleanup flush succeeds.
-            if (current_error(job) != S_OK) result = {AttemptResult::Kind::Terminal, 0};
+            if (const HRESULT hr = current_error(job); hr != S_OK)
+            {
+                // Another close may have failed first. Never issue a complete
+                // replay receipt for a failed or skipped writeback.
+                if (result.kind != AttemptResult::Kind::Succeeded ||
+                    (handle != INVALID_HANDLE_VALUE && !item.flush))
+                    record_failure(file, result.win32_error ? HRESULT_FROM_WIN32(result.win32_error) : hr);
+                result = {AttemptResult::Kind::Terminal, 0};
+            }
             settle_space_attempt(lease, result, file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
@@ -1918,7 +1980,7 @@ namespace sunpack::sevenzip
                 std::lock_guard<std::mutex> lock(mutex_);
                 file->handle = INVALID_HANDLE_VALUE;
 #ifdef SUP7Z_DEBUG
-                file->metadata_errors = metadata_errors;
+                file->metadata_errors = item.metadata_errors;
 #endif
                 if (mtime_ns)
                 {

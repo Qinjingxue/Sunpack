@@ -220,7 +220,57 @@ bool blocked_open_does_not_block_other_jobs(const std::filesystem::path& directo
     const bool independent = began && sibling.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
     release.set_value();
     const bool sibling_ok = sibling.get();
-    return independent && sibling_ok && writer.finish_job(blocked_job) == E_ABORT && writer.take_file_snapshot(blocked).closed;
+    const auto result = writer.finish_job(blocked_job);
+    const auto snapshot = writer.take_file_snapshot(blocked);
+    return independent && sibling_ok && result == E_ABORT && snapshot.closed && snapshot.hresult == E_ABORT;
+}
+
+bool failed_writebacks_never_confirm_replay(const std::filesystem::path& directory) {
+    // Hold both close slots. A one-byte job window forces each preceding
+    // write to return its buffer and post its close before the next write.
+    std::promise<void> occupied, release;
+    auto released = release.get_future().share();
+    std::atomic<unsigned> entered{0};
+    std::atomic<bool> stalled{false};
+    AsyncWriterConfig config;
+    config.threads_per_volume = 2;
+    AsyncFileWriter writer(config);
+    writer.set_open_probe_for_test([&](const std::wstring& path) {
+        if (path.find(L"hold-close-") == std::wstring::npos) return;
+        if (++entered == 2) occupied.set_value();
+        // A lost data consumer must fail this test instead of hanging the suite.
+        if (released.wait_for(std::chrono::seconds(5)) != std::future_status::ready) stalled = true;
+    });
+    const auto blockers = writer.make_job();
+    for (unsigned i = 0; i < 2; ++i) {
+        writer.close_file(writer.make_file(blockers, directory / (L"hold-close-" + std::to_wstring(i)), i));
+    }
+    if (occupied.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release.set_value();
+        return false;
+    }
+    const auto job = writer.make_job(1);
+    std::array<AsyncFileWriter::FileStatePtr, 8> files;
+    bool accepted = true;
+    for (unsigned i = 0; i < files.size(); ++i) {
+        auto& file = files[i];
+        file = writer.make_file(job, directory / (L"failed-flush-" + std::to_wstring(i)), i);
+        UInt32 processed = 0;
+        const unsigned char data = 1;
+        accepted &= writer.write(file, &data, 1, &processed) == S_OK && processed == 1;
+        writer.record_operation_result(file, 0);
+        writer.close_file(file);
+    }
+    writer.set_flush_fault_for_test(ERROR_WRITE_FAULT, static_cast<int>(files.size()) + 2);
+    release.set_value();
+    writer.finish_job(blockers);
+    if (writer.finish_job(job) != HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) || !accepted || stalled) return false;
+    for (const auto& file : files) {
+        sunpack::sevenzip::ReplayFile receipt;
+        AsyncFileWriter::save_file_receipt(*file, receipt);
+        if (receipt.complete) return false;
+    }
+    return writer.is_quiescent();
 }
 
 bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path& directory) {
@@ -886,6 +936,7 @@ int main() {
         write_zero_length_file(directory) &&
         file_opened_by_its_tail_has_exact_contents(directory) &&
         blocked_open_does_not_block_other_jobs(directory) &&
+        failed_writebacks_never_confirm_replay(directory) &&
         keeps_a_data_consumer_when_close_slots_are_full(directory) &&
         output_drain_handoff_runs_only_for_pending_output(directory) &&
         full_queue_preserves_staged_output(directory) &&

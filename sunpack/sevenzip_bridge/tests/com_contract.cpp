@@ -277,6 +277,39 @@ void check_completed_outputs_release_past_decoder_failure()
     std::filesystem::remove_all(root);
 }
 
+void check_failed_child_directory_sync()
+{
+    const auto root = std::filesystem::temp_directory_path() /
+        (L"sunpack-child-sync-" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(root);
+    {
+        // One nested member creates enough parents to use parallel sync.
+        // Deny write access to an intermediate directory only.
+        std::filesystem::path nested;
+        for (int depth = 0; depth < 20; ++depth) nested /= L"d";
+        CMyComPtr<IInArchive> archive(new EntryArchive((nested / L"entry").c_str(), false));
+        ExtractOutputTrace trace;
+        auto *raw = new ExtractToDiskCallback(
+            archive.Interface(), L"", win32_extended_path(root.wstring()), {}, trace, 1,
+            std::make_shared<AsyncFileWriter>());
+        CMyComPtr<IArchiveExtractCallback> callback(raw);
+        {
+            CMyComPtr<ISequentialOutStream> stream;
+            check(callback->GetStream(0, &stream, kExtractMode) == S_OK && stream &&
+                  callback->SetOperationResult(kOpOk) == S_OK, "nested member decoded");
+        }
+        const HANDLE blocker = CreateFileW((root / L"d" / L"d").c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        check(blocker != INVALID_HANDLE_VALUE, "intermediate directory locked");
+        raw->finalize_output();
+        if (blocker != INVALID_HANDLE_VALUE) CloseHandle(blocker);
+        check(raw->output_error() && trace.last_hresult == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) &&
+              trace.items.size() == 1 && !trace.items[0].done,
+              "failed child sync withholds completion after successful decoding");
+    }
+    std::filesystem::remove_all(root);
+}
+
 void check_open_callback()
 {
     std::printf("OpenCallback\n");
@@ -998,6 +1031,7 @@ int main()
     check_extract_to_disk_callback();
     check_archive_root_directory_entries();
     check_completed_outputs_release_past_decoder_failure();
+    check_failed_child_directory_sync();
     check_open_callback();
     check_open_callback_canonical_range();
     check_streams();

@@ -16,6 +16,7 @@
 #include "Windows/PropVariant.h"
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 
 #include <cstddef>
@@ -1510,6 +1511,64 @@ namespace sunpack::sevenzip
             UInt32 index;
         };
 
+        // The set is immutable until every callback returns. Only claiming a
+        // path is serialized; no lock is held across a filesystem request.
+        struct DirectorySync
+        {
+            using Iterator = std::unordered_set<std::wstring>::const_iterator;
+            Iterator next, end;
+            std::size_t claimed = 0, first_failure = 0;
+            std::mutex mutex;
+            HRESULT result = S_OK;
+
+            void run() noexcept
+            {
+                for (;;)
+                {
+                    const std::wstring *path;
+                    std::size_t index;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        if (result != S_OK || next == end) return;
+                        path = &*next++;
+                        index = claimed++;
+                    }
+                    const auto hr = sync_output_directory(*path);
+                    if (hr != S_OK)
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        // Error classification drives replay. Preserve the
+                        // first error in the original traversal order.
+                        if (result == S_OK || index < first_failure)
+                        {
+                            result = hr;
+                            first_failure = index;
+                        }
+                        return;
+                    }
+                }
+            }
+
+            static void CALLBACK work(PTP_CALLBACK_INSTANCE instance, void *context, PTP_WORK) noexcept
+            {
+                CallbackMayRunLong(instance);
+                static_cast<DirectorySync *>(context)->run();
+            }
+
+            bool run_parallel(unsigned helpers) noexcept
+            {
+                const auto task = CreateThreadpoolWork(work, this, nullptr);
+                if (!task) return false;
+                for (unsigned n = 0; n < helpers; ++n) SubmitThreadpoolWork(task);
+                run();
+                // All paths claimed or a flush failed. Join running helpers
+                // before releasing the set or reading the final result.
+                WaitForThreadpoolWorkCallbacks(task, TRUE);
+                CloseThreadpoolWork(task);
+                return true;
+            }
+        };
+
         HRESULT sync_output_directories() const noexcept
         {
             try
@@ -1517,9 +1576,29 @@ namespace sunpack::sevenzip
                 const auto parent = sync_output_directory(output_root_.parent_path().native());
                 if (parent != S_OK) return parent;
                 if (created_directories_->empty()) return sync_output_directory(output_root_.native());
-                for (const auto &path : *created_directories_)
+                // Process-wide bound on additional directory handles and
+                // blocking calls. If all helpers are busy, flush on this
+                // thread and try to share out the remaining work later.
+                static std::atomic<unsigned> available{15};
+                constexpr std::size_t min_parallel = 16;
+                auto remaining = created_directories_->size();
+                bool parallel = remaining >= min_parallel && native_current_job_allows_parallelism();
+                const auto end = created_directories_->cend();
+                for (auto next = created_directories_->cbegin(); next != end; ++next, --remaining)
                 {
-                    const auto result = sync_output_directory(path);
+                    auto slots = parallel && remaining >= min_parallel
+                        ? available.load(std::memory_order_relaxed) : 0u;
+                    const auto helpers = static_cast<unsigned>((std::min<std::size_t>)(slots, remaining / 4));
+                    if (helpers && available.compare_exchange_strong(
+                        slots, slots - helpers, std::memory_order_relaxed))
+                    {
+                        DirectorySync sync{next, end};
+                        const bool started = sync.run_parallel(helpers);
+                        available.fetch_add(helpers, std::memory_order_relaxed);
+                        if (started) return sync.result;
+                        parallel = false;
+                    }
+                    const auto result = sync_output_directory(*next);
                     if (result != S_OK) return result;
                 }
                 return S_OK;
