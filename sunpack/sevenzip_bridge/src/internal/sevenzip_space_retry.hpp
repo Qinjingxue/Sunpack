@@ -31,14 +31,17 @@ namespace sunpack::sevenzip
         else lease.report_inconclusive();
     }
 
-    // Run the real operation first. A successful write bypasses the gate.
+    // A parallel caller can hand back its first failed attempt after
+    // releasing its helpers. Never repeat that operation before the probe.
     template <typename AttemptFn>
     AttemptResult retry_with_space_gate(VolumeSpaceGate &gate,
                                         const TerminalPredicate &terminal,
                                         const std::wstring &failed_path,
-                                        AttemptFn &&attempt)
+                                        AttemptFn &&attempt,
+                                        unsigned long initial_space_error = 0)
     {
-        AttemptResult result = attempt();
+        AttemptResult result = initial_space_error
+            ? AttemptResult{AttemptResult::Kind::SpaceFailure, initial_space_error} : attempt();
         if (result.kind != AttemptResult::Kind::SpaceFailure) return result;
 
         gate.report_space_failure(result.win32_error, failed_path);

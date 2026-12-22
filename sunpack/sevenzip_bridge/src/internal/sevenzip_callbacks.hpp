@@ -810,6 +810,7 @@ namespace sunpack::sevenzip
             const HRESULT directory_error = async_job_->cancelled() ? S_OK : sync_output_directories();
             if (directory_error != S_OK)
             {
+                if (is_memory_hresult(directory_error)) async_writer_->directory_pool().reclaim();
                 output_error_ = true;
                 mark_current_item_failure(directory_error);
             }
@@ -1516,32 +1517,33 @@ namespace sunpack::sevenzip
         struct DirectorySync
         {
             using Iterator = std::unordered_set<std::wstring>::const_iterator;
-            Iterator next, end;
+            Iterator next, end, failed{};
             std::size_t claimed = 0, first_failure = 0;
             std::mutex mutex;
-            HRESULT result = S_OK;
+            DWORD error = ERROR_SUCCESS;
 
             void run() noexcept
             {
                 for (;;)
                 {
-                    const std::wstring *path;
+                    Iterator path;
                     std::size_t index;
                     {
                         std::lock_guard<std::mutex> lock(mutex);
-                        if (result != S_OK || next == end) return;
-                        path = &*next++;
+                        if (error || next == end) return;
+                        path = next++;
                         index = claimed++;
                     }
-                    const auto hr = sync_output_directory(*path);
-                    if (hr != S_OK)
+                    const auto code = flush_directory(*path);
+                    if (code)
                     {
                         std::lock_guard<std::mutex> lock(mutex);
                         // Error classification drives replay. Preserve the
                         // first error in the original traversal order.
-                        if (result == S_OK || index < first_failure)
+                        if (!error || index < first_failure)
                         {
-                            result = hr;
+                            error = code;
+                            failed = path;
                             first_failure = index;
                         }
                         return;
@@ -1554,19 +1556,6 @@ namespace sunpack::sevenzip
                 CallbackMayRunLong(instance);
                 static_cast<DirectorySync *>(context)->run();
             }
-
-            bool run_parallel(unsigned helpers) noexcept
-            {
-                const auto task = CreateThreadpoolWork(work, this, nullptr);
-                if (!task) return false;
-                for (unsigned n = 0; n < helpers; ++n) SubmitThreadpoolWork(task);
-                run();
-                // All paths claimed or a flush failed. Join running helpers
-                // before releasing the set or reading the final result.
-                WaitForThreadpoolWorkCallbacks(task, TRUE);
-                CloseThreadpoolWork(task);
-                return true;
-            }
         };
 
         HRESULT sync_output_directories() const noexcept
@@ -1576,29 +1565,34 @@ namespace sunpack::sevenzip
                 const auto parent = sync_output_directory(output_root_.parent_path().native());
                 if (parent != S_OK) return parent;
                 if (created_directories_->empty()) return sync_output_directory(output_root_.native());
-                // Process-wide bound on additional directory handles and
-                // blocking calls. If all helpers are busy, flush on this
-                // thread and try to share out the remaining work later.
-                static std::atomic<unsigned> available{15};
                 constexpr std::size_t min_parallel = 16;
                 auto remaining = created_directories_->size();
-                bool parallel = remaining >= min_parallel && native_current_job_allows_parallelism();
+                // An optional pool must never be a prerequisite for replay.
+                bool parallel = !(replay_ && replay_->initialized);
                 const auto end = created_directories_->cend();
                 for (auto next = created_directories_->cbegin(); next != end; ++next, --remaining)
                 {
-                    auto slots = parallel && remaining >= min_parallel
-                        ? available.load(std::memory_order_relaxed) : 0u;
-                    const auto helpers = static_cast<unsigned>((std::min<std::size_t>)(slots, remaining / 4));
-                    if (helpers && available.compare_exchange_strong(
-                        slots, slots - helpers, std::memory_order_relaxed))
+                    DWORD space_error = 0;
+                    if (parallel && remaining >= min_parallel)
                     {
                         DirectorySync sync{next, end};
-                        const bool started = sync.run_parallel(helpers);
-                        available.fetch_add(helpers, std::memory_order_relaxed);
-                        if (started) return sync.result;
-                        parallel = false;
+                        const auto status = async_writer_->directory_pool().try_run(sync, remaining);
+                        if (status == DirectorySyncPool::Dispatch::complete)
+                        {
+                            if (!sync.error) return S_OK;
+                            if (!is_directory_space_failure({static_cast<int>(sync.error), std::system_category()}))
+                                return HRESULT_FROM_WIN32(sync.error);
+                            // All helpers have returned. Probe the actual failed
+                            // path, then cover the entire unconfirmed suffix.
+                            next = sync.failed;
+                            remaining -= sync.first_failure;
+                            space_error = sync.error;
+                        }
+                        // Retry a busy pool after doing useful work. Setup
+                        // failure leaves every path for the calling thread.
+                        parallel = status != DirectorySyncPool::Dispatch::unavailable;
                     }
-                    const auto result = sync_output_directory(*next);
+                    const auto result = sync_output_directory(*next, space_error);
                     if (result != S_OK) return result;
                 }
                 return S_OK;
@@ -1607,14 +1601,29 @@ namespace sunpack::sevenzip
             catch (...) { return E_FAIL; }
         }
 
-        static HRESULT sync_output_directory(const std::wstring &path) noexcept
+        HRESULT sync_output_directory(const std::wstring &path, DWORD space_error = 0) const
         {
             if (path.empty()) return S_OK;
+            const auto result = retry_with_space_gate(*async_writer_->space_gate(),
+                space_terminal_predicate(), path, [&]() noexcept -> AttemptResult
+                {
+                    if (async_job_->cancelled() || async_writer_->stopping())
+                        return {AttemptResult::Kind::Terminal, 0};
+                    const auto code = flush_directory(path);
+                    if (!code) return {};
+                    return {is_directory_space_failure({static_cast<int>(code), std::system_category()})
+                        ? AttemptResult::Kind::SpaceFailure : AttemptResult::Kind::PermanentFailure, code};
+                }, space_error);
+            return result.kind == AttemptResult::Kind::Terminal ? E_ABORT : HRESULT_FROM_WIN32(result.win32_error);
+        }
+
+        static DWORD flush_directory(const std::wstring &path) noexcept
+        {
             const HANDLE handle = CreateFileW(path.c_str(), GENERIC_WRITE,
                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                 FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (handle == INVALID_HANDLE_VALUE) return HRESULT_FROM_WIN32(GetLastError());
-            const HRESULT result = FlushFileBuffers(handle) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+            if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+            const DWORD result = FlushFileBuffers(handle) ? ERROR_SUCCESS : GetLastError();
             CloseHandle(handle);
             return result;
         }

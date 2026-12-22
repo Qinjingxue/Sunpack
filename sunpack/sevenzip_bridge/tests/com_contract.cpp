@@ -8,6 +8,7 @@
 
 #include "internal/sevenzip_callbacks.hpp"
 #include "internal/sevenzip_streams.hpp"
+#include "internal/sevenzip_volume_registry.hpp"
 #include "../7z2604-src/C/7zCrc.h"
 
 #include <cstdio>
@@ -277,35 +278,103 @@ void check_completed_outputs_release_past_decoder_failure()
     std::filesystem::remove_all(root);
 }
 
-void check_failed_child_directory_sync()
+void check_child_directory_sync()
 {
     const auto root = std::filesystem::temp_directory_path() /
         (L"sunpack-child-sync-" + std::to_wstring(GetCurrentProcessId()));
     std::filesystem::create_directories(root);
+    HANDLE blocker = INVALID_HANDLE_VALUE;
+    VolumeSpaceGate *gate = nullptr;
+    DirectorySyncPool *pool = nullptr;
+    bool resumed = false;
+    VolumeWriterRegistry registry({}, [&](const VolumeSpaceTransition &event) {
+        if (event.kind == VolumeSpaceTransition::Kind::Blocked)
+        {
+            // Simulate recovery at the first space notification. The volume
+            // lease is still live, but no directory helpers may be pinned.
+            bool reclaimed = false;
+            check(pool->reap_idle({}, reclaimed).has_value(), "space wait returned all directory helpers");
+            pool->reclaim();
+            check(!pool->reap_idle({}, reclaimed), "pressure freed the idle directory pool");
+            CloseHandle(blocker);
+            blocker = INVALID_HANDLE_VALUE;
+            gate->poll(1);
+        }
+        if (event.kind == VolumeSpaceTransition::Kind::Resumed) resumed = true;
+    });
+    auto lease = registry.acquire("volume:directory");
+    gate = lease.writer().space_gate().get();
+    pool = &lease.writer().directory_pool();
+    std::filesystem::path nested;
+    for (int depth = 0; depth < 20; ++depth) nested /= L"d";
+    CMyComPtr<IInArchive> archive(new EntryArchive((nested / L"entry").c_str(), false));
+    enum class Case { Permanent, NoWork, Space };
+    for (const auto mode : {Case::Permanent, Case::NoWork, Case::Space})
     {
         // One nested member creates enough parents to use parallel sync.
         // Deny write access to an intermediate directory only.
-        std::filesystem::path nested;
-        for (int depth = 0; depth < 20; ++depth) nested /= L"d";
-        CMyComPtr<IInArchive> archive(new EntryArchive((nested / L"entry").c_str(), false));
         ExtractOutputTrace trace;
         auto *raw = new ExtractToDiskCallback(
             archive.Interface(), L"", win32_extended_path(root.wstring()), {}, trace, 1,
-            std::make_shared<AsyncFileWriter>());
+            lease.writer_pointer());
         CMyComPtr<IArchiveExtractCallback> callback(raw);
         {
             CMyComPtr<ISequentialOutStream> stream;
             check(callback->GetStream(0, &stream, kExtractMode) == S_OK && stream &&
                   callback->SetOperationResult(kOpOk) == S_OK, "nested member decoded");
         }
-        const HANDLE blocker = CreateFileW((root / L"d" / L"d").c_str(), GENERIC_READ,
+        blocker = CreateFileW((root / L"d" / L"d").c_str(), GENERIC_READ,
             FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
         check(blocker != INVALID_HANDLE_VALUE, "intermediate directory locked");
+        if (mode == Case::NoWork) pool->fail_next_work_for_test = true;
+        if (mode == Case::Space)
+            set_directory_failure_classifier_for_test([](const std::error_code &error) {
+                return error.value() == ERROR_SHARING_VIOLATION;
+            });
         raw->finalize_output();
+        set_directory_failure_classifier_for_test(nullptr);
         if (blocker != INVALID_HANDLE_VALUE) CloseHandle(blocker);
+        if (mode == Case::Space)
+        {
+            check(resumed && !raw->output_error() && trace.items.size() == 1 && trace.items[0].done,
+                  "retry the failed directory before confirming the member");
+            continue;
+        }
+        if (mode == Case::NoWork)
+            check(!pool->fail_next_work_for_test && !registry.reap_idle({}),
+                  "work creation failure dropped the pool and retried on the caller");
         check(raw->output_error() && trace.last_hresult == HRESULT_FROM_WIN32(ERROR_SHARING_VIOLATION) &&
               trace.items.size() == 1 && !trace.items[0].done,
               "failed child sync withholds completion after successful decoding");
+    }
+
+    // Lose the directory fence after the file has reached disk. A replay
+    // must complete without rebuilding the pool or writing the payload twice.
+    ExtractionReplay replay;
+    ExtractionReplayScope scope(&replay);
+    for (const bool retry : {false, true})
+    {
+        ExtractOutputTrace trace;
+        auto *raw = new ExtractToDiskCallback(archive, L"", win32_extended_path(root.wstring()),
+            {}, trace, 1, lease.writer_pointer());
+        CMyComPtr<IArchiveExtractCallback> callback(raw);
+        CMyComPtr<ISequentialOutStream> stream;
+        UInt32 written = 0;
+        check(callback->GetStream(0, &stream, kExtractMode) == S_OK && stream &&
+              stream->Write("x", 1, &written) == S_OK && written == 1, "nested replay payload accepted");
+        stream.Release();
+        check(callback->SetOperationResult(kOpOk) == S_OK, "nested replay decode completed");
+        if (!retry) reject_allocations = 1;
+        raw->finalize_output();
+        reject_allocations = 0;
+        if (!retry)
+            check(trace.last_hresult == E_OUTOFMEMORY && replay.initialized &&
+                  replay.files.size() == 1 && replay.files.at(0).complete && !registry.reap_idle({}),
+                  "directory allocation failure released helpers and preserved the file");
+        else
+            check(!raw->output_error() && trace.items.size() == 1 && trace.items[0].done &&
+                  !registry.reap_idle({}) && lease.writer().snapshot_meters().written_bytes == 1,
+                  "directory replay reused the receipt without allocating helpers");
     }
     std::filesystem::remove_all(root);
 }
@@ -1031,7 +1100,7 @@ int main()
     check_extract_to_disk_callback();
     check_archive_root_directory_entries();
     check_completed_outputs_release_past_decoder_failure();
-    check_failed_child_directory_sync();
+    check_child_directory_sync();
     check_open_callback();
     check_open_callback_canonical_range();
     check_streams();

@@ -24,7 +24,8 @@ namespace sunpack::sevenzip
                                                std::function<void()> on_reap_change)
         : config(writer_config),
           sink_(std::move(sink)),
-          on_reap_change_(std::move(on_reap_change)) {}
+          on_reap_change_(std::move(on_reap_change)),
+          directory_pool_(std::make_shared<DirectorySyncPool>(config.idle_timeout, on_reap_change_)) {}
 
     VolumeWriterRegistry::Lease VolumeWriterRegistry::acquire(const std::string &key)
     {
@@ -59,7 +60,7 @@ namespace sunpack::sevenzip
             std::shared_ptr<AsyncFileWriter> writer;
             try
             {
-                writer = std::make_shared<AsyncFileWriter>(entry.gate, config);
+                writer = std::make_shared<AsyncFileWriter>(entry.gate, config, directory_pool_);
             }
             catch (...)
             {
@@ -122,7 +123,10 @@ namespace sunpack::sevenzip
         // when the monitor cannot allocate a list of additional writers.
         std::shared_ptr<AsyncFileWriter> retired;
         std::vector<std::shared_ptr<AsyncFileWriter>> others;
-        std::optional<std::chrono::steady_clock::time_point> earliest;
+        // A busy volume may keep its writer for hours without needing
+        // directory helpers again. Track their last use independently.
+        bool released = false;
+        auto earliest = directory_pool_->reap_idle(now, released);
         {
             std::lock_guard<std::mutex> lock(mutex_);
             std::size_t retained_states = 0;
@@ -200,7 +204,7 @@ namespace sunpack::sevenzip
             }
         }
 
-        if (reclaimed) *reclaimed = static_cast<bool>(retired);
+        if (reclaimed) *reclaimed = released || static_cast<bool>(retired);
         return earliest;
     }
 
@@ -243,6 +247,7 @@ namespace sunpack::sevenzip
 
     void VolumeWriterRegistry::reclaim_idle_memory()
     {
+        directory_pool_->reclaim();
         std::vector<std::shared_ptr<AsyncFileWriter>> writers;
         {
             std::lock_guard<std::mutex> lock(mutex_);

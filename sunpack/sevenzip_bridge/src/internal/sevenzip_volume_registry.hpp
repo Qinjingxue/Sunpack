@@ -87,7 +87,11 @@ namespace sunpack::sevenzip
         void reclaim_idle_memory();
 
         // Called after all workers, maintenance, and leases have finished.
-        void shutdown() noexcept { entries_.clear(); }
+        void shutdown() noexcept
+        {
+            entries_.clear();
+            directory_pool_->reclaim();
+        }
 
     private:
         static constexpr std::size_t kMaxRetainedVolumeStates = 64;
@@ -107,6 +111,7 @@ namespace sunpack::sevenzip
         // gate 只在新建 entry 时创建并注入 sink；已有 entry 的 gate 不得重设。
         const VolumeSpaceChangeSink sink_;
         const std::function<void()> on_reap_change_;
+        const std::shared_ptr<DirectorySyncPool> directory_pool_;
         mutable std::mutex mutex_;
         std::condition_variable writer_ready_;
         // Each key views the immutable string owned by its Entry's VolumeSpaceGate.

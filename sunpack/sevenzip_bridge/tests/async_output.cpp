@@ -770,6 +770,46 @@ bool registry_reclaims_aggregate_small_pools(const std::filesystem::path& direct
     return true;
 }
 
+bool directory_pool_lifetime() {
+    using namespace sunpack::sevenzip;
+    using Dispatch = DirectorySyncPool::Dispatch;
+    unsigned wakes = 0;
+    VolumeWriterRegistry registry({}, {}, [&] { ++wakes; });
+    auto a = registry.acquire("volume:a");
+    auto b = registry.acquire("volume:b");
+    auto &pool = a.writer().directory_pool();
+    if (&pool != &b.writer().directory_pool()) return false;
+
+    // Reclaim from inside a group so a premature close or a blocking
+    // retirement is detectable without timing the thread scheduler.
+    struct Work {
+        VolumeWriterRegistry &registry;
+        bool pressure = false;
+        static void CALLBACK work(PTP_CALLBACK_INSTANCE, void *, PTP_WORK) noexcept {}
+        void run() noexcept {
+            if (pressure) registry.reclaim_idle_memory();
+        }
+    } work{registry};
+    if (pool.try_run(work, 16) != Dispatch::complete || !wakes) return false;
+    const auto deadline = registry.reap_idle({});
+    if (!deadline) return false;
+    bool reclaimed = false;
+    if (registry.reap_idle(*deadline, &reclaimed) || !reclaimed) return false;
+    work.pressure = true;
+    if (pool.try_run(work, 16) != Dispatch::complete || registry.reap_idle({})) return false;
+
+    // Optional threads cannot consume the last memory or turn a completed
+    // decode into another replay. A later batch can still rebuild the pool.
+    {
+        NativeMemoryManager manager(0, {}, [] { return 1; });
+        NativeMemoryJob job(manager);
+        NativeMemoryScope scope(&job);
+        if (pool.try_run(work, 16) != Dispatch::unavailable || job.denied || job.revoked) return false;
+    }
+    work.pressure = false;
+    return pool.try_run(work, 16) == Dispatch::complete && registry.reap_idle({}).has_value();
+}
+
 bool registry_reclaims_idle_facilities() {
     AsyncWriterConfig config;
     config.threads_per_volume = 2;
@@ -950,6 +990,7 @@ int main() {
         registry_routes_by_volume_and_releases_leases() &&
         registry_reclaims_aggregate_small_pools(directory) &&
         registry_trims_payloads_at_completion(directory) &&
+        directory_pool_lifetime() &&
         registry_reclaims_idle_facilities();
     std::error_code error;
     std::filesystem::remove_all(directory, error);

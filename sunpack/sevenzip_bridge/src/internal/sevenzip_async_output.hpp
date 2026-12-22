@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sevenzip_paths.hpp"
+#include "sevenzip_directory_pool.hpp"
 #include "sevenzip_space_retry.hpp"
 #include "sevenzip_writer_meters.hpp"
 #include "extraction_replay.hpp"
@@ -360,9 +361,11 @@ namespace sunpack::sevenzip
 
         AsyncFileWriter(
             VolumeSpaceGatePtr gate,
-            AsyncWriterConfig config = {})
+            AsyncWriterConfig config = {},
+            std::shared_ptr<DirectorySyncPool> directory_pool = std::make_shared<DirectorySyncPool>())
             : buffers_((std::max)(std::size_t{4}, config.buffer_count)),
               gate_(std::move(gate)),
+              directory_pool_(std::move(directory_pool)),
 #ifdef SUP7Z_DEBUG
               writer_count_((std::max)(std::size_t{1}, config.threads_per_volume)),
               queue_limit_((std::max)(std::size_t{1}, config.queue_limit)),
@@ -381,6 +384,8 @@ namespace sunpack::sevenzip
 #endif
 
         ~AsyncFileWriter() { finish(); }
+
+        DirectorySyncPool &directory_pool() const noexcept { return *directory_pool_; }
 
         AsyncFileWriter(const AsyncFileWriter &) = delete;
         AsyncFileWriter &operator=(const AsyncFileWriter &) = delete;
@@ -2073,6 +2078,7 @@ namespace sunpack::sevenzip
         decltype(retry_queue_)::iterator retry_tail_ = retry_queue_.before_begin();
         std::shared_ptr<CompletionWake> space_wake_;
         const VolumeSpaceGatePtr gate_;
+        const std::shared_ptr<DirectorySyncPool> directory_pool_;
 #ifdef SUP7Z_DEBUG
         const std::size_t writer_count_;
         const std::size_t queue_limit_;
