@@ -121,7 +121,7 @@ C++ 原生解析全部集合并测量基数，以 `bit_length(n)` 分桶；quick
 | 完整扫描 | 新进程真实 `NativeArchiveSession` 扫描至 session close 和资源清理 | 索引收益是否穿透其他扫描成本 |
 
 Builder 固定 4 个 worker、窗口 6；稠密百万命中、45000 个逻辑槽的稀疏目录以及 90000 命中的 spill 场景分开。
-另在同一进程中连续构建/释放 12 轮，保留每轮 private bytes、映射、句柄和释放时间，检查长期驻留趋势；这只是有限长度观察，不构成无泄漏证明。
+另在同一进程中连续构建/释放 12 轮，保留每轮工作集、映射、句柄和释放时间，检查长期驻留趋势；这只是有限长度观察，不构成无泄漏证明。
 模块加载在 Builder 计时外，第一次 Rayon 线程池启动在 prepare 内，后续同进程轮次复用线程池；两类结果分开解释。
 不能通过人为减并发或插入等待修复正确性。线程数/窗口/块长变化属于独立参数实验，不能混入主表。
 本地 replay 不重演 IOCP 的时序，只重放保留下来的 job 与完成排序；全局反序是压力分布，不宣称是有界实际执行的典型情况。
@@ -169,7 +169,7 @@ Roaring 使用库的 portable size，PEF 使用完整 bit-vector，FAW 包含新
 
 `reported_capacity_bytes` 仅为当前可直接取得的容量诊断：部分适配器包括 wrapper 和解码 scratch，SunPack 为三个 Blob；不保证包含全部库对象、allocator 元数据和私有工作区。
 未知时为 null，不能当成零或统一的全堆分配指标。
-完整内存比较使用同阶段的 private bytes/working set 及进程绝对高水位，明确减去 input-ready/initialized 的基线。
+完整内存比较使用同阶段的工作集及进程峰值工作集，明确减去 input-ready/initialized 的基线。
 验证缓冲区会抬高绝对 peak；不能把“peak - built”说成构建峰值。
 释放后保留的 RSS 可能来自 allocator reserve；结合映射字节、handle 数及重复生命周期判断，不能仅凭 RSS 认定泄漏。
 Win32 transfer bytes 是进程传输量，不是物理磁盘写入量。

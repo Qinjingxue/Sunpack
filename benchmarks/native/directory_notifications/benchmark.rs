@@ -64,19 +64,18 @@ struct Mem {
     nonpaged: usize,
     pagefile: usize,
     peak_pagefile: usize,
-    private: usize,
 }
 #[link(name = "psapi")]
 extern "system" {
     fn GetProcessMemoryInfo(h: H, m: *mut Mem, n: u32) -> i32;
 }
-fn private_bytes() -> usize {
+fn peak_working_set() -> usize {
     let mut m = Mem::default();
     m.cb = std::mem::size_of::<Mem>() as u32;
     unsafe {
         assert_ne!(GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb), 0);
     }
-    m.private
+    m.peak_ws
 }
 fn cpu_ms() -> f64 {
     unsafe {
@@ -175,7 +174,6 @@ fn main() {
     let rr = root.clone();
     let (ready, rx) = mpsc::channel();
     let (done, drx) = mpsc::channel();
-    let initial_private = private_bytes();
     let hs = h as usize;
     let ss = stop as usize;
     let start = Instant::now();
@@ -266,7 +264,7 @@ fn main() {
         stats
     });
     rx.recv().unwrap();
-    let armed_private_delta = private_bytes().saturating_sub(initial_private);
+    let armed_peak_working_set_bytes = peak_working_set();
     let produce = Instant::now();
     if count == 0 {
         thread::sleep(Duration::from_secs(1));
@@ -306,7 +304,7 @@ fn main() {
             .copied()
             .unwrap_or(0.)
     };
-    println!("{{\"bytes\":{bytes},\"files\":{count},\"callback_us\":{delay},\"pace_us\":{pace},\"complete\":{complete},\"armed_private_delta\":{armed_private_delta},\"seen\":{},\"calls\":{},\"overflow\":{},\"records\":{},\"recovery_entries\":{},\"recovery_ms\":{:.3},\"producer_ms\":{producer_ms:.3},\"wall_ms\":{wall_ms:.3},\"tail_ms\":{:.3},\"cpu_ms\":{cpu:.3},\"observer_cpu_ms\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",s.seen.len(),s.calls,s.overflow,s.records,s.recovered,s.recovery_ms,tail.elapsed().as_secs_f64()*1000.,s.observer_cpu_ms,q(0.5),q(0.95),q(0.99));
+    println!("{{\"bytes\":{bytes},\"files\":{count},\"callback_us\":{delay},\"pace_us\":{pace},\"complete\":{complete},\"armed_peak_working_set_bytes\":{armed_peak_working_set_bytes},\"seen\":{},\"calls\":{},\"overflow\":{},\"records\":{},\"recovery_entries\":{},\"recovery_ms\":{:.3},\"producer_ms\":{producer_ms:.3},\"wall_ms\":{wall_ms:.3},\"tail_ms\":{:.3},\"cpu_ms\":{cpu:.3},\"observer_cpu_ms\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3}}}",s.seen.len(),s.calls,s.overflow,s.records,s.recovered,s.recovery_ms,tail.elapsed().as_secs_f64()*1000.,s.observer_cpu_ms,q(0.5),q(0.95),q(0.99));
     assert!(complete,"benchmark did not converge within operator safety budget; preserve directory for diagnosis");
     // This freshly-created, unique root is the only path this benchmark removes.
     fs::remove_dir_all(root).unwrap();

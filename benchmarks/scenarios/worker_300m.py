@@ -171,8 +171,7 @@ def stock_seven_zip(item, output, sample_ms):
             elapsed = time.perf_counter() - started
     return {'seconds': elapsed, 'exit_code': child.returncode, 'output': output_summary(output),
             'stderr': stderr.decode('utf-8', errors='replace'),
-            'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples),
-            'peak_private_mib': max(sample.private_mib for sample in sampler.samples)}
+            'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples)}
 
 
 def main(argv=None):
@@ -243,7 +242,7 @@ def main(argv=None):
                             raise RuntimeError(f'{key}: wrote {output_info["bytes"]} bytes, expected {expected}')
                         if run >= 0:
                             rows.append({'case':key, 'format':item['format'], 'run':run, 'seconds':elapsed, 'result':event,
-                                         'output':output_info, 'peak_rss_mib':max(s.rss_mib for s in samples), 'peak_private_mib':max(s.private_mib for s in samples)})
+                                         'output':output_info, 'peak_rss_mib':max(s.rss_mib for s in samples)})
                             print(f'{key} round {run + 1}: {elapsed:.3f}s', flush=True)
                         shutil.rmtree(output)
         finally:

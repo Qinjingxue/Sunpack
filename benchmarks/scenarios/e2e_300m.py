@@ -149,8 +149,7 @@ def main(argv=None):
                 "sampling_note": "Sampled peaks are lower bounds; short-lived allocations may be missed.",
                 "timing_boundary": "publication to input cleanup" if args.mode == "watch" else "launcher start to command completion",
                 "cases": {key: {"median_seconds": statistics.median(row["seconds"] for row in rows if row["case"] == key),
-                                "max_sampled_rss_mib": max(row["peak_rss_mib"] for row in rows if row["case"] == key),
-                                "max_sampled_private_mib": max(row["peak_private_mib"] for row in rows if row["case"] == key)}
+                                "max_sampled_rss_mib": max(row["peak_rss_mib"] for row in rows if row["case"] == key)}
                           for key in cases},
             }
             target = workspace.write_result_json("result.json", report)

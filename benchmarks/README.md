@@ -99,7 +99,7 @@ recursive output scopes. Add `--single-root` to scan the supplied directory as
 one scope, including files directly in it. The benchmark reads the directory
 tree in place and uses the checkout's configuration, ignoring
 `SUNPACK_CONFIG_OVERRIDES`. Each run records directory preparation time,
-discovery and authorization time together, Windows peak working set and commit,
+discovery and authorization time together, Windows peak working set,
 and the allowed paths. Runs use fresh processes and retain the filesystem cache.
 Use `--archive` for the separate CLI extraction measurement on an existing archive.
 
@@ -163,10 +163,10 @@ counts/bytes as workload metadata. Raw 7-Zip comparison includes the second TAR
 extraction for compressed TAR formats; it measures the original archive rather
 than a carrier wrapper.
 
-Each request records wall time, sampled native process-tree peak RSS/private
-memory, and resident RSS/private memory, handles and threads. The sampled peak
+Each request records wall time, sampled native process-tree peak RSS
+memory, and resident RSS memory, handles and threads. The sampled peak
 is a lower bound. Watch reports include the dedicated Broker and its descendants
-in the total, and expose Broker RSS and private memory separately in each sample.
+in the total, and expose Broker RSS separately in each sample.
 The benchmark interpreter is excluded. Keep the runtime warm across requests by default, or use `--cold`
 for process-start costs. `memory password-store` probes a header-encrypted archive
 with one matching scope and many unrelated scopes; later rounds reuse the real
@@ -211,8 +211,7 @@ models, excluding discovery, extraction and the GUI. Defaults compare 512/2048/8
 inputs in none/file-ID/hash modes, both online admission and eager initialization,
 with equal-size equal-content copies, equal-size distinct content, distinct sizes,
 and hard links (at most 512 links per file object). Each row uses a fresh process
-and WAL. It records throughput, median/p95/p99 admission latency, process private
-memory/working-set increments, peak working set and WAL bytes; durable finish is
+and WAL. It records throughput, median/p95/p99 admission latency, process working-set increments, peak working set and WAL bytes; durable finish is
 timed separately. Fixture generation and OS filesystem caches are retained, so
 these numbers are **not cold-disk bandwidth** or end-to-end Watch latency. Use
 `--runs 3` for repeated trials or `--payload-bytes 1048576` for a read-heavy matrix.

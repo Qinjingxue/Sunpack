@@ -59,7 +59,6 @@ def scan_directory(args, directory: Path, ws: BenchmarkWorkspace) -> None:
         "median_prepare_seconds": statistics.median(row["prepare_seconds"] for row in rows),
         "median_discover_authorize_seconds": statistics.median(row["discover_authorize_seconds"] for row in rows),
         "max_peak_working_set_mib": bytes_to_mib(max(row["peak_working_set_bytes"] for row in rows)),
-        "max_peak_commit_mib": bytes_to_mib(max(row["peak_commit_bytes"] for row in rows)),
         "rows": rows,
     }
     result = ws.write_result_json("result.json", report)

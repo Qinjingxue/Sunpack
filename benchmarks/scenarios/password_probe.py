@@ -48,8 +48,7 @@ def measure_native(executable, case, candidates, correct, runs):
             'first_seconds': rows[0]['candidates_seconds'],
             'median_verification_seconds': statistics.median(row['candidates_seconds'] for row in rows),
             'median_prepare_seconds': statistics.median(row['prepare_seconds'] for row in rows),
-            'peak_working_set_bytes': max(row['after_candidates']['peak_working_set_bytes'] for row in rows),
-            'peak_commit_bytes': max(row['after_candidates']['peak_commit_bytes'] for row in rows)}
+            'peak_working_set_bytes': max(row['after_candidates']['peak_working_set_bytes'] for row in rows)}
 
 
 def measure_cli(app, case, candidates, correct, output):
@@ -164,7 +163,6 @@ def main(argv=None):
                             report['cli'][key] = {
                                 'median_seconds': statistics.median(row['seconds'] for row in rows),
                                 'max_sampled_rss_mib': max(row['peak_rss_mib'] for row in rows),
-                                'max_sampled_private_mib': max(row['peak_private_mib'] for row in rows),
                                 'rows': rows,
                             }
                         ws.write_result_json('result.json', report)

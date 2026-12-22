@@ -29,7 +29,7 @@
     "construction": "library initialization excluded and reported separately; typed-input adaptation included; validation outside timers",
     "warm_cache": "normal repeated process-local accesses; no claim of physical cold disk cache",
     "statistics": "median per process, paired ratios across process blocks; hierarchical bootstrap by case and process block within family; no pooled inner-loop confidence interval",
-    "memory": "phase private bytes/working set and absolute Windows process high-water marks; bytes = actual encoded streams including type/directory/padding plus a common 64-byte accounting envelope, not an on-disk image; reported capacities are partial diagnostic lower bounds, unknown is null",
+    "memory": "working set at each phase and peak working set for the full Windows process; bytes = actual encoded streams including type/directory/padding plus a common 64-byte accounting envelope, not an on-disk image; reported capacities are partial diagnostic lower bounds, unknown is null",
     "io": "Win32 transfer counters are process transfers, not physical storage-device bytes"
   },
   "release_gates": {

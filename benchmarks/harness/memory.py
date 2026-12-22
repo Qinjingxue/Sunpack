@@ -16,13 +16,11 @@ def bytes_to_mib(value: int | float) -> float:
 class ProcessSample:
     elapsed_ms: float
     rss_mib: float
-    private_mib: float
     process_count: int
     threads: int | None
     handles: int | None
     broker_process_count: int
     broker_rss_mib: float
-    broker_private_mib: float
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -52,8 +50,8 @@ class ProcessSampler:
             return self._take()
 
     def _take(self) -> ProcessSample:
-        rss = private = threads = handles = count = 0
-        broker_count = broker_rss = broker_private = 0
+        rss = threads = handles = count = 0
+        broker_count = broker_rss = 0
         seen = set()
         for broker, group in ((True, self._broker_processes()), (False, self._processes())):
             for process in group:
@@ -65,13 +63,10 @@ class ProcessSampler:
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
                 rss += info.rss
-                committed = int(getattr(info, "private", 0) or 0)
-                private += committed
                 count += 1
                 if broker:
                     broker_count += 1
                     broker_rss += info.rss
-                    broker_private += committed
                 try:
                     threads += process.num_threads()
                     handles += process.num_handles()
@@ -79,10 +74,9 @@ class ProcessSampler:
                     pass
         sample = ProcessSample(
             elapsed_ms=(time.perf_counter() - self._started) * 1000 if self._started else 0.0,
-            rss_mib=bytes_to_mib(rss), private_mib=bytes_to_mib(private),
+            rss_mib=bytes_to_mib(rss),
             process_count=count, threads=threads, handles=handles,
             broker_process_count=broker_count, broker_rss_mib=bytes_to_mib(broker_rss),
-            broker_private_mib=bytes_to_mib(broker_private),
         )
         self.samples.append(sample)
         return sample

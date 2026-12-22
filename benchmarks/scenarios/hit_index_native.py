@@ -46,7 +46,6 @@ def run(dll, hits, size, chunk, window, mode, rounds, meter):
     rows = []
     for _ in range(rounds):
         baseline = dll.sp_allocator(True) if meter else None
-        before = process.memory_info().private
         start = time.perf_counter_ns()
         handle = dll.sp_build(hits, len(hits), mode, size, chunk, window, 0)
         build_ns = time.perf_counter_ns() - start
@@ -55,7 +54,6 @@ def run(dll, hits, size, chunk, window, mode, rounds, meter):
         try:
             stats = Stats()
             dll.sp_stats(handle, ctypes.byref(stats))
-            built = process.memory_info().private
             start = time.perf_counter_ns()
             checksum = dll.sp_seq(handle, 0xffff)
             sequence_ns = time.perf_counter_ns() - start
@@ -70,7 +68,7 @@ def run(dll, hits, size, chunk, window, mode, rounds, meter):
         rows.append({'build_ns': build_ns, 'sequence_ns': sequence_ns, 'free_ns': free_ns,
                      'sequence_guard': checksum, 'seek_ns': seek_ns, 'seek_guard': seek_guard,
                      'storage': {name: getattr(stats, name) for name, _ in Stats._fields_},
-                     'private_before_bytes': before, 'private_built_bytes': built,
+                     'process_peak_working_set_bytes': process.memory_info().peak_wset,
                      'allocator_peak_increase_bytes': max(0, peak - baseline) if meter else None})
     return rows
 
@@ -156,7 +154,7 @@ def main(argv=None):
                   'trace': None if args.hits is not None else trace,
                   'hit_count': len(builder_hits), 'size_bytes': size, 'chunk_bytes': chunk, 'matching_window': window,
                   'options': vars(args), 'platform': platform.platform(), 'measurements': measurements,
-                  'memory_note': 'Separate allocator-instrumented run; peak counts Rust allocator bytes, not mappings or whole-process peak. Private bytes are snapshots including Python and input.'}
+                  'memory_note': 'Separate allocator-instrumented run; peak counts Rust allocator bytes, not mappings or whole-process peak. Peak working set covers the process lifetime including Python, input and prior rounds.'}
         print(f"Result: {ws.write_result_json('result.json', report)}")
     return 0
 

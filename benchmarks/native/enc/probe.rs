@@ -19,9 +19,7 @@ fn enc_study_phases() {
             paged: usize,
             peak_nonpaged: usize,
             nonpaged: usize,
-            commit: usize,
-            peak_commit: usize,
-            private: usize,
+            _unused_pagefile: [usize; 2],
         }
         #[link(name = "kernel32")]
         unsafe extern "system" {
@@ -35,13 +33,13 @@ fn enc_study_phases() {
         let mut counters = Counters::default();
         counters.cb = std::mem::size_of::<Counters>() as u32;
         let cb = counters.cb;
-        // The current process and a correctly sized writable EX structure.
+        // The current process and a correctly sized PROCESS_MEMORY_COUNTERS buffer.
         if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, cb) } == 0 {
             return "null".into();
         }
         format!(
-            "{{\"rss\":{},\"private\":{},\"peak_rss\":{},\"peak_commit\":{}}}",
-            counters.rss, counters.private, counters.peak_rss, counters.peak_commit
+            "{{\"rss\":{},\"peak_rss\":{}}}",
+            counters.rss, counters.peak_rss
         )
     }
     #[cfg(not(windows))]

@@ -14,8 +14,7 @@ pub(crate) struct ProcessMemory {
     paged_pool: usize,
     peak_nonpaged_pool: usize,
     nonpaged_pool: usize,
-    pub(crate) commit: usize,
-    pub(crate) peak_commit: usize,
+    _unused_pagefile_counters: [usize; 2],
 }
 
 #[link(name = "kernel32")]

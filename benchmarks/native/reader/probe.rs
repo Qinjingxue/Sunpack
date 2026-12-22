@@ -71,7 +71,6 @@ fn measure<T>(
         rows.push(json!({
             "seconds": seconds,
             "peak_working_set_bytes": after.peak_working_set,
-            "peak_commit_bytes": after.peak_commit,
         }));
         result = Some(output);
     }
@@ -79,7 +78,6 @@ fn measure<T>(
         "SUNPACK_BENCH {}",
         json!({
             "before_working_set_bytes": before.working_set,
-            "before_commit_bytes": before.commit,
             "rows": rows, "result": result.map(report),
         })
     );
@@ -152,8 +150,8 @@ fn cpu_seconds() -> io::Result<f64> {
 }
 fn memory() -> io::Result<Value> {
     let m = process_memory()?;
-    Ok(json!({"working_set_bytes":m.working_set,"commit_bytes":m.commit,
-        "peak_working_set_bytes":m.peak_working_set,"peak_commit_bytes":m.peak_commit}))
+    Ok(json!({"working_set_bytes":m.working_set,
+        "peak_working_set_bytes":m.peak_working_set}))
 }
 
 // Opt-in phase accounting: [] constructs the same immutable context without

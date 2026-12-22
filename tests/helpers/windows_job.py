@@ -29,8 +29,7 @@ class _ExtendedLimits(ctypes.Structure):
         ("io_counters", ctypes.c_uint64 * 6),
         ("process_memory_limit", ctypes.c_size_t),
         ("job_memory_limit", ctypes.c_size_t),
-        ("peak_process_memory", ctypes.c_size_t),
-        ("peak_job_memory", ctypes.c_size_t),
+        ("unused_peak_limits", ctypes.c_size_t * 2),
     ]
 
 
@@ -91,9 +90,11 @@ def _check(result):
 
 
 class WindowsJob:
-    def __init__(self, memory_limit=None, *, affinity_mask=None):
+    def __init__(self, memory_limit=None, *, affinity_mask=None, measure_working_set=False):
         self.memory_limit = memory_limit
         self.affinity_mask = affinity_mask
+        self.measure_working_set = measure_working_set
+        self.sampler = None
 
     def __enter__(self):
         self.handle = _create_job(None, None)
@@ -116,13 +117,21 @@ class WindowsJob:
             assert configured.job_memory_limit == limits.job_memory_limit
             if self.affinity_mask is not None and configured.basic.affinity != self.affinity_mask:
                 raise RuntimeError("Windows Job did not apply the requested processor affinity")
+            if self.measure_working_set:
+                from tests.helpers.working_set import WorkingSetSampler
+                self.sampler = WorkingSetSampler(self.handle).__enter__()
         except BaseException:
             _winapi.CloseHandle(self.handle)
             raise
         return self
 
     def __exit__(self, *exc):
-        _winapi.CloseHandle(self.handle)
+        try:
+            if self.sampler is not None:
+                self.sampler.__exit__(*exc)
+                self.sampler = None
+        finally:
+            _winapi.CloseHandle(self.handle)
 
     def contains(self, pid):
         process = _winapi.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
@@ -135,14 +144,18 @@ class WindowsJob:
 
     def accounting(self):
         data = _Accounting()
-        limits = _ExtendedLimits()
-        for kind, result in ((_JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, data),
-                             (_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, limits)):
-            _check(_query_job(self.handle, kind, ctypes.byref(result), ctypes.sizeof(result), None))
+        _check(_query_job(self.handle, _JOB_OBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+                          ctypes.byref(data), ctypes.sizeof(data), None))
+        memory = {}
+        if self.sampler is not None:
+            peak = self.sampler.sample()
+            if not peak:
+                raise RuntimeError("No live working-set sample for this job")
+            memory = {"peak_tree_working_set_bytes": peak, "working_set_samples": self.sampler.samples}
         return {
             "cpu_user_ms": data.user_time / 10_000,
             "cpu_kernel_ms": data.kernel_time / 10_000,
-            "peak_job_commit_bytes": limits.peak_job_memory,
+            **memory,
             "io_read_bytes": data.read_bytes,
             "io_write_bytes": data.write_bytes,
             "processes": data.total_processes,

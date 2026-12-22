@@ -125,7 +125,6 @@ class NativePackage:
             raise RuntimeError("No memory sample could read the temporary Watch Broker process")
         return {
             "peak_rss_mib": max(sample.rss_mib for sample in samples),
-            "peak_private_mib": max(sample.private_mib for sample in samples),
             "resident": samples[-1].to_dict(),
         }
 
@@ -142,7 +141,6 @@ class NativePackage:
                 "pid": process.pid,
                 "name": name,
                 "peak_working_set_mib": bytes_to_mib(memory.peak_wset),
-                "peak_commit_mib": bytes_to_mib(memory.peak_pagefile),
             })
         return peaks
 

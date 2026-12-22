@@ -48,23 +48,19 @@ static std::string quote(const std::string &s) {
   return o + '\"';
 }
 struct Snapshot {
-  uint64_t working, private_bytes, peak_working, peak_private, read_bytes,
+  uint64_t working, peak_working, read_bytes,
       write_bytes, handles;
 };
 static Snapshot snapshot() {
-  PROCESS_MEMORY_COUNTERS_EX m{};
+  PROCESS_MEMORY_COUNTERS m{};
   m.cb = sizeof(m);
-  GetProcessMemoryInfo(GetCurrentProcess(),
-                       reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&m),
-                       sizeof(m));
+  GetProcessMemoryInfo(GetCurrentProcess(), &m, sizeof(m));
   IO_COUNTERS io{};
   GetProcessIoCounters(GetCurrentProcess(), &io);
   DWORD handles = 0;
   GetProcessHandleCount(GetCurrentProcess(), &handles);
   return {m.WorkingSetSize,
-          m.PrivateUsage,
           m.PeakWorkingSetSize,
-          m.PeakPagefileUsage,
           io.ReadTransferCount,
           io.WriteTransferCount,
           handles};
@@ -72,9 +68,7 @@ static Snapshot snapshot() {
 static std::string json(const Snapshot &s) {
   std::ostringstream o;
   o << "{\"working_set\":" << s.working
-    << ",\"private_bytes\":" << s.private_bytes
     << ",\"peak_working_set\":" << s.peak_working
-    << ",\"peak_private_bytes\":" << s.peak_private
     << ",\"read_transfer_bytes\":" << s.read_bytes
     << ",\"write_transfer_bytes\":" << s.write_bytes
     << ",\"handles\":" << s.handles << '}';

@@ -15,7 +15,6 @@ struct MemoryCounters {
     nonpaged: usize,
     pagefile: usize,
     peak_pagefile: usize,
-    private: usize,
 }
 fn memory() -> MemoryCounters {
     #[link(name = "kernel32")]
@@ -119,7 +118,6 @@ fn measure_watch_dedup_index() {
             "inputs_per_second":count as f64 / (admit_ns as f64 / 1e9),
             "latency_median_ns":percentile(50), "latency_p95_ns":percentile(95),
             "latency_p99_ns":percentile(99), "latency_max_ns":times.last(),
-            "private_delta_bytes":after.private as i64 - before.private as i64,
             "working_set_delta_bytes":after.working_set as i64 - before.working_set as i64,
             "peak_working_set_bytes":after.peak_working_set,
             "wal_bytes":wal_bytes, "directory_move_ns":move_ns,
