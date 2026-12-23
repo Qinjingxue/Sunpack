@@ -385,9 +385,13 @@ export default {
     rootValue(d) { return {input:d.input,output:d.output,deep:d.deep,recursive:d.recursive,enabled:d.enabled}; },
     rootDraftState(r) { return Object.assign({},r,{baseline:this.rootValue(r),pending:false,submitted:null}); },
     putRootDraft(d) { this.rootDrafts=Object.assign({},this.rootDrafts,{[d.id]:d}); },
+    newRootDraft(id,fallback) {
+      let r=this.rootRows.find(r=>r.id===id)||this.rootNew.find(r=>r.id===id)||fallback;
+      return r&&this.rootDraftState(r);
+    },
     ensureRootDraft(r) {
       let d=this.rootDrafts[r.id];
-      if(!d) { r=this.rootRows.find(current=>current.id===r.id)||this.rootNew.find(current=>current.id===r.id)||r; d=this.rootDraftState(r); this.putRootDraft(d); }
+      if(!d) { d=this.newRootDraft(r.id,r); this.putRootDraft(d); }
       return d;
     },
     makeRoot(input,output,deep,recursive=false) { return {id:'root-'+(++this.rootNext),original:'',input:input,output:output,deep:deep,recursive:recursive,enabled:true}; },
@@ -478,18 +482,24 @@ export default {
     },
     blurRoot(r,part) { if(this.rootCell===r.id&&this.rootPart===part) this.send('blurRoot',{id:r.id,part:part}); },
     browseRoot(r,part) {
-      let d=this.ensureRootDraft(r),value=d[part];
+      let d=this.rootDraft(r),value=d[part].trimEnd();
       this.send('browseRoot',{id:r.id,part:part,value:value.slice(this.lastLineStart(value)),input:d.input});
     },
     lastLineStart(value) { return Math.max(value.lastIndexOf('\n'),value.lastIndexOf('\r'))+1; },
     rootPicked(p) {
       if(p.part==='add') { if(p.value) this.addRoot(p.value); return; }
+      if(this.rootCell!==p.id||this.rootPart!==p.part) {
+        if(!p.value) return;
+        let d=this.rootDrafts[p.id]||this.newRootDraft(p.id);
+        if(d) this.commitRoots([Object.assign({},d,{[p.part]:p.value})]);
+        return;
+      }
       let d=this.rootDrafts[p.id]; if(!d) return;
       if(p.value) {
         let value=d[p.part];
-        this.changeRoot(d,p.part,value+(value&&!/[\r\n]$/.test(value)?'\n':'')+p.value);
+        this.changeRoot(d,p.part,value+(value&&!/[\r\n]$/.test(value)?'\n':'')+p.value+'\n');
       }
-      this.rootCell=d.id; this.rootPart=p.part; this.send('focusRoot',{id:d.id,part:p.part});
+      this.send('focusRoot',{id:d.id,part:p.part});
     },
     toggleRoot(r,field,value) { this.finishRootCell(); let d=Object.assign({},this.ensureRootDraft(r),{[field]:value}); this.putRootDraft(d); this.commitRoots([d]); },
     deleteListedRoot(r) { if(this.rootCell===r.id) { this.rootCell=''; this.rootPart=''; } this.commitRoots([this.ensureRootDraft(r)],true); },

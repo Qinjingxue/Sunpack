@@ -1207,19 +1207,43 @@ void roots_and_passwords(Application& app,const fs::path& dir) {
     assert(std::abs(icon.top+icon.bottom-browse->rect.top-browse->rect.bottom)<2);
     window(app).FocusWidget(browse,false);
     ui_debug_pump();
-    auto picked=Json{{"id",root_id_edit},{"part","input"},{"value",utf8(second_root.wstring())}}.dump();
-    assert(ui_page_call_json(app.page(),"rootPicked",picked.c_str())==0);
-    ui_debug_pump();
+    auto pick=[&](const std::string& id,const char* part,const fs::path& path) {
+        auto picked=Json{{"id",id},{"part",part},{"value",utf8(path.wstring())}}.dump();
+        assert(ui_page_call_json(app.page(),"rootPicked",picked.c_str())==0);
+        ui_debug_pump();
+    };
+    pick(root_id_edit,"input",second_root);
     focus(app,root_editor);
-    assert(area->Text()==root.wstring()+L"\n"+second_root.wstring());
-    auto two=rect(app,root_editor);
-    assert(two.bottom-two.top>single.bottom-single.top+5);
+    const auto batch_paths=root.wstring()+L"\n"+second_root.wstring()+L"\n";
+    assert(area->Text()==batch_paths);
+    auto multiline=rect(app,root_editor);
+    assert(multiline.bottom-multiline.top>single.bottom-single.top+5);
     assert(window(app).FocusedWidget()==area && read_roots(root_path).size()==1);
+    const auto third_root=dir/"third-root";
+    area->InsertText(third_root.wstring());
+    assert(area->Text()==batch_paths+third_root.wstring());
     assert(ui_debug_key_mod(app.window(),'S',1,0,0)==0);
     pump([&]{return state(app.page(),"rootCell")=="" && disk_root({});},"Save directory draft with Ctrl+S");
     finish_input(app);
     auto roots=read_roots(root_path);
-    assert(roots.size()==3 && disk_root({}) && std::any_of(roots.begin(),roots.end(),[&](const auto& r){return r.input==second_root;}));
+    assert(roots.size()==4 && disk_root({}) && std::any_of(roots.begin(),roots.end(),[&](const auto& r){return r.input==second_root;}));
+
+    // A list picker replaces only its cell and saves without entering the editor.
+    const auto listed=root_row_id(app,third_root);
+    const auto replacement=dir/"replacement";
+    fs::create_directory(replacement);
+    pick(listed,"input",{});
+    assert(state(app.page(),"rootCell")=="" && state(app.page(),"rootDrafts").empty());
+    pick(listed,"output",second_root);
+    assert(state(app.page(),"rootCell")=="");
+    finish_input(app);
+    pick(listed,"input",replacement);
+    assert(state(app.page(),"rootCell")=="");
+    finish_input(app);
+    roots=read_roots(root_path);
+    assert(roots.size()==4 && std::any_of(roots.begin(),roots.end(),[&](const auto& r){
+        return r.input==replacement && r.settings.output==utf8(second_root.wstring());
+    }));
 
     navigate(app,"tabPasswords","passwords");
     click(app,"newPassword");
