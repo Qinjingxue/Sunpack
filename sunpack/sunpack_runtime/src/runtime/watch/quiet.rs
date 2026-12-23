@@ -33,7 +33,32 @@ struct ActivityState {
     observed: Option<Instant>,
     // A writer can reopen during discovery, before a source claim exists.
     // Keep its heads through pending -> active -> dirty, never in the catalog.
-    retry_heads: Option<Arc<SmallOrderedSet<PathBuf>>>,
+    retry_heads: RetryHeads,
+}
+
+#[derive(Default)]
+pub(super) struct RetryHeads(Option<Arc<SmallOrderedSet<PathBuf>>>);
+
+impl RetryHeads {
+    pub(super) fn is_empty(&self) -> bool { self.0.is_none() }
+
+    pub(super) fn insert(&mut self, head: &Path) {
+        match &mut self.0 {
+            Some(heads) if matches!(heads.as_ref(), SmallOrderedSet::One(old) if old == head) => (),
+            Some(heads) => Arc::make_mut(heads).insert(head.to_owned()),
+            None => self.0 = Some(Arc::new(SmallOrderedSet::One(head.to_owned()))),
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        let Some(incoming) = other.0 else { return; };
+        if let Some(heads) = &mut self.0 {
+            let heads = Arc::make_mut(heads);
+            for head in incoming.iter() { heads.insert(head.clone()); }
+        } else {
+            self.0 = Some(incoming);
+        }
+    }
 }
 
 impl Drop for ActivityInner {
@@ -151,12 +176,13 @@ impl Activity {
     }
 
     pub(super) fn retry_head(&self, member_id: &str, head: &Path) {
-        if member_id == super::key(head) { return; }
-        let mut state = self.0.state.lock().unwrap();
-        match &mut state.retry_heads {
-            Some(heads) => Arc::make_mut(heads).insert(head.to_owned()),
-            None => state.retry_heads = Some(Arc::new(SmallOrderedSet::One(head.to_owned()))),
+        if member_id != super::key(head) {
+            self.0.state.lock().unwrap().retry_heads.insert(head);
         }
+    }
+
+    pub(super) fn update_retry_heads(&self, update: impl FnOnce(&mut RetryHeads)) {
+        update(&mut self.0.state.lock().unwrap().retry_heads);
     }
 
     // Linearize admission with native captures, after the readability check.
@@ -167,7 +193,7 @@ impl Activity {
         if state.observed.is_some_and(|observed| observed > probed) {
             Err(state.due.unwrap_or(now).max(now))
         } else {
-            Ok(state.retry_heads.clone())
+            Ok(state.retry_heads.0.clone())
         }
     }
     #[cfg(test)]

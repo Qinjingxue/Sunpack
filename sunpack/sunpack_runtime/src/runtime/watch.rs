@@ -2582,10 +2582,18 @@ struct WatchBatch {
     toast: Option<super::toast::Activity>,
 }
 
+// A new observation can be superseded by a claim. A request to rediscover
+// another archive must survive even when the claimed bytes are current.
+#[derive(Default)]
+struct DeferredChange {
+    removed: bool,
+    heads: quiet::RetryHeads,
+}
+
 struct Active {
     batch: Arc<WatchBatch>,
     inputs: HashMap<String, AdmittedInput>,
-    dirty: HashMap<String, bool>,
+    dirty: HashMap<String, DeferredChange>,
     cancel: Cancellation,
     request: crate::pipeline::RequestHandle<Completed>,
 }
@@ -2612,7 +2620,7 @@ struct RootCompleted {
 struct CompletionContext<'a> {
     batch: &'a WatchBatch,
     inputs: HashMap<String, AdmittedInput>,
-    dirty: HashMap<String, bool>,
+    dirty: HashMap<String, DeferredChange>,
     // Only this completion's aliases. Other roots can still be processing.
     groups: HashMap<String, Arc<TaskGroup>>,
 }
@@ -4888,15 +4896,41 @@ impl Scheduler {
     }
 
     fn defer_claimed_path(&mut self, id: &str, removed: bool) -> bool {
+        self.defer_change(id, |change| change.removed |= removed)
+    }
+
+    fn defer_change(&mut self, id: &str, update: impl FnOnce(&mut DeferredChange)) -> bool {
         // One observation suffices. Release re-enters admission and hands
         // it to any remaining consumer before it can be scheduled again.
-        let claims = self.hub.claims.lock().unwrap();
-        let owner = self.active_paths.get(id).or_else(|| claims.get(id)?.iter().next());
+        let owner = self.active_paths.get(id).cloned().or_else(||
+            self.hub.claims.lock().unwrap().get(id)?.iter().next().cloned());
         let Some(owner) = owner else { return false; };
         if let Some(active) = self.active.get_mut(owner.as_ref()) {
-            *active.dirty.entry(id.to_owned()).or_default() |= removed;
+            if let Some(change) = active.dirty.get_mut(id) {
+                update(change);
+            } else {
+                let mut change = DeferredChange::default();
+                update(&mut change);
+                active.dirty.insert(id.to_owned(), change);
+            }
         }
         true
+    }
+
+    // A peer can leave pending before preflight reports the stale plan.
+    // Route the dependency to its current owner, including successive claims.
+    fn retain_retry_heads(&mut self, id: &str, heads: quiet::RetryHeads, head: Option<&Path>) {
+        let head = head.filter(|path| key(path) != id);
+        if heads.is_empty() && head.is_none() { return; }
+        let update = |target: &mut quiet::RetryHeads| {
+            target.merge(heads);
+            if let Some(path) = head { target.insert(path); }
+        };
+        if let Some(pending) = self.pending.get(id) {
+            pending.quiet.update_retry_heads(update);
+        } else {
+            self.defer_change(id, |change| update(&mut change.heads));
+        }
     }
 
     #[cfg(test)]
@@ -6380,7 +6414,7 @@ impl Scheduler {
         let mut inputs = HashMap::new();
         let mut dirty = HashMap::new();
         for member in &members {
-            if let Some((path, removed)) = active.dirty.remove_entry(member) { dirty.insert(path, removed); }
+            if let Some((path, change)) = active.dirty.remove_entry(member) { dirty.insert(path, change); }
             if let Some((path, input)) = active.inputs.remove_entry(member) {
                 inputs.insert(path, input);
             }
@@ -6474,7 +6508,8 @@ impl Scheduler {
     }
 
     fn observe_released_member(&mut self, root: &str, id: &str, claimed: &Mutex<ClaimedSources>,
-        inputs: &HashMap<String, AdmittedInput>, removed: bool) -> io::Result<bool> {
+        inputs: &HashMap<String, AdmittedInput>, change: DeferredChange) -> io::Result<bool> {
+        let DeferredChange { removed, heads } = change;
         if removed && recorded_file_is_absent(id) {
             // A departure can race the publication of a successful range.
             self.retire_missing_entries(Some(id), false, Vec::new())?;
@@ -6487,11 +6522,13 @@ impl Scheduler {
             // discovery so a write during publication can match its saved layout.
             let path = before.as_ref().map_or(id, |row| row.path.as_str());
             // Only a surviving blocker may authorize a retry outside the watched root.
-            self.observe_candidate_with_event(root, path.to_owned(), CandidateAdmission::Observe,
+            let admission = if heads.is_empty() { CandidateAdmission::Observe } else { CandidateAdmission::VolumeRetry };
+            self.observe_candidate_with_event(root, path.to_owned(), admission,
                 None, before.as_ref(), inputs.get(id).map(|input| input.quiet.clone()),
                 Some(if removed { &CandidateEvent::Removed }
                     else { &CandidateEvent::Business("pipeline_claim_released") }), None)?;
         }
+        self.retain_retry_heads(id, heads, None);
         Ok(self.pending.contains_key(id))
     }
 
@@ -6503,7 +6540,9 @@ impl Scheduler {
             active.groups.keys().filter(|path| self.active_paths.get(*path).is_none_or(|owner| owner == &batch.id)),
             &batch.claimed, &mut active.inputs,
             |id, current| {
-                if active.dirty.get(id) == Some(&false) { active.dirty.remove(id); }
+                if active.dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
+                    active.dirty.remove(id);
+                }
                 self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(current));
             },
         );
@@ -6512,8 +6551,8 @@ impl Scheduler {
         let result = self.apply_completion_blocking(&active, completed, &mut dirty)?;
         // Publish the old generation first. An interrupted blocker then
         // suppresses only that generation, not a replacement during claim.
-        for (path, removed) in dirty {
-            if self.observe_released_member(&batch.root, &path, &batch.claimed, &active.inputs, removed)? {
+        for (path, change) in dirty {
+            if self.observe_released_member(&batch.root, &path, &batch.claimed, &active.inputs, change)? {
                 if let Some(group) = active.groups.get(&path).filter(|_| !cancelled) {
                     self.pending[&path].quiet.retry_head(&path, Path::new(&group.path));
                 }
@@ -6528,7 +6567,7 @@ impl Scheduler {
     }
 
     fn apply_completion_blocking(&mut self, active: &CompletionContext<'_>, completed: Completed,
-        dirty: &mut HashMap<String, bool>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
+        dirty: &mut HashMap<String, DeferredChange>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         let request = active.batch;
         let batch = request.id.as_ref();
         let published_outputs = if completed.outputs.is_empty() {
@@ -6695,15 +6734,13 @@ impl Scheduler {
                 // group. Only the changed physical inputs need a new gate.
                 for path in &change.members {
                     let id = key(path);
-                    dirty.remove(&id);
+                    let heads = dirty.remove(&id).unwrap_or_default().heads;
                     if !self.pending.contains_key(&id) {
                         self.observe_candidate_with_event(&request.root, path.to_string_lossy().into_owned(),
                             CandidateAdmission::Retry, request.recovery.clone(), None, active.inputs.get(&id).map(|input| input.quiet.clone()),
                             Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
                     }
-                    if let Some(pending) = self.pending.get(&id) {
-                        pending.quiet.retry_head(&id, &change.entry);
-                    }
+                    self.retain_retry_heads(&id, heads, Some(&change.entry));
                 }
                 continue;
             }
@@ -6947,8 +6984,8 @@ impl Scheduler {
                 let mut changed = false;
                 for member in &group.unwrap().members {
                     let member_id = key(member);
-                    let removed = dirty.remove(&member_id).unwrap_or(false);
-                    if self.observe_released_member(&request.root, &member_id, &request.claimed, &active.inputs, removed)? {
+                    let change = dirty.remove(&member_id).unwrap_or_default();
+                    if self.observe_released_member(&request.root, &member_id, &request.claimed, &active.inputs, change)? {
                         self.pending[&member_id].quiet.retry_head(&member_id, Path::new(&group.unwrap().path));
                         changed = true;
                     }

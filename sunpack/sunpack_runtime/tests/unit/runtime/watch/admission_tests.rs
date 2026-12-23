@@ -1194,7 +1194,7 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
         scheduler.apply_completion(CompletionContext {
             batch: &WatchBatch { max_depth: 1, claimed: Mutex::new(claimed), ..tests::watch_batch("retry", &dir) },
             inputs: tests::admitted_inputs([first.clone()]),
-            dirty: HashMap::from([(key(&tail), false)]),
+            dirty: HashMap::from([(key(&tail), DeferredChange::default())]),
             groups: HashMap::from([(key(&head), group.clone()), (key(&tail), group.clone())]),
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.contains_key(&key(&tail)), later_write);
@@ -1656,6 +1656,63 @@ fn monitor_disable_preserves_accepted_intent_without_accepting_offline_files() {
 
 
 #[test]
+fn changed_volume_already_in_flight_retries_its_carriers_after_release() {
+    let marker = crate::test_support::temp_file("watch_active_peer", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let watched = base.join("input");
+    let root = key(&watched);
+    let heads = [watched.join("carrier.001"), watched.join("other.001")];
+    let peer = watched.join("carrier.002");
+    for head in &heads { fs::write(head, b"embedded head").unwrap(); }
+    fs::write(&peer, b"finished peer").unwrap();
+    // The peer's own request has already sampled the final bytes. It has no
+    // archive of its own and will not receive another filesystem notification.
+    scheduler.enqueue(&root, peer.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+    let due = scheduler.pending[&key(&peer)].due;
+    let inputs = scheduler.prepare_ready_blocking(due, 8).unwrap().into_iter()
+        .map(|(id, p)| (id, AdmittedInput { candidate: p.candidate, quiet: p.quiet })).collect();
+    let cancel = Cancellation::new();
+    let request = scheduler.engine.spawn_control(Origin::Watch, &cancel, async {
+        Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }
+    }).unwrap();
+    scheduler.active_paths.insert(key(&peer), "peer".into());
+    scheduler.active.insert("peer".into(), Active {
+        batch: Arc::new(tests::watch_batch("peer", &watched)), inputs, dirty: HashMap::new(), cancel, request,
+    });
+    // Overlapping proposals may share the same physical member.
+    for head in [&heads[0], &heads[1], &heads[0]] {
+        let mut outcome = Outcome::default();
+        outcome.errors.push(crate::pipeline::InputError {
+            path: head.clone(), message: String::new(), failure: None, scan_operation: None,
+            kind: crate::pipeline::InputErrorKind::WatchInputChanged(Arc::new(crate::pipeline::WatchInputChange {
+                entry: head.clone(), members: vec![peer.clone()],
+            })),
+        });
+        scheduler.apply_completion(CompletionContext {
+            batch: &tests::watch_batch("stale", &watched),
+            inputs: tests::admitted_inputs([watch_candidate_for_path(head, None).unwrap().unwrap()]),
+            dirty: HashMap::new(), groups: HashMap::new(),
+        }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+    }
+    assert!(scheduler.next_admission().is_none());
+    scheduler.complete("peer").unwrap();
+    let due = scheduler.next_admission().expect("the changed member must still wake its head");
+    let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
+    assert_eq!(ready[0].0, key(&peer));
+    assert_eq!(ready.len(), 3);
+    assert!(heads.iter().all(|head| ready[1..].iter().any(|(id, _)| *id == key(head))));
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    let now = admission_now();
+    let links = Arc::downgrade(&ready[0].1.quiet.admit(now, now).unwrap().unwrap());
+    drop(ready);
+    assert!(links.upgrade().is_none(), "no retry ownership should remain in the running scheduler");
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     use std::io::Write;
     let marker = crate::test_support::temp_file("watch_changed_peer", b"");
@@ -1702,7 +1759,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     fs::write(&peer, b"the replacement contains more data").unwrap();
     scheduler.apply_completion(CompletionContext {
         batch: &tests::watch_batch("reopened", &watched),
-        inputs, dirty: HashMap::from([(key(&peer), false)]),
+        inputs, dirty: HashMap::from([(key(&peer), DeferredChange::default())]),
         groups: HashMap::new(),
     }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;
