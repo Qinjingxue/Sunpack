@@ -3813,8 +3813,12 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
             Ok(())
         }
     }
-    let source = crate::test_support::temp_file("flatten_reserved", b"archive");
-    let output = source.with_extension("output");
+    // The work name is a sibling of the output and depends only on the task ID.
+    // Give the two claims a private parent so other tests cannot create it.
+    let root = crate::test_support::Directory::new("flatten_reserved");
+    let source = root.0.join("source.zip");
+    fs::write(&source, b"archive").unwrap();
+    let output = root.0.join("output");
     fs::create_dir_all(output.join("wrapper")).unwrap();
     fs::write(output.join("wrapper/payload.txt"), b"payload").unwrap();
     let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "sample".into());
@@ -3839,9 +3843,6 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     let registry = names.registry.lock().unwrap();
     assert!(registry.claimed.contains_key(output_key(&reserved).as_str()));
     assert!(!registry.claimed.contains_key(output_key(&staging).as_str()));
-    drop(registry);
-    fs::remove_dir_all(output).unwrap();
-    fs::remove_file(source).unwrap();
 }
 
 #[test]
@@ -3907,8 +3908,10 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
 #[test]
 fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     use std::os::windows::fs::OpenOptionsExt;
-    let source = crate::test_support::temp_file("flatten_warning", b"input");
-    let output = source.with_extension("output");
+    let root = crate::test_support::Directory::new("flatten_warning");
+    let source = root.0.join("source.zip");
+    fs::write(&source, b"input").unwrap();
+    let output = root.0.join("output");
     let wrapper = output.join("wrapper");
     fs::create_dir_all(&wrapper).unwrap();
     fs::write(wrapper.join("payload.txt"), b"payload").unwrap();
@@ -3929,8 +3932,6 @@ fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &archive.path, &mut archive.output, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
     let payload = fs::read(wrapper.join("payload.txt"));
     drop(held);
-    fs::remove_dir_all(&output).unwrap();
-    fs::remove_file(&source).unwrap();
 
     assert!(!result.unwrap(), "a failed promotion must withhold source cleanup");
     assert_ne!(outcome.cleanup_results[0].error_code, 0, "retain the Windows rename error");
