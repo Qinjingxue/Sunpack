@@ -557,9 +557,23 @@ pub(crate) fn resolve_embedded_volumes(
     };
     // A lone encrypted file keeps its existing embedded boundary result.
     // Only a real candidate proposal replaces those individual failures.
-    groups.retain(|group| group.unresolved_password_group()
-        || !group.entry_anchor().is_some_and(|a|
-            a.needs_password && !a.multivolume && a.rar5_encryption.is_some()));
+    groups.retain(|group| {
+        let Some(head) = group.entry_anchor() else { return true };
+        if head.needs_password && !head.multivolume && head.rar5_encryption.is_some() {
+            return group.unresolved_password_group();
+        }
+        // With no intervening archive, require a verified mapping (including
+        // cross-disk headers) or a terminal from the shared suffix probe.
+        if !head.has_any(crate::analysis_native::volume_anchor::SEVEN_ZIP_CARRIER_INTERRUPTED)
+            || head.expected_logical_size.is_none_or(|end| end > head.carrier_limit.unwrap_or(head.size).min(head.size))
+        {
+            return true;
+        }
+        matches!(group, NativeRelationGroup::Proposal(v) if v.status == ProposalStatus::Valid
+            && v.attempts.as_ref().map_or_else(
+                || v.proposal.volumes.len() > 1 && head.payload_end.is_some(),
+                |plan| plan.sources.iter().any(|s| s.terminal)))
+    });
     // A failed NextHeader inside a carrier can also be damaged standalone
     // data. Require actual peers for this speculative split identity.
     // Index only nominated stems once, rather than rescan scopes per head.
@@ -1623,7 +1637,11 @@ fn archive_family_hint(value: &str) -> Option<&'static str> {
     if let Some(family) = archive_family(value) {
         return Some(family);
     }
-    let lower = value.to_ascii_lowercase();
+    let lower = if value.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(value.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(value)
+    };
     match (
         lower.contains("7z"),
         lower.contains("zip"),

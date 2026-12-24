@@ -184,7 +184,8 @@ fn carrier_end(head: &VolumeAnchor, length: u64) -> Option<u64> {
 
 fn seven_zip_carrier_end(head: &VolumeAnchor, rest: u64) -> Option<u64> {
     let total = head.expected_logical_size?.checked_sub(head.structure_offset.unwrap_or(0))?;
-    carrier_end(head, total.checked_sub(rest)?)
+    let end = carrier_end(head, total.checked_sub(rest)?)?;
+    (head.seven_zip_next_header.is_none() || head.volume_header_within(end)).then_some(end)
 }
 
 fn mapped_carrier_end<'a>(

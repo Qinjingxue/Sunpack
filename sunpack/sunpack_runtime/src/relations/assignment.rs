@@ -130,22 +130,27 @@ impl<'a> BucketView<'a> {
             })
     }
 
-    fn needs_spanned_attempts(&self, assignment: &VolumeAssignment) -> bool {
-        if self.format != "zip" {
+    fn needs_attempts(&self, assignment: &VolumeAssignment) -> bool {
+        if self.format == "rar" || !assignment.slots.contains_key(&1) {
             return false;
         }
-        let Some((&end, tail)) = assignment.slots.last_key_value() else {
-            return false;
-        };
-        let end_slot = end as usize;
-        end_slot <= self.indexes.len()
-            && self.rows[*tail].anchor.as_deref().is_some_and(|anchor| {
-                anchor.has_any(ZIP_SPLIT_END) && anchor.internal_volume_number == Some(end)
-            })
-            && assignment.slots.get(&1).is_some_and(|i| self.facts[i].exact_slot == Some(1))
-            && (assignment.slots.len() < end_slot
-                || (end_slot < self.indexes.len()
-                    && assignment.slots.values().any(|i| self.facts[i].exact_slot.is_none())))
+        // A filename can close a gap by moving the tail forward, silently
+        // dropping a middle disk. Only structural slots are irrevocable.
+        let mut free = 0;
+        let mut terminal = false;
+        for i in self.indexes {
+            let f = &self.facts[i];
+            if f.terminal && f.exact_slot.is_some_and(|n| n as usize > self.indexes.len()) {
+                return false; // A structural gap cannot be filled by reordering.
+            }
+            terminal |= f.terminal;
+            if f.exact_slot.is_none() && !f.terminal {
+                free += 1;
+            }
+        }
+        terminal && (free > 1 || assignment.slots.len() < self.indexes.len()
+            || assignment.slots.last_key_value().is_some_and(|(&end, i)|
+                end as usize != assignment.slots.len() || !self.facts[i].terminal))
     }
 
     fn fixed(&self) -> Result<VolumeAssignment, RelationFailureReason> {
@@ -163,8 +168,15 @@ impl<'a> BucketView<'a> {
         }
         // A finite terminal bound is essential. Never infer #2 simply because
         // #1 and one unknown file are present. Inspect sparse gaps, not 1..N.
-        if out.unresolved.len() == 1 {
-            if let Some(end) = terminal {
+        if let [i] = out.unresolved.as_slice() {
+            // A CRC-matched 7z suffix and a unique head can be checked
+            // directly. The normal length check still catches missing data.
+            if self.format == "7z" && out.slots.len() == 1 && out.slots.contains_key(&1)
+                && self.facts[i].terminal && self.rows[*i].anchor.as_ref().is_some_and(|a| a.seven_zip_next_header.is_some())
+            {
+                out.slots.insert(2, *i);
+                out.unresolved.clear();
+            } else if let Some(end) = terminal {
                 if end as usize == out.slots.len() + 1 {
                     let mut next = 1u32;
                     for &n in out.slots.keys() {
@@ -174,9 +186,8 @@ impl<'a> BucketView<'a> {
                             break;
                         }
                     }
-                    let i = out.unresolved[0];
-                    if self.legal(i, next, terminal) {
-                        out.slots.insert(next, i);
+                    if self.legal(*i, next, terminal) {
+                        out.slots.insert(next, *i);
                         out.unresolved.clear();
                     }
                 }
@@ -994,10 +1005,6 @@ fn resolve_buckets_inner(
                 present[index] = true;
             }
         }
-        let require_family_hint = present.iter().filter(|&&found| found).count() > 1 && {
-            let mut physical_paths = HashSet::new();
-            bucket.iter().all(|i| physical_paths.insert(rows[*i].path_key.as_str()))
-        };
         let mut features = HashMap::new();
         for (format, found) in FORMATS.into_iter().zip(present) {
             if !found {
@@ -1029,15 +1036,8 @@ fn resolve_buckets_inner(
                 }) {
                     continue;
                 }
-                // Independent slices share a scope, not a filename family.
-                // Opaque continuation disks remain candidates just as in each
-                // head's original scope; known other formats were excluded above.
-                if require_family_hint && !f.owned {
-                    let suffix = row.name().split_once('.').map_or("", |(_, s)| s);
-                    if archive_family_hint(suffix) != Some(format) {
-                        continue;
-                    }
-                }
+                // An opaque slice can serve any compatible head. Only structural
+                // facts above exclude a format; suffixes rank choices in the plan.
                 if format == "zip" && !view_bucket {
                     if let Some(directory) = structural::zip_terminal_directory(row) {
                         if directory.disk == 0 { zip_terminal_kinds.0 = true; }
@@ -1185,8 +1185,8 @@ fn resolve_buckets_inner(
                 if need_names && !variants {
                     load_names(rows, &members, cached, &mut features);
                 }
-                // Multiple heads require a strong format-associated family name.
-                // Unknown rows cannot be shared by competing archive families.
+                // A name partition must cover the entire bucket. Otherwise
+                // retain opaque alternatives in the per-head planner.
                 let mut competing_families = false;
                 let mut families = None;
                 if multiple_heads {
@@ -1197,7 +1197,7 @@ fn resolve_buckets_inner(
                             .is_some_and(|family| grouped.insert(family, Vec::new()).is_none())
                     });
                     if !competing_families && !grouped.is_empty() {
-                        let mut orphan_owned = false;
+                        let mut unmatched = false;
                         for &i in &members {
                             if let Some(group) = features
                                 .get(&i)
@@ -1205,11 +1205,11 @@ fn resolve_buckets_inner(
                                 .and_then(|family| grouped.get_mut(&family))
                             {
                                 group.push(i);
-                            } else if facts[&i].owned {
-                                orphan_owned = true;
+                            } else {
+                                unmatched = true;
                             }
                         }
-                        if orphan_owned {
+                        if unmatched {
                             competing_families = true;
                         } else {
                             families = Some(grouped.into_iter().collect());
@@ -1318,10 +1318,13 @@ fn resolve_buckets_inner(
                     } else {
                         family.clone()
                     };
-                    // A filename solve may leave native ZIP slots empty or assign
-                    // them ahead of opaque data disks. Preserve those alternatives.
-                    if reason.is_some() || view.needs_spanned_attempts(&assignment) {
-                        let candidates = attempts::build(&view, Some(&logical), None, locals_cache);
+                    if reason.is_some() || view.needs_attempts(&assignment) {
+                        let raw_minimum = (format == "zip" && !view.spanned()).then(|| {
+                            indexes.iter().filter_map(|i| rows[*i].anchor.as_deref()
+                                .filter(|a| a.has_any(ZIP_TAIL_WITHOUT_HEAD))
+                                .and_then(attempts::zip_total)).min()
+                        }).flatten();
+                        let candidates = attempts::build(&view, Some(&logical), raw_minimum, locals_cache);
                         if !candidates.is_empty() {
                             output.extend(candidates);
                             continue;

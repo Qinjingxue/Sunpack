@@ -224,9 +224,8 @@ fn spanned_carrier_keeps_ordered_disk_sizes_and_nonuniform_fallback() {
 }
 
 #[test]
-fn unnamed_terminal_family_stays_compact_and_keeps_numbered_tail_fixed() {
-    // Many optional members must not allocate one full slot list per end.
-    // A second, numbered tail must never migrate to the family's short ends.
+fn terminal_family_shares_middle_slots_and_prefers_the_numbered_end() {
+    // A tail label ranks its preferred layout but cannot rule out shorter sets.
     let mut rows = vec![row("same.head", "7z", Some(1), false)];
     for i in 0..=255 {
         let name = format!(
@@ -243,22 +242,27 @@ fn unnamed_terminal_family_stays_compact_and_keeps_numbered_tail_fixed() {
     assert!(plan.layouts.iter().map(|layout| layout.slots.len()).sum::<usize>() <= 3 * rows.len());
     let family = plan.layouts.iter().find(|layout| layout.minimum_slots == 2).unwrap();
     assert_eq!(family.slots.len(), 258);
-    assert!(family.slots
-        .last()
-        .unwrap()
-        .1
-        .iter()
-        .all(|i| plan.sources[*i].path == "same.tail"));
-    assert!(plan
-        .layouts
-        .iter()
-        .any(|layout| layout.minimum_slots == 0
-            && layout.slots
-                .last()
-                .unwrap()
-                .1
-                .iter()
-                .any(|i| plan.sources[*i].path == "same.part258")));
+    assert!(Arc::ptr_eq(&family.slots[1].1, &family.slots[256].1));
+    assert_eq!(family.slots.last().unwrap().1.len(), 2);
+    let first = &plan.layouts[0];
+    assert_eq!(first.minimum_slots, 0);
+    assert_eq!(plan.sources[first.slots.last().unwrap().1[0]].path, "same.part258");
+
+    // Once the suffix proves the end, only two of the 256 equal-size
+    // alternatives fit. Even a numbered tail cannot force a longer layout.
+    let head = rows[0].anchor_mut().unwrap();
+    head.expected_logical_size = Some(400);
+    head.seven_zip_next_header = Some(Arc::new(crate::formats::seven_zip::RelationNextHeader {
+        offset: 390, size: 10, crc: 1,
+    }));
+    let mut oversized = row("same.large", "", None, false);
+    oversized.anchor_mut().unwrap().size = 10_000;
+    rows.push(oversized);
+    let groups = resolve(&rows);
+    let bounded = groups[0].attempts.as_ref().unwrap();
+    assert!(bounded.layouts.iter().all(|l| l.slots.len() == 4 && l.minimum_slots == 0));
+    assert_eq!(bounded.layouts[0].slots[1].1.len(), 256);
+    assert!(bounded.sources.iter().all(|s| s.path != "same.large"));
 }
 
 #[test]
@@ -290,8 +294,11 @@ fn every_structural_anchor_constrains_the_channel() {
         row("same.build9.chunk4", "zip", Some(4), true),
     ];
     let groups = resolve(&rows);
-    assert_eq!(slots(&groups[0]), vec![1, 2, 3, 4]);
-    assert_eq!(groups[0].reason, None);
+    let plan = groups[0].attempts.as_ref().unwrap();
+    let ordered: Vec<_> = plan.layouts[0].slots.iter()
+        .map(|(_, choices)| plan.sources[choices[0]].path.as_str()).collect();
+    assert_eq!(ordered, rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>());
+    assert!(plan.layouts.iter().any(|l| l.slots[1].1.len() == 2));
 }
 
 #[test]
@@ -692,4 +699,32 @@ fn huge_sparse_slots_do_not_enumerate_domains() {
     let mut groups = resolve(&rows);
     validate::validate(&mut groups[0]);
     assert_eq!(groups[0].reason, Some(RelationFailureReason::MissingVolume));
+}
+
+#[test]
+fn mixed_formats_rank_hints_without_owning_opaque_disks() {
+    let rows = [
+        row("same.head", "7z", Some(1), false),
+        row("same.mp4", "", None, false),
+        row("same.7z.data", "", None, false),
+        row("same.zip.data", "", None, false),
+        row("same.end", "7z", None, true),
+        row("same.other", "zip", Some(1), false),
+        row("same.last", "zip", Some(3), true),
+    ];
+    let groups = resolve(&rows);
+    assert_eq!(groups.len(), 2);
+    for group in groups {
+        let plan = group.attempts.unwrap();
+        let seven = group.proposal.format == "7z";
+        let preferred = &plan.layouts[0].slots;
+        if seven {
+            assert_eq!(plan.sources[preferred[3].1[0]].path, "same.mp4");
+        }
+        let choices = &plan.layouts.last().unwrap().slots[1].1;
+        let names: Vec<_> = choices.iter().map(|&i| plan.sources[i].path.as_str()).collect();
+        let mut expected = ["same.7z.data", "same.mp4", "same.zip.data"];
+        if !seven { expected.reverse(); }
+        assert_eq!(names, expected);
+    }
 }

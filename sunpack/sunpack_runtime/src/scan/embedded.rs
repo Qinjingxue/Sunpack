@@ -720,9 +720,9 @@ fn scan_embedded_chunks(
         )
     });
     candidates.dedup_by_key(|candidate| (candidate.offset, candidate.format));
-    // A large sibling can make a split 7z's declared length fit the carrier.
-    // Retain that failed NextHeader proposal only with independent evidence
-    // that another archive interrupts its declared range. No second probe.
+    // A failed NextHeader alone cannot claim the carrier. Keep the parsed
+    // head as evidence for external continuations or a bounded read view.
+    let evidence_generation = generation.or_else(|| reader.physical_generation());
     let mut interrupted = Vec::new();
     if candidates.iter().any(|c| {
         c.format == "7z"
@@ -744,11 +744,12 @@ fn scan_embedded_chunks(
             let Some(end) = anchor.expected_logical_size.filter(|end| *end <= file_size) else {
                 return true;
             };
-            let retained = exact
-                .get(exact.partition_point(|start| *start <= c.offset))
-                .is_some_and(|start| *start < end);
-            if generation.is_some() && !retained {
-                interrupted.push(*c.volume_anchor.take().unwrap());
+            let limit = exact.get(exact.partition_point(|start| *start <= c.offset)).copied();
+            let retained = limit.is_some_and(|start| start < end);
+            if evidence_generation.is_some() && !retained {
+                let mut head = *c.volume_anchor.take().unwrap();
+                head.carrier_limit = Some(limit.unwrap_or(file_size));
+                interrupted.push(head);
             }
             retained
         });
@@ -760,7 +761,7 @@ fn scan_embedded_chunks(
         file_size,
         empty_middle: generation.filter(|_| physical_evidence && file_size > chunk_bytes as u64 && !clean.is_empty())
             .map(|g| (g.clone(), clean)),
-        seven_zip_view_evidence: generation.filter(|_| !interrupted.is_empty())
+        seven_zip_view_evidence: evidence_generation.filter(|_| !interrupted.is_empty())
             .map(|generation| Arc::new(SevenZipViewEvidence { generation: generation.clone(), interrupted })),
         candidates,
         #[cfg(test)]

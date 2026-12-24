@@ -501,6 +501,16 @@ fn length_partitions_preserve_all_offsets_and_prune_impossible_prefixes() {
         );
 
         if !only_longest {
+            // Only the shortest choice in every slot fits this raw archive.
+            // Capping longer paths at EOF creates spurious header candidates.
+            plan.minimum_size = Some(base);
+            let suffixes = prepare_attempt_evidence(
+                &plan.sources[0], &plan, &[],
+                AttemptGeometry::Forward { logical_limit: Some(base) },
+                |reader| Ok(Some(reader.range_is_ambiguous(base - 1, 1))),
+            ).unwrap_or_else(|_| panic!("fixed raw length"));
+            assert_eq!(suffixes, [false]);
+            plan.minimum_size = None;
             plan.sources[0].end = Some(last);
             let mut heads = prepare_attempt_evidence(
                 &plan.sources[0],

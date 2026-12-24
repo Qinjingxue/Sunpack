@@ -1551,18 +1551,18 @@ impl CompletedFamilies {
                 || !family.matches(generations) { continue; }
             // Choices can appear or disappear. Compare the selected order
             // in both directions, treating an omitted end as physical EOF.
-            let eof = family.members[disks[0]].size;
-            let same_head = |extent: &crate::io::archive_state::InputExtent|
-                extent.start == head.start && extent.end.unwrap_or(eof) == head.end.unwrap_or(eof);
+            let same_range = |index: usize, extent: &crate::io::archive_state::InputExtent, end: Option<u64>| {
+                let size = family.members[disks[index]].size;
+                let expected = if index == 0 { head.end.unwrap_or(size) } else { size };
+                extent.view.is_none() && extent.start == 0 && end.unwrap_or(size) == expected
+            };
+            if head.start != 0 { continue; }
             let Some(plan) = input.volume_attempts.as_deref() else {
+                if input.parts.len() != disks.len() { continue; }
                 let mut member = String::new();
-                if input.parts.len() != disks.len() || !same_head(&input.parts[0].extent) { continue; }
-                let same_order = input.parts.iter().zip(disks.iter()).enumerate().all(|(i, (part, &disk))| {
-                    let saved = &family.members[disk];
-                    let extent = &part.extent;
-                    crate::path_keys::path_key_into(&extent.path, &mut member);
-                    saved.path.as_ref() == member && extent.view.is_none() && extent.start == 0
-                        && (i == 0 || extent.end.unwrap_or(saved.size) == saved.size)
+                let same_order = input.parts.iter().enumerate().all(|(i, part)| {
+                    crate::path_keys::path_key_into(&part.extent.path, &mut member);
+                    family.members[disks[i]].path.as_ref() == member && same_range(i, &part.extent, part.extent.end)
                 });
                 if same_order && self.live(&family) { return Some(()); }
                 continue;
@@ -1572,11 +1572,17 @@ impl CompletedFamilies {
             if positions.len() != plan.sources.len() { return None; }
             let Some(sources) = disks.iter().map(|&i| positions.get(family.members[i].path.as_ref()).copied())
                 .collect::<Option<Vec<_>>>() else { continue; };
+            // Extents are invariant across layouts. Check them once, without
+            // materializing names or copying parts for rejected layouts.
+            let Ok(end) = plan.selected_head_end(&sources) else { continue; };
+            if !sources.iter().enumerate().all(|(i, &source)| {
+                let extent = &plan.sources[source];
+                same_range(i, extent, if i == 0 { end } else { extent.end })
+            }) { continue; }
             let mut selection = VolumeSelection { layout: 0, sources };
             for layout in 0..plan.layouts.len() {
                 selection.layout = layout;
-                let Ok(parts) = plan.selected_parts_indexed(&selection, &mut domains) else { continue; };
-                if !same_head(&parts[0].extent) { continue; }
+                if plan.visit_selection(&selection, &mut domains, |_, _| {}).is_err() { continue; }
                 if self.live(&family) {
                     return Some(());
                 }
@@ -6715,7 +6721,7 @@ impl Scheduler {
             }
         };
         let input_failures = outcome.input_failures();
-        let (by_path, success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
+        let (by_path, mut success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
         for archive in &outcome.archives {
             if let Some(failure) = archive
                 .failure
@@ -6929,6 +6935,18 @@ impl Scheduler {
             }
         }
         let output_containers = completion_output_containers(&outcome);
+        let completion_event = |mut event: TaskEvent, archives: &[&ArchiveResult], group: Option<&Arc<TaskGroup>>| {
+            event.owner = Some(Arc::clone(&request.id));
+            event.output = completion_output(archives.iter().filter_map(|item| item.output.as_deref()), &output_containers);
+            if event.segments.is_none() && event.event.terminal() {
+                if let Some(archive) = archives.iter().find(|item| item.depth == start_depth && item.source_paths.len() > 1) {
+                    event.group = Some(Arc::new(TaskGroup::from_paths(&archive.path, &archive.source_paths, true)));
+                } else {
+                    event.group = group.filter(|group| group.members.len() > 1).cloned();
+                }
+            }
+            event
+        };
         let mut projected_groups = HashSet::new();
         let mut reported_discovery = HashSet::new();
         for (id, input) in &active.inputs {
@@ -7214,7 +7232,7 @@ impl Scheduler {
                 !published.contains(canonical_id)
             };
             if publish {
-                let counts = success_counts.get(canonical_id).copied().unwrap_or_default();
+                let counts = success_counts.remove(canonical_id).unwrap_or_default();
                 let kind = if completed.cancelled {
                     TaskKind::PipelineRequestInterrupted
                 } else if discovery_failure.is_some() && segment_blocker.is_none() {
@@ -7230,24 +7248,13 @@ impl Scheduler {
                 } else {
                     TaskKind::NoTasksFound
                 };
-                let mut event = TaskEvent {
-                    owner: Some(Arc::clone(&request.id)),
+                let mut event = completion_event(TaskEvent {
                     error: error.map(str::to_owned),
                     error_kind: failure.map(|failure| failure.kind),
-                    output: completion_output(archives.into_iter().flatten()
-                        .filter_map(|item| item.output.as_deref()), &output_containers),
                     segments: segments.or_else(|| record.as_ref().filter(|_| resumed.is_none())?.segments().cloned()),
                     counts: (kind == TaskKind::Done).then_some(counts),
                     ..TaskEvent::new(kind, canonical.as_ref())
-                };
-                if event.segments.is_none() && kind.terminal() {
-                    if let Some(archive) = archives.and_then(|items| items.iter()
-                        .find(|item| item.depth == start_depth && item.source_paths.len() > 1)) {
-                        event.group = Some(Arc::new(TaskGroup::from_paths(&archive.path, &archive.source_paths, true)));
-                    } else {
-                        event.group = group.filter(|group| group.members.len() > 1).cloned();
-                    }
-                }
+                }, archives.unwrap_or_default(), group);
                 if let (Some(input_error), Some(failure)) = (input_error, discovery_failure) {
                     reported_discovery.insert(input_error.path.as_path());
                     event.failure = Some(Arc::new((failure.clone(), self.settings.cli.language)));
@@ -7293,6 +7300,29 @@ impl Scheduler {
             }
         }
         if !completed.cancelled {
+            // A shared tail can trigger several heads. Selection may leave a
+            // completed head with no admitted member. Publish its result without
+            // retiring a peer request's pending observation or output owner.
+            for (id, counts) in success_counts {
+                let (Some(group), Some(archives)) = (groups.get(&id), by_path.get(&id)) else { continue };
+                if projected_groups.contains(&id) || self.pending.contains_key(&id)
+                    || error_paths.contains_key(&id) || parents.contains_key(&id) || resumed.is_some()
+                {
+                    continue;
+                }
+                let archives = archives.as_slice();
+                if !archives.iter().any(|item| item.depth == start_depth && item.path == Path::new(&group.path))
+                    || completion_failed_archive(archives, &input_failures).is_some()
+                {
+                    continue;
+                }
+                self.journal.task(completion_event(TaskEvent {
+                    counts: Some(counts),
+                    segments: completion_segments(archives, start_depth, &input_failures, self.settings.cli.language)
+                        .map(|(rows, _)| rows),
+                    ..TaskEvent::new(TaskKind::Done, &group.path)
+                }, archives, Some(group)));
+            }
             for error in &outcome.errors {
                 let Some(failure) = error.failure.as_deref() else { continue; };
                 // Top-level discovery can fail on a peer that was never

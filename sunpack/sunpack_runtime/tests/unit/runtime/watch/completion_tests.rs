@@ -80,7 +80,12 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
         changes.put_entry(Arc::new(old));
         Ok(changes)
     }).unwrap();
+    // A shared candidate triggered both heads, but selection used it only
+    // for "other". No admitted path is left to represent the second group.
+    let sibling = base.join("sibling.001");
+    let last = base.join("sibling.002");
     let groups = HashMap::from([
+        (key(&sibling), group(&sibling, &shared)),
         (key(head), Arc::clone(&outer)), (key(tail), outer),
         (key(&mixed), Arc::clone(&carrier)), (key(&peer), carrier),
     ]);
@@ -98,7 +103,9 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     let mut damaged = completion_archive(mixed.to_str().unwrap(), 1, Some(FailureKind::Damaged));
     damaged.offset = 100;
     damaged.source_paths.push(peer.clone());
-    outcome.archives = vec![full, partial,
+    let mut discovered = completion_archive(sibling.to_str().unwrap(), 1, None);
+    discovered.source_paths.push(last.clone());
+    outcome.archives = vec![full, partial, discovered,
         completion_archive(base.join("outer/inner.zip").to_str().unwrap(), 2, None), selected,
         completion_archive(mixed.to_str().unwrap(), 1, None), damaged];
     let context = CompletionContext {
@@ -146,12 +153,13 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
                 mixed_events.push(value["event"].as_str().unwrap().to_owned());
             }
             if value["event"] != "done" || value.get("members").is_some() { continue; }
-            recorded.insert(key(value["path"].as_str().unwrap()), value);
+            assert!(recorded.insert(key(value["path"].as_str().unwrap()), value).is_none());
         }
     }
     mixed_events.sort_unstable();
     assert_eq!(mixed_events, ["done", "failed_terminal"]);
-    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[&key(&sibling)]["group"]["members"], json!([sibling, last]));
     assert_eq!(recorded[&key(head)]["success_count"], 2);
     assert_eq!(recorded[&key(head)]["partial_success_count"], 1);
     assert_eq!(recorded[&key(other)]["success_count"], 1);

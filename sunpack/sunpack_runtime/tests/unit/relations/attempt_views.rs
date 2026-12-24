@@ -78,8 +78,8 @@ fn raw_zip_disk_bound_counts_distinct_physical_extents() {
     }).collect();
     let features = HashMap::new();
     let view = BucketView::new(&rows, &[], &facts, &features, "zip", false);
-    assert_eq!(raw_zip_disk_bound(&view, &[0, 1, 2, 3], [&0].into_iter()), Some(4));
-    assert_eq!(raw_zip_disk_bound(&view, &[0, 1, 2, 4], [&0].into_iter()), Some(3));
+    assert_eq!(raw_disk_bounds(&view, &[0, 1, 2, 3], [&0].into_iter(), None), Some((4, 4)));
+    assert_eq!(raw_disk_bounds(&view, &[0, 1, 2, 4], [&0].into_iter(), None), Some((3, 3)));
 }
 
 #[test]

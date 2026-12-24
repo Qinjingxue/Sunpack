@@ -283,6 +283,10 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     assert!(cache.volume(&generations, false, &input).is_none());
     Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[0].end = Some(4);
     assert!(cache.volume(&generations, false, &input).is_some());
+    // The same order with a shortened tail is not the delivered archive.
+    Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[2].end = Some(3);
+    assert!(cache.volume(&generations, false, &input).is_none());
+    Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[2].end = Some(4);
     // Conversely a disappearing alternative can leave only a fixed order.
     let mut fixed = input.clone();
     fixed.select_volumes(&crate::io::archive_state::VolumeSelection { layout: 0, sources: vec![0, 2] }).unwrap();

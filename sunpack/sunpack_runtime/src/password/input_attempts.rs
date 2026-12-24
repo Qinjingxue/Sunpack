@@ -649,6 +649,13 @@ pub(crate) fn prepare_attempt_evidence_partial<T: Send>(
         } => Some(limit.max(plan.minimum_size.unwrap_or(0))),
         _ => None,
     };
+    // A raw split whose declared length agrees with the parsed header
+    // ends at that position. Project from the tail; a forward prefix cap
+    // would let impossible middle sums shift the header into payload bytes.
+    let fixed_end = match geometry {
+        AttemptGeometry::Forward { logical_limit } => logical_limit.filter(|n| Some(*n) == plan.minimum_size),
+        _ => None,
+    };
     for (layout_index, layout) in plan.layouts.iter().enumerate() {
         let maximum = layout.slots.len();
         let minimum = if layout.minimum_slots == 0 {
@@ -683,7 +690,8 @@ pub(crate) fn prepare_attempt_evidence_partial<T: Send>(
             let mut terminal_groups: BTreeMap<Option<u64>, Vec<usize>> = BTreeMap::new();
             for &source in domain_choices(count - 1)? {
                 let total = match geometry {
-                    AttemptGeometry::Forward { .. } | AttemptGeometry::DiskRelative => None,
+                    AttemptGeometry::Forward { .. } => fixed_end,
+                    AttemptGeometry::DiskRelative => None,
                     AttemptGeometry::TrimmedHead { total } => Some(total),
                     AttemptGeometry::TailTotals => tail_totals
                         .get(&source)
@@ -904,20 +912,16 @@ impl GeometryCase<'_> {
             }
             Some(total) => {
                 // A suffix offset must fit the preceding disks. The
-                // carrier head may be trimmed to any positive length.
+                // carrier head may be trimmed; a raw disk has a fixed size.
                 // Discard impossible sums before allocating graph nodes.
-                let Some(head_max) = self.choices[0]
-                    .iter()
-                    .copied()
+                let (head_min, head_max) = self.choices[0].iter().copied()
                     .filter(|&i| is_head(i))
-                    .filter_map(|i| sources.get(i).and_then(|s| s.len))
-                    .max()
-                    .filter(|&n| n > 0)
-                else {
-                    return Ok(None);
-                };
+                    .filter_map(|i| sources.get(i)?.len)
+                    .fold((u64::MAX, 0), |(lo, hi), n| (lo.min(n), hi.max(n)));
+                if head_max == 0 { return Ok(None); }
                 let mut prefix = Vec::with_capacity(count);
-                prefix.push((1u64, head_max));
+                let fixed = matches!(self.geometry, AttemptGeometry::Forward { .. });
+                prefix.push((if fixed { head_min } else { 1 }, head_max));
                 let mut bounds = HashMap::new();
                 for slot in 1..count.saturating_sub(1) {
                     let domain = self.choices[slot];
@@ -988,7 +992,8 @@ impl GeometryCase<'_> {
                     let Some(available) = sources[source].len.filter(|&len| len != 0) else {
                         continue;
                     };
-                    for (&length, &node) in layer.range(1..=available) {
+                    let first = if fixed { available } else { 1 };
+                    for (&length, &node) in layer.range(first..=available) {
                         graph.edge(
                             root,
                             node,

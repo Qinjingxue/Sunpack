@@ -807,30 +807,25 @@ impl VolumeAttemptPlan {
                 canonical_name: slot.canonical_name.clone(),
             });
         })?;
-        let tail = *selection.sources.last().expect("validated nonempty selection");
-        if let Some(total) = self
-            .tail_totals
-            .iter()
-            .find(|entry| entry.source == tail)
-            .map(|entry| entry.total)
-            .or(self.head_size_from_total)
-        {
-            let length = parts[1..]
-                .iter()
-                .try_fold(total, |remaining, part| {
-                    remaining.checked_sub(part.extent.end?.checked_sub(part.extent.start)?)
-                })
-                .filter(|length| *length > 0)
-                .ok_or_else(|| invalid("invalid selected carrier length"))?;
-            let head = &mut parts[0].extent;
-            let end = head
-                .start
-                .checked_add(length)
-                .filter(|end| head.end.is_some_and(|old| *end <= old))
-                .ok_or_else(|| invalid("invalid selected carrier extent"))?;
-            head.end = Some(end);
-        }
+        parts[0].extent.end = self.selected_head_end(&selection.sources)?;
         Ok(parts.into_boxed_slice())
+    }
+
+    // Geometry depends on the ordered sources, not the layout which admitted
+    // them. Watch can compare a receipt without materializing named parts.
+    pub(crate) fn selected_head_end(&self, sources: &[usize]) -> io::Result<Option<u64>> {
+        let Some((&first, rest)) = sources.split_first() else { return Err(invalid("empty volume selection")); };
+        let head = self.sources.get(first).ok_or_else(|| invalid("unknown volume source"))?;
+        let tail = rest.last().copied().unwrap_or(first);
+        let Some(total) = self.tail_totals.iter().find(|entry| entry.source == tail)
+            .map(|entry| entry.total).or(self.head_size_from_total) else { return Ok(head.end); };
+        let length = rest.iter().try_fold(total, |remaining, &index| {
+            let extent = self.sources.get(index)?;
+            remaining.checked_sub(extent.end?.checked_sub(extent.start)?)
+        }).filter(|length| *length > 0).ok_or_else(|| invalid("invalid selected carrier length"))?;
+        head.start.checked_add(length)
+            .filter(|end| head.end.is_some_and(|old| *end <= old))
+            .map(Some).ok_or_else(|| invalid("invalid selected carrier extent"))
     }
 
     pub(crate) fn admits_parts(&self, parts: &[InputPart]) -> bool {

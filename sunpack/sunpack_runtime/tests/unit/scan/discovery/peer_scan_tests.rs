@@ -178,3 +178,49 @@ fn targeted_volume_peer_scan_reuses_known_facts_and_ignores_other_stems() {
     std::fs::remove_file(head).unwrap();
     for peer in peers { std::fs::remove_file(peer).unwrap(); }
 }
+
+#[test]
+fn padded_seven_zip_head_requires_external_header_evidence() {
+    use crate::analysis_native::volume_anchor::probe_volume_anchor_path_cheap;
+    // Padding fills the declared range. Changing only the last byte of the
+    // other file must distinguish a real continuation from unrelated data.
+    let next = [1u8, 0];
+    let mut fields = 4u64.to_le_bytes().to_vec();
+    fields.extend_from_slice(&2u64.to_le_bytes());
+    fields.extend_from_slice(&crc32fast::hash(&next).to_le_bytes());
+    let mut bytes = b"prefix7z\xbc\xaf\x27\x1c\0\x04".to_vec();
+    bytes.extend_from_slice(&crc32fast::hash(&fields).to_le_bytes());
+    bytes.extend_from_slice(&fields);
+    bytes.extend_from_slice(b"data");
+    let end = bytes.len() as u64;
+    bytes.resize(128, 0);
+    let head = crate::test_support::temp_file("padded_7z", &bytes);
+    let tail = head.with_extension("tail");
+    for valid in [false, true] {
+        std::fs::write(&tail, [1, u8::from(!valid)]).unwrap();
+        let records = [&head, &tail].map(|path| {
+            let path = path.to_str().unwrap();
+            let anchor = probe_volume_anchor_path_cheap(path);
+            DirectoryEntryRecord {
+                path: path.into(), size: Some(anchor.size), relation_member_eligible: true,
+                relation_anchor: Some(CheapAnchor::Full(Arc::new(anchor))), ..Default::default()
+            }
+        });
+        let (_, raw) = NativeDirectorySnapshot::from_views(vec![0, 1], records, Default::default(), Vec::new());
+        let mut table = NativeCandidateTable {
+            rows: (0..2).map(|i| Candidate::File(raw.table.clone(), i)).collect(),
+            relation_sources: vec![raw], ..Default::default()
+        };
+        let mut batch = NativeEmbeddedBatch { ids: vec![0, 1], primary_len: 2, ..Default::default() };
+        batch.scan_frontier(&mut table, |_| None, |_, _| Ok(())).unwrap();
+        let outcomes = batch.resolve_volumes(&mut table, |_| Arc::default()).unwrap();
+        let mut groups = outcomes.iter().filter_map(|o| match &table.rows[o.index()] {
+            Candidate::Relation(group) => Some(group.entry_anchor().unwrap().payload_end),
+            _ => None,
+        });
+        assert_eq!(groups.next(), valid.then_some(Some(end)));
+        assert!(groups.next().is_none());
+    }
+    std::fs::remove_file(tail).unwrap();
+    std::fs::remove_file(head).unwrap();
+}

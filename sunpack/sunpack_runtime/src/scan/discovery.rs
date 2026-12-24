@@ -430,7 +430,9 @@ impl NativeEmbeddedBatch {
                 let path = table.rows[index].path();
                 let retain_evidence = !table.read_scopes.is_empty() &&
                     (supplemental || scan.empty_middle.is_some() || scan.seven_zip_view_evidence.is_some());
-                if !retain_evidence && !scan.has_candidates() { return None; }
+                let interrupted = scan.seven_zip_view_evidence.as_deref()
+                    .filter(|_| !table.relation_sources.is_empty());
+                if !retain_evidence && !scan.has_candidates() && interrupted.is_none() { return None; }
                 let key = path_key(path);
                 if retain_evidence {
                     let mut update = updates.lock().unwrap();
@@ -444,8 +446,14 @@ impl NativeEmbeddedBatch {
                         update.peer_scans.insert(key.clone(), scan.has_independent_archive().then(|| Arc::clone(&scan)));
                     }
                 }
-                if !scan.has_candidates() { return None; }
+                if !scan.has_candidates() && interrupted.is_none() { return None; }
                 let mut anchors = scan.relation_anchors(path, None);
+                if let Some(proof) = interrupted {
+                    anchors.extend(proof.interrupted.iter().cloned().map(|mut head| {
+                        head.path = path.to_owned();
+                        head
+                    }));
+                }
                 // A concurrent writer can invalidate the plan before Watch
                 // ever claims a group. Remember only the direction of this
                 // edge, on the same generation as the cheap probe. A later
@@ -1530,9 +1538,9 @@ fn scan_embedded_candidate(
             return EmbeddedOutcome::Residual;
         }
     }
-    let keep_scan = |scan: &NativeScanResult| scan.has_candidates() || match retention {
+    let keep_scan = |scan: &NativeScanResult| scan.has_candidates() || scan.seven_zip_view_evidence.is_some() || match retention {
         ScanRetention::Archives => false,
-        ScanRetention::ViewEvidence => scan.empty_middle.is_some() || scan.seven_zip_view_evidence.is_some(),
+        ScanRetention::ViewEvidence => scan.empty_middle.is_some(),
         ScanRetention::Peer => true,
     };
     if let Some(scan) = prepared_zip_scan.and_then(|prepared| prepared.reuse(path)) {

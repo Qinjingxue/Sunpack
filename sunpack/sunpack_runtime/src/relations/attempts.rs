@@ -349,9 +349,7 @@ impl AttemptSource {
             view: anchor.view.clone(),
             path: path.into(),
             start: anchor.structure_offset.unwrap_or(0),
-            end: anchor
-                .carrier_limit
-                .map_or(anchor.extent_end(), |limit| limit.min(anchor.extent_end())),
+            end: attempt_end(anchor),
             proven_end: anchor.proven_extent_end(),
             terminal: anchor.has_any(TERMINAL),
             zip_eocd_offset: anchor.zip_eocd_offset,
@@ -359,6 +357,10 @@ impl AttemptSource {
             zip_membership_proven: anchor.has_any(ZIP_DIRECTORY_MEMBER | ZIP_SPLIT_START | ZIP_SPLIT_END),
         }
     }
+}
+
+fn attempt_end(anchor: &VolumeAnchor) -> u64 {
+    anchor.extent_end().min(anchor.carrier_limit.unwrap_or(anchor.size))
 }
 
 pub(super) fn zip_total(anchor: &VolumeAnchor) -> Option<u64> {
@@ -500,45 +502,69 @@ fn group_physical_head_views(
     aliases
 }
 
-// The directory fixes the bytes preceding its disk. Even the shortest
-// distinct raw chunks must fit within that prefix.
-fn raw_zip_disk_bound<'a>(view: &BucketView<'_>, indexes: &[usize], heads: impl Iterator<Item = &'a usize>) -> Option<u32> {
-    let before = indexes.iter().filter_map(|i| {
-        let a = view.rows[*i].anchor.as_ref()?;
-        if !a.has_any(TERMINAL) { return None; }
-        zip_total(a)?.checked_sub(a.payload_size())
-    }).max()?;
-    let head_min = heads.map(|i| {
-        let a = view.rows[*i].anchor.as_ref().unwrap();
-        if a.has_unresolved_carrier_extent() { 1 } else { a.payload_size() }
-    }).min()?;
-    let mut available = before.saturating_sub(head_min);
-    let mut unique = HashSet::new();
+// A verified 7z suffix or raw ZIP directory fixes the bytes before the
+// terminal disk. The head may occupy only a prefix of its carrier.
+fn raw_prefix(tail: &VolumeAnchor, seven_total: Option<u64>) -> Option<u64> {
+    seven_total.or_else(|| zip_total(tail))?.checked_sub(tail.payload_size())
+}
+
+// Raw ZIP continuation disks use the full slice even if a local header
+// occurs inside it. A 7z view already carries its physical bounds.
+fn raw_span(a: &VolumeAnchor, head: bool, seven: bool) -> (u64, u64) {
+    let start = if head || seven { a.structure_offset.unwrap_or(0) } else { 0 };
+    (start, if seven { attempt_end(a) } else { a.size })
+}
+
+fn raw_disk_bounds<'a>(view: &BucketView<'_>, indexes: &[usize], heads: impl Iterator<Item = &'a usize>,
+    seven_total: Option<u64>) -> Option<(u32, u32)> {
+    let (mut least, mut most) = (u64::MAX, 0);
     let mut lengths = Vec::new();
+    let mut unique = HashSet::new();
     for &i in indexes {
-        let Some(a) = &view.rows[i].anchor else { continue };
-        if view.facts[&i].exact_slot != Some(1) && !a.has_any(TERMINAL) {
-            // Raw continuation sources consume the whole admitted slice. Use
-            // the same identity as projection, including bounded prefixes.
-            let runs = PhysicalRanges::new(a.view.as_deref(), 0, Some(a.size));
-            if unique.insert((&view.rows[i].path, runs)) {
-                lengths.push(a.size);
+        let a = view.rows[i].anchor.as_deref()?;
+        if a.has_any(TERMINAL) {
+            let n = raw_prefix(a, seven_total)?;
+            least = least.min(n);
+            most = most.max(n);
+        } else if view.facts[&i].exact_slot != Some(1) {
+            // Count a physical range once even if several views expose it.
+            let (start, end) = raw_span(a, false, seven_total.is_some());
+            if unique.insert((&view.rows[i].path, PhysicalRanges::new(a.view.as_deref(), start, Some(end)))) {
+                lengths.push(end.checked_sub(start)?);
             }
         }
     }
+    if least > most { return None; }
+    let (head_min, head_max) = heads.map(|i| {
+        let a = view.rows[*i].anchor.as_ref().unwrap();
+        let (start, end) = raw_span(a, true, seven_total.is_some());
+        let bytes = end.saturating_sub(start);
+        (if a.has_unresolved_carrier_extent() { 1 } else { bytes }, bytes)
+    }).reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))?;
+    let mut available = most.saturating_sub(head_min);
+    let mut needed = least.saturating_sub(head_max);
     lengths.sort_unstable();
-    let count = lengths.iter().take_while(|&&size| {
-        if size > available { return false; }
-        available -= size;
-        true
-    }).count();
-    u32::try_from(count).ok()?.checked_add(2)
+    // A single oversized bystander cannot satisfy the lower disk count.
+    lengths.truncate(lengths.partition_point(|&size| size <= available));
+    let mut min = 2;
+    let mut max = 2;
+    for (&small, &large) in lengths.iter().zip(lengths.iter().rev()) {
+        if small > available { break; }
+        available -= small;
+        max += 1;
+        if needed > 0 {
+            needed = needed.saturating_sub(large);
+            min += 1;
+        }
+    }
+    Some((min, max))
 }
 
-// The directory fixes the prefix sum. Propagate this constraint into each
-// slot before password analysis can expand its possible logical offsets.
-fn prune_raw_zip_lengths(
+// Propagate the prefix sum into each slot before password analysis can
+// expand its possible logical offsets.
+fn prune_raw_lengths(
     view: &BucketView<'_>, slots: &mut BTreeMap<u32, Arc<Vec<usize>>>, domains: &mut Domains,
+    seven_total: Option<u64>,
 ) -> bool {
     struct DomainBounds {
         min: i128,
@@ -549,10 +575,11 @@ fn prune_raw_zip_lengths(
     let lengths = |number, index: usize| -> Option<(i128, i128)> {
         let a = view.rows[index].anchor.as_ref()?;
         if number == last {
-            let preceding = i128::from(zip_total(a)?.checked_sub(a.payload_size())?);
+            let preceding = i128::from(raw_prefix(a, seven_total)?);
             return Some((-preceding, -preceding));
         }
-        let bytes = if number == 1 { a.size.checked_sub(a.structure_offset.unwrap_or(0))? } else { a.size };
+        let (start, end) = raw_span(a, number == 1, seven_total.is_some());
+        let bytes = end.checked_sub(start)?;
         Some((if number == 1 && a.has_unresolved_carrier_extent() { 1 } else { bytes.into() }, bytes.into()))
     };
     let mut bounds = HashMap::new();
@@ -653,7 +680,8 @@ pub(super) fn build_with_tails(
         let raw_zip_minimum = if include.is_some() && raw_zip_minimum.is_some() {
             indexes.iter().filter_map(|&i| zip_total(view.rows[i].anchor.as_ref()?)).min().or(raw_zip_minimum)
         } else { raw_zip_minimum };
-        let raw_upper = std::cell::OnceCell::new();
+        let head_anchor = view.rows[head].anchor.as_ref().unwrap();
+        let (head_size_from_total, minimum_size, trim_head) = head_geometry(head_anchor, view.format);
         let profile = NameProfile::new(indexes.iter().filter_map(|i| view.features.get(i)));
         let mut fixed = BTreeMap::<u32, Vec<usize>>::new();
         let mut nonterminal = 0usize;
@@ -684,7 +712,20 @@ pub(super) fn build_with_tails(
         let mut domains = Domains::default();
         let mut values = Vec::with_capacity(indexes.len());
         let mut offsets = Vec::with_capacity(indexes.len() + 1);
-        for channel in canonical.iter().chain(&tokens).map(Some).chain(std::iter::once(None)) {
+        // Keep numeric layouts first. In the final raw layout even a numbered
+        // tail may move, and all equivalent middle slots share one domain.
+        let raw_tail = !spanned && matches!(view.format, "7z" | "zip")
+            && indexes.iter().any(|i| view.facts[i].terminal && view.facts[i].exact_slot.is_none());
+        let numbered = raw_tail && structural.unresolved.iter().any(|i|
+            view.features.get(i).is_some_and(|f| !f.numbers.is_empty()));
+        let seven_total = minimum_size.filter(|_| raw_tail && head_anchor.seven_zip_next_header.is_some());
+        let bounded = raw_zip_minimum.is_some() || seven_total.is_some();
+        let mut preferred = 0;
+        for (channel, loose) in canonical.iter().chain(&tokens).map(|c| (Some(c), false))
+            .chain(numbered.then_some((None, false)))
+            .chain(std::iter::once((None, raw_tail)))
+        {
+            if loose { preferred = layouts.rows.len(); }
             let offset = channel.map_or(0, |c| view.channel_offset(Some(head), c, &profile));
             // Bounds and slot construction consume the same row order. Keep
             // all alternatives in one buffer, including empty row ranges.
@@ -699,7 +740,7 @@ pub(super) fn build_with_tails(
                 let start = values.len();
                 if let Some(n) = facts.exact_slot {
                     values.push(n);
-                } else if let Some(f) = view.features.get(i) {
+                } else if let Some(f) = view.features.get(i).filter(|_| !loose) {
                     if let Some(channel) = channel {
                         values.extend(profile.shifted_number(channel, f, offset));
                     } else {
@@ -719,17 +760,18 @@ pub(super) fn build_with_tails(
             }
             let numbers = || indexes.iter().zip(offsets.windows(2))
                 .map(|(&i, range)| (i, &values[range[0]..range[1]]));
-            let lower = highest.unwrap_or(1).checked_add(1);
-            let upper = if unnamed_tail && raw_zip_minimum.is_some() {
-                let bound = raw_upper.get_or_init(|| raw_zip_disk_bound(view, indexes,
-                    std::iter::once(&head).chain(aliases.get(&head).into_iter().flatten())));
-                upper.map(|n| bound.map_or(n, |bound| n.min(bound)))
-            } else { upper };
+            let mut lower = highest.unwrap_or(1).checked_add(1);
+            let mut upper = upper;
+            if loose && bounded && upper.is_some_and(|n| n > 2) {
+                let heads = std::iter::once(&head).chain(aliases.get(&head).into_iter().flatten());
+                if let Some((lo, hi)) = raw_disk_bounds(view, indexes, heads, seven_total) {
+                    lower = lower.map(|n| n.max(lo));
+                    upper = upper.map(|n| n.min(hi));
+                }
+            }
             // Unnumbered same-stem members may be unrelated. Their count bounds
             // the end; it never proves that all of them must be consumed.
-            let variable = unnamed_tail
-                && !spanned
-                && matches!(view.format, "7z" | "zip")
+            let variable = loose && unnamed_tail
                 && lower.zip(upper).is_some_and(|(lo, hi)| lo < hi);
             let inferred_end = unnamed_tail
                 .then_some(if variable {
@@ -738,12 +780,6 @@ pub(super) fn build_with_tails(
                     lower.map(|lo| if lo == 2 { upper.unwrap_or(lo) } else { lo })
                 })
                 .flatten();
-            // Only variable-length layouts need random lookup by source.
-            let unnamed: HashSet<_> = if variable {
-                numbers().filter_map(|(i, row)| row.is_empty().then_some(i)).collect()
-            } else {
-                HashSet::new()
-            };
             if inferred_end.is_some_and(|end| end > 1) {
                 terminals.push(inferred_end);
             }
@@ -752,7 +788,7 @@ pub(super) fn build_with_tails(
             if terminals.is_empty() {
                 terminals.push(None);
             }
-            let width_numbers: HashSet<_> = if channel.is_none() {
+            let width_numbers: HashSet<_> = if channel.is_none() && !loose {
                 indexes
                     .iter()
                     .filter_map(|i| view.features.get(i))
@@ -777,16 +813,15 @@ pub(super) fn build_with_tails(
                     })
                     .collect();
                 let fixed_numbers: HashSet<_> = slots.keys().copied().collect();
-                // A native ZIP terminal fixes the actual disk count. In the
-                // loose tier, a name only ranks unanchored disks for a slot.
-                let spanned_name_hints = spanned && channel.is_none()
+                // In the structural layout, only internal disk numbers fix slots.
+                let rank_only = loose || spanned && channel.is_none()
                     && candidate_terminal.is_some_and(|end| {
                         end as usize <= indexes.len()
                             && slots.get(&end).is_some_and(|choices| {
                                 choices.iter().any(|i| view.facts[i].terminal)
                             })
                     });
-                if !spanned_name_hints {
+                if !rank_only {
                     for (i, row) in numbers() {
                         if view.facts[&i].exact_slot.is_some() {
                             continue;
@@ -808,7 +843,7 @@ pub(super) fn build_with_tails(
                 // members. Never allocate up to a huge filename/terminal number.
                 let bound = candidate_terminal.or_else(|| slots.last_key_value().map(|(&n, _)| n));
                 if let Some(end) = bound.filter(|end| *end as usize <= indexes.len()) {
-                    let assigned: HashSet<_> = if spanned_name_hints {
+                    let assigned: HashSet<_> = if rank_only {
                         HashSet::new()
                     } else {
                         slots.values().flat_map(|c| c.iter()).copied().collect()
@@ -826,6 +861,7 @@ pub(super) fn build_with_tails(
                                         .filter(|i| {
                                             view.facts[i].exact_slot.is_none()
                                                 && view.legal(*i, n, Some(end))
+                                                && (!loose || n != end || view.facts[i].terminal)
                                                 && !assigned.contains(i)
                                         })
                                         .collect::<Vec<_>>(),
@@ -860,7 +896,7 @@ pub(super) fn build_with_tails(
                         }
                         ((**choices).clone(), Some(key))
                     };
-                    if channel.is_none() && !spanned_name_hints && !fixed {
+                    if channel.is_none() && !rank_only && !fixed {
                         // Structurally owned unnamed members remain candidates.
                         let unnamed = || indexes.iter().copied().filter(|i| {
                             view.facts[i].owned
@@ -887,7 +923,10 @@ pub(super) fn build_with_tails(
                                     .min()
                             })
                         }).unwrap_or(usize::MAX);
-                        (remote, width, view.rows[i].path_key.as_str(), i)
+                        let family = view.rows[i].name().split_once('.')
+                            .and_then(|(_, suffix)| archive_family_hint(suffix));
+                        let rank = family.map_or(1, |f| if f == view.format { 0 } else { 2 });
+                        (remote, rank, width, view.rows[i].path_key.as_str(), i)
                     });
                     ordered.dedup();
                     let ordered = domains.intern(ordered);
@@ -905,13 +944,11 @@ pub(super) fn build_with_tails(
                 } else {
                     0
                 };
-                // In a raw ZIP the directory offset fixes the bytes preceding
-                // its disk. Competing views can expose identical local records
-                // while adding bytes that no layout of the remaining disks fits.
-                if raw_zip_minimum.is_some() && minimum == 0 && contiguous
+                if bounded && minimum == 0 && contiguous
                     && candidate_terminal == slots.last_key_value().map(|(&n, _)| n)
+                    && !prune_raw_lengths(view, &mut slots, &mut domains, seven_total)
                 {
-                    if !prune_raw_zip_lengths(view, &mut slots, &mut domains) { continue; }
+                    continue;
                 }
                 if channel.is_some()
                     && (view.format == "7z" || (view.format == "zip" && !spanned))
@@ -995,34 +1032,11 @@ pub(super) fn build_with_tails(
                     }
                 }
                 let layout: Vec<_> = slots.into_iter().collect();
-                let mut submit = |layout: Vec<_>, minimum, domains: &mut Domains| {
-                    if has_remote {
-                        layouts.prefer_local(&layout, minimum, domains,
-                            |i| Path::new(&view.rows[i].path).parent() == head_parent);
-                    }
-                    layouts.push(layout, minimum);
-                };
-                if minimum != 0 {
-                    // A numbered tail only belongs at its stated position;
-                    // keep its ordinary layout ahead of any shorter layouts.
-                    let tails = &layout.last().unwrap().1;
-                    let mut rest = tails.iter();
-                    if let Some(numbered) = rest.position(|i| !unnamed.contains(i)) {
-                        let movable: Vec<_> = tails[..numbered].iter()
-                            .chain(rest.filter(|i| unnamed.contains(i))).copied().collect();
-                        let family = (!movable.is_empty()).then(|| {
-                            let mut family = layout.clone();
-                            family.last_mut().unwrap().1 = domains.intern(movable);
-                            family
-                        });
-                        submit(layout, 0, &mut domains);
-                        if let Some(family) = family { submit(family, minimum, &mut domains); }
-                    } else {
-                        submit(layout, minimum, &mut domains);
-                    }
-                } else {
-                    submit(layout, 0, &mut domains);
+                if has_remote {
+                    layouts.prefer_local(&layout, minimum, &mut domains,
+                        |i| Path::new(&view.rows[i].path).parent() == head_parent);
                 }
+                layouts.push(layout, minimum);
             }
         }
         let Layouts { rows: mut layouts, by_hash } = layouts;
@@ -1034,15 +1048,17 @@ pub(super) fn build_with_tails(
         }
         // Contiguous layouts get first chance; stable sort retains evidence
         // tier priority. Incomplete layouts remain useful for partial recovery.
-        layouts.sort_by_cached_key(|AttemptLayout { slots: layout, .. }| {
-            (
-                !layout
-                    .iter()
-                    .zip(1u32..)
-                    .all(|((n, _), expected)| *n == expected),
-                std::cmp::Reverse(layout.len()),
-            )
-        });
+        let named = if raw_tail { preferred } else { layouts.len() };
+        let contiguous = |layout: &AttemptLayout| layout.slots.iter()
+            .zip(1u32..).all(|((n, _), expected)| *n == expected);
+        layouts[..named].sort_by_cached_key(|layout|
+            (!contiguous(layout), std::cmp::Reverse(layout.slots.len())));
+        if named < layouts.len() {
+            // A complete structural fallback precedes sparse partial recovery.
+            let first_gap = layouts[..named].partition_point(contiguous);
+            let fallback = layouts.len() - named;
+            layouts[first_gap..].rotate_right(fallback);
+        }
         // Intermediate domains can lose all their layouts during geometry
         // filtering. Publish only sources reachable from a surviving slot.
         let mut live_domains = HashSet::new();
@@ -1086,7 +1102,6 @@ pub(super) fn build_with_tails(
             ..Default::default()
         };
         let facts = shared_facts.get_or_insert_with(|| proposal_facts(view, &[]));
-        let head_anchor = view.rows[head].anchor.as_ref().unwrap();
         let head_logical;
         let logical = if let Some(logical) = logical { logical } else {
             head_logical = super::filename::logical_name(view.rows[head].name(),
@@ -1097,8 +1112,6 @@ pub(super) fn build_with_tails(
         // The head identity is confirmed; its volume composition remains a plan.
         // No speculative bytes are parsed again here.
         proposal.status = ProposalStatus::Valid;
-        let (head_size_from_total, minimum_size, trim_head) =
-            head_geometry(head_anchor, view.format);
         let tail_totals = if trim_head && view.format == "zip" && !spanned {
             sources
                 .iter()
