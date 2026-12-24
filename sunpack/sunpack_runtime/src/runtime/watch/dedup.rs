@@ -821,11 +821,12 @@ fn describe_with_snapshots(
     for &input in inputs {
         if input.format_hint.is_empty() || input.analysis.missing_volume_evidence.is_some() { return Ok(None); }
         let base = bytes;
-        // A singleton fixed plan has no selection ambiguity. Reuse the canonical
-        // materializer (including head trimming); never enumerate alternatives.
+        // A prior content hash match can confirm the preferred order.
+        // A miss leaves the original plan intact for extraction.
         let materialized;
         let parts = if let Some(plan) = &input.volume_attempts {
-            let Some(parts) = plan.sole_parts() else { return Ok(None); };
+            if plan.layouts.len() > 1 && !plan.requires_all_sources() { return Ok(None); }
+            let Some(parts) = plan.preferred_parts() else { return Ok(None); };
             materialized = parts;
             &materialized
         } else {

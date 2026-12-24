@@ -216,10 +216,10 @@ fn trimmed_head_admission_keeps_first_sufficient_duplicate_extent() {
     for end in [1, 4, 5, 8, 12, 13, 20, 21] {
         plan.head_size_from_total = Some(end + 10);
         parts[0].extent.end = Some(end);
-        assert_eq!(plan.admits_parts(&parts), end <= 20, "head end {end}");
+        assert_eq!(plan.admits_parts(&parts, |_| None), end <= 20, "head end {end}");
     }
     parts[0].extent.end = None;
-    assert!(!plan.admits_parts(&parts));
+    assert!(!plan.admits_parts(&parts, |_| None));
 
     // Source 2 is the first sufficient head, but is already the tail.
     // Source 4 also fits; choosing it instead would change old behavior.
@@ -227,7 +227,7 @@ fn trimmed_head_admission_keeps_first_sufficient_duplicate_extent() {
     plan.head_size_from_total = Some(22);
     parts[0].extent.end = Some(10);
     parts[1].extent = plan.sources[2].clone();
-    assert!(!plan.admits_parts(&parts));
+    assert!(!plan.admits_parts(&parts, |_| None));
 }
 
 #[test]
@@ -276,21 +276,29 @@ fn shared_volume_domains_are_indexed_once_and_validate_checkpoint_geometry() {
         .unwrap();
     assert_eq!(indexes.0.len(), 1);
     assert_eq!(indexes.0.values().map(HashSet::len).sum::<usize>(), count);
-    assert!(plan.admits_parts(&parts));
+    assert!(plan.requires_all_sources());
+    assert!(plan.admits_parts(&parts, |_| None));
     selection.sources[1] = selection.sources[0];
     assert!(plan.selected_parts(&selection).is_err());
     selection.sources[1] = count;
     assert!(plan.selected_parts(&selection).is_err());
     let mut wrong = parts.clone();
+    wrong[1].extent.end = None;
+    assert!(plan.admits_parts(&wrong, |_| Some(10)));
+    assert!(!plan.admits_parts(&wrong, |_| Some(11)));
+    wrong[1].extent = parts[0].extent.clone();
+    assert!(!plan.admits_parts(&wrong, |_| None));
+    wrong[1].extent = parts[1].extent.clone();
     wrong[1].extent.start = 1;
-    assert!(!plan.admits_parts(&wrong));
+    assert!(!plan.admits_parts(&wrong, |_| None));
     wrong = parts.clone();
     wrong[1].canonical_name = "unplanned".into();
-    assert!(!plan.admits_parts(&wrong));
+    assert!(!plan.admits_parts(&wrong, |_| None));
 
     // Variable counts use the final slot's domain, and a trimmed head is
     // matched by physical start before the exact total-size formula runs.
     plan.layouts[0].minimum_slots = 2;
+    assert!(!plan.requires_all_sources());
     plan.head_size_from_total = Some(15);
     let trimmed = plan
         .selected_parts(&VolumeSelection {
@@ -299,10 +307,10 @@ fn shared_volume_domains_are_indexed_once_and_validate_checkpoint_geometry() {
         })
         .unwrap();
     assert_eq!(trimmed[0].extent.end, Some(5));
-    assert!(plan.admits_parts(&trimmed));
+    assert!(plan.admits_parts(&trimmed, |_| None));
     let mut wrong = trimmed;
     wrong[0].extent.end = Some(6);
-    assert!(!plan.admits_parts(&wrong));
+    assert!(!plan.admits_parts(&wrong, |_| None));
 }
 
 /// Construct sliced inputs for execution fixtures.

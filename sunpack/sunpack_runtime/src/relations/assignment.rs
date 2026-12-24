@@ -1318,33 +1318,33 @@ fn resolve_buckets_inner(
                     } else {
                         family.clone()
                     };
+                    // A launcher belongs to the physical head, regardless of
+                    // whether the continuation order needs further validation.
+                    let launcher = if reason.is_none() && !launchers.is_empty() {
+                        launchers.get(&case_key(&logical)).and_then(|matching| {
+                            let mut local = matching.iter().copied().filter(|i| !local_sets
+                                || Path::new(&rows[*i].path).parent()
+                                    == Path::new(&rows[view.indexes[0]].path).parent());
+                            let first = local.next()?;
+                            local.next().is_none().then_some(first)
+                        })
+                    } else { None };
                     if reason.is_some() || view.needs_attempts(&assignment) {
                         let raw_minimum = (format == "zip" && !view.spanned()).then(|| {
                             indexes.iter().filter_map(|i| rows[*i].anchor.as_deref()
                                 .filter(|a| a.has_any(ZIP_TAIL_WITHOUT_HEAD))
                                 .and_then(attempts::zip_total)).min()
                         }).flatten();
-                        let candidates = attempts::build(&view, Some(&logical), raw_minimum, locals_cache);
+                        let mut candidates = attempts::build(&view, Some(&logical), raw_minimum, locals_cache);
+                        if let (Some(i), [candidate]) = (launcher, candidates.as_mut_slice()) {
+                            candidate.proposal.companions.push(rows[i].path.clone());
+                        }
                         if !candidates.is_empty() {
                             output.extend(candidates);
                             continue;
                         }
                     }
-                    if reason.is_none() {
-                        if let Some(matching) = launchers.get(&case_key(&logical)) {
-                            let mut matching = matching
-                                .iter()
-                                .copied()
-                                .filter(|i| {
-                                    !local_sets
-                                        || Path::new(&rows[*i].path).parent()
-                                            == Path::new(&rows[view.indexes[0]].path).parent()
-                                });
-                            if let (Some(launcher), None) = (matching.next(), matching.next()) {
-                                assignment.companions = vec![launcher];
-                            }
-                        }
-                    }
+                    assignment.companions.extend(launcher);
                     output.extend(materialize(&view, assignment, &logical, reason, None));
                 }
             }

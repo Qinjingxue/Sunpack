@@ -722,11 +722,21 @@ impl VolumeAttemptPlan {
             .map(|&i| &self.sources[i])
     }
 
+    // Selections cannot reuse a source. If even the shortest layout
+    // consumes every source, only the order can vary.
+    pub(crate) fn requires_all_sources(&self) -> bool {
+        !self.layouts.is_empty() && self.layouts.iter().all(|layout|
+            layout.slots.len() == self.sources.len() && layout.fixed_count())
+    }
+
     pub(crate) fn sole_parts(&self) -> Option<Box<[InputPart]>> {
-        let [layout] = self.layouts.as_ref() else { return None; };
-        if layout.minimum_slots != 0 && layout.minimum_slots != layout.slots.len() {
-            return None;
-        }
+        if self.layouts.len() != 1 { return None; }
+        self.preferred_parts()
+    }
+
+    pub(crate) fn preferred_parts(&self) -> Option<Box<[InputPart]>> {
+        let layout = self.layouts.first()?;
+        if !layout.fixed_count() { return None; }
         let sources = layout.slots.iter().map(|slot| match self.domains.get(slot.domain)?.choices.as_slice() {
             [source] => Some(*source),
             _ => None,
@@ -771,21 +781,13 @@ impl VolumeAttemptPlan {
             .get(selection.layout)
             .ok_or_else(|| invalid("unknown volume layout"))?;
         let count = selection.sources.len();
-        if count != layout.slots.len()
-            && (layout.minimum_slots == 0
-                || count < layout.minimum_slots
-                || count > layout.slots.len())
-        {
+        if !layout.accepts_count(count) {
             return Err(invalid("unplanned volume count"));
         }
         let mut seen = HashSet::with_capacity(count);
         if count == 0 { return Err(invalid("empty volume selection")); }
         for (index, (&source, slot)) in selection.sources.iter().zip(&layout.slots).enumerate() {
-            let domain = if index + 1 == count {
-                layout.slots.last().unwrap().domain
-            } else {
-                slot.domain
-            };
+            let domain = layout.domain_at(index, count);
             let choices = &self.domains[domain].choices;
             if !seen.insert(source) || !domains.contains(choices, source) {
                 return Err(invalid("worker selected an unplanned volume"));
@@ -801,7 +803,7 @@ impl VolumeAttemptPlan {
         let mut parts = Vec::with_capacity(selection.sources.len());
         self.visit_selection(selection, domains, |slot, extent| {
             parts.push(InputPart {
-                role: if slot.number == 1 { InputRole::First } else { InputRole::Member },
+                role: slot.role(),
                 extent: extent.clone(),
                 volume_number: Some(slot.number),
                 canonical_name: slot.canonical_name.clone(),
@@ -828,32 +830,27 @@ impl VolumeAttemptPlan {
             .map(Some).ok_or_else(|| invalid("invalid selected carrier extent"))
     }
 
-    pub(crate) fn admits_parts(&self, parts: &[InputPart]) -> bool {
+    pub(crate) fn admits_parts(&self, parts: &[InputPart], mut file_end: impl FnMut(&str) -> Option<u64>) -> bool {
         if parts.is_empty() {
             return false;
         }
-        let mut members = DomainMembers::default();
         let mut domains: HashMap<(DomainKey, bool), HashMap<ExtentKey<'_>, ExtentCandidates>> = HashMap::new();
-        for (index, layout) in self.layouts.iter().enumerate() {
-            if parts.len() != layout.slots.len()
-                && (layout.minimum_slots == 0
-                    || parts.len() < layout.minimum_slots
-                    || parts.len() > layout.slots.len())
-            {
-                continue;
-            }
-            let mut sources = Vec::with_capacity(parts.len());
+        // Looking up an extent in its slot's domain already proves membership.
+        // Reuse the selection scratch space across layouts and reject reuse in place.
+        let mut sources = Vec::new();
+        let mut seen = HashSet::new();
+        for layout in self.layouts.iter().filter(|l| l.accepts_count(parts.len())) {
+            sources.clear();
+            seen.clear();
+            let mut head_end = None;
             for (position, (part, slot)) in parts.iter().zip(&layout.slots).enumerate() {
                 if part.volume_number != Some(slot.number)
                     || part.canonical_name != slot.canonical_name
+                    || part.role != slot.role()
                 {
                     break;
                 }
-                let domain = if position + 1 == parts.len() {
-                    layout.slots.last().unwrap().domain
-                } else {
-                    slot.domain
-                };
+                let domain = layout.domain_at(position, parts.len());
                 let trimmed_head = position == 0
                     && (self.head_size_from_total.is_some() || !self.tail_totals.is_empty());
                 let choices = &self.domains[domain].choices;
@@ -880,12 +877,17 @@ impl VolumeAttemptPlan {
                         }
                         extents
                     });
-                let key = (part.extent.path.as_str(), part.extent.view.as_deref(), part.extent.start,
-                    if trimmed_head { None } else { part.extent.end });
+                // A fixed part may omit EOF, whereas a candidate records its
+                // explicit bound. Only normalize physical files, never views.
+                let extent = &part.extent;
+                let end = extent.end.or_else(|| if extent.view.is_none() { file_end(&extent.path) } else { None });
+                if position == 0 { head_end = end; }
+                let key = (extent.path.as_str(), extent.view.as_deref(), extent.start,
+                    if trimmed_head { None } else { end });
                 let candidate = extents.get(&key).and_then(|candidates| match candidates {
                     ExtentCandidates::Exact(source) => Some(*source),
                     ExtentCandidates::Trimmed(ends) => {
-                        let end = part.extent.end?;
+                        let end = end?;
                         ends.get(ends.partition_point(|&(full, _)| full < end))
                             .map(|&(_, source)| source)
                     }
@@ -893,15 +895,10 @@ impl VolumeAttemptPlan {
                 let Some(source) = candidate else {
                     break;
                 };
+                if self.sources[source].unconfirmed_volume != extent.unconfirmed_volume || !seen.insert(source) { break; }
                 sources.push(source);
             }
-            if sources.len() == parts.len()
-                && self
-                    .selected_parts_indexed(&VolumeSelection {
-                        layout: index,
-                        sources,
-                    }, &mut members)
-                    .is_ok_and(|selected| selected.as_ref() == parts)
+            if sources.len() == parts.len() && self.selected_head_end(&sources).is_ok_and(|end| end == head_end)
             {
                 return true;
             }
@@ -916,11 +913,33 @@ pub(crate) struct VolumeLayout {
     pub minimum_slots: usize,
 }
 
+impl VolumeLayout {
+    fn fixed_count(&self) -> bool {
+        self.minimum_slots == 0 || self.minimum_slots == self.slots.len()
+    }
+
+    fn accepts_count(&self, count: usize) -> bool {
+        count == self.slots.len()
+            || (self.minimum_slots != 0 && (self.minimum_slots..self.slots.len()).contains(&count))
+    }
+
+    pub(crate) fn domain_at(&self, position: usize, count: usize) -> usize {
+        // Shorter selections still use the terminal domain for their last slot.
+        self.slots[if position + 1 == count { self.slots.len() - 1 } else { position }].domain
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(crate) struct VolumeSlot {
     pub number: u32,
     pub canonical_name: String,
     pub domain: usize,
+}
+
+impl VolumeSlot {
+    fn role(&self) -> InputRole {
+        if self.number == 1 { InputRole::First } else { InputRole::Member }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

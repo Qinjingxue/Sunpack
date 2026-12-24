@@ -575,6 +575,13 @@ fn prune_raw_lengths(
     let lengths = |number, index: usize| -> Option<(i128, i128)> {
         let a = view.rows[index].anchor.as_ref()?;
         if number == last {
+            // A 7z tail without a verified suffix can carry bytes
+            // after the logical end. Its physical size is only an upper bound.
+            if let Some(total) = seven_total.filter(|_| !a.has_any(TERMINAL)) {
+                let (start, end) = raw_span(a, false, true);
+                let available = end.checked_sub(start)?;
+                return Some((1 - i128::from(total), i128::from(available) - i128::from(total)));
+            }
             let preceding = i128::from(raw_prefix(a, seven_total)?);
             return Some((-preceding, -preceding));
         }
@@ -1214,6 +1221,11 @@ impl VolumeAttempts {
                                 domains.push(VolumeDomain { choices: mapped });
                                 (index, zip_spanned && choices.iter().any(|&i| self.sources[i].terminal))
                             });
+                        if proposal.format == "7z" && last == Some(number) {
+                            for &i in choices.iter().filter(|&&i| !self.sources[i].terminal) {
+                                sources[if collapsed { remap[i] } else { i }].unconfirmed_volume = true;
+                            }
+                        }
                         VolumeSlot {
                             number,
                             canonical_name: canonical_volume_name(

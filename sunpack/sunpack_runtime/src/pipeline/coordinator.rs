@@ -2,7 +2,7 @@ use super::results::RunOutcome as Outcome;
 use super::checkpoint::{CheckpointKey, checkpoint_input_id, InputCheckpoint, InputRecovery, ReportState};
 use super::cleanup::{CleanupReceipt, CleanupSource};
 use super::discovery::{self, Discovered, LogicalInput, Task};
-use super::passwords::CandidateSet;
+use super::passwords::{CandidateSet, SHARED_ZIP_HEADER};
 use crate::core::passwords::History;
 use super::scheduling::{boxed_phase, Stage, Scheduler, Spawner};
 use super::shell_updates::{ShellNotifier, ShellUpdates};
@@ -4528,7 +4528,7 @@ fn worker_evidence(
 }
 
 fn weak_password_failure(result: &WorkerResult, evidence: Option<&str>) -> bool {
-    (matches!(evidence, Some("zipcrypto_header_byte" | "zip_pkware_strong_padding"))
+    (matches!(evidence, Some("zipcrypto_header_byte" | SHARED_ZIP_HEADER | "zip_pkware_strong_padding"))
         || (evidence == Some("empty_password_direct") && result.encrypted == Some(true)))
         && (matches!(result.operation_result_name.as_str(), "wrong_password" | "data_error" | "crc_error")
             || matches!(result.failure_kind.as_str(),
@@ -4584,6 +4584,12 @@ fn classify_worker_failure(
     } else if result.missing_volume {
         FailureKind::MissingVolume
     } else if failure == "password_or_volume_inconclusive" {
+        if password_evidence == Some(SHARED_ZIP_HEADER)
+            && !result.password_verified && result.password_crc_proven_items == 0
+            && result.failure_stage == "item_extract"
+        {
+            return Failure::password();
+        }
         FailureKind::PasswordInconclusive
     } else if result.password_candidates_all_rejected {
         return Failure::password();

@@ -677,11 +677,7 @@ pub(crate) fn prepare_attempt_evidence_partial<T: Send>(
                 .check_io()
                 .map_err(|error| unknown(error.to_string()))?;
             let domain_choices = |slot: usize| -> Result<&[usize], PreparedStatus> {
-                let domain = if slot + 1 == count {
-                    layout.slots[maximum - 1].domain
-                } else {
-                    layout.slots[slot].domain
-                };
+                let domain = layout.domain_at(slot, count);
                 plan.domains
                     .get(domain)
                     .map(|domain| domain.choices.as_slice())
@@ -690,7 +686,10 @@ pub(crate) fn prepare_attempt_evidence_partial<T: Send>(
             let mut terminal_groups: BTreeMap<Option<u64>, Vec<usize>> = BTreeMap::new();
             for &source in domain_choices(count - 1)? {
                 let total = match geometry {
-                    AttemptGeometry::Forward { .. } => fixed_end,
+                    // Without a proven tail boundary, project forward and
+                    // cap at logical EOF instead of right-aligning the file.
+                    AttemptGeometry::Forward { .. } => fixed_end.filter(|_|
+                        plan.sources.get(source).is_some_and(|s| !s.unconfirmed_volume)),
                     AttemptGeometry::DiskRelative => None,
                     AttemptGeometry::TrimmedHead { total } => Some(total),
                     AttemptGeometry::TailTotals => tail_totals

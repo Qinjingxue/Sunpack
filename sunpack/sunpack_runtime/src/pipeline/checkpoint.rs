@@ -403,7 +403,7 @@ impl InputCheckpoint {
         }
     }
 
-    fn layout_matches(&self, input: &ArchiveInput) -> bool {
+    fn layout_matches(&self, input: &ArchiveInput, generations: &HashMap<String, PhysicalFileGeneration>) -> bool {
         let saved = &self.input;
         if saved.mode != input.mode
             || !saved.analysis.compatible_directory(&input.analysis)
@@ -412,7 +412,14 @@ impl InputCheckpoint {
             return false;
         }
         match &input.volume_attempts {
-            Some(plan) => saved.volume_attempts.is_none() && saved.volume_style == input.volume_style && plan.admits_parts(&saved.parts),
+            Some(plan) => {
+                let mut key = String::new();
+                saved.volume_attempts.is_none() && saved.volume_style == input.volume_style
+                    && plan.admits_parts(&saved.parts, |path| {
+                        crate::path_keys::path_key_into(path, &mut key);
+                        generations.get(&key).map(|g| g.len)
+                    })
+            }
             None => saved.parts == input.parts || self.output_id.is_some()
                 && saved.closed_segment().zip(input.closed_segment())
                 .is_some_and(|(old, new)| old.path == new.path
@@ -439,7 +446,7 @@ impl InputCheckpoint {
                 self.input.entry_path == input.entry_path
                     && self.input.mode == input.mode && self.input.format_hint == input.format_hint
                     && self.input.parts == input.parts
-            } else { self.layout_matches(input) })
+            } else { self.layout_matches(input, generations) })
             && self.sources.iter().all(|source| {
                 generations
                     .get(&path_key(&source.path.to_string_lossy()))

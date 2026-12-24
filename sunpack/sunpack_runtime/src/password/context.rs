@@ -228,17 +228,13 @@ impl<'a> Preparation<'a> {
         result
     }
 
-    pub(crate) fn evidence(&self) -> Option<&super::evidence::EvidenceContext> {
-        let context = self
+    pub(crate) fn prepared_context(&self) -> Option<&PasswordContext> {
+        self
             .local
             .as_deref()
             .or_else(|| self.slot.as_ref()?.value.get())?
             .as_ref()
-            .ok()?;
-        match context {
-            PasswordContext::Evidence(evidence) => Some(evidence),
-            _ => None,
-        }
+            .ok()
     }
 
     pub(crate) fn capturing_rar_key(key: &'a mut Option<super::rar::RarProvenKey>) -> Self {

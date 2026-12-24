@@ -8169,7 +8169,8 @@ impl Observer for WatchObserver {
         self.hub.update(|signals| signals.claimed.extend(keys));
         let mut inputs = inputs;
         let group = if inputs.len() == 1 && inputs.next().unwrap().volume_attempts.as_ref()
-            .is_some_and(|plan| plan.layouts.len() > 1 || plan.domains.iter().any(|d| d.choices.len() > 1)) {
+            .is_some_and(|plan| !plan.requires_all_sources()
+                && (plan.layouts.len() > 1 || plan.domains.iter().any(|d| d.choices.len() > 1))) {
             // Until selection, the other possible disks are leases, not aliases.
             Arc::new(TaskGroup { path: group.path.clone(), members: vec![group.path.clone()], multipart: true })
         } else {

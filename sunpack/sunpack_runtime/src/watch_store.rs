@@ -472,11 +472,12 @@ impl EntryRecord {
         self.failure_payload.get_or_insert_with(Box::default)
     }
 
-    // Keep the paths of an unresolved layout exactly once. Only singleton
-    // choices common to every layout are fixed. Other paths still wake this
-    // head, but are not aliases of the live task while there are alternatives.
+    // Reordering the same members needs no partition. With alternative
+    // members, keep common singleton choices as aliases and use the other
+    // paths only to wake the head.
     pub(crate) fn partition_volumes(&mut self, plan: &crate::io::archive_state::VolumeAttemptPlan) {
-        if plan.layouts.is_empty() || plan.sources.iter().any(|s| s.start != 0 || s.view.is_some()) { return; }
+        if plan.layouts.is_empty() || plan.requires_all_sources()
+            || plan.sources.iter().any(|s| s.start != 0 || s.view.is_some()) { return; }
         let Some(payload) = &mut self.failure_payload else { return; };
         let Some(group) = &mut payload.source_group else { return; };
         let mut fixed = HashMap::new();

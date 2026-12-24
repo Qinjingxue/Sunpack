@@ -3,13 +3,14 @@ use crate::core::passwords::{hash_passwords, password_source_signature, Bucket, 
 use crate::io::archive_state::{ArchiveInput, OpenMode};
 use crate::io::cancellation::Cancellation;
 use crate::io::reader::NativeArchiveSession;
-use crate::password::{self, attempts::Key, evidence::SurvivingCandidates};
+use crate::password::{self, attempts::Key, context::PasswordContext, evidence::SurvivingCandidates};
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 const BATCH_SIZE: usize = password::VERIFICATION_BATCH_SIZE;
+pub(super) const SHARED_ZIP_HEADER: &str = "zipcrypto_shared_header_byte";
 #[derive(Clone)]
 pub(super) struct CandidateSet {
     sources: Arc<CandidateSources>,
@@ -567,7 +568,8 @@ impl CandidateSet {
             evidence = Some("empty_password_direct");
         }
         let mut layout_passwords = Default::default();
-        if let Some(context) = preparation.evidence() {
+        let prepared = preparation.prepared_context();
+        if let Some(PasswordContext::Evidence(context)) = prepared {
             if let Some((reduced, groups)) = domains.finish(context, pending.len())? {
                 let exhausted = reduced.layouts.is_empty();
                 *remaining = Some(Arc::new(reduced));
@@ -579,6 +581,15 @@ impl CandidateSet {
                 }
                 layout_passwords = groups;
             }
+        } else if evidence == Some("zipcrypto_header_byte") && mode == Mode::Extract
+            && !input.analysis.zip_spanned
+            && matches!(prepared, Some(PasswordContext::Zip(_) | PasswordContext::ReducedZip(..)))
+            && remaining.as_ref().or(input.volume_attempts.as_ref()).is_some_and(|plan|
+                plan.requires_all_sources() && plan.tail_totals.is_empty())
+        {
+            // Every order uses the same password material. Still try every
+            // admissible order before attributing a failure to the password.
+            evidence = Some(SHARED_ZIP_HEADER);
         }
         let plan = PasswordPlan {
             layout_passwords,
