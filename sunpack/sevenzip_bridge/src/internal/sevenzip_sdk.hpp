@@ -4,6 +4,7 @@
 #define Z7_COM_USE_ATOMIC
 
 #include "archive_operations.hpp"
+#include "win32_path.hpp"
 
 #include "sevenzip_bridge/bridge.hpp"
 
@@ -86,8 +87,6 @@ namespace sunpack::sevenzip
     {
         return {0x23170F69, 0x40C1, 0x278A, {0x10, 0x00, 0x00, 0x01, 0x10, format_id, 0x00, 0x00}};
     }
-
-    std::wstring win32_extended_path(const std::wstring &path);
 
     using ::IArchiveExtractCallback;
     using ::IArchiveOpenCallback;

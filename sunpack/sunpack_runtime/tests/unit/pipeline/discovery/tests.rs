@@ -568,3 +568,36 @@ fn prepared_continuation_requires_one_plan_to_cover_all_members() {
     suppress_prepared_continuations(&prepared, &mut missing);
     assert!(missing.is_empty());
 }
+
+#[test]
+fn watch_changed_embedded_peer_is_retryable() {
+    let root = crate::test_support::temp_file("changed_peer", &[]);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let peer = root.join("set.mkb");
+    std::fs::write(&peer, b"part").unwrap();
+    let request = Request::new(vec![root.join("set.qtw")], super::super::Mode::Extract);
+    let scope = NativeDiscoveryScope::new(root.to_string_lossy().into_owned(), Some(0), Vec::new());
+    let (filtered, raw) = scan_options(&request.config, false).unwrap().scan_scope(&scope, None, true).unwrap();
+    let table = configured_table(&scope.root, &raw, &filtered, None, &request, false);
+    let project = |error, watch| {
+        let row = EmbeddedPageRow { index: 0, result: Err(error) };
+        let candidates = CandidateSet::new(Arc::from([]), None, None);
+        let Some(ProjectedRow::Error(err, _)) =
+            Discovered::project_row(&table, row, &candidates, &VerifiedPasswords::new(), watch).unwrap()
+            else { panic!("expected a physical scan error") };
+        err
+    };
+    // Grow the real file after the read, before IOCP validates its generation.
+    let error = crate::io::iocp::scan_file(&ManagedReader::open(&peer).unwrap(), 0..4,
+        vec![0; 4], 1, 0, |_, _| false, |_, _, _| crate::io::ScanBatch::<()>::default(),
+        |_, _| std::fs::write(&peer, b"part grew")).err().unwrap();
+    let error = Arc::new(error);
+    let retry = project(Arc::clone(&error), true);
+    assert!(retry.failure.is_none());
+    assert!(matches!(retry.kind, InputErrorKind::WatchInputChanged(change)
+        if change.entry == peer && change.members == [peer.as_path()]));
+    assert_eq!(project(Arc::new(io::Error::other(error.to_string())), true).kind, InputErrorKind::EmbeddedDiscovery);
+    assert_eq!(project(error, false).kind, InputErrorKind::EmbeddedDiscovery);
+    std::fs::remove_dir_all(root).unwrap();
+}

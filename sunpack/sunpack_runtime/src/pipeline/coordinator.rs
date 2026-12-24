@@ -2873,7 +2873,7 @@ impl<'run, O: Observer> Run<'run, O> {
                         if let Some(change) = completed_family.as_ref().filter(|_| !cancel.cancelled())
                             .and_then(|(family, _)| changed_worker_input(&completed, &physical_sources, family))
                         {
-                            outcome.errors.push(watch_change_error(change.entry.clone(), Arc::new(change)));
+                            outcome.errors.push(InputError::changed(change.entry.clone(), Arc::new(change)));
                         }
                         outcome.generated_sources.extend(physical_sources.iter().filter_map(|path|
                             this.generated_source(path, &generations, watch_root, depth)));
@@ -3273,7 +3273,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 let layout = requested_layout.filter(|_| version.iter().all(|(key, current)| {
                     requested(key).is_some_and(|previous| current.object_id() == previous.object_id())
                 })).unwrap_or_else(|| completed_source_layout(task, |key| version.get(key).map(PhysicalFileGeneration::object_id)));
-                let volume = (missing.is_empty() && self.ordinary_volume_plan(task)).then(|| task.entry());
+                let volume = (missing.is_empty() && !self.watch_view_layout() && task.ordinary_volumes()).then(|| task.entry());
                 if self.observer.completed_sources(&version, layout, volume) {
                     if self.watch_view_layout() && task.inputs.iter()
                         .any(|logical| changed_view_source(&logical.input, &version).is_some()) {
@@ -3313,7 +3313,7 @@ impl<'run, O: Observer> Run<'run, O> {
         selected.sort_unstable();
         selected.dedup();
         for index in selected {
-            outcome.errors.push(watch_change_error(self.request.inputs[index].clone(), Arc::clone(&change)));
+            outcome.errors.push(InputError::changed(self.request.inputs[index].clone(), Arc::clone(&change)));
         }
     }
 
@@ -4275,13 +4275,6 @@ fn complete_verified_scan_layout(input: &mut ArchiveInput, result: &mut ArchiveR
         return true;
     }
     !input.mode.structured() || complete(&input.parts)
-}
-
-fn watch_change_error(path: PathBuf, change: Arc<super::WatchInputChange>) -> InputError {
-    InputError {
-        path, kind: InputErrorKind::WatchInputChanged(change),
-        message: "Archive input changed".into(), failure: None, scan_operation: None,
-    }
 }
 
 fn changed_worker_input(archives: &[ArchiveResult], paths: &[String], versions: &SourceGenerations)

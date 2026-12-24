@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <shellapi.h>
+#include "internal/win32_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -106,8 +107,16 @@ std::string runtime_binary_stamp(const std::wstring& path) {
     return value;
 }
 
-bool file_exists(const std::wstring& path);
+bool file_exists(std::wstring path);
 std::wstring program_data_dir();
+
+// Keep the original executable spelling for runtime identity. Extend only
+// filesystem paths, after joining the leaf (including any lock suffix).
+std::wstring native_path(std::wstring path) {
+    if (path.size() < MAX_PATH) return path;
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    return sunpack::sevenzip::win32_extended_path(path);
+}
 
 struct InstallContext {
     std::wstring directory;
@@ -143,15 +152,16 @@ InstallContext install_context(const std::wstring& executable) {
             data_dir = root;
         }
     }
-    return {directory.wstring(), "v2-" + fnv1a_hex(utf8(executable)), runtime.wstring(), data_dir.wstring()};
+    return {native_path(directory.wstring()), "v2-" + fnv1a_hex(utf8(executable)),
+            native_path(runtime.wstring()), data_dir.wstring()};
 }
 
 InstallContext install_context() {
     return install_context(current_executable_path());
 }
 
-bool file_exists(const std::wstring& path) {
-    const DWORD attributes = GetFileAttributesW(path.c_str());
+bool file_exists(std::wstring path) {
+    const DWORD attributes = GetFileAttributesW(native_path(std::move(path)).c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
@@ -224,7 +234,7 @@ std::string config_language(const std::wstring& path) {
 
 std::wstring join_config_path(const std::wstring& directory, const wchar_t* filename) {
     if (directory.empty()) return filename;
-    return directory + L"\\" + filename;
+    return native_path(directory + L"\\" + filename);
 }
 
 std::wstring program_data_dir() {
@@ -319,9 +329,10 @@ Language cli_language_from_config(const InstallContext& context) {
     return normalize_language(language);
 }
 
-std::wstring state_path(const InstallContext& context) {
+std::wstring state_path(const InstallContext& context, bool lock = false) {
     if (context.data_dir.empty()) return {};
-    return join_config_path(context.data_dir, (L"runtime-" + wide_utf8(context.runtime_id) + L".state").c_str());
+    return join_config_path(context.data_dir, (L"runtime-" + wide_utf8(context.runtime_id)
+                                             + (lock ? L".state.lock" : L".state")).c_str());
 }
 
 // Serialize only endpoint startup, never command execution. A readiness event
@@ -353,7 +364,7 @@ struct RuntimeStartup {
 // A listener can already be closed while its owner is still flushing state.
 // Reuse the runtime's ownership ranges instead of trusting a persisted PID.
 bool stopped_runtime(const InstallContext& context, bool wait_for_drain) {
-    const HANDLE raw = CreateFileW((state_path(context) + L".lock").c_str(),
+    const HANDLE raw = CreateFileW(state_path(context, true).c_str(),
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (raw == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;

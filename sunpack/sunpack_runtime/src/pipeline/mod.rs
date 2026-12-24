@@ -346,6 +346,20 @@ pub struct WatchInputChange {
     pub members: Vec<PathBuf>,
 }
 
+impl InputError {
+    pub(crate) fn changed_source(path: PathBuf) -> Self {
+        let change = WatchInputChange { entry: path.clone(), members: vec![path.clone()] };
+        Self::changed(path, Arc::new(change))
+    }
+
+    fn changed(path: PathBuf, change: Arc<WatchInputChange>) -> Self {
+        Self {
+            path, kind: InputErrorKind::WatchInputChanged(change),
+            message: "Archive input changed".into(), failure: None, scan_operation: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputErrorKind {
     InvalidInput,

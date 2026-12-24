@@ -276,6 +276,19 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
         minimum_size: None, head_size_from_total: None, tail_totals: Box::new([]),
     }));
     assert!(cache.volume(&generations, false, &input).is_some());
+    // A fixed order reads to EOF. A late candidate makes discovery spell
+    // the same end explicitly, but a proper prefix is a different archive.
+    let plan = Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap();
+    plan.sources[0].end = Some(3);
+    assert!(cache.volume(&generations, false, &input).is_none());
+    Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[0].end = Some(4);
+    assert!(cache.volume(&generations, false, &input).is_some());
+    // Conversely a disappearing alternative can leave only a fixed order.
+    let mut fixed = input.clone();
+    fixed.select_volumes(&crate::io::archive_state::VolumeSelection { layout: 0, sources: vec![0, 2] }).unwrap();
+    assert!(cache.volume(&generations, false, &fixed).is_some());
+    fixed.parts[1].extent.path = other.to_string_lossy().into_owned();
+    assert!(cache.volume(&generations, false, &fixed).is_none());
 
     // A competing head can block before or after this exact selection.
     // Its unresolved alternatives must still wake it, but never alias it.

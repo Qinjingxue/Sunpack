@@ -351,9 +351,7 @@ where
             &slot.buffer[..slot.bytes_read], slot.leading_overlap, slot.read_start)))?;
     let check_generation = |file: &File| -> io::Result<()> {
         if let Some(expected) = generation {
-            if physical_file_generation(file)? != *expected {
-                return Err(io::Error::other("file changed during embedded scan"));
-            }
+            expected.check_scan(&physical_file_generation(file)?)?;
         }
         Ok(())
     };

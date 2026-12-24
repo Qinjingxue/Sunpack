@@ -106,7 +106,23 @@ void development_entrypoint_contract() {
     const auto context = install_context((installed / L"bin" / L"sunpack.exe").wstring());
     require(context.directory == installed.wstring() && context.runtime == (installed / L"sunpack-runtime.exe").wstring(), "packaged layout unchanged");
     require(context.data_dir == program_data_dir(), "packaged writable data remains ProgramData");
+    // Read the state and the companion lock under a deep ProgramData root.
+    auto deep = context;
+    const auto data = root / std::wstring(180, L'a') / std::wstring(80, L'b');
+    deep.data_dir = data.wstring();
+    const fs::path native(LR"(\\?\)" + deep.data_dir);
+    fs::create_directories(native);
+    const auto state = native / (L"runtime-" + wide_utf8(deep.runtime_id) + L".state");
+    std::ofstream(state) << "\\\\.\\pipe\\SunPack-test\n" << std::string(64, '0')
+                         << "\n0123456789abcdef\n1\n" << runtime_binary_stamp(context.runtime) << '\n';
+    std::ofstream(state.wstring() + L".lock").close();
+    std::wstring pipe;
+    std::string build;
+    std::array<unsigned char, 32> token{};
+    const bool connected = parse_state(deep, pipe, token, build) && stopped_runtime(deep, false);
+    fs::remove_all(native);
     fs::remove_all(root);
+    require(connected, "read the runtime state and lock beyond MAX_PATH");
 }
 
 void key(HANDLE input, wchar_t value) {

@@ -638,7 +638,31 @@ pub(crate) fn filetime_seconds(filetime: u64) -> f64 {
         .as_secs_f64()
 }
 
+#[derive(Debug)]
+pub(crate) struct InputChanged(pub(crate) &'static str);
+
+impl InputChanged {
+    pub(crate) fn is(error: &io::Error) -> bool {
+        error.get_ref().is_some_and(|cause| cause.is::<Self>())
+    }
+}
+
+impl std::fmt::Display for InputChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InputChanged {}
+
 impl PhysicalFileGeneration {
+    pub(crate) fn check_scan(&self, current: &Self) -> io::Result<()> {
+        if self != current {
+            return Err(io::Error::other(InputChanged("file changed during embedded scan")));
+        }
+        Ok(())
+    }
+
     pub(crate) fn modified_seconds(&self) -> f64 {
         filetime_seconds(self.write_time.max(0) as u64)
     }

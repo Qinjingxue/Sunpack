@@ -9,7 +9,7 @@ use crate::analysis_native::volume_anchor::{
 use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, zip64, CD_SIG};
 use crate::io::iocp;
 use crate::io::reader::{
-    capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
+    capture_file_generation, CachedBytes, InputChanged, ManagedReader, PhysicalFileGeneration,
 };
 use crate::io::ScanBatch;
 use crate::scan::compression_stream::{
@@ -399,7 +399,7 @@ impl PreparedZipScan {
     pub(crate) fn scan(path: &str, generation: PhysicalFileGeneration) -> io::Result<Self> {
         let scan = scan_embedded_path_with_generation(path, Some(&generation))?;
         if capture_file_generation(Path::new(path))? != generation {
-            return Err(io::Error::other("file changed after embedded scan"));
+            return Err(io::Error::other(InputChanged("file changed after embedded scan")));
         }
         Ok(Self { path: path.to_owned(), generation, scan: Arc::new(scan) })
     }
@@ -429,7 +429,7 @@ fn scan_embedded_path_with_generation(
 ) -> io::Result<NativeScanResult> {
     let reader = ManagedReader::open(path)?;
     if generation.is_some() && reader.physical_generation() != generation {
-        return Err(io::Error::other("file changed before embedded scan"));
+        return Err(io::Error::other(InputChanged("file changed before embedded scan")));
     }
     scan_embedded_view(&reader, generation, None, None)
 }
@@ -669,9 +669,7 @@ fn scan_embedded_chunks(
             offset = stop;
         }
         if let Some((path, expected)) = path.zip(generation).filter(|_| view.is_none()) {
-            if capture_file_generation(path)? != *expected {
-                return Err(io::Error::other("file changed during embedded scan"));
-            }
+            expected.check_scan(&capture_file_generation(path)?)?;
         }
         None
     };

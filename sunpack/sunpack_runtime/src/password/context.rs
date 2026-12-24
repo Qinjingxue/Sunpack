@@ -4,7 +4,7 @@
 use super::PasswordVerification;
 use crate::io::cancellation::{CancellableOnce, Cancellation};
 use crate::io::read_fault::ReadFault;
-use crate::io::reader::{FileIdentity, ManagedReader};
+use crate::io::reader::{FileIdentity, InputChanged, ManagedReader};
 use std::collections::HashMap;
 use crate::io::resource_lifecycle::ResourceRoots;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -405,21 +405,8 @@ fn borrow(key: &InputKey) -> Arc<PreparedSlot> {
     slot
 }
 
-#[derive(Debug)]
-struct InputChanged;
-
-impl std::fmt::Display for InputChanged {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(
-            "password verification input changed; Rust archive analysis must be refreshed",
-        )
-    }
-}
-
-impl std::error::Error for InputChanged {}
-
 fn input_changed() -> std::io::Error {
-    std::io::Error::other(InputChanged)
+    std::io::Error::other(InputChanged("password verification input changed; Rust archive analysis must be refreshed"))
 }
 
 pub(crate) fn release_under_roots(roots: &ResourceRoots) {

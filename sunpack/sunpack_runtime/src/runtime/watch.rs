@@ -1536,8 +1536,7 @@ impl CompletedFamilies {
     fn volume(&self, generations: &SourceGenerations, deep: bool, input: &crate::io::archive_state::ArchiveInput)
         -> Option<()> {
         use crate::io::archive_state::{DomainMembers, VolumeSelection};
-        let plan = input.volume_attempts.as_deref()?;
-        let path = key(&input.entry_path);
+        let path = crate::path_keys::path_key(&input.entry_path);
         let positions = std::cell::OnceCell::new();
         let mut domains = DomainMembers::default();
         for family in self.candidates(&path, deep) {
@@ -1550,8 +1549,24 @@ impl CompletedFamilies {
             if family.members[disks[0]].path.as_ref() != path || !same_format
                 || head.directory != input.analysis.zip_directory_id || head.view.is_some()
                 || !family.matches(generations) { continue; }
-            // Additional choices can change the plan digest. Reuse only if the
-            // same ordered selection still belongs to a current layout.
+            // Choices can appear or disappear. Compare the selected order
+            // in both directions, treating an omitted end as physical EOF.
+            let eof = family.members[disks[0]].size;
+            let same_head = |extent: &crate::io::archive_state::InputExtent|
+                extent.start == head.start && extent.end.unwrap_or(eof) == head.end.unwrap_or(eof);
+            let Some(plan) = input.volume_attempts.as_deref() else {
+                let mut member = String::new();
+                if input.parts.len() != disks.len() || !same_head(&input.parts[0].extent) { continue; }
+                let same_order = input.parts.iter().zip(disks.iter()).enumerate().all(|(i, (part, &disk))| {
+                    let saved = &family.members[disk];
+                    let extent = &part.extent;
+                    crate::path_keys::path_key_into(&extent.path, &mut member);
+                    saved.path.as_ref() == member && extent.view.is_none() && extent.start == 0
+                        && (i == 0 || extent.end.unwrap_or(saved.size) == saved.size)
+                });
+                if same_order && self.live(&family) { return Some(()); }
+                continue;
+            };
             let positions = positions.get_or_init(|| plan.sources.iter().enumerate()
                 .map(|(i, extent)| (key(&extent.path), i)).collect::<HashMap<_, _>>());
             if positions.len() != plan.sources.len() { return None; }
@@ -1561,8 +1576,7 @@ impl CompletedFamilies {
             for layout in 0..plan.layouts.len() {
                 selection.layout = layout;
                 let Ok(parts) = plan.selected_parts_indexed(&selection, &mut domains) else { continue; };
-                let extent = &parts[0].extent;
-                if extent.start != head.start || extent.end != head.end { continue; }
+                if !same_head(&parts[0].extent) { continue; }
                 if self.live(&family) {
                     return Some(());
                 }
@@ -5370,6 +5384,11 @@ impl Scheduler {
         self.retire_dependency_observers();
         let prepared = match lookup {
             Ok(prepared) => prepared,
+            Err(error) if crate::io::reader::InputChanged::is(&error) => {
+                // No stable plan to cache. Let normal discovery gate the changing disks.
+                return self.observe_candidate_with_event(&root, entry.path.clone(), CandidateAdmission::Retry,
+                    recovery, None, None, Some(&CandidateEvent::Business("pipeline_input_changed")), None);
+            }
             Err(error) => {
                 self.journal.log(history!("volume_lookup_failed", path: entry.path, error: error.to_string()));
                 return Ok(());
@@ -6724,6 +6743,7 @@ impl Scheduler {
             );
         }
         let mut last_change = None;
+        let mut changed_peers = HashMap::new();
         for error in &outcome.errors {
             if let crate::pipeline::InputErrorKind::WatchInputChanged(change) = &error.kind {
                 // Rediscovery attaches the same change to each admitted alias.
@@ -6741,6 +6761,9 @@ impl Scheduler {
                             Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
                     }
                     self.retain_retry_heads(&id, heads, Some(&change.entry));
+                    if path == &change.entry && !groups.contains_key(&id) {
+                        changed_peers.entry(crate::scan::catalog::catalog_stem(&id)).or_insert(id);
+                    }
                 }
                 continue;
             }
@@ -6753,6 +6776,19 @@ impl Scheduler {
             }
         }
         let error_paths = completion_input_errors(&outcome.errors, &completed.outputs, groups, &active.inputs);
+        // Before grouping, a changed peer may be the only retry trigger.
+        // Attach unresolved seeds to one readiness check per affected bucket.
+        if !changed_peers.is_empty() {
+            let mut stem = String::new();
+            for (id, input) in &active.inputs {
+                if groups.contains_key(id) || by_path.contains_key(id) || error_paths.contains_key(id) { continue; }
+                crate::scan::catalog::catalog_stem_into(id, &mut stem);
+                if let Some(peer) = changed_peers.get(&stem) {
+                    self.retain_retry_heads(peer, Default::default(), Some(Path::new(&input.candidate.path)));
+                }
+            }
+        }
+        drop(changed_peers);
         let mut operations = crate::watch_store::NativeWatchOperations::empty();
         let current_password_signature = std::cell::OnceCell::new();
         let password_updated = |record: &crate::watch_store::EntryRecord, scheduler: &Self| {

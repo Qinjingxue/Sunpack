@@ -7,7 +7,7 @@ use crate::io::archive_state::{
     AnalysisOrigin, ArchiveInput, InputExtent, InputPart, OpenMode, VolumeCompleteness,
 };
 use crate::io::directory_errors::{DirectoryReadError, DirectoryReadErrors};
-use crate::io::reader::{ManagedReader, NativeArchiveSession, PhysicalFileGeneration};
+use crate::io::reader::{InputChanged, ManagedReader, NativeArchiveSession, PhysicalFileGeneration};
 use crate::password::rar::resolve_embedded_rar_boundaries;
 use crate::path_keys::{component_root, path_ancestors, path_components, path_key, path_key_into};
 use crate::scan::directory::{
@@ -89,10 +89,17 @@ impl Task {
         }
     }
 
+    pub(super) fn ordinary_volumes(&self) -> bool {
+        if self.source != DiscoverySource::Relations || self.inputs.len() != 1 { return false; }
+        let input = self.entry();
+        if input.volume_attempts.is_none() {
+            return input.mode == OpenMode::NativeVolumes && input.parts.len() > 1;
+        }
+        input.source_extents().all(|extent| extent.start == 0 && extent.view.is_none())
+    }
+
     pub(super) fn ordinary_volume_plan(&self) -> bool {
-        self.source == DiscoverySource::Relations && self.inputs.len() == 1
-            && self.entry().volume_attempts.is_some()
-            && self.entry().source_extents().all(|extent| extent.start == 0 && extent.view.is_none())
+        self.ordinary_volumes() && self.entry().volume_attempts.is_some()
     }
 
     pub(super) fn input_paths(&self) -> impl Iterator<Item = &str> {
@@ -935,7 +942,12 @@ pub(super) fn find_watch_volume(
     // discovers unrelated arrivals nor traverses any output recursively.
     let mut discovered = Discovered::project(table, candidates, &verified, request, false, None)?;
     drop(verified);
-    if let Some(error) = discovered.errors.first() { return Err(io::Error::other(error.message.clone())); }
+    if let Some(error) = discovered.errors.first() {
+        if matches!(error.kind, InputErrorKind::WatchInputChanged(_)) {
+            return Err(io::Error::other(InputChanged("volume lookup input changed")));
+        }
+        return Err(io::Error::other(error.message.clone()));
+    }
     if discovered.tasks.is_empty() || (!retry_incomplete && !discovered.tasks.iter().flat_map(|task| &task.inputs).any(|logical|
         logical.failure.is_none() && (logical.input.mode.structured()
             || logical.input.parts.len() > 1 || logical.input.volume_attempts.is_some()))) {
@@ -965,6 +977,7 @@ pub(super) fn find_watch_volume(
 }
 
 fn watch_discovery_error(path: PathBuf, error: io::Error) -> InputError {
+    if InputChanged::is(&error) { return InputError::changed_source(path); }
     InputError {
         path, message: error.to_string(), kind: InputErrorKind::WatchDiscoveryIo(error.kind()),
         failure: None, scan_operation: None,
@@ -1132,7 +1145,8 @@ impl Discovered {
         let mut embedded_tasks = Vec::new();
         while scope.batch.len() > 0 {
             request.cancel.check_io()?;
-            let rows = scope.batch.scan_frontier(&mut table, |path| request.completed_ranges(path, None), |table, row| Self::project_row(table, row, candidates, verified))?;
+            let rows = scope.batch.scan_frontier(&mut table, |path| request.completed_ranges(path, None),
+                |table, row| Self::project_row(table, row, candidates, verified, !recursive && request.origin == Origin::Watch))?;
             for row in rows {
                 match row {
                     Some(ProjectedRow::Task(task)) => embedded_tasks.push(task),
@@ -1217,17 +1231,21 @@ impl Discovered {
     }
 
     fn project_row(table: &NativeCandidateTable, row: EmbeddedPageRow, candidates: &CandidateSet,
-        verified: &VerifiedPasswords,
+        verified: &VerifiedPasswords, watch: bool,
     ) -> io::Result<Option<ProjectedRow>> {
         let candidate = table.candidate(row.index)?;
         let scan = match row.result {
             Ok(scan) => scan,
             Err(error) => {
                 let (path, format) = candidate.summary();
-                let failure = embedded_read_failure(path, error.to_string());
-                if format.is_empty() {
+                let changed = watch && InputChanged::is(&error);
+                if format.is_empty() || changed {
                     let mut paths = HashSet::new();
                     table.extend_path_keys(row.index, &mut paths, None);
+                    if changed {
+                        return Ok(Some(ProjectedRow::Error(InputError::changed_source(path.into()), paths)));
+                    }
+                    let failure = embedded_read_failure(path, error.to_string());
                     let error = InputError {
                         path: PathBuf::from(path), message: failure.message.clone(),
                         kind: InputErrorKind::EmbeddedDiscovery, failure: Some(Box::new(failure)), scan_operation: None,
@@ -1235,7 +1253,7 @@ impl Discovered {
                     return Ok(Some(ProjectedRow::Error(error, paths)));
                 }
                 let mut task = project_task(candidate, DiscoverySource::Embedded, verified);
-                task.inputs[0].failure = Some(failure);
+                task.inputs[0].failure = Some(embedded_read_failure(path, error.to_string()));
                 return Ok(Some(ProjectedRow::Task(task)));
             }
         };

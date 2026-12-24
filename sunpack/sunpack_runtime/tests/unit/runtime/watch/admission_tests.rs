@@ -1713,6 +1713,33 @@ fn changed_volume_already_in_flight_retries_its_carriers_after_release() {
 }
 
 #[test]
+fn changed_unclaimed_peer_wakes_only_unresolved_seeds_in_its_bucket() {
+    let marker = crate::test_support::temp_file("watch_scan_peer", b"");
+    let base = marker.with_extension("watch");
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    let watched = base.join("input");
+    let [head, done, other, peer] = ["set.qtw", "set.jvd", "else.001", "set.mkb"].map(|name| watched.join(name));
+    for path in [&head, &done, &other, &peer] { fs::write(path, b"data").unwrap(); }
+    let inputs = tests::admitted_inputs([&head, &done, &other].map(|p| watch_candidate_for_path(p, None).unwrap().unwrap()));
+    let mut outcome = Outcome::default();
+    outcome.archives.push(tests::completion_archive(done.to_str().unwrap(), 1, None));
+    outcome.errors.push(crate::pipeline::InputError::changed_source(peer.clone()));
+    scheduler.apply_completion(CompletionContext {
+        batch: &tests::watch_batch("scan", &watched), inputs, dirty: HashMap::new(), groups: HashMap::new(),
+    }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+    let pending = &scheduler.pending[&key(&peer)];
+    let heads = Arc::downgrade(&pending.quiet.admit(Instant::now(), Instant::now()).unwrap().unwrap());
+    let ready = scheduler.prepare_ready_blocking(pending.due, 8).unwrap();
+    assert_eq!(ready.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(), [key(&peer), key(&head)]);
+    drop(ready);
+    assert!(heads.upgrade().is_none(), "the catalog must not retain completed retry dependencies");
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    drop(scheduler);
+    fs::remove_dir_all(base).unwrap();
+    fs::remove_file(marker).unwrap();
+}
+
+#[test]
 fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     use std::io::Write;
     let marker = crate::test_support::temp_file("watch_changed_peer", b"");
