@@ -31,7 +31,7 @@ pub(crate) fn central_directory_complete<E, B: AsRef<[u8]>>(
 }
 
 // APPNOTE 4.3.16: fixed EOCD (22) plus a u16-sized comment.
-const EOCD_MIN_SIZE: u64 = 22;
+pub(crate) const EOCD_MIN_SIZE: u64 = 22;
 pub(crate) const EOCD_SEARCH_BYTES: u64 = EOCD_MIN_SIZE + u16::MAX as u64;
 
 /// Read the standard EOCD search window, reusing an existing prefix.

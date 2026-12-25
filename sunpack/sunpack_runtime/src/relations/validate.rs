@@ -1,5 +1,6 @@
 use super::*;
 use crate::formats::zip::RelationLocalFields;
+use crate::io::reader::{ByteSource, ManagedReader};
 use crate::path_keys::path_key_into;
 
 impl ProposalValidation {
@@ -12,9 +13,9 @@ impl ProposalValidation {
     }
 }
 
-/// Reuse the collected volume facts. Only a 7z NextHeader may require a read.
+/// Attempt plans and ZIPs proven on a joined view are already validated.
 pub(super) fn validate(validation: &mut ProposalValidation) {
-    if validation.attempts.is_some() {
+    if validation.status == ProposalStatus::Valid {
         return;
     }
     if validation.reason.is_some() {
@@ -79,6 +80,105 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
             Ok(None) => {}
         }
     }
+}
+
+// The first chunk touched by the tail probe also backs reads immediately
+// before it. Keep just that reader until the directory check finishes.
+struct ZipChunks {
+    parts: Vec<(u64, Arc<VolumeAnchor>)>,
+    window_reader: OnceLock<(u64, ManagedReader)>,
+    tail: Vec<u8>,
+}
+
+impl ByteSource for ZipChunks {
+    fn len(&self) -> u64 {
+        self.parts.last().map_or(0, |p| p.0)
+    }
+
+    fn read_at(&self, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let len = len.min(self.len().saturating_sub(at) as usize);
+        let mut bytes = crate::io::resource_error::bytes_with_capacity(len)?;
+        bytes.resize(len, 0);
+        self.read_into_at(at, &mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn read_direct_into_at(&self, at: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+        self.read_into_at(at, dst)
+    }
+
+    fn read_into_at(&self, mut at: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::ErrorKind::UnexpectedEof;
+        let len = dst.len().min(self.len().saturating_sub(at) as usize);
+        let start = self.len() - self.tail.len() as u64;
+        let (mut dst, cached) = dst[..len].split_at_mut(len.min(start.saturating_sub(at) as usize));
+        if !cached.is_empty() {
+            let pos = at.saturating_sub(start) as usize;
+            cached.copy_from_slice(&self.tail[pos..pos + cached.len()]);
+        }
+        if dst.is_empty() { return Ok(len); }
+        for (end, a) in &self.parts[self.parts.partition_point(|p| p.0 <= at)..] {
+            if dst.is_empty() { break; }
+            let left = end - at;
+            let n = dst.len().min(left as usize);
+            let opened;
+            let saved = self.window_reader.get();
+            let reader = if let Some((_, reader)) = saved.filter(|(limit, _)| limit == end) {
+                reader
+            } else {
+                opened = a.open()?;
+                if opened.len() < a.size || (opened.len() != a.size
+                    && !a.has_any(crate::analysis_native::volume_anchor::BOUNDED_SOURCE)) {
+                    return Err(UnexpectedEof.into());
+                }
+                if saved.is_none() {
+                    let _ = self.window_reader.set((*end, opened.clone()));
+                }
+                &opened
+            };
+            if reader.read_direct_into_at(a.extent_end() - left, &mut dst[..n])? != n {
+                return Err(UnexpectedEof.into());
+            }
+            at += n as u64;
+            dst = &mut dst[n..];
+        }
+        Ok(len)
+    }
+}
+
+pub(super) fn split_zip_end(rows: &[RelationInput], assignment: &assignment::VolumeAssignment) -> Option<(usize, u64)> {
+    use crate::formats::zip::{EOCD_MIN_SIZE, EOCD_SEARCH_BYTES, read_eocd_tail};
+    let slots = &assignment.slots;
+    if slots.len() < 2 { return None; }
+    let mut end = 0u64;
+    let mut parts = Vec::with_capacity(slots.len());
+    for (&slot, &i) in slots {
+        let a = rows[i].anchor.as_ref()?;
+        // Mirror the raw continuation extents used when projecting this order.
+        let size = if slot != 1 && a.has_any(ZIP_LOCAL_HEADER) { a.extent_end() } else { a.payload_size() };
+        if size == 0 || a.probe_failed() { return None; }
+        end = end.checked_add(size)?;
+        parts.push((end, a.clone()));
+    }
+    let split_at = parts[parts.len() - 2].0;
+    let last = end - split_at;
+    if last >= EOCD_SEARCH_BYTES { return None; }
+    let mut chunks = ZipChunks { parts, window_reader: OnceLock::new(), tail: Vec::new() };
+    // A comment-free EOCD can cross the boundary only for a short last part.
+    // Otherwise skip the fixed-size probe and read the window once.
+    chunks.tail = if last < EOCD_MIN_SIZE {
+        read_eocd_tail(0, end, &[], |at, len| chunks.read_at(at, len)).ok()?.0
+    } else {
+        chunks.read_at(end.saturating_sub(EOCD_SEARCH_BYTES), EOCD_SEARCH_BYTES as usize).ok()?
+    };
+    let start = end - chunks.tail.len() as u64;
+    let source = Arc::new(chunks);
+    let reader = ManagedReader::new(source.clone());
+    let zip = crate::scan::embedded::root_zip_in_tail(&reader, &source.tail, start, Some(split_at)).ok()??;
+    let offset = zip.zip_eocd_offset?;
+    let i = source.parts.partition_point(|p| p.0 <= offset);
+    let (limit, a) = &source.parts[i];
+    Some((slots[&(i as u32 + 1)], a.extent_end() - (limit - offset)))
 }
 
 fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<Option<bool>> {

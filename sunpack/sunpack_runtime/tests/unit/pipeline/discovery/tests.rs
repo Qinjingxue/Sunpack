@@ -36,6 +36,46 @@ fn deep_scan_keeps_independent_archives_after_a_complete_leading_zip() {
 }
 
 #[test]
+fn raw_zip_end_record_can_span_volumes() {
+    let root = crate::test_support::temp_file("zip_cross_volume_end", &[]);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let mut bytes = STORED_ZIP.to_vec();
+    let end = bytes.len() - 22;
+    bytes.truncate(bytes.len() - 2);
+    bytes.extend_from_slice(&32u16.to_le_bytes());
+    bytes.extend_from_slice(&[b'x'; 32]);
+    // Split the signature itself. The final chunk is longer than a fixed EOCD.
+    std::fs::write(root.join("set.red"), &bytes[..end + 2]).unwrap();
+    std::fs::write(root.join("set.blue"), &bytes[end + 2..]).unwrap();
+    let request = Request::new(vec![root.clone()], super::super::Mode::Extract);
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let result = discover(&request, &NativeDirectoryScanOptions::default(), &candidates, false).unwrap();
+    assert!(result.errors.is_empty());
+    let [task] = result.tasks.as_slice() else { panic!("expected one ZIP"); };
+    let [item] = task.inputs.as_slice() else { panic!("expected one input"); };
+    assert!(item.failure.is_none());
+    assert_eq!(item.input.parts.len(), 2);
+    assert_eq!(item.input.analysis.zip_eocd_offset, Some(end as u64));
+
+    // A plausible end record alone must not admit a broken directory.
+    bytes[45] = 0;
+    std::fs::write(root.join("set.red"), &bytes[..end + 2]).unwrap();
+    let broken = discover(&request, &NativeDirectoryScanOptions::default(), &candidates, false).unwrap();
+    assert!(!broken.tasks.iter().flat_map(|task| &task.inputs)
+        .any(|item| item.failure.is_none() && item.input.parts.len() > 1));
+
+    // An empty directory cannot establish a link to the first local header.
+    bytes[end + 8..end + 16].fill(0);
+    bytes[end + 16..end + 20].copy_from_slice(&(end as u32).to_le_bytes());
+    std::fs::write(root.join("set.blue"), &bytes[end + 2..]).unwrap();
+    let empty = discover(&request, &NativeDirectoryScanOptions::default(), &candidates, false).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(!empty.tasks.iter().flat_map(|task| &task.inputs)
+        .any(|item| item.failure.is_none() && item.input.parts.len() > 1));
+}
+
+#[test]
 fn raw_zip_disjoint_heads_keep_only_compatible_tails() {
     let root = crate::test_support::temp_file("zip_peer_tails", &[]);
     std::fs::remove_file(&root).unwrap();

@@ -622,11 +622,16 @@ fn raw_embedded_zip(
     });
     let first = heads.next()?;
     let carrier = anchor(first).is_some_and(|a| a.carrier_limit.is_some() && a.has_any(EMBEDDED_VOLUME));
-    if locals_cache.is_none() && !carrier && heads.clone().next().is_none() {
-        // A single ordinary head needs the additional geometry pass only
-        // when alternate file views compete for a directory-proven raw set.
-        let has_views = view.indexes.iter().any(|&i| anchor(i).is_some_and(|a| a.view.is_some()));
-        if !has_views || !view.indexes.iter().any(|&i| anchor(i).is_some_and(|a| a.has_any(ZIP_TAIL_WITHOUT_HEAD))) {
+    let single_head = heads.clone().next().is_none();
+    if locals_cache.is_none() && !carrier && single_head {
+        // A physical tail uses the ordinary solver unless alternate views
+        // compete. A split EOCD must start before its final chunk.
+        if view.indexes.iter().any(|&i| anchor(i).is_some_and(|a| a.has_any(TERMINAL))) {
+            if !view.indexes.iter().any(|&i| anchor(i).is_some_and(|a| a.view.is_some())) {
+                return None;
+            }
+        } else if !view.indexes.iter().any(|&i| i != first &&
+            anchor(i).is_some_and(|a| a.size < crate::formats::zip::EOCD_SEARCH_BYTES)) {
             return None;
         }
     }
@@ -667,6 +672,9 @@ fn raw_embedded_zip(
     };
     let mut numbered_heads: Vec<_> = heads.clone().filter(|i|
         features[i].numbers.iter().any(|n| n.value == first_label)).collect();
+    if tails.is_empty() && single_head && numbered_heads.is_empty() {
+        numbered_heads.push(first);
+    }
     let numbered_path = numbered_heads.first().map(|&i| &view.rows[i].path_key)
         .filter(|path| numbered_heads.iter().all(|&i| &view.rows[i].path_key == *path));
     let mut interior_heads = HashSet::new();
@@ -798,7 +806,15 @@ fn raw_embedded_zip(
         }
         return (!attempts.is_empty()).then_some(attempts);
     }
-    let (assignment, reason) = view.solve(view.fixed());
+    let mut fixed = view.fixed();
+    if let Ok(mapping) = &mut fixed {
+        // A sole remaining chunk needs no name hint. The directory must
+        // still prove this order before the proposal can claim any path.
+        if tails.is_empty() && mapping.unresolved.len() == 1 && mapping.slots.len() == 1 {
+            mapping.slots.insert(2, mapping.unresolved.pop()?);
+        }
+    }
+    let (assignment, reason) = view.solve(fixed);
     let fixed_tail = match tails.as_slice() {
         [(i, _, _)] => Some(*i),
         _ => None,
@@ -824,6 +840,9 @@ fn raw_embedded_zip(
         let attempts = attempts::build(&view, Some(&logical), Some(minimum_total?), locals_cache);
         return (!attempts.is_empty()).then_some(attempts);
     }
+    let split_end = if tails.is_empty() {
+        Some(validate::split_zip_end(view.rows, &assignment)?)
+    } else { None };
     let extend_head = anchor(head)?.carrier_limit.is_some() && fixed_tail.is_some();
     let mut validation = materialize(&view, assignment, &logical, None, None)?;
     let anchors = &mut Arc::make_mut(&mut validation.facts).anchors;
@@ -842,6 +861,12 @@ fn raw_embedded_zip(
             a.structure_offset = None;
             a.flags &= !ZIP_LOCAL_HEADER;
         }
+    }
+    if let Some((i, offset)) = split_end {
+        // Keep the physical offset on this proposal only. Projection already
+        // translates it into a logical offset for all downstream consumers.
+        Arc::make_mut(anchors.get_mut(&view.rows[i].path_key)?).zip_eocd_offset = Some(offset);
+        validation.status = ProposalStatus::Valid;
     }
     Some(vec![validation])
 }

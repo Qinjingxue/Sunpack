@@ -850,7 +850,7 @@ fn validate_raw_hits(
     let mut eocds = eocds.filter(uncovered);
     let mut candidates = match (eocds.next(), eocds.next()) {
         (None, _) => Vec::new(),
-        (Some(hit), None) => validate_zip_eocd(reader, file_size, hit.offset(), Some(&zip64_records), None)?
+        (Some(hit), None) => validate_zip_eocd(reader, file_size, hit.offset(), ZipEnd::Indexed(&zip64_records), None)?
             .into_iter()
             .collect(),
         _ => raw_hits
@@ -858,7 +858,7 @@ fn validate_raw_hits(
             .filter(|hit| hit.offset() >= leading_end && uncovered(hit))
             .map_init(Vec::new, |suffixes, hit| {
                 cancellation.run(|| {
-                    validate_zip_eocd(reader, file_size, hit.offset(), Some(&zip64_records), Some(suffixes))
+                    validate_zip_eocd(reader, file_size, hit.offset(), ZipEnd::Indexed(&zip64_records), Some(suffixes))
                 })
             })
             .try_fold(Vec::new, |mut candidates, candidate| -> io::Result<_> {
@@ -1733,36 +1733,55 @@ fn zip_directory_cut(file: &ManagedReader, base: u64, start: u64, entries: usize
 fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>) -> io::Result<Option<EmbeddedCandidate>> {
     let len = reader.len();
     let (tail, start) = crate::formats::zip::read_eocd_tail(0, len, &[], |offset, len| reader.read_at(offset, len))?;
-    let mut root = None;
-    for record in crate::formats::zip::eocd_records(&tail) {
-        let offset = start + record.offset as u64;
-        if let Some(mut item) = validate_zip_eocd(reader, len, offset, None, None)?
-            .filter(|item| item.offset == 0)
-        {
-            if crate::formats::zip::zip_continuation_prefix(&tail[record.end..]) {
-                item.kind = CandidateKind::ZipAwaitingTail;
-            }
-            root = Some(item);
-            break;
-        }
-    }
+    let root = root_zip_in_tail(reader, &tail, start, None)?;
     if let Some(anchor) = relation.filter(|_| root.as_ref().is_none_or(|item| item.awaits_zip_tail())) {
         crate::analysis_native::volume_anchor::apply_relation_zip_tail(anchor, reader, &tail, start, len);
     }
     Ok(root)
 }
 
+pub(crate) fn root_zip_in_tail(
+    reader: &ManagedReader, tail: &[u8], start: u64, split_at: Option<u64>,
+) -> io::Result<Option<EmbeddedCandidate>> {
+    for record in crate::formats::zip::eocd_records(tail) {
+        let offset = start + record.offset as u64;
+        if split_at.is_some_and(|at| offset >= at || record.end != tail.len()) {
+            continue;
+        }
+        let end = ZipEnd::Root { header: &tail[record.offset..], split: split_at.is_some() };
+        if let Some(mut item) = validate_zip_eocd(reader, reader.len(), offset, end, None)? {
+            if crate::formats::zip::zip_continuation_prefix(&tail[record.end..]) {
+                item.kind = CandidateKind::ZipAwaitingTail;
+            }
+            return Ok(Some(item));
+        }
+    }
+    Ok(None)
+}
+
 type Zip64Records = BTreeMap<u64, Vec<(u64, zip64::EndRecord)>>;
+
+enum ZipEnd<'a> {
+    Indexed(&'a Zip64Records),
+    Root { header: &'a [u8], split: bool },
+}
 
 fn validate_zip_eocd(
     file: &ManagedReader,
     size: u64,
     eocd_offset: u64,
-    zip64_records: Option<&Zip64Records>,
+    source: ZipEnd<'_>,
     suffixes: Option<&mut Vec<DirectorySuffix>>,
 ) -> std::io::Result<Option<EmbeddedCandidate>> {
-    let header = read_at(file, eocd_offset, 22)?;
-    let Some((len, needs_zip64)) = zip_eocd_fixed(&header) else {
+    let fixed;
+    let (header, zip64_records) = match source {
+        ZipEnd::Indexed(records) => {
+            fixed = read_at(file, eocd_offset, 22)?;
+            (fixed.as_slice(), Some(records))
+        }
+        ZipEnd::Root { header, .. } => (header, None),
+    };
+    let Some((len, needs_zip64)) = zip_eocd_fixed(header) else {
         return Ok(None);
     };
     let Some(end) = eocd_offset.checked_add(len).filter(|&end| end <= size) else {
@@ -1792,6 +1811,12 @@ fn validate_zip_eocd(
     let Some(archive_offset) = actual_cd_start.checked_sub(recorded_cd_offset) else {
         return Ok(None);
     };
+    // An empty directory cannot link a split end to a local file header.
+    if let ZipEnd::Root { split, .. } = source {
+        if archive_offset != 0 || (split && entries_total == 0) {
+            return Ok(None);
+        }
+    }
     if !validate_zip_boundary_evidence(
         file,
         actual_cd_start,
