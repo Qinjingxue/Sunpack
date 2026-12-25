@@ -58,12 +58,13 @@ fn raw_zip_end_record_can_span_volumes() {
     assert_eq!(item.input.parts.len(), 2);
     assert_eq!(item.input.analysis.zip_eocd_offset, Some(end as u64));
 
-    // A plausible end record alone must not admit a broken directory.
+    // Without name evidence a broken directory must not claim the other
+    // file, even as a pending volume.
     bytes[45] = 0;
     std::fs::write(root.join("set.red"), &bytes[..end + 2]).unwrap();
     let broken = discover(&request, &NativeDirectoryScanOptions::default(), &candidates, false).unwrap();
     assert!(!broken.tasks.iter().flat_map(|task| &task.inputs)
-        .any(|item| item.failure.is_none() && item.input.parts.len() > 1));
+        .any(|item| item.input.parts.len() > 1));
 
     // An empty directory cannot establish a link to the first local header.
     bytes[end + 8..end + 16].fill(0);
@@ -72,7 +73,7 @@ fn raw_zip_end_record_can_span_volumes() {
     let empty = discover(&request, &NativeDirectoryScanOptions::default(), &candidates, false).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
     assert!(!empty.tasks.iter().flat_map(|task| &task.inputs)
-        .any(|item| item.failure.is_none() && item.input.parts.len() > 1));
+        .any(|item| item.input.parts.len() > 1));
 }
 
 #[test]

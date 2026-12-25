@@ -672,7 +672,8 @@ fn raw_embedded_zip(
     };
     let mut numbered_heads: Vec<_> = heads.clone().filter(|i|
         features[i].numbers.iter().any(|n| n.value == first_label)).collect();
-    if tails.is_empty() && single_head && numbered_heads.is_empty() {
+    let inferred_head = tails.is_empty() && single_head && numbered_heads.is_empty();
+    if inferred_head {
         numbered_heads.push(first);
     }
     let numbered_path = numbered_heads.first().map(|&i| &view.rows[i].path_key)
@@ -806,15 +807,7 @@ fn raw_embedded_zip(
         }
         return (!attempts.is_empty()).then_some(attempts);
     }
-    let mut fixed = view.fixed();
-    if let Ok(mapping) = &mut fixed {
-        // A sole remaining chunk needs no name hint. The directory must
-        // still prove this order before the proposal can claim any path.
-        if tails.is_empty() && mapping.unresolved.len() == 1 && mapping.slots.len() == 1 {
-            mapping.slots.insert(2, mapping.unresolved.pop()?);
-        }
-    }
-    let (assignment, reason) = view.solve(fixed);
+    let (mut assignment, reason) = view.solve(view.fixed());
     let fixed_tail = match tails.as_slice() {
         [(i, _, _)] => Some(*i),
         _ => None,
@@ -823,7 +816,23 @@ fn raw_embedded_zip(
         && assignment.slots.len() == view.indexes.len()
         && assignment.slots.keys().copied().zip(1..).all(|(slot, expected)| slot == expected)
         && (tails.is_empty() || assignment.slots.last_key_value().map(|(_, i)| *i) == fixed_tail);
-    let complete_geometry = unique_mapping && minimum_total.is_none_or(|total| {
+    let split_end = if tails.is_empty() {
+        // Keep an independently ordered prefix together while its tail is
+        // missing. Only the directory can prove a speculative two-part order.
+        if !unique_mapping {
+            if view.indexes.len() != 2 || assignment.slots.get(&1) != Some(&head) {
+                return None;
+            }
+            let other = *view.indexes.iter().find(|&&i| i != head)?;
+            assignment.slots.retain(|&slot, _| slot == 1);
+            assignment.slots.insert(2, other);
+            assignment.unresolved.clear();
+        }
+        let end = validate::split_zip_end(view.rows, &assignment);
+        if end.is_none() && (inferred_head || !unique_mapping) { return None; }
+        end
+    } else { None };
+    let complete_geometry = (unique_mapping || split_end.is_some()) && minimum_total.is_none_or(|total| {
         assignment.slots.values().try_fold(0u64, |bytes, &i| {
             let size = if i == head {
                 let a = anchor(i)?;
@@ -840,9 +849,6 @@ fn raw_embedded_zip(
         let attempts = attempts::build(&view, Some(&logical), Some(minimum_total?), locals_cache);
         return (!attempts.is_empty()).then_some(attempts);
     }
-    let split_end = if tails.is_empty() {
-        Some(validate::split_zip_end(view.rows, &assignment)?)
-    } else { None };
     let extend_head = anchor(head)?.carrier_limit.is_some() && fixed_tail.is_some();
     let mut validation = materialize(&view, assignment, &logical, None, None)?;
     let anchors = &mut Arc::make_mut(&mut validation.facts).anchors;

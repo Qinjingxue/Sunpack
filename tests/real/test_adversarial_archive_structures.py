@@ -62,6 +62,7 @@ def test_deep_zip_member_headers_do_not_compete_with_raw_split_head(package, tmp
         pending = package.json("scan", "-d", "-npa", source, code=1)
         item, = [row for row in pending["items"] if row.get("error_kind") == "missing_volume"]
         assert item["main_path"] == str(paths[0]), pending
+        assert item["all_parts"] == [str(path) for path in paths[:2]], pending
     paths[2].write_bytes(slices[2])
     if layout == "repeated-local-header":
         report = package.json("scan", "-d", "-npa", source)
