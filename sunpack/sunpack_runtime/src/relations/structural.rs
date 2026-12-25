@@ -107,7 +107,7 @@ pub(super) fn collect(
     rows: &mut [RelationInput],
     index: &BucketIndex,
     mut prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
-) {
+) -> ZipInteriors {
     let pe_rows = {
         let mut pe_rows = Vec::new();
         let mut pending = HashMap::new();
@@ -211,6 +211,7 @@ pub(super) fn collect(
         rows[i].anchor = Some(Arc::new(anchor));
         remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
     }
+    let mut interiors = ZipInteriors::default();
     for indexes in index.rows_by_stem.values() {
         let anchors = || indexes.iter().filter_map(|&i| rows[i].anchor.as_deref());
         let zip_bucket = anchors().any(|a| a.format == "zip" && !a.standalone);
@@ -271,7 +272,7 @@ pub(super) fn collect(
                 remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
             }
         }
-        refine_zip_members(rows, indexes, None, |_, _| {});
+        refine_zip_members(rows, indexes, None, mapped_bucket.then_some(&mut interiors));
         refine_seven_zip_terminal(rows, indexes);
     }
     for indexes in index.rows_by_stem.values() {
@@ -296,6 +297,7 @@ pub(super) fn collect(
             }
         }
     }
+    interiors
 }
 
 fn missing_view_zip_tail(rows: &[RelationInput], indexes: &[usize]) -> bool {
@@ -480,8 +482,23 @@ pub(super) fn zip_directory_key<'a>(row: &'a RelationInput, directory: crate::fo
     (row.path_key.as_str(), directory, crate::io::archive_state::PhysicalRanges::new(view, start, Some(directory.end)))
 }
 
+// Directory evidence is local to one assignment scope. Only a retained
+// spanned plan can retire an apparent head from another view.
+#[derive(Default)]
+pub(super) struct ZipInteriors(HashMap<(String, u64), Vec<Arc<VolumeAnchor>>>);
+
+impl ZipInteriors {
+    pub(super) fn attach(&self, validation: &mut ProposalValidation) {
+        if self.0.is_empty() || validation.proposal.style != "zip_spanned" { return; }
+        let Some(plan) = validation.attempts.as_mut() else { return };
+        let Some(head) = plan.sources.first() else { return };
+        let Some(locals) = self.0.get(&(path_key(&head.path), head.start)) else { return };
+        plan.excluded_heads = locals.clone().into_boxed_slice();
+    }
+}
+
 pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], cached: Option<&ZipLocalKeys<'_>>,
-    mut interior: impl FnMut(&Arc<VolumeAnchor>, u64)) {
+    mut interiors: Option<&mut ZipInteriors>) {
     use crate::formats::zip::{visit_relation_directory, RelationLocalFields};
     let mut terminals: Vec<_> = indexes
         .iter()
@@ -697,7 +714,9 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
                 // that the same central directory requires in this view.
                 let a = rows[i].anchor.as_ref().unwrap();
                 if slot == 1 && a.structure_offset.is_some_and(|at| at > base) {
-                    interior(a, base);
+                    if let Some(interiors) = interiors.as_deref_mut() {
+                        interiors.0.entry((rows[i].path_key.clone(), base)).or_default().push(a.clone());
+                    }
                 }
                 if slot == 1 && first_local.as_ref().is_some_and(|(offset, key)| base.checked_add(*offset).is_some_and(|at| Some(at) != a.structure_offset
                     && !matches!(zip_local_key(a, at, cached), Ok(actual) if actual.as_deref() == Some(key))))

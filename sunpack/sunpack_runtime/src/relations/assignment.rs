@@ -961,22 +961,16 @@ fn competing_zip_directories(
         let mut scoped: Vec<_> = shared.iter().filter(compatible).chain(&tails)
             .map(|&i| rows[i].clone()).collect();
         let indexes = (0..scoped.len()).collect::<Vec<_>>();
-        let mut interiors = HashMap::<_, Vec<_>>::new();
-        structural::refine_zip_members(&mut scoped, &indexes, Some(&locals_cache), |a, base| {
-            interiors.entry((path_key(&a.path), base)).or_default().push(a.clone());
-        });
+        let mut interiors = structural::ZipInteriors::default();
+        structural::refine_zip_members(&mut scoped, &indexes, Some(&locals_cache), Some(&mut interiors));
         let index = BucketIndex { rows_by_stem: HashMap::from([(stem.to_owned(), indexes)]) };
         for mut validation in resolve_buckets_inner(&scoped, &index, cached, Some(&locals_cache)) {
+            interiors.attach(&mut validation);
             if validation.attempts.is_some() {
                 let path = path_key(validation.proposal.entry_path());
                 let head = validation.anchor(&path).unwrap();
                 let (offset, view) = (head.structure_offset, head.view.clone());
                 let plan = validation.attempts.as_mut().unwrap();
-                if let Some(local) = interiors.get(&(path.clone(), offset.unwrap_or(0))) {
-                    let mut excluded = std::mem::take(&mut plan.excluded_heads).into_vec();
-                    excluded.extend(local.iter().cloned());
-                    plan.excluded_heads = excluded.into_boxed_slice();
-                }
                 // Hash a directory only if it has an admitted layout.
                 // When it spans disks, keep the full identity of its local view.
                 let id = directory_id.get_or_init(|| {

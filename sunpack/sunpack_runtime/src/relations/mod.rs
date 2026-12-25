@@ -535,6 +535,18 @@ pub(crate) fn collect_relation_cache<'a>(
     cache
 }
 
+// Compare the complete fixed header, including the order of its physical bytes.
+fn zip_local_matcher(local: &VolumeAnchor) -> Option<impl Fn(Option<&crate::io::view::ReadView>, u64, u64) -> bool> {
+    use crate::io::archive_state::PhysicalRanges;
+    let at = local.structure_offset?;
+    let end = at.checked_add(crate::formats::zip::LOCAL_HEADER_LEN as u64)?;
+    if end > local.extent_end() { return None; }
+    let header = PhysicalRanges::new(local.view.as_deref(), at, Some(end));
+    Some(move |view: Option<&crate::io::view::ReadView>, lo, hi| {
+        lo <= at && end <= hi && PhysicalRanges::new(view, at, Some(end)) == header
+    })
+}
+
 /// Re-enter only the original same-stem buckets, borrowing this scan's raw
 /// scope and verified anchors. No directory enumeration or Embedded scan.
 pub(crate) fn resolve_embedded_volumes(
@@ -844,10 +856,8 @@ fn resolve_shared_carrier_volumes(
                 // A recognized ZIP disk can contain a later local member. Its
                 // missing marker must refer to the same physical header bytes.
                 if let Some(disks) = zip_disks.get(key) {
-                    let end = start.saturating_add(30);
-                    let header = crate::io::archive_state::PhysicalRanges::new(anchor.view.as_deref(), start, Some(end));
-                    if disks.iter().any(|(v, lo, hi)| *lo <= start && end <= *hi
-                        && crate::io::archive_state::PhysicalRanges::new(v.as_deref(), start, Some(end)) == header) {
+                    if zip_local_matcher(&anchor).is_some_and(|matches|
+                        disks.iter().any(|(v, lo, hi)| matches(v.as_deref(), *lo, *hi))) {
                         return false;
                     }
                 }
@@ -913,9 +923,10 @@ fn resolve_candidate_validations(
     cached: Option<&RelationCache>,
     prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
 ) -> Vec<ProposalValidation> {
-    structural::collect(rows, index, prepared_zip_scan);
+    let interiors = structural::collect(rows, index, prepared_zip_scan);
     let mut validations = assignment::resolve_buckets(rows, index, cached);
     for validation in &mut validations {
+        interiors.attach(validation);
         attempts::resolve_carrier_geometry(validation);
         validate::validate(validation);
     }

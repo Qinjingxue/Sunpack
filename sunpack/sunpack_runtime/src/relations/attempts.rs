@@ -96,6 +96,23 @@ impl Layouts {
 }
 
 impl VolumeAttempts {
+    // A directory match fixes the disk-relative offset. All viable first
+    // disks must expose the same physical local header at that position.
+    fn covers_zip_local(&self, local: &VolumeAnchor) -> bool {
+        let Some(matches) = zip_local_matcher(local) else { return false };
+        let mut previous = None;
+        !self.layouts.is_empty() && self.layouts.iter().all(|layout| {
+            let Some((1, choices)) = layout.slots.first() else { return false };
+            let domain = Arc::as_ptr(choices);
+            if previous.replace(domain) == Some(domain) { return true; }
+            !choices.is_empty() && choices.iter().all(|&i| {
+                let head = &self.sources[i];
+                head.zip_membership_proven && head.path == self.sources[0].path
+                    && head.start == self.sources[0].start && matches(head.view.as_deref(), head.start, head.end)
+            })
+        })
+    }
+
     pub(super) fn base_sources(&self) -> &[AttemptSource] {
         &self.sources[..self.base_source_count]
     }
@@ -309,7 +326,14 @@ pub(super) fn resolve_carrier_geometry(validation: &mut ProposalValidation) {
     }
     if let Some(plan) = validation.attempts.take() {
         let head = validation.anchor(&path_key(&validation.proposal.volumes[0].0)).unwrap();
-        validation.attempts = Some(plan.with_spanned_carrier(head));
+        let mut plan = plan.with_spanned_carrier(head);
+        if !plan.excluded_heads.is_empty() {
+            // Check the final layouts, including any clipped carrier extents.
+            let mut locals = std::mem::take(&mut plan.excluded_heads).into_vec();
+            locals.retain(|a| plan.covers_zip_local(a));
+            plan.excluded_heads = locals.into_boxed_slice();
+        }
+        validation.attempts = Some(plan);
     }
 }
 

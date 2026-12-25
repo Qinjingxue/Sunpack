@@ -2,6 +2,33 @@ use super::*;
 use crate::io::view::{ReadView, Span, ViewMethod};
 
 #[test]
+fn zip_member_must_map_to_the_same_header_in_every_viable_head() {
+    let local = VolumeAnchor { size: 128, structure_offset: Some(32), ..Default::default() };
+    let head = AttemptSource::new("head", &VolumeAnchor {
+        size: 128, flags: ZIP_DIRECTORY_MEMBER, ..Default::default()
+    });
+    let mut plan = VolumeAttempts {
+        sources: vec![head.clone(), head], base_source_count: 1,
+        layouts: vec![AttemptLayout { slots: vec![(1, Arc::new(vec![0, 1]))], minimum_slots: 0 }],
+        excluded_heads: Box::default(), directory_id: None, head_size_from_total: None,
+        minimum_size: None, tail_totals: Vec::new(),
+    };
+    // Both alternatives have the same signature. One reverses the bytes
+    // following it, so that view may still contain an independent archive.
+    for reverse in [false, true] {
+        plan.sources[1].view = Some(Arc::new(ReadView {
+            generation: None, method: ViewMethod::Apate, depth: 1, physical_size: 128,
+            spans: vec![Span { start: 0, end: 36, reverse: false },
+                        Span { start: 36, end: 128, reverse }],
+        }));
+        assert_eq!(plan.covers_zip_local(&local), !reverse);
+    }
+    plan.sources[1].view = None;
+    plan.sources[1].end = 61;
+    assert!(!plan.covers_zip_local(&local));
+}
+
+#[test]
 fn zip_disk_matching_counts_equivalent_views_only_once() {
     let proposal = RelationProposal {
         format: "zip", logical_name: "set".into(), style: "zip_spanned", width: 2,
