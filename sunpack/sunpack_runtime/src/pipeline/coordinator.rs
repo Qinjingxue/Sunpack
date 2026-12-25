@@ -2822,7 +2822,12 @@ impl<'run, O: Observer> Run<'run, O> {
                     if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
                         if let Some((family, layout)) = completed_family {
                             Stage::Work.enter(&Cancellation::default()).await?;
-                            this.observer.sources_processed(Arc::unwrap_or_clone(family), layout, &completed);
+                            // Before child receipts are spliced in, a single winning
+                            // layout is still available without retaining its plan.
+                            let selected = if completed.len() == 1 && outcome.checkpoints.len() == 1 {
+                                outcome.checkpoints.iter().next().map(InputCheckpoint::input)
+                            } else { None };
+                            this.observer.sources_processed(Arc::unwrap_or_clone(family), layout, &completed, selected);
                         }
                         let SourceCleanup { sources: actions, .. } = cleanup_plan.unwrap_or_else(|| {
                             let plan = this.plan_cleanup(sources, &physical_sources, &generations,

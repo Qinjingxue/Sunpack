@@ -457,7 +457,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
                 outputs: Mutex::new(ObservedOutputs::from(BTreeMap::new())),
                 batch: Arc::new(tests::watch_batch("new-success", &watched)), hub: Arc::clone(&scheduler.hub),
             };
-            observer.sources_processed(generations.clone(), 1, &[]);
+            observer.sources_processed(generations.clone(), 1, &[], None);
             assert!(observer.completed_sources(&generations, 1, None));
             let mut outcome = Outcome::default();
             outcome.archives.push(old);

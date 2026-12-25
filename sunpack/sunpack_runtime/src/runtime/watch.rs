@@ -1391,11 +1391,18 @@ struct CompletedMember {
     object: (u64, [u8; 16]),
     size: u64,
     change_time: i64,
+    // Ordinary continuations start at zero. Older receipts used physical EOF.
+    #[serde(default)]
+    trim: u64,
 }
 
 impl CompletedMember {
     fn matches(&self, current: &PhysicalFileGeneration) -> bool {
         current.len == self.size && current.object_id() == self.object
+    }
+
+    fn same_version(&self, current: &PhysicalFileGeneration) -> bool {
+        self.change_time == current.change_time && self.matches(current)
     }
 }
 
@@ -1490,18 +1497,19 @@ impl CompletedFamilies {
         }
     }
 
-    fn remember(&self, sources: SourceGenerations, deep: bool, layout: u128, archives: &[ArchiveResult]) {
+    fn remember(&self, sources: SourceGenerations, deep: bool, layout: u128, archives: &[ArchiveResult],
+        selected: Option<&crate::io::archive_state::ArchiveInput>) {
         if sources.is_empty() { return; }
         let mut members: Box<[_]> = sources.into_iter().map(|(path, generation)| CompletedMember {
             path: Arc::from(path), object: generation.object_id(), size: generation.len,
-            change_time: generation.change_time,
+            change_time: generation.change_time, trim: 0,
         }).collect();
         members.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let index = |path: &Path| {
             let path = key(path);
             members.binary_search_by(|member| member.path.as_ref().cmp(&path)).ok()
         };
-        let heads = archives.iter().filter_map(|archive| {
+        let heads: Box<[_]> = archives.iter().filter_map(|archive| {
             let entry = if archive.scan_layout.observed {
                 CompletedEntry::View(index(&archive.path)?)
             } else {
@@ -1515,6 +1523,17 @@ impl CompletedFamilies {
                 view: archive.scan_layout.head_view, directory: archive.scan_layout.zip_directory_id.clone(),
             })
         }).collect();
+        if let (Some(input), [CompletedHead { entry: CompletedEntry::Volumes(disks), .. }]) = (selected, &*heads) {
+            // The receipt owns the selected order. Keep only the suffix length
+            // excluded from each continuation, never the plan or its read views.
+            if input.parts.len() != disks.len() { return; }
+            for (&disk, extent) in disks.iter().zip(input.physical_extents()).skip(1) {
+                if extent.start != 0 || extent.view.is_some() { return; }
+                let member = &mut members[disk];
+                let Some(trim) = member.size.checked_sub(extent.end.unwrap_or(member.size)) else { return; };
+                member.trim = trim;
+            }
+        }
         let family = Arc::new(CompletedFamily { deep, layout, members, heads });
         Self::insert(&mut self.0.lock().unwrap(), &family);
     }
@@ -1531,6 +1550,21 @@ impl CompletedFamilies {
 
     fn live(&self, family: &Arc<CompletedFamily>) -> bool {
         self.0.lock().unwrap().owners(&family.members[0].path).any(|current| Arc::ptr_eq(current, family))
+    }
+
+    // A later lease for a competing head can supersede the claim observation.
+    // Match the physical version actually delivered by the winning head.
+    fn delivered(&self, path: &str, head: &Path, current: &PhysicalFileGeneration) -> bool {
+        let head = key(head);
+        self.0.lock().unwrap().owners(path).any(|family| {
+            let [winner] = &*family.heads else { return false; };
+            if family.members[winner.index()].path.as_ref() != head { return false; }
+            // A rename preserves the disk indices but can change the sort order.
+            let members = &family.members;
+            members.binary_search_by(|m| m.path.as_ref().cmp(path)).ok().map(|i| &members[i])
+                .or_else(|| members.iter().find(|m| m.path.as_ref() == path))
+                .is_some_and(|m| m.same_version(current))
+        })
     }
 
     fn volume(&self, generations: &SourceGenerations, deep: bool, input: &crate::io::archive_state::ArchiveInput)
@@ -1552,9 +1586,9 @@ impl CompletedFamilies {
             // Choices can appear or disappear. Compare the selected order
             // in both directions, treating an omitted end as physical EOF.
             let same_range = |index: usize, extent: &crate::io::archive_state::InputExtent, end: Option<u64>| {
-                let size = family.members[disks[index]].size;
-                let expected = if index == 0 { head.end.unwrap_or(size) } else { size };
-                extent.view.is_none() && extent.start == 0 && end.unwrap_or(size) == expected
+                let member = &family.members[disks[index]];
+                let expected = if index == 0 { head.end.unwrap_or(member.size) } else { member.size - member.trim };
+                extent.view.is_none() && extent.start == 0 && end.unwrap_or(member.size) == expected
             };
             if head.start != 0 { continue; }
             let Some(plan) = input.volume_attempts.as_deref() else {
@@ -1624,9 +1658,9 @@ impl CompletedFamilies {
             let [head] = &*family.heads else { continue; };
             let CompletedEntry::Volumes(disks) = &head.entry else { continue; };
             if disks.is_empty() || disks.len() != family.members.len() || disks.iter().any(|&i| i >= disks.len()) { continue; }
-            if family.members.iter().all(|member|
+            if family.members.iter().all(|member| member.trim <= member.size &&
                 crate::io::reader::capture_file_generation(Path::new(member.path.as_ref()))
-                    .is_ok_and(|now| member.matches(&now) && member.change_time == now.change_time)) {
+                    .is_ok_and(|now| member.same_version(&now))) {
                 Self::insert(&mut self.0.lock().unwrap(), &family);
             }
         }
@@ -2440,21 +2474,31 @@ fn consume_claimed_pending<'a>(
     pending: &mut HashMap<String, Pending>,
     due: &mut BTreeMap<(Instant, String), ()>,
     unpublished: &mut HashSet<String>,
-    paths: impl Iterator<Item = &'a String>,
+    paths: impl Iterator<Item = (&'a String, Option<&'a Path>)>,
     claimed: &Mutex<ClaimedSources>,
     inputs: &mut HashMap<String, AdmittedInput>,
+    families: &CompletedFamilies,
     mut verified: impl FnMut(&str, &WatchCandidateRow),
 ) {
     if pending.is_empty() { return; }
-    for path in paths {
+    for (path, selected) in paths {
         let Some(queued) = pending.get_mut(path) else { continue; };
         // A queued observation can precede the claim or race ahead of it.
-        // Resolve only disagreements, without holding the claim lock across I/O.
+        // Shared claims need the winner's version even if the last lease agrees.
         let disputed = claimed.lock().unwrap().candidates.get(path).and_then(Option::as_ref)
-            .filter(|before| before.baseline != queued.candidate.baseline).cloned();
+            .filter(|before| selected.is_some() || before.baseline != queued.candidate.baseline).cloned();
+        if selected.is_some() && disputed.is_none() { continue; }
         if let Some(before) = disputed {
-            let Ok(Some(current)) = watch_candidate_for_path(Path::new(&before.path),
-                Some(before.baseline.change_usn)) else { continue; };
+            let since = Some(before.baseline.change_usn);
+            let current = if let Some(head) = selected {
+                let Ok(Some((current, generation))) = crate::postprocess::watch_candidate_with_generation(
+                    Path::new(&before.path), since) else { continue; };
+                if !families.delivered(path, head, &generation) { continue; }
+                current
+            } else {
+                let Ok(Some(current)) = watch_candidate_for_path(Path::new(&before.path), since) else { continue; };
+                current
+            };
             if before.baseline.content_changed(&current) { continue; }
             if queued.recovery.is_none() { verified(path, &current); }
             queued.candidate = before;
@@ -6557,23 +6601,28 @@ impl Scheduler {
         Ok(self.pending.contains_key(id))
     }
 
-    fn apply_completion(&mut self, mut active: CompletionContext<'_>, completed: Completed) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
-        // Root and request completion already run on the shared blocking stage.
-        let batch = active.batch;
+    fn consume_pending<'a>(&mut self, batch: &WatchBatch, inputs: &mut HashMap<String, AdmittedInput>,
+        dirty: &mut HashMap<String, DeferredChange>, paths: impl Iterator<Item = (&'a String, Option<&'a Path>)>) {
         consume_claimed_pending(
             &mut self.pending, &mut self.due, &mut self.unpublished,
-            active.groups.keys().filter(|path| self.active_paths.get(*path).is_none_or(|owner| owner == &batch.id)),
-            &batch.claimed, &mut active.inputs,
+            paths.filter(|(path, _)| self.active_paths.get(*path).is_none_or(|owner| owner == &batch.id)),
+            &batch.claimed, inputs, &self.hub.completed_families,
             |id, current| {
-                if active.dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
-                    active.dirty.remove(id);
+                if dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
+                    dirty.remove(id);
                 }
                 self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(current));
             },
         );
+    }
+
+    fn apply_completion(&mut self, mut active: CompletionContext<'_>, completed: Completed) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
+        // Root and request completion already run on the shared blocking stage.
+        let batch = active.batch;
+        self.consume_pending(batch, &mut active.inputs, &mut active.dirty, active.groups.keys().map(|id| (id, None)));
         let mut dirty = std::mem::take(&mut active.dirty);
         let cancelled = completed.cancelled;
-        let result = self.apply_completion_blocking(&active, completed, &mut dirty)?;
+        let result = self.apply_completion_blocking(&mut active, completed, &mut dirty)?;
         // Publish the old generation first. An interrupted blocker then
         // suppresses only that generation, not a replacement during claim.
         for (path, change) in dirty {
@@ -6591,7 +6640,7 @@ impl Scheduler {
         Ok(result)
     }
 
-    fn apply_completion_blocking(&mut self, active: &CompletionContext<'_>, completed: Completed,
+    fn apply_completion_blocking(&mut self, active: &mut CompletionContext<'_>, completed: Completed,
         dirty: &mut HashMap<String, DeferredChange>) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         let request = active.batch;
         let batch = request.id.as_ref();
@@ -6616,7 +6665,7 @@ impl Scheduler {
                     !outputs.committed_roots.contains(output)
                         && !recorded_file_is_absent(output)
                 }) {
-                    unfinished.insert(id);
+                    unfinished.insert(id.clone());
                     self.journal
                         .log(history!("watch_cancel_output_pending", owner: batch,
                         path: input.candidate.path, output_dir: output));
@@ -6722,6 +6771,16 @@ impl Scheduler {
         };
         let input_failures = outcome.input_failures();
         let (by_path, mut success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
+        // A shared candidate has no alias until the actual selection is known.
+        // Only the last completion can retire it on behalf of the winning head.
+        if final_request && !completed.cancelled && !self.pending.is_empty() && request.recovery.is_none() {
+            self.consume_pending(request, &mut active.inputs, dirty, by_path.iter().filter_map(|(id, results)| {
+                let [archive] = results.as_slice() else { return None; };
+                (archive.depth == 1 && archive.failure.is_none() && !archive.partial
+                    && archive.source_paths.len() > 1 && !groups.contains_key(id))
+                    .then_some((id, Some(archive.path.as_path())))
+            }));
+        }
         for archive in &outcome.archives {
             if let Some(failure) = archive
                 .failure
@@ -8132,8 +8191,9 @@ impl Observer for WatchObserver {
             || volume.is_some_and(|input| completed.volume(generations, self.batch.deep, input).is_some())
     }
 
-    fn sources_processed(&self, generations: SourceGenerations, layout: u128, archives: &[ArchiveResult]) {
-        self.hub.completed_families.remember(generations, self.batch.deep, layout, archives);
+    fn sources_processed(&self, generations: SourceGenerations, layout: u128, archives: &[ArchiveResult],
+        selected: Option<&crate::io::archive_state::ArchiveInput>) {
+        self.hub.completed_families.remember(generations, self.batch.deep, layout, archives, selected);
     }
 
     fn claim_sources<'a>(&self, path: &Path, members: &[String], depth: usize,

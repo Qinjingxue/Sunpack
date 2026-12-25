@@ -1173,7 +1173,8 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
     let first = snapshot(&head, b"head");
     let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
         members: vec![first.path.clone(), tail.to_string_lossy().into_owned()] });
-    for later_write in [false, true] {
+    let peer = snapshot(&dir.join("split.other"), b"peer");
+    for (shared, later_write) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut claimed = ClaimedSources::default();
         let partial = snapshot(&tail, b"part");
         claimed.capture(&group.members, vec![Some(first.clone()), Some(partial)]).unwrap();
@@ -1185,19 +1186,38 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
             due: Instant::now(), busy_retry: BusyRetry::default(), force: false, recovery: None,
         });
         let final_tail = snapshot(&tail, b"partial plus end");
-        claimed.capture(&group.members, vec![Some(first.clone()), Some(final_tail)]).unwrap();
-        if later_write { snapshot(&tail, b"a different later version"); }
+        let mut groups = SourceGroups::default();
+        let keys = claimed.capture(&group.members, vec![Some(first.clone()), Some(final_tail.clone())]).unwrap();
+        groups.insert_claim(group.clone(), &keys);
         let mut archive = super::tests::completion_archive(&first.path, 1, None);
         archive.source_paths.push(tail.clone());
         let mut outcome = Outcome::default();
         outcome.archives.push(archive);
+        let generations: SourceGenerations = [&head, &tail].into_iter()
+            .map(|path| (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
+        scheduler.hub.completed_families.remember(generations.clone(), false, 1, &outcome.archives, None);
+        let latest = if later_write { snapshot(&tail, b"partial plus NEW") } else { final_tail };
+        if shared {
+            // Both heads lease the tail but only the first actually reads it.
+            // The other lease may already see a same-length replacement.
+            let other = Arc::new(TaskGroup { multipart: true, path: peer.path.clone(),
+                members: vec![peer.path.clone(), latest.path.clone()] });
+            let keys = claimed.capture(&other.members, vec![Some(peer.clone()), Some(latest)]).unwrap();
+            groups.insert_claim(other, &keys);
+        }
         scheduler.apply_completion(CompletionContext {
             batch: &WatchBatch { max_depth: 1, claimed: Mutex::new(claimed), ..tests::watch_batch("retry", &dir) },
             inputs: tests::admitted_inputs([first.clone()]),
             dirty: HashMap::from([(key(&tail), DeferredChange::default())]),
-            groups: HashMap::from([(key(&head), group.clone()), (key(&tail), group.clone())]),
+            groups: groups.into_aliases(),
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
+        if !later_write {
+            assert!(scheduler.prepare_ready(Instant::now(), 4).unwrap().is_empty());
+            assert!(scheduler.hub.completed_families.contains(&generations, false, 1),
+                "stale pending tail invalidated the delivered group, shared={shared}");
+        }
         assert_eq!(scheduler.pending.contains_key(&key(&tail)), later_write);
+        scheduler.hub.completed_families.invalidate(&key(&tail), false);
     }
     drop(scheduler);
     fs::remove_dir_all(base).unwrap();

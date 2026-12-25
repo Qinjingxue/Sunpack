@@ -773,7 +773,7 @@ pub(crate) trait Observer: Send + Sync {
 
     fn sources_processed(
         &self, _generations: HashMap<String, PhysicalFileGeneration>, _layout: u128,
-        _archives: &[ArchiveResult],
+        _archives: &[ArchiveResult], _selected: Option<&crate::io::archive_state::ArchiveInput>,
     ) {}
 
     fn generated_source(&self, _path: &str) -> Option<GeneratedSource> {

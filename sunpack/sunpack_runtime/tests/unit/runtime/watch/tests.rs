@@ -195,7 +195,7 @@ fn completed_family_follows_sources_independently_of_output() {
     let generations: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
     let cache = CompletedFamilies::default();
-    cache.remember(generations.clone(), false, 1, &[]);
+    cache.remember(generations.clone(), false, 1, &[], None);
     assert!(cache.contains(&generations, false, 1));
     assert!(!cache.contains(&generations, false, 2));
     assert!(!cache.contains(&generations, true, 1));
@@ -211,7 +211,7 @@ fn completed_family_follows_sources_independently_of_output() {
     mapped.scan_layout.head_view = Some(view);
     assert!(!cache.covers(&head, false, Some(&mapped)));
     let mapped_cache = CompletedFamilies::default();
-    mapped_cache.remember(generations.clone(), false, 2, std::slice::from_ref(&mapped));
+    mapped_cache.remember(generations.clone(), false, 2, std::slice::from_ref(&mapped), None);
     assert!(mapped_cache.covers(&head, false, Some(&mapped)));
     mapped.scan_layout.head_view = None;
     mapped.scan_layout.views = Box::new([]);
@@ -226,7 +226,7 @@ fn completed_family_follows_sources_independently_of_output() {
     let refreshed: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
     assert!(!cache.contains(&refreshed, false, 1));
-    cache.remember(refreshed.clone(), false, 1, &[]);
+    cache.remember(refreshed.clone(), false, 1, &[], None);
     assert!(cache.contains(&refreshed, false, 1));
     assert!(cache.covers(&head, false, None));
     assert!(cache.covers(&tail, false, None));
@@ -257,7 +257,7 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     archive.format = "rar4".into();
     archive.source_paths.push(tail.clone());
     let cache = CompletedFamilies::default();
-    cache.remember(generations.clone(), false, 1, std::slice::from_ref(&archive));
+    cache.remember(generations.clone(), false, 1, std::slice::from_ref(&archive), None);
 
     fs::write(&other, b"late").unwrap();
     generations.insert(key(&other), capture_file_generation(&other).unwrap());
@@ -286,7 +286,16 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     // The same order with a shortened tail is not the delivered archive.
     Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[2].end = Some(3);
     assert!(cache.volume(&generations, false, &input).is_none());
+    let trimmed = CompletedFamilies::default();
+    let mut selected = input.clone();
+    selected.select_volumes(&crate::io::archive_state::VolumeSelection { layout: 0, sources: vec![0, 2] }).unwrap();
+    let mut winning = generations.clone();
+    winning.remove(&key(&other));
+    trimmed.remember(winning, false, 1, std::slice::from_ref(&archive), Some(&selected));
+    assert!(trimmed.volume(&generations, false, &input).is_some());
+    assert!(trimmed.volume(&generations, false, &selected).is_some());
     Arc::get_mut(input.volume_attempts.as_mut().unwrap()).unwrap().sources[2].end = Some(4);
+    assert!(trimmed.volume(&generations, false, &input).is_none());
     // Conversely a disappearing alternative can leave only a fixed order.
     let mut fixed = input.clone();
     fixed.select_volumes(&crate::io::archive_state::VolumeSelection { layout: 0, sources: vec![0, 2] }).unwrap();
@@ -385,12 +394,12 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
             (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect()
     };
     let cache = CompletedFamilies::default();
-    cache.remember(capture(&tail), false, 1, &[]);
+    cache.remember(capture(&tail), false, 1, &[], None);
     let mut mapped = completion_archive(tail.to_str().unwrap(), 1, Some(FailureKind::MissingVolume));
     let view = crate::io::archive_state::ViewReport { method: crate::io::view::ViewMethod::Apate, depth: 1 };
     mapped.scan_layout.observed = true;
     mapped.scan_layout.head_view = Some(view);
-    cache.remember(capture(&tail), false, 2, std::slice::from_ref(&mapped));
+    cache.remember(capture(&tail), false, 2, std::slice::from_ref(&mapped), None);
     fs::rename(&tail, &arrived).unwrap();
     cache.rename(&key(&tail), &key(&arrived));
     let renamed = capture(&arrived);
@@ -423,7 +432,7 @@ fn scope_reset_releases_completed_families() {
     let generations: SourceGenerations = [&head, &tail].into_iter().map(|path|
         (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
     let hub = Hub::new();
-    hub.completed_families.remember(generations.clone(), false, 1, &[]);
+    hub.completed_families.remember(generations.clone(), false, 1, &[], None);
     assert!(hub.completed_families.contains(&generations, false, 1));
     hub.clear_completed_families();
     let cache = &hub.completed_families;
@@ -441,11 +450,11 @@ fn completed_families_live_until_their_own_sources_depart() {
     let generation = crate::io::reader::capture_file_generation(&source).unwrap();
     let cache = CompletedFamilies::default();
     let first = HashMap::from([(key(&source), generation.clone())]);
-    cache.remember(first.clone(), false, 1, &[]);
+    cache.remember(first.clone(), false, 1, &[], None);
     let root = key(&source.with_extension("groups"));
     for group in 0..4100 {
         let sources = ["001", "002"].map(|ext| (format!(r"{root}\{group}.{ext}"), generation.clone()));
-        cache.remember(sources.into(), false, 1, &[]);
+        cache.remember(sources.into(), false, 1, &[], None);
     }
     assert!(cache.contains(&first, false, 1));
     cache.invalidate(&root, true);
@@ -1845,7 +1854,8 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     pending.get_mut(&changed).unwrap().candidate.baseline.size += 1;
     let mut inputs = HashMap::new();
     let claimed = Mutex::new(ClaimedSources { candidates: captured, ..Default::default() });
-    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys(), &claimed, &mut inputs,
+    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys().map(|id| (id, None)),
+        &claimed, &mut inputs, &CompletedFamilies::default(),
         |_, _| panic!("a newer or unobservable sibling must remain pending"));
     let mut captured = claimed.into_inner().unwrap().candidates;
     let input = inputs.remove(&key("split.002")).unwrap();
