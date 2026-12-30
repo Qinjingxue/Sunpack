@@ -280,15 +280,39 @@ struct Projection {
 impl Projection {
     fn proof(&self) -> Arc<crate::password::evidence::VolumeProjection> {
         let graph = &self.topology;
+        // Selection skips repeated sources when reading. Leaving those holes
+        // in a proof would turn impossible paths into unconstrained suffixes
+        // during subtraction. GeometryCase emits one contiguous layer per disk.
+        let edges = if !self.active.contains(&false) {
+            graph.edges.iter().map(|e| [e.from, e.to, e.source]).collect()
+        } else {
+            let slots = || {
+                let mut offset = 0;
+                graph.edges.chunk_by(|a, b| a.case == b.case && a.disk == b.disk).map(move |slot| {
+                    let mask = &self.active[offset..offset + slot.len()];
+                    offset += slot.len();
+                    let mut live = slot.iter().zip(mask).filter_map(|(e, &on)| on.then_some(e.source));
+                    let single = live.next().filter(|&s| live.all(|other| other == s));
+                    (slot, mask, single)
+                })
+            };
+            let forced: HashMap<_, _> = slots().filter_map(|(slot, _, single)| {
+                single.map(|s| ((slot[0].case, s), slot[0].disk))
+            }).collect();
+            // Restore forced sources in free slots on either side. Between
+            // forced slots only allow one direction to prevent cyclic swaps.
+            let mut edges = Vec::new();
+            for (slot, mask, single) in slots() {
+                edges.extend(slot.iter().zip(mask).filter_map(|(e, &on)| {
+                    (on || forced.get(&(e.case, e.source)).is_some_and(|&d| single.is_none() || d < e.disk))
+                        .then_some([e.from, e.to, e.source])
+                }));
+            }
+            edges
+        };
         Arc::new(crate::password::evidence::VolumeProjection {
             roots: graph.roots.clone(),
-            edges: graph
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| self.active[*i])
-                .map(|(_, edge)| [edge.from, edge.to, edge.source])
-                .collect(),
+            edges,
             ends: graph
                 .ends
                 .iter()

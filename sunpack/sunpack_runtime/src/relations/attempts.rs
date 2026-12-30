@@ -21,8 +21,8 @@ pub(super) struct VolumeAttempts {
     // variants append ranges for those same paths without adding group members.
     base_source_count: usize,
     pub layouts: Vec<AttemptLayout>,
-    // Co-located ZIP heads matched by the same directory but eliminated by
-    // slot geometry. Discovery uses this proof to retire old missing plans.
+    // Equivalent heads eliminated by slot geometry. Discovery uses this
+    // proof to retire old missing plans.
     pub excluded_heads: Box<[Arc<VolumeAnchor>]>,
     pub directory_id: Option<Arc<str>>,
     pub head_size_from_total: Option<u64>,
@@ -726,7 +726,8 @@ pub(super) fn build_with_tails(
             }
         }
         let Some(first_choices) = fixed.get_mut(&1) else { continue };
-        if let Some(views) = aliases.get(&head) { first_choices.extend(views.iter().copied()); }
+        let head_aliases = aliases.get(&head);
+        if let Some(views) = head_aliases { first_choices.extend(views.iter().copied()); }
         let structural = VolumeAssignment {
             slots: fixed.iter().map(|(&n, choices)| (n, choices[0])).collect(),
             unresolved: indexes
@@ -794,7 +795,7 @@ pub(super) fn build_with_tails(
             let mut lower = highest.unwrap_or(1).checked_add(1);
             let mut upper = upper;
             if loose && bounded && upper.is_some_and(|n| n > 2) {
-                let heads = std::iter::once(&head).chain(aliases.get(&head).into_iter().flatten());
+                let heads = std::iter::once(&head).chain(head_aliases.into_iter().flatten());
                 if let Some((lo, hi)) = raw_disk_bounds(view, indexes, heads, seven_total) {
                     lower = lower.map(|n| n.max(lo));
                     upper = upper.map(|n| n.min(hi));
@@ -1112,6 +1113,12 @@ pub(super) fn build_with_tails(
         sources.extend(variants);
         drop(physical);
         let positions: HashMap<_, _> = sources.iter().enumerate().map(|(n, i)| (*i, n)).collect();
+        // A view can preserve the header but add bytes that cannot fit the
+        // complete layout. Its alias is already accounted for by this plan.
+        let excluded_heads = head_aliases.filter(|_| bounded).map_or_else(Box::default, |peers| {
+            std::iter::once(&head).chain(peers).filter(|i| !positions.contains_key(*i))
+                .filter_map(|&i| view.rows[i].anchor.clone()).collect()
+        });
         let mut remapped = HashMap::new();
         for (_, choices) in layouts.iter_mut().flat_map(|layout| &mut layout.slots) {
             let original = Arc::as_ptr(choices);
@@ -1157,7 +1164,7 @@ pub(super) fn build_with_tails(
         proposal.attempts = Some(VolumeAttempts {
             directory_id: None,
             head_size_from_total,
-            excluded_heads: Box::default(),
+            excluded_heads,
             tail_totals,
             minimum_size: raw_zip_minimum.or(minimum_size),
             base_source_count,

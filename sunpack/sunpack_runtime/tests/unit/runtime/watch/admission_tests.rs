@@ -1177,7 +1177,7 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
     for (shared, later_write) in [(false, false), (true, false), (true, true), (false, true)] {
         let mut claimed = ClaimedSources::default();
         let partial = snapshot(&tail, b"part");
-        claimed.capture(&group.members, vec![Some(first.clone()), Some(partial)]).unwrap();
+        claimed.capture(&group.path, &group.members, vec![Some(first.clone()), Some(partial)]).unwrap();
         // A queued write predates the replacement's lease. A subsequent
         // write, if any, belongs to another delivery.
         let queued = snapshot(&tail, b"partial");
@@ -1187,22 +1187,27 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
         });
         let final_tail = snapshot(&tail, b"partial plus end");
         let mut groups = SourceGroups::default();
-        let keys = claimed.capture(&group.members, vec![Some(first.clone()), Some(final_tail.clone())]).unwrap();
+        let keys = claimed.capture(&group.path, &group.members, vec![Some(first.clone()), Some(final_tail.clone())]).unwrap();
         groups.insert_claim(group.clone(), &keys);
         let mut archive = super::tests::completion_archive(&first.path, 1, None);
         archive.source_paths.push(tail.clone());
         let mut outcome = Outcome::default();
         outcome.archives.push(archive);
-        let generations: SourceGenerations = [&head, &tail].into_iter()
+        let mut generations: SourceGenerations = [&head, &tail].into_iter()
             .map(|path| (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
-        scheduler.hub.completed_families.remember(generations.clone(), false, 1, &outcome.archives, None);
         let latest = if later_write { snapshot(&tail, b"partial plus NEW") } else { final_tail };
+        if shared && later_write {
+            // Model two writes in the same filesystem clock tick, independent of host speed.
+            generations.get_mut(&key(&tail)).unwrap().change_time =
+                crate::io::reader::capture_file_generation(&tail).unwrap().change_time;
+        }
+        scheduler.hub.completed_families.remember(generations.clone(), false, 1, &outcome.archives, None);
         if shared {
             // Both heads lease the tail but only the first actually reads it.
             // The other lease may already see a same-length replacement.
             let other = Arc::new(TaskGroup { multipart: true, path: peer.path.clone(),
                 members: vec![peer.path.clone(), latest.path.clone()] });
-            let keys = claimed.capture(&other.members, vec![Some(peer.clone()), Some(latest)]).unwrap();
+            let keys = claimed.capture(&other.path, &other.members, vec![Some(peer.clone()), Some(latest)]).unwrap();
             groups.insert_claim(other, &keys);
         }
         scheduler.apply_completion(CompletionContext {

@@ -1554,8 +1554,7 @@ impl CompletedFamilies {
 
     // A later lease for a competing head can supersede the claim observation.
     // Match the physical version actually delivered by the winning head.
-    fn delivered(&self, path: &str, head: &Path, current: &PhysicalFileGeneration) -> bool {
-        let head = key(head);
+    fn delivered(&self, path: &str, head: &str, current: &PhysicalFileGeneration) -> bool {
         self.0.lock().unwrap().owners(path).any(|family| {
             let [winner] = &*family.heads else { return false; };
             if family.members[winner.index()].path.as_ref() != head { return false; }
@@ -2485,12 +2484,19 @@ fn consume_claimed_pending<'a>(
         let Some(queued) = pending.get_mut(path) else { continue; };
         // A queued observation can precede the claim or race ahead of it.
         // Shared claims need the winner's version even if the last lease agrees.
-        let disputed = claimed.lock().unwrap().candidates.get(path).and_then(Option::as_ref)
-            .filter(|before| selected.is_some() || before.baseline != queued.candidate.baseline).cloned();
+        let selected = selected.map(key);
+        let disputed = {
+            let claims = claimed.lock().unwrap();
+            if let (Some(head), Some(owners)) = (selected.as_deref(), claims.revised.get(path)) {
+                if !owners.iter().any(|owner| owner.as_ref() == head) { continue; }
+            }
+            claims.candidates.get(path).and_then(Option::as_ref)
+                .filter(|before| selected.is_some() || before.baseline != queued.candidate.baseline).cloned()
+        };
         if selected.is_some() && disputed.is_none() { continue; }
         if let Some(before) = disputed {
             let since = Some(before.baseline.change_usn);
-            let current = if let Some(head) = selected {
+            let current = if let Some(head) = selected.as_deref() {
                 let Ok(Some((current, generation))) = crate::postprocess::watch_candidate_with_generation(
                     Path::new(&before.path), since) else { continue; };
                 if !families.delivered(path, head, &generation) { continue; }
@@ -2586,16 +2592,21 @@ struct ClaimedSources {
     coalesced: bool,
     deduplicated: HashSet<String>,
     candidates: HashMap<String, Option<WatchCandidateRow>>,
+    // Only contested versions need provenance. Equal-length writes can
+    // share a ChangeTime, but only heads claiming the latest USN may retire it.
+    revised: HashMap<String, SmallOrderedSet<Arc<str>>>,
     // A settled member protects the handoff from concurrent cancellation.
     finished: HashSet<String>,
 }
 
 impl ClaimedSources {
-    fn capture(&mut self, members: &[String], observations: Vec<Option<WatchCandidateRow>>) -> io::Result<Vec<String>> {
+    fn capture(&mut self, head: &str, members: &[String], observations: Vec<Option<WatchCandidateRow>>) -> io::Result<Vec<String>> {
         if self.cancelled {
             return Err(crate::io::cancellation::cancelled_io());
         }
         let mut observations = observations.into_iter();
+        let owner = std::cell::OnceCell::<Arc<str>>::new();
+        let owner = || Arc::clone(owner.get_or_init(|| key(head).into()));
         // Share the normalized keys with ownership, scheduling and notification.
         // Keep the original spelling for physical probes and durable receipts.
         let mut keys = Vec::with_capacity(members.len());
@@ -2605,7 +2616,16 @@ impl ClaimedSources {
             // on that lease's handle can supersede a previous claim. A missing
             // sample or bookkeeping-only claim must never resample a replacement.
             match observations.next() {
-                Some(Some(row)) => { self.candidates.insert(id.clone(), Some(row)); }
+                Some(Some(row)) => {
+                    let baseline = row.baseline;
+                    if let Some(previous) = self.candidates.insert(id.clone(), Some(row)) {
+                        if previous.is_none_or(|old| old.baseline != baseline) {
+                            self.revised.insert(id.clone(), SmallOrderedSet::One(owner()));
+                        } else if let Some(owners) = self.revised.get_mut(&id) {
+                            owners.insert(owner());
+                        }
+                    }
+                }
                 Some(None) => { self.candidates.entry(id.clone()).or_insert(None); }
                 None => { self.candidates.entry(id.clone()).or_insert_with(||
                     watch_candidate_for_path(Path::new(member), None).ok().flatten()); }
@@ -6512,11 +6532,13 @@ impl Scheduler {
         // Keep a shared member's original generation until its last owner settles.
         for member in &retired {
             claimed.candidates.remove(member);
+            claimed.revised.remove(member);
             claimed.deduplicated.remove(member);
             claimed.finished.remove(member);
             groups.owners.remove(member);
         }
         crate::collections::trim_map(&mut claimed.candidates);
+        crate::collections::trim_map(&mut claimed.revised);
         crate::collections::trim_map(&mut groups.owners);
         if claimed.finished.capacity() > 256 { crate::collections::trim_set(&mut claimed.finished); }
         if claimed.deduplicated.capacity() > 256 { crate::collections::trim_set(&mut claimed.deduplicated); }
@@ -8216,7 +8238,7 @@ impl Observer for WatchObserver {
         let keys = {
             let mut claimed = self.batch.claimed.lock().unwrap();
             // Serialize the execution snapshot with cancellation.
-            let keys = claimed.capture(&group.members, observations)?;
+            let keys = claimed.capture(&group.path, &group.members, observations)?;
             let mut aliases = self.batch.groups.lock().unwrap();
             aliases.insert_claim(Arc::clone(&group), &keys);
             let mut claims = self.hub.claims.lock().unwrap();

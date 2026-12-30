@@ -1576,6 +1576,17 @@ fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
 }
 
 fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String>) {
+    // A volume task can reserve peers solely for retries or cleanup. A
+    // previous merge may have relabeled it Embedded, so use the physical
+    // inputs of all its archives, independent of the discovery route.
+    fn carrier_paths(task: &Task) -> impl Iterator<Item = &str> {
+        if task.owned_paths.len() > 1 && task.inputs.iter().any(|item| item.input.mode.structured()) {
+            rayon::iter::Either::Left(task.input_paths())
+        } else {
+            rayon::iter::Either::Right(task.owned_paths.iter().map(String::as_str))
+        }
+    }
+
     // A prepared Watch plan and a newly discovered peer can both mention
     // every opaque disk. Only a confirmed owner (e.g. an embedded input)
     // makes that overlap a shared carrier. Keep speculative paths for leases.
@@ -1584,9 +1595,9 @@ fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String
         let ordinary = task.ordinary_volume_plan();
         let owners = ordinary.then(|| confirmed.get_or_init(|| tasks.iter()
             .filter(|other| !other.ordinary_volume_plan())
-            .flat_map(|other| other.owned_paths.iter().map(|p| path_key(p)))
+            .flat_map(carrier_paths).map(path_key)
             .collect::<HashSet<_>>()));
-        task.owned_paths.iter().map(String::as_str).filter(move |&path|
+        carrier_paths(task).filter(move |&path|
             owners.is_none_or(|paths| path == task.entry().entry_path
                 || (!paths.is_empty() && paths.contains(&path_key(path)))))
     }));

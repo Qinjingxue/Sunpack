@@ -77,6 +77,56 @@ fn raw_zip_end_record_can_span_volumes() {
 }
 
 #[test]
+fn incomplete_peer_does_not_absorb_an_independent_volume_delivery() {
+    let root = crate::test_support::temp_file("interleaved_heads", &[]);
+    std::fs::remove_file(&root).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    // Both tails are visible, but only the smaller group has its middle disk.
+    for (head, tail, size, header) in [
+        ("set.qtw", "set.fzp", 50, &[1u8, 0][..]),
+        ("set.jvd", "set.unx", 93, &[1, 5, 0, 0, 0][..]),
+    ] {
+        let mut first = vec![0; size];
+        first[..8].copy_from_slice(b"7z\xbc\xaf\x27\x1c\x00\x04");
+        first[12..20].copy_from_slice(&((3 * size - 32 - header.len()) as u64).to_le_bytes());
+        first[20..28].copy_from_slice(&(header.len() as u64).to_le_bytes());
+        first[28..32].copy_from_slice(&crc32fast::hash(header).to_le_bytes());
+        let crc = crc32fast::hash(&first[12..32]);
+        first[8..12].copy_from_slice(&crc.to_le_bytes());
+        let mut last = vec![0; size];
+        last[size - header.len()..].copy_from_slice(header);
+        std::fs::write(root.join(head), first).unwrap();
+        std::fs::write(root.join(tail), last).unwrap();
+    }
+    std::fs::write(root.join("set.mkb"), [0; 50]).unwrap();
+    let mut request = Request::new(vec![root.clone()], super::super::Mode::Extract);
+    request.origin = Origin::Watch;
+    let options = scan_options(&request.config, false).unwrap();
+    let candidates = CandidateSet::new(Arc::from([]), None, None);
+    let mut result = discover(&request, &options, &candidates, false).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    // The second merge also runs when Watch combines prepared and fresh plans.
+    merge_shared_inputs(&mut result.tasks, &mut result.blocked_paths);
+    assert_eq!(result.tasks.len(), 2);
+    let ready = result.tasks.iter().find(|t| t.inputs[0].failure.is_none()).unwrap();
+    assert!(ready.ordinary_volumes() && ready.entry().entry_path.ends_with("set.qtw"));
+    assert!(result.tasks.iter().any(|t| t.entry().entry_path.ends_with("set.jvd")
+        && t.inputs[0].failure.as_ref().is_some_and(|f| f.kind == FailureKind::MissingVolume)));
+
+    // A genuine second input on the incomplete head changes its discovery
+    // source to Embedded. A subsequent merge must still ignore lease-only peers.
+    let head = root.join("set.jvd").to_string_lossy().into_owned();
+    result.tasks.push(Task::single(
+        ArchiveInput::file(head.clone(), "zip".into(), "inside".into()),
+        vec![head], DiscoverySource::Embedded, None,
+    ));
+    merge_shared_inputs(&mut result.tasks, &mut result.blocked_paths);
+    assert!(result.tasks.iter().any(|t| t.inputs.len() == 2 && t.source == DiscoverySource::Embedded));
+    merge_shared_inputs(&mut result.tasks, &mut result.blocked_paths);
+    assert_eq!(result.tasks.len(), 2);
+}
+
+#[test]
 fn raw_zip_disjoint_heads_keep_only_compatible_tails() {
     let root = crate::test_support::temp_file("zip_peer_tails", &[]);
     std::fs::remove_file(&root).unwrap();

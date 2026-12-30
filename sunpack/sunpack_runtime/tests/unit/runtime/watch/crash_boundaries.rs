@@ -346,7 +346,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         let old = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let same = watch_candidate_for_path(&sibling, None).unwrap().unwrap();
         let mut captured = ClaimedSources::default();
-        captured.capture(&[old.path.clone(), same.path.clone()],
+        captured.capture(&old.path, &[old.path.clone(), same.path.clone()],
             vec![Some(old.clone()), Some(same.clone())]).unwrap();
         let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
         let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
@@ -414,7 +414,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(),
                 members: vec![candidate.path.clone(), tail.to_string_lossy().into_owned()] });
             let mut claimed = ClaimedSources::default();
-            claimed.capture(&group.members, Vec::new()).unwrap();
+            claimed.capture(&group.path, &group.members, Vec::new()).unwrap();
             if kind.is_some() { fs::write(&tail, b"complete tail").unwrap(); }
             let mut archive = super::tests::completion_archive(head.to_str().unwrap(), 1, kind);
             archive.source_paths.push(tail.clone());

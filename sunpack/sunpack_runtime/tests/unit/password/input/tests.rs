@@ -244,6 +244,45 @@ fn tail_total_table_prefers_source_then_falls_back_to_global_trim() {
 }
 
 #[test]
+fn rejecting_a_disk_does_not_expand_repeated_sources_into_fallback_layouts() {
+    use super::attempts::{prepare_attempt_evidence_partial, AttemptGeometry};
+    use crate::io::archive_state::{VolumeAttemptPlan, VolumeDomain, VolumeLayout, VolumeSlot};
+    use std::sync::Arc;
+
+    let file = temp_file("prefix_choices", b"HABCD");
+    let plan = Arc::new(VolumeAttemptPlan {
+        sources: (0..5).map(|start| InputExtent {
+            path: file.to_string_lossy().into_owned(), start, end: Some(start + 1),
+            view: None, unconfirmed_volume: false,
+        }).collect(),
+        domains: [vec![0], vec![1, 2, 3, 4]].map(|choices| VolumeDomain { choices: Arc::new(choices) }).into(),
+        layouts: Box::new([VolumeLayout {
+            slots: (1..=5).map(|number| VolumeSlot {
+                number, canonical_name: String::new(), domain: usize::from(number > 1),
+            }).collect(),
+            minimum_slots: 0,
+        }]),
+        head_size_from_total: None, minimum_size: None, tail_totals: Box::default(),
+    });
+    // A read can bind a member before or after the other unresolved slots.
+    for position in [1, 3] {
+        let evidence = prepare_attempt_evidence_partial(&plan.sources[0], &plan, &[],
+            AttemptGeometry::Forward { logical_limit: None }, |reader| {
+                let mut byte = [0];
+                reader.seek(std::io::SeekFrom::Start(position)).unwrap();
+                Ok((reader.read_exact(&mut byte).is_ok() && byte == *b"B").then_some(()))
+            }).unwrap_or_else(|_| panic!("disk evidence"));
+        let kept = evidence.reduced_plan().ok().flatten().unwrap();
+        assert_eq!(kept.layouts.len(), 1, "position {position}");
+        for (i, slot) in kept.layouts[0].slots.iter().enumerate().skip(1) {
+            let expected: &[usize] = if i == position as usize { &[2] } else { &[1, 2, 3, 4] };
+            assert_eq!(kept.domains[slot.domain].choices.as_slice(), expected);
+        }
+    }
+    std::fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn delayed_read_keeps_unavailable_choices_separate_from_readable_bytes() {
     use super::attempts::{prepare_attempt_evidence, AttemptGeometry, DeferredReadError};
     use crate::io::archive_state::{VolumeAttemptPlan, VolumeDomain, VolumeLayout, VolumeSlot};

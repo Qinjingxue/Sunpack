@@ -1967,8 +1967,8 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
         members: vec![names[0].clone(), names[1].clone(), discovered.to_string_lossy().into_owned()] });
     {
         let mut claimed = scheduler.active["first"].batch.claimed.lock().unwrap();
-        claimed.capture(&group.members, Vec::new()).unwrap();
-        claimed.capture(&names[2..3], Vec::new()).unwrap();
+        claimed.capture(&group.path, &group.members, Vec::new()).unwrap();
+        claimed.capture(&names[2], &names[2..3], Vec::new()).unwrap();
         claimed.finished.extend(group.members.iter().map(|member| key(member)));
     }
     let root = || RootCompleted {
@@ -2259,18 +2259,18 @@ fn cancelling_claimed_volumes_preserves_a_replaced_sibling_generation() {
         unreadable.clone(),
     ];
     let mut claimed = ClaimedSources::default();
-    claimed.capture(&members, Vec::new()).unwrap();
+    claimed.capture(&members[0], &members, Vec::new()).unwrap();
     fs::write(&sibling, b"a newer independently queued volume").unwrap();
     fs::write(&late, b"a volume arriving after the original claim").unwrap();
     // Repeated claims and cancellation must retain the generation the
     // request started with, rather than consuming the replacement.
-    claimed.capture(&members, Vec::new()).unwrap();
+    claimed.capture(&members[0], &members, Vec::new()).unwrap();
     let current = watch_candidate_for_path(&sibling, None).unwrap().unwrap();
     assert!(claimed.candidates[&key(&sibling)].as_ref().unwrap().baseline.content_changed(&current));
     assert!(claimed.candidates[&key(&late)].is_none());
     assert!(claimed.candidates[&key(&unreadable)].is_none());
     claimed.cancelled = true;
-    assert!(crate::io::cancellation::is_cancellation(&claimed.capture(&members, Vec::new()).unwrap_err()));
+    assert!(crate::io::cancellation::is_cancellation(&claimed.capture(&members[0], &members, Vec::new()).unwrap_err()));
     fs::remove_file(head).unwrap();
     fs::remove_file(sibling).unwrap();
     fs::remove_file(late).unwrap();
