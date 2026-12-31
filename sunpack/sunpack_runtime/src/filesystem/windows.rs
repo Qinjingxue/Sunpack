@@ -270,9 +270,8 @@ fn watch_file_snapshot<T>(
     // Release the handle and promotion guard before a broker request.
     observation.change_reasons = match since_usn.filter(|previous| *previous > 0) {
         Some(previous) if previous == observation.change_usn => Some(ChangeReasons::default()),
-        Some(previous) => volume.and_then(|volume| sunpack_usn_core::broker_read_change_reasons(
-            &volume, observation.file_id.bytes, observation.file_id.len, previous, observation.change_usn,
-        ).ok()),
+        Some(previous) => volume.and_then(|volume|
+            observation.file_id.change_reasons(&volume, previous, observation.change_usn)),
         None => None,
     };
     Ok(WatchSnapshotResult::Ready(WatchFileSnapshot { metadata, observation, captured }))

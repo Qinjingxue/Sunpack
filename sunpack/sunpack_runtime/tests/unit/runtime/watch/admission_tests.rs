@@ -710,6 +710,49 @@ fn run_isolated(name: &str, child: &str) {
 }
 
 #[test]
+fn usn_before_native_rename_keeps_the_blocker_on_the_new_path() {
+    if std::env::var_os(sunpack_usn_core::PIPE_NAME_ENV).is_none() { return; }
+    const CHILD: &str = "SUNPACK_WATCH_USN_BEFORE_RENAME";
+    let Some(base) = std::env::var_os(CHILD) else {
+        run_isolated("usn_before_native_rename_keeps_the_blocker_on_the_new_path", CHILD);
+        return;
+    };
+    let base = PathBuf::from(base);
+    let mut scheduler = audit_scheduler(&base, base.join("unused-worker.exe"));
+    scheduler.broker_lease = Some(BrokerLease::acquire().unwrap());
+    scheduler.catalog = Arc::new(NativeWatchCatalog::new(scheduler.journal.state(),
+        Some(base.join("catalog").to_string_lossy().into_owned())));
+    let watched = base.join("input");
+    let old = watched.join("locked.zip");
+    let new = watched.join("renamed.zip");
+    fs::write(&old, b"awaiting password").unwrap();
+    scheduler.checkpoint(&HashMap::new(), true, true).unwrap();
+    let before = watch_candidate_for_path(&old, None).unwrap().unwrap();
+    scheduler.catalog.remember_observation(&before.path, before.baseline, true);
+    scheduler.journal.commit(false, |_| {
+        let mut ops = crate::watch_store::NativeWatchOperations::empty();
+        ops.put_entry(Arc::new(observed_entry(&before, EntryStatus::FailedPassword)));
+        Ok(ops)
+    }).unwrap();
+
+    fs::rename(&old, &new).unwrap();
+    scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
+    assert!(scheduler.pending.is_empty());
+    let mut signals = Signals::default();
+    signals.changes.root_changed(&key(&watched), [
+        (old.clone(), PathChange::default()),
+        (new.clone(), PathChange { event: Some(CandidateEvent::Moved(old)), ..PathChange::default() }),
+    ]);
+    scheduler.observe_root_changes(&mut signals.changes).unwrap();
+    assert!(scheduler.pending.is_empty());
+    let state = scheduler.journal.state();
+    assert!(state.entry(&before.path).is_none());
+    let moved = state.entry_by_key(&key(&new)).unwrap();
+    assert_eq!(moved.status, EntryStatus::FailedPassword);
+    assert_eq!(moved.baseline.file_id, before.baseline.file_id);
+}
+
+#[test]
 fn rename_after_admission_keeps_the_undelivered_input_runnable() {
     let Ok(worker) = crate::test_support::built_worker() else { return; };
     let marker = crate::test_support::temp_file("watch_rename_admitted", b"");

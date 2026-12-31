@@ -15,6 +15,11 @@ impl FileId {
         bytes[..raw.len()].copy_from_slice(raw);
         Self { bytes, len: raw.len() as u8 }
     }
+
+    pub(crate) fn change_reasons(&self, volume: &str, previous: i64, current: i64) -> Option<sunpack_usn_core::ChangeReasons> {
+        if previous <= 0 || previous >= current { return None; }
+        sunpack_usn_core::broker_read_change_reasons(volume, self.bytes, self.len, previous, current).ok()
+    }
 }
 
 impl Default for FileId {

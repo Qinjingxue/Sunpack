@@ -17,7 +17,7 @@ use crate::pipeline::{
     ArchiveGroup, ArchiveResult, Cancellation, Engine, Event, Failure, FailureKind, Mode, Observer, Origin, Outcome,
     GeneratedSource, Request, InputFailure, StoredCheckpoints,
 };
-use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
+use crate::postprocess::{watch_candidate_for_path, FileBaseline, WatchCandidateRow};
 use crate::scan::directory::{CatalogUpdate, GeneratedBaseline, NativeDirectoryScanOptions, NativeWatchCatalog, OutputOrigin, PathFilterScratch};
 use crate::scan::scope::NativeDiscoveryScope;
 use crate::watch_store::active_outputs::{self, Registration};
@@ -3189,17 +3189,21 @@ impl Scheduler {
         let initial_passwords = scheduler.load_password_snapshot(enabled);
         scheduler.reconcile_roots(false)?;
         scheduler.activate_scan_options()?;
-        scheduler.retire_missing_entries(None, true, Vec::new())?;
         scheduler.hub.completed_families.restore(scheduler.journal.state());
         scheduler.rebuild_dedup(false, true, false)?;
         scheduler.reconcile_shell();
         if enabled {
             scheduler.recover_pending(None)?;
+            // Replay moves while their old names still own retry records.
+            // Passwords available at startup must retry the destination.
+            scheduler.checkpoint(&HashMap::new(), true, true)?;
+            scheduler.root_progress.checkpoint = false;
+        }
+        scheduler.retire_missing_entries(None, true, Vec::new())?;
+        if enabled {
             if let Some(passwords) = initial_passwords {
                 scheduler.reconcile_password_snapshot(&passwords, true)?;
             }
-            scheduler.checkpoint(&HashMap::new(), true, true)?;
-            scheduler.root_progress.checkpoint = false;
             scheduler.retry_missing_volumes(None)?;
             scheduler.root_progress.recovery = false;
         }
@@ -4296,17 +4300,52 @@ impl Scheduler {
         Ok(())
     }
 
-    // Native rename pairs within one watched scope preserve the source.
+    fn settled_source(&self, id: &str) -> Option<FileBaseline> {
+        let before = self.catalog.observation_by_key(id)?;
+        if self.pending.contains_key(id) || self.active_paths.contains_key(id)
+            || self.journal.state().pending_by_key(id).is_some()
+            || self.hub.claims.lock().unwrap().contains_key(id) { return None; }
+        Some(before.baseline)
+    }
+
+    // USN recovery can reach both names before the directory notification.
+    // Match only the current root's delta, before inventory retires old rows.
+    fn recover_renames(&self, volume: &str, paths: &[(String, String)]) -> io::Result<()> {
+        if paths.len() < 2 { return Ok(()); }
+        let mut sources = HashMap::new();
+        for (path, id) in paths {
+            let Some(before) = self.settled_source(id) else { continue; };
+            // Snapshot before writing any destination (including name swaps).
+            // Ambiguous aliases must not transfer an unrelated result.
+            sources.entry(before.file_id.bytes).and_modify(|source| *source = None)
+                .or_insert(Some((path.as_str(), before)));
+        }
+        let mut filters = None;
+        for (path, _) in paths {
+            if sources.is_empty() { break; }
+            let new = Path::new(path);
+            let Ok(Some(now)) = watch_candidate_for_path(new, None) else { continue; };
+            let Some(Some((old, before))) = sources.remove(&now.baseline.file_id.bytes) else { continue; };
+            if old != path {
+                self.relocate_source(Path::new(old), new, &mut filters, Some((volume, before, now)))?;
+            }
+        }
+        Ok(())
+    }
+
+    // Rename pairs within one watched scope preserve the source.
     // Transfer only settled observations. Pending downloads still need their
     // first admission under the new name.
-    fn relocate_source<'a>(&'a self, old: &Path, new: &Path, filters: &mut Option<PathFilterScratch<'a>>) -> io::Result<()> {
+    fn relocate_source<'a>(
+        &'a self, old: &Path, new: &Path, filters: &mut Option<PathFilterScratch<'a>>,
+        recovered: Option<(&str, FileBaseline, WatchCandidateRow)>,
+    ) -> io::Result<()> {
         let from = key(old);
         let to = key(new);
-        if self.pending.contains_key(&from) || self.active_paths.contains_key(&from)
-            || self.hub.claims.lock().unwrap().contains_key(&from) { return Ok(()); }
         let Some((_, (root, scope))) = containing_root(&self.roots, &from) else { return Ok(()); };
         if !scope.contains_key(&to) || self.catalog.is_owned(&to) { return Ok(()); }
-        let Some(previous) = self.catalog.observation_by_key(&from) else { return Ok(()); };
+        let Some(previous) = recovered.as_ref().map(|(_, before, _)| *before)
+            .or_else(|| self.settled_source(&from)) else { return Ok(()); };
         let options = self.scan_options(root.deep)?;
         if from == to {
             // Spelling changes share one catalog row, including during USN replay.
@@ -4317,14 +4356,30 @@ impl Scheduler {
         }
         // A filtered name also has a settled observation. It cannot suppress
         // admission under a name with different discovery eligibility.
-        if !options.rename_preserves_filters(filters, Path::new(&scope.root), old, new, previous.baseline.size) {
+        if !options.rename_preserves_filters(filters, Path::new(&scope.root), old, new, previous.size) {
             return Ok(());
         }
-        let Ok(Some(current)) = watch_candidate_for_path(new, Some(previous.baseline.change_usn)) else { return Ok(()); };
-        if previous.baseline.content_changed(&current) {
-            return Ok(());
+        let since = previous.change_usn;
+        let refresh = recovered.is_none();
+        let current = if let Some((volume, _, mut row)) = recovered {
+            // The directory journal reports names without pairing them. A
+            // matching file ID alone could also be a new hard link.
+            const RENAME: u32 = 0x1000 | 0x2000;
+            const HARD_LINK_CHANGE: u32 = 0x10000;
+            row.change_reasons = row.baseline.file_id.change_reasons(volume, since, row.baseline.change_usn);
+            if !row.change_reasons.is_some_and(|r| r.without_close & RENAME == RENAME && r.all & HARD_LINK_CHANGE == 0) {
+                return Ok(());
+            }
+            row
+        } else {
+            let Ok(Some(row)) = watch_candidate_for_path(new, Some(since)) else { return Ok(()); };
+            row
+        };
+        if previous.content_changed(&current) { return Ok(()); }
+        // USN replay already refreshes each changed path below.
+        if refresh {
+            options.catalog_update(&self.catalog, scope, Some(&current.path), CatalogUpdate::Inventory)?;
         }
-        options.catalog_update(&self.catalog, scope, Some(&current.path), CatalogUpdate::Inventory)?;
         self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(&current));
         self.hub.completed_families.rename(&from, &to);
         let state = self.journal.state();
@@ -4401,7 +4456,7 @@ impl Scheduler {
                 let mut filters = None;
                 for (path, change) in &changes.paths {
                     if let Some(CandidateEvent::Moved(old)) = &change.event {
-                        self.relocate_source(old, path, &mut filters)?;
+                        self.relocate_source(old, path, &mut filters, None)?;
                     }
                 }
             }
@@ -4611,14 +4666,14 @@ impl Scheduler {
                         && journal == old_journal
                         && (1..=*end).contains(old_end) =>
                 {
-                    ranges.get(volume)
+                    ranges.get(volume).map(|changes| (volume, changes))
                 }
                 _ => None,
             };
             baseline_count += usize::from(baseline);
             let mut paths = Vec::new();
             let mut errors = Vec::new();
-            if !root.scanned || range.is_none_or(|entries| entries.is_err()) {
+            if !root.scanned || range.is_none_or(|(_, entries)| entries.is_err()) {
                 // A normal live refresh reports arrivals even without a trusted
                 // cursor. Startup with no prior cursor adopts inventory quietly.
                 let options = self.scan_options(root.deep)?;
@@ -4661,14 +4716,16 @@ impl Scheduler {
                         }
                     }
                 }
-            } else if let Some(Ok(changes)) = range {
+            } else if let Some((volume, Ok(changes))) = range {
                 let mut covered = HashSet::new();
                 let mut full_refresh = false;
                 // A directory notification can arrive before its USN record
                 // becomes readable. Visit both sources through the same catalog.
                 let mut named = changed.get(&id).into_iter().flatten().collect::<Vec<_>>();
                 named.sort_unstable_by_key(|path| path.as_os_str().len());
-                let recovered = changes.get(&id).into_iter().flatten().map(|(path, id)| {
+                let recovered = changes.get(&id).map_or(&[][..], Vec::as_slice);
+                if !baseline { self.recover_renames(volume, recovered)?; }
+                let recovered = recovered.iter().map(|(path, id)| {
                     (std::borrow::Cow::Borrowed(path.as_str()), std::borrow::Cow::Borrowed(id.as_str()))
                 });
                 let named = named.into_iter().map(|path| {
@@ -5719,6 +5776,10 @@ impl Scheduler {
                     revisit.insert(id.clone(), pending.path.clone());
                 } else if !recorded_file_is_absent(&pending.path) {
                     continue;
+                } else {
+                    // The missing pending name was never delivered. Retire
+                    // its observation before USN replay sees the new name.
+                    self.catalog.forget_missing_observation(&pending.path, false);
                 }
             }
             // Preserve the observation that authorized this delivery. A metadata-only

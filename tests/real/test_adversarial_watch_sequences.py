@@ -33,6 +33,49 @@ def _payloads(output):
     return sorted(path.read_bytes() for path in output.rglob("payload.txt"))
 
 
+def test_watch_usn_replays_renames_before_retiring_sources(package, tmp_path):
+    root, output = tmp_path / "watch", tmp_path / "out"
+    package.configure(filesystem={"scan_filters_enabled": True, "scan_filters": [
+        {"name": "blacklist", "enabled": True, "extensions": [{"value": "stage", "regex": False}]},
+    ]})
+    _watch_root(package, root, output)
+    settled = {
+        "a.zip": b"first", "long-name.zip": b"second", "edited.zip": b"before",
+        "left.zip": b"left", "right.zip": b"right", "linked.zip": b"link",
+    }
+    for name, payload in settled.items():
+        _write_archive(root / name, payload)
+    _write_archive(root / "download.stage", b"released")
+    _write_archive(root / "busy.zip", b"pending")
+    with open_shared_file(root / "busy.zip", "ab"), package.watch_session():
+        package.await_watch_event("candidate_busy", path="busy.zip", raw=True)
+        for name in settled:
+            _await_done(package, root / name)
+    assert _payloads(output) == sorted(settled.values())
+
+    # With no native notifications, the whole mixed batch must be reconciled
+    # from one journal interval. Exercise both orders of old/new path lengths.
+    (root / "a.zip").rename(root / "renamed.zip")
+    _write_archive(root / "a.zip", b"replacement")
+    (root / "long-name.zip").rename(root / "b.zip")
+    temp = (root / "left.zip").rename(root / "swap.zip")
+    (root / "right.zip").rename(root / "left.zip")
+    temp.rename(root / "right.zip")
+    # An alias followed by unlink also keeps the file ID, but is a new arrival.
+    (root / "alias.zip").hardlink_to(root / "linked.zip")
+    (root / "linked.zip").unlink()
+    (root / "busy.zip").rename(root / "unlocked.zip")
+    (root / "busy.zip").mkdir()  # The old path exists, but no longer names the pending file.
+    (root / "download.stage").rename(root / "download.zip")
+    edited = (root / "edited.zip").rename(root / "changed.zip")
+    before = edited.stat()
+    _write_archive(edited, b"after!")
+    os.utime(edited, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with package.watch_session():
+        package.await_watch_admission()
+    assert _payloads(output) == sorted([*settled.values(), b"after!", b"link", b"pending", b"released", b"replacement"])
+
+
 def test_watch_routes_an_open_archive_after_cross_root_rename_and_path_reuse(package, tmp_path):
     left, right = tmp_path / "left", tmp_path / "right"
     left_out, right_out = tmp_path / "left-out", tmp_path / "right-out"

@@ -249,6 +249,8 @@ def test_watch_reloads_password_after_startup_sharing_conflict(package, tmp_path
     with package.watch_session():
         package.await_watch_event("failed_password", path=archive.name)
 
+    # USN must relocate the blocker before startup discards missing names.
+    archive.rename(watched / "renamed.zip")
     passwords = package.data / "builtin_passwords.json"
     passwords.write_text(json.dumps({"passwords": [], "recent_success_history": [key]}), encoding="utf-8")
     locked = open_shared_file(passwords, "rb", share=0)
