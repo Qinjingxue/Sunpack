@@ -1,5 +1,6 @@
 /* Threads.h -- multithreading library
 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #ifndef ZIP7_INC_THREADS_H
 #define ZIP7_INC_THREADS_H
@@ -136,6 +137,7 @@ typedef UInt64 CCpuSet;
 
 typedef THREAD_FUNC_RET_TYPE (THREAD_FUNC_CALL_TYPE * THREAD_FUNC_TYPE)(void *);
 WRes Thread_Create(CThread *p, THREAD_FUNC_TYPE func, LPVOID param);
+WRes Thread_CreateOptional(CThread *p, THREAD_FUNC_TYPE func, LPVOID param);
 WRes Thread_Create_With_Affinity(CThread *p, THREAD_FUNC_TYPE func, LPVOID param, CAffinityMask affinity);
 WRes Thread_Wait_Close(CThread *p);
 

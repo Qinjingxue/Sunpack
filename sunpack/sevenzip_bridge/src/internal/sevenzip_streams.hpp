@@ -444,7 +444,75 @@ namespace sunpack::sevenzip
         std::array<Slot, 2> slots_;
     };
 
-    class FileInStream final : public CMyUnknownImp, public IInStream
+    // The logical cursor is authoritative across prefetch hits, physical
+    // ranges and interleaved member streams. Synchronous handles also accept
+    // an explicit OVERLAPPED offset, with no seek or extra event per read.
+    class ArchiveInput : public IInStream
+    {
+    public:
+        bool is_open() const noexcept { return open_hresult_ == S_OK; }
+        HRESULT open_hresult() const noexcept { return open_hresult_; }
+        void stop_prefetch() noexcept { prefetch_.reset(); }
+
+        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 origin, UInt64 *position) noexcept final
+        {
+            if (!is_open()) return publish_named_volume_error(volume_error_, open_hresult_);
+            Int64 base = 0;
+            if (origin == FILE_CURRENT) base = static_cast<Int64>(position_);
+            else if (origin == FILE_END)
+            {
+                const auto hr = end_position(base);
+                if (FAILED(hr)) return publish_named_volume_error(volume_error_, hr);
+            }
+            else if (origin != FILE_BEGIN) return publish_named_volume_error(volume_error_, E_INVALIDARG);
+            if (offset < -base || offset > (std::numeric_limits<Int64>::max)() - base)
+                return publish_named_volume_error(volume_error_, HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK));
+            const auto next = static_cast<UInt64>(base + offset);
+            if (prefetch_ && next != position_) prefetch_->invalidate(next);
+            position_ = next;
+            if (position) *position = next;
+            return S_OK;
+        }
+
+    protected:
+        explicit ArchiveInput(ExtractInputTrace *trace, NamedVolumeError error = {}) noexcept
+            : trace_(trace), volume_error_(std::move(error)) {}
+
+        virtual HRESULT end_position(Int64 &end) const noexcept = 0;
+
+        HRESULT read_at(HANDLE handle, UInt64 offset, void *data, DWORD size, DWORD &read) const noexcept
+        {
+            OVERLAPPED at{};
+            at.Offset = static_cast<DWORD>(offset);
+            at.OffsetHigh = static_cast<DWORD>(offset >> 32);
+#ifdef SUP7Z_DEBUG
+            PipelineStageScope input_scope(trace_ ? trace_->pipeline_timing : nullptr, PipelineStage::Input);
+#endif
+            if (ReadFile(handle, data, size, &read, &at)) return S_OK;
+            const auto error = GetLastError();
+            // A bare file permits EOF. An indexed range checks for truncation.
+            read = 0;
+            return error == ERROR_HANDLE_EOF ? S_OK : HRESULT_FROM_WIN32(error);
+        }
+
+        HRESULT finish_read(UInt32 count, UInt32 *processed) noexcept
+        {
+#ifdef SUP7Z_DEBUG
+            observed_logical_read_bytes += count;
+#endif
+            if (prefetch_ && count) prefetch_->after_read(position_);
+            if (processed) *processed = count;
+            return S_OK;
+        }
+
+        UInt64 position_ = 0;
+        HRESULT open_hresult_ = S_OK;
+        ExtractInputTrace *trace_;
+        NamedVolumeError volume_error_;
+        std::unique_ptr<OverlappedPrefetcher> prefetch_;
+    };
+
+    class FileInStream final : public CMyUnknownImp, public ArchiveInput
     {
         Z7_COM_UNKNOWN_IMP_2(ISequentialInStream, IInStream)
         
@@ -456,7 +524,7 @@ namespace sunpack::sevenzip
             InputPrefetchConfig prefetch_config = input_prefetch_config(),
             NamedVolumeError volume_error = {})
 
-            : trace_(trace), volume_error_(std::move(volume_error))
+            : ArchiveInput(trace, std::move(volume_error))
         {
             open_hresult_ = open_input_file(handle_, path);
             if (FAILED(open_hresult_))
@@ -490,158 +558,39 @@ namespace sunpack::sevenzip
 
         ~FileInStream()
         {
-
-            if (handle_ != INVALID_HANDLE_VALUE)
-            {
-
-                CloseHandle(handle_);
-            }
+            stop_prefetch();
+            if (is_open()) CloseHandle(handle_);
         }
 
-        bool is_open() const { return handle_ != INVALID_HANDLE_VALUE; }
-        HRESULT open_hresult() const { return open_hresult_; }
-
-        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) noexcept override
+        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processed) noexcept override
         {
-            if (processedSize)
+            if (processed) *processed = 0;
+            if (!is_open() || (size && !data)) return publish_named_volume_error(volume_error_, E_FAIL);
+            DWORD read = size;
+            if (!prefetch_ || !prefetch_->consume(position_, data, size))
             {
-
-                *processedSize = 0;
-            }
-
-            const UInt64 read_start = position_;
-            if (prefetch_ && prefetch_->consume(position_, data, size))
-            {
-                position_ += size;
-                // The decoder handle is independent of the OVERLAPPED handles.
-                // Reposition it only if a later read misses the prefetch cache.
-                file_pointer_dirty_ = true;
-#ifdef SUP7Z_DEBUG
-                observed_logical_read_bytes += size;
-#endif
-                prefetch_->after_read(position_);
-                if (processedSize)
+                const auto hr = read_at(handle_, position_, data, size, read);
+                if (FAILED(hr))
                 {
-                    *processedSize = size;
-                }
-                return S_OK;
-            }
-
-            if (file_pointer_dirty_ && size != 0)
-            {
-                LARGE_INTEGER logical_position{};
-                logical_position.QuadPart = static_cast<LONGLONG>(position_);
-                if (!SetFilePointerEx(handle_, logical_position, nullptr, FILE_BEGIN))
-                {
-                    const DWORD error = GetLastError();
-                    const HRESULT hr = HRESULT_FROM_WIN32(error);
-                    record_input_error(trace_, path_, hr, read_start, read_start, size);
+                    record_input_error(trace_, path_, hr, position_, position_, size);
                     return publish_named_volume_error(volume_error_, hr);
                 }
-                file_pointer_dirty_ = false;
             }
-
-            DWORD read = 0;
-
-            BOOL ok = FALSE;
-            DWORD error = ERROR_SUCCESS;
-            {
-#ifdef SUP7Z_DEBUG
-                PipelineStageScope input_scope(trace_ ? trace_->pipeline_timing : nullptr, PipelineStage::Input);
-#endif
-                ok = ReadFile(handle_, data, size, &read, nullptr);
-                if (!ok)
-                {
-                    error = GetLastError();
-                }
-            }
-            if (!ok)
-            {
-
-                const HRESULT hr = HRESULT_FROM_WIN32(error);
-
-                record_input_error(trace_, path_, hr, read_start, read_start, size);
-
-                return publish_named_volume_error(volume_error_, hr);
-            }
-
             position_ += read;
-
-            if (prefetch_ && read)
-            {
-                prefetch_->after_read(position_);
-            }
-
-#ifdef SUP7Z_DEBUG
-            observed_logical_read_bytes += read;
-#endif
-
-            if (processedSize)
-            {
-
-                *processedSize = read;
-            }
-
-            return S_OK;
-        }
-
-        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) noexcept override
-        {
-            if (seekOrigin == FILE_CURRENT && handle_ != INVALID_HANDLE_VALUE)
-            {
-                if (offset == 0)
-                {
-                    if (newPosition) *newPosition = position_;
-                    return S_OK;
-                }
-                // After prefetch the kernel cursor may lag behind the
-                // decoder. Seek straight to the logical destination.
-                if (file_pointer_dirty_)
-                {
-                    const auto base = static_cast<Int64>(position_);
-                    if (offset < -base || offset > (std::numeric_limits<Int64>::max)() - base)
-                        return publish_named_volume_error(volume_error_, HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK));
-                    offset += base;
-                    seekOrigin = FILE_BEGIN;
-                }
-            }
-
-            LARGE_INTEGER distance{}, new_pos{};
-            distance.QuadPart = offset;
-            if (!SetFilePointerEx(handle_, distance, &new_pos, seekOrigin))
-                return publish_named_volume_error(volume_error_, HRESULT_FROM_WIN32(GetLastError()));
-
-            const UInt64 prior_position = position_;
-            position_ = static_cast<UInt64>(new_pos.QuadPart);
-            file_pointer_dirty_ = false;
-
-            if (prefetch_ && prior_position != position_)
-            {
-                prefetch_->invalidate(position_);
-            }
-
-            if (newPosition)
-            {
-
-                *newPosition = position_;
-            }
-
-            return S_OK;
+            return finish_read(read, processed);
         }
 
     private:
+        HRESULT end_position(Int64 &end) const noexcept override
+        {
+            LARGE_INTEGER size{};
+            if (!GetFileSizeEx(handle_, &size)) return HRESULT_FROM_WIN32(GetLastError());
+            end = size.QuadPart;
+            return S_OK;
+        }
+
         std::wstring path_;
-
-        ExtractInputTrace *trace_ = nullptr;
-        NamedVolumeError volume_error_;
-
         HANDLE handle_ = INVALID_HANDLE_VALUE;
-        HRESULT open_hresult_ = S_OK;
-
-        UInt64 position_ = 0;
-
-        bool file_pointer_dirty_ = false;
-        std::unique_ptr<OverlappedPrefetcher> prefetch_;
     };
 
     // A decoder rejection may be reused only for ranges the stream can actually open.
@@ -685,7 +634,7 @@ namespace sunpack::sevenzip
         const ReadView *view = nullptr;
     };
 
-    class MultiRangeInStream final : public CMyUnknownImp, public IInStream
+    class MultiRangeInStream final : public CMyUnknownImp, public ArchiveInput
     {
         Z7_COM_UNKNOWN_IMP_2(ISequentialInStream, IInStream)
         
@@ -695,7 +644,7 @@ namespace sunpack::sevenzip
             const std::vector<std::wstring> &paths,
             ExtractInputTrace *trace,
             InputPrefetchConfig prefetch_config)
-            : trace_(trace)
+            : ArchiveInput(trace)
         {
             ranges_.reserve(paths.size());
             paths_.reserve(paths.size());
@@ -738,7 +687,7 @@ namespace sunpack::sevenzip
                            ExtractInputTrace *trace, InputPrefetchConfig prefetch_config,
                            std::optional<std::size_t> named_slot, VolumeReadUncertainty *probe_reads,
                            NamedVolumeError volume_error)
-            : probe_reads_(probe_reads), trace_(trace), volume_error_(std::move(volume_error)),
+            : ArchiveInput(trace, std::move(volume_error)), probe_reads_(probe_reads),
               named_slot_(named_slot),
               named_volume_unconfirmed_(named_slot && *named_slot != 0 && ranges->unconfirmed_volume)
         {
@@ -834,26 +783,14 @@ namespace sunpack::sevenzip
     public:
         ~MultiRangeInStream()
         {
-            prefetch_.reset();
+            stop_prefetch();
             close_cached_handle();
         }
 
-        bool is_open() const { return open_hresult_ == S_OK; }
-        HRESULT open_hresult() const { return open_hresult_; }
-
-
-        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processedSize) noexcept override
+        HRESULT STDMETHODCALLTYPE Read(void *data, UInt32 size, UInt32 *processed) noexcept override
         {
-            if (processedSize)
-            {
-
-                *processedSize = 0;
-            }
-
-            if (!is_open() || !data)
-            {
-                return publish_named_volume_error(volume_error_, E_FAIL);
-            }
+            if (processed) *processed = 0;
+            if (!is_open() || (size && !data)) return publish_named_volume_error(volume_error_, E_FAIL);
 
             if ((probe_reads_ || attempt_replay_) && position_ < total_size_) {
                 // Named volumes are opened independently of the first stream.
@@ -866,15 +803,7 @@ namespace sunpack::sevenzip
             if (prefetch_ && prefetch_->consume(position_, data, size))
             {
                 position_ += size;
-#ifdef SUP7Z_DEBUG
-                observed_logical_read_bytes += size;
-#endif
-                prefetch_->after_read(position_);
-                if (processedSize)
-                {
-                    *processedSize = size;
-                }
-                return S_OK;
+                return finish_read(size, processed);
             }
 
             UInt32 total_read = 0;
@@ -906,58 +835,14 @@ namespace sunpack::sevenzip
                     return publish_named_volume_error(volume_error_, open_result);
                 }
 
-                if (cached_handle_position_ != source_offset)
-                {
-
-                    LARGE_INTEGER distance{};
-
-                    distance.QuadPart = static_cast<LONGLONG>(source_offset);
-
-                    if (!SetFilePointerEx(cached_handle_, distance, nullptr, FILE_BEGIN))
-                    {
-
-                        const DWORD error = GetLastError();
-
-                        const HRESULT hr = HRESULT_FROM_WIN32(error);
-
-                        close_cached_handle();
-
-                        record_input_error(trace_, path, hr, position_, source_offset, want);
-
-                        return publish_named_volume_error(volume_error_, hr);
-                    }
-
-                    cached_handle_position_ = source_offset;
-                }
-
                 DWORD read = 0;
-
-                BOOL ok = FALSE;
-                DWORD error = ERROR_SUCCESS;
+                const auto read_result = read_at(cached_handle_, source_offset, out + total_read, want, read);
+                if (FAILED(read_result))
                 {
-#ifdef SUP7Z_DEBUG
-                    PipelineStageScope input_scope(trace_ ? trace_->pipeline_timing : nullptr, PipelineStage::Input);
-#endif
-                    ok = ReadFile(cached_handle_, out + total_read, want, &read, nullptr);
-                    if (!ok)
-                    {
-                        error = GetLastError();
-                    }
-                }
-
-                if (!ok)
-                {
-
                     close_cached_handle();
-
-                    const HRESULT hr = HRESULT_FROM_WIN32(error);
-
-                    record_input_error(trace_, path, hr, position_, source_offset, want);
-
-                    return publish_named_volume_error(volume_error_, hr);
+                    record_input_error(trace_, path, read_result, position_, source_offset, want);
+                    return publish_named_volume_error(volume_error_, read_result);
                 }
-
-                cached_handle_position_ += read;
                 if (read == 0 || (range->reversed && read != want)) {
                     // EOF inside an indexed extent means the backing file shrank.
                     const HRESULT hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
@@ -970,66 +855,16 @@ namespace sunpack::sevenzip
                 position_ += read;
             }
 
-#ifdef SUP7Z_DEBUG
-            observed_logical_read_bytes += total_read;
-#endif
-
-            if (prefetch_ && total_read)
-            {
-                prefetch_->after_read(position_);
-            }
-
-            if (processedSize)
-            {
-
-                *processedSize = total_read;
-            }
-
-            return S_OK;
-        }
-
-        HRESULT STDMETHODCALLTYPE Seek(Int64 offset, UInt32 seekOrigin, UInt64 *newPosition) noexcept override
-        {
-
-            Int64 base = 0;
-
-            if (seekOrigin == FILE_CURRENT)
-            {
-
-                base = static_cast<Int64>(position_);
-            }
-            else if (seekOrigin == FILE_END)
-            {
-
-                base = static_cast<Int64>(total_size_);
-            }
-
-            else if (seekOrigin != FILE_BEGIN)
-            {
-                return publish_named_volume_error(volume_error_, E_INVALIDARG);
-            }
-
-            if (offset < -base || offset > (std::numeric_limits<Int64>::max)() - base)
-                return publish_named_volume_error(volume_error_, E_INVALIDARG);
-
-            const UInt64 prior_position = position_;
-            position_ = static_cast<UInt64>(base + offset);
-
-            if (prefetch_ && prior_position != position_)
-            {
-                prefetch_->invalidate(position_);
-            }
-
-            if (newPosition)
-            {
-
-                *newPosition = position_;
-            }
-
-            return S_OK;
+            return finish_read(total_read, processed);
         }
 
     private:
+        HRESULT end_position(Int64 &end) const noexcept override
+        {
+            end = static_cast<Int64>(total_size_);
+            return S_OK;
+        }
+
         bool append_range(std::size_t path_index, UInt64 start, UInt64 length, bool reversed = false,
                           const ReadView *view = nullptr)
         {
@@ -1138,9 +973,6 @@ namespace sunpack::sevenzip
             }
 
             cached_index_ = index;
-
-            cached_handle_position_ = 0;
-
             return S_OK;
         }
 
@@ -1156,8 +988,6 @@ namespace sunpack::sevenzip
             }
 
             cached_index_ = static_cast<std::size_t>(-1);
-
-            cached_handle_position_ = 0;
         }
 
 
@@ -1168,21 +998,12 @@ namespace sunpack::sevenzip
 
         UInt64 total_size_ = 0;
 
-        UInt64 position_ = 0;
-
-        ExtractInputTrace *trace_ = nullptr;
-        NamedVolumeError volume_error_;
         std::optional<std::size_t> named_slot_;
 
         HANDLE cached_handle_ = INVALID_HANDLE_VALUE;
 
         std::size_t cached_index_ = static_cast<std::size_t>(-1);
 
-        UInt64 cached_handle_position_ = 0;
-
-        std::unique_ptr<OverlappedPrefetcher> prefetch_;
-
-        HRESULT open_hresult_ = S_OK;
         bool named_volume_unconfirmed_ = false;
 
     };

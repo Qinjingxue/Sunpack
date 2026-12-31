@@ -162,21 +162,21 @@ bool write_zero_length_file(const std::filesystem::path& directory) {
 
 bool file_opened_by_its_tail_has_exact_contents(const std::filesystem::path& directory) {
     // There is no full staged buffer to select the output mode before close.
-    // Opening on this final buffer still has to preserve its logical EOF.
-    std::array<unsigned char, 4099> expected{};
+    // An inflated size hint must not commit a full block for the short tail.
+    std::array<unsigned char, (64U << 10) + 3> expected{};
     for (std::size_t index = 0; index < expected.size(); ++index) {
         expected[index] = static_cast<unsigned char>(1 + index % 251);
     }
     AsyncFileWriter writer;
     const auto job = writer.make_job();
     const auto path = directory / L"tail-only.bin";
-    const auto file = writer.make_file(job, path.wstring(), 0);
+    const auto file = writer.make_file(job, path.wstring(), 0, {}, nullptr, AsyncFileWriter::kStreamBufferSize);
     const auto size = static_cast<UInt32>(expected.size());
     UInt32 processed = 0;
     if (writer.write(file, expected.data(), size, &processed) != S_OK || processed != size) return false;
     writer.record_operation_result(file, 0);
     writer.close_file(file);
-    if (writer.finish_job(job) != S_OK) return false;
+    if (writer.finish_job(job) != S_OK || writer.idle_memory_bytes() >= AsyncFileWriter::kBufferSize) return false;
 
     const auto snapshot = writer.take_file_snapshot(file);
     std::ifstream input(path, std::ios::binary);
@@ -300,9 +300,9 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
         full = gate.wait_for(lock, std::chrono::seconds(5), [&] { return entered >= 2; });
     }
     const auto job = writer.make_job();
-    const auto file = writer.make_file(job, (directory / L"write-during-close.bin").wstring(), 0);
     // A full block enters IOCP without requesting close.
-    const std::vector<unsigned char> payload(1U << 20, 0x73);
+    const std::vector<unsigned char> payload(AsyncFileWriter::kBufferSize, 0x73);
+    const auto file = writer.make_file(job, (directory / L"write-during-close.bin").wstring(), 0, {}, nullptr, payload.size());
     UInt32 processed = 0;
     const auto hr = writer.write(file, payload.data(), static_cast<UInt32>(payload.size()), &processed);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -929,7 +929,8 @@ bool registry_trims_payloads_at_completion(const std::filesystem::path& director
     auto overlapping = registry.acquire("batch-volume");
     auto writer = lease.writer_pointer();
     const auto job = writer->make_job();
-    const std::vector<unsigned char> payload(64U << 10, 0x51);
+    // Cross the half-block boundary so each partial write commits a full block.
+    const std::vector<unsigned char> payload(AsyncFileWriter::kBufferSize / 2 + 1, 0x51);
     std::vector<AsyncFileWriter::FileStatePtr> files;
     for (unsigned i = 0; i < 12; ++i) {
         auto file = writer->make_file(job, (directory / (L"batch-" + std::to_wstring(i))).wstring(), i);

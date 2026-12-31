@@ -2123,7 +2123,11 @@ public:
                   on_space_event(transition);
               },
               [this] { space_monitor_.wake(); }),
-          memory_(memory_reserve_bytes, [this] { writer_registry_.reclaim_idle_memory(); }),
+          memory_(memory_reserve_bytes, [this] { writer_registry_.reclaim_idle_memory(); },
+#ifdef SUP7Z_DEBUG
+              {},
+#endif
+              worker_count),
           space_monitor_(
               sunpack::sevenzip::VolumeSpaceMonitor::configured_options(),
               [this] { return writer_registry_.blocked_volumes(); },

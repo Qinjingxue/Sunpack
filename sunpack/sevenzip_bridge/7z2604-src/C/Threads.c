@@ -1,5 +1,6 @@
 /* Threads.c -- multithreading library
 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #include "Precomp.h"
 
@@ -32,14 +33,14 @@ static unsigned Z7_STDCALL SunpackThreadStart(void *opaque)
   return result;
 }
 
-static HANDLE SunpackBeginThread(THREAD_FUNC_TYPE func, void *param, unsigned flags, unsigned *id)
+static HANDLE SunpackBeginThread(THREAD_FUNC_TYPE func, void *param, unsigned flags, unsigned *id, BoolInt optional)
 {
   void *memory = sunpack_memory_current_context();
   CSunpackThreadStart *start;
   HANDLE handle;
   if (!memory)
     return (HANDLE)_beginthreadex(NULL, 1 << 20, func, param, flags | STACK_SIZE_PARAM_IS_A_RESERVATION, id);
-  if (!sunpack_memory_may_start_thread(memory))
+  if (!(optional ? sunpack_memory_can_borrow(0) : sunpack_memory_may_start_thread(memory)))
   { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
   start = (CSunpackThreadStart *)malloc(sizeof(*start));
   if (!start) { SetLastError(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -215,7 +216,7 @@ WRes Thread_Create(CThread *p, THREAD_FUNC_TYPE func, LPVOID param)
   #else
 
 #define CALL_beginthreadex(func2, param2, flags, threadIdPtr) \
-    SunpackBeginThread(func2, param2, flags, threadIdPtr)
+    SunpackBeginThread(func2, param2, flags, threadIdPtr, False)
   
   unsigned threadId;
   *p = CALL_beginthreadex(func, param, 0, &threadId);
@@ -262,6 +263,17 @@ WRes Thread_Create(CThread *p, THREAD_FUNC_TYPE func, LPVOID param)
   return HandleToWRes(*p);
 }
 
+
+WRes Thread_CreateOptional(CThread *p, THREAD_FUNC_TYPE func, LPVOID param)
+{
+  #ifdef USE_THREADS_CreateThread
+  return Thread_Create(p, func, param);
+  #else
+  unsigned id;
+  *p = SunpackBeginThread(func, param, 0, &id, True);
+  return HandleToWRes(*p);
+  #endif
+}
 
 WRes Thread_Create_With_Affinity(CThread *p, THREAD_FUNC_TYPE func, LPVOID param, CAffinityMask affinity)
 {

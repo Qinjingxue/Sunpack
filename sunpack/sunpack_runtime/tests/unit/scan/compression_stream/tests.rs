@@ -162,9 +162,9 @@ fn fixed_deflate_constants_decode_all_rfc_codes_and_short_eof() {
             let mut bits = LsbBits::new(&mut cursor);
             bits.read(prefix as u8).unwrap();
             let tree = if distance {
-                FIXED_DISTANCE_TREE
+                &FIXED_DISTANCE_TREE
             } else {
-                FIXED_LITERAL_TREE
+                &FIXED_LITERAL_TREE
             };
             for symbol in 0..count {
                 assert_eq!(tree.decode(&mut bits).unwrap(), symbol as u16);
@@ -209,17 +209,28 @@ fn tiny_gzip_boundary_preserves_unrelated_carrier_read_budget() {
 }
 
 #[test]
-fn deflate_rejects_back_reference_before_any_decoded_byte() {
-    // Final fixed-Huffman block starts with a length-three, distance-one pair.
-    let source = reader(vec![3, 2]);
-    let mut read = |offset, count| source.read_cached_at(offset, count);
-    let mut cursor = ByteCursor::new(&mut read, 0, source.len(), CachedBytes::default());
-    assert_eq!(
-        parse_deflate(&mut LsbBits::new(&mut cursor))
-            .unwrap_err()
-            .code(),
-        "deflate_distance_out_of_range"
-    );
+fn deflate_rejects_invalid_back_references_across_blocks() {
+    // The fixed block starts with a length-three, distance-one pair. The
+    // dynamic stream emits 'A' in block one. Block two emits the same pair
+    // but declares no distance codes. Reusing block one's tree would pass.
+    let dynamic = vec![
+        0x0c, 0xc0, 0x01, 0x09, 0x00, 0x00, 0x00, 0x80, 0xa0, 0x6d, 0xfe, 0x3f, 0x55, 0xaa, 0x01,
+        0x38, 0x20, 0x01, 0x00, 0x00, 0x00, 0x10, 0xb4, 0xcd, 0xff, 0xa7, 0x8a, 0x05,
+    ];
+    for (data, expected) in [
+        (vec![3, 2], "deflate_distance_out_of_range"),
+        (dynamic, "empty_huffman_tree"),
+    ] {
+        let source = reader(data);
+        let mut read = |offset, count| source.read_cached_at(offset, count);
+        let mut cursor = ByteCursor::new(&mut read, 0, source.len(), CachedBytes::default());
+        let error = parse_deflate(
+            &mut LsbBits::new(&mut cursor),
+            &mut DeflateTables::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.code(), expected);
+    }
 }
 
 // Independent coverage: lookahead byte ownership at all bit alignments,
@@ -227,10 +238,11 @@ fn deflate_rejects_back_reference_before_any_decoded_byte() {
 // fixtures. One bounded matrix catches boundary/truncation regressions.
 #[test]
 fn huffman_lookup_preserves_codes_eof_and_following_bytes() {
-    for (max_len, order) in [(15, BitOrder::Lsb), (20, BitOrder::Msb)] {
+    fn check<const MSB: bool>(max_len: usize) {
         let mut lengths = (1..=max_len as u8).collect::<Vec<_>>();
         lengths.push(max_len as u8);
-        let tree = Huffman::new(&lengths, max_len, order).unwrap();
+        let mut tree = Huffman::<MSB>::default();
+        tree.rebuild(&lengths, max_len).unwrap();
         for prefix in 0..8 {
             let mut logical = vec![0u8; prefix];
             for (symbol, &length) in lengths.iter().enumerate() {
@@ -248,10 +260,7 @@ fn huffman_lookup_preserves_codes_eof_and_following_bytes() {
             let byte_count = logical.len().div_ceil(8);
             let mut data = vec![0u8; byte_count];
             for (index, bit) in logical.iter().enumerate() {
-                let shift = match order {
-                    BitOrder::Lsb => index % 8,
-                    BitOrder::Msb => 7 - index % 8,
-                };
+                let shift = if MSB { 7 - index % 8 } else { index % 8 };
                 data[index / 8] |= bit << shift;
             }
             for tail in [false, true] {
@@ -263,25 +272,16 @@ fn huffman_lookup_preserves_codes_eof_and_following_bytes() {
                 let mut read = |offset, count| source.read_cached_at(offset, count);
                 let mut cursor =
                     ByteCursor::new(&mut read, 0, input.len() as u64, CachedBytes::default());
-                match order {
-                    BitOrder::Lsb => {
-                        let mut bits = LsbBits::new(&mut cursor);
-                        bits.read(prefix as u8).unwrap();
-                        for symbol in 0..lengths.len() {
-                            assert_eq!(tree.decode_lsb(&mut bits).unwrap(), symbol as u16);
-                        }
-                        assert_eq!(tree.decode_lsb(&mut bits).unwrap(), 0);
-                        bits.align_byte();
-                    }
-                    BitOrder::Msb => {
-                        let mut bits = MsbBits::new(&mut cursor);
-                        bits.read(prefix as u8).unwrap();
-                        for symbol in 0..lengths.len() {
-                            assert_eq!(tree.decode_msb(&mut bits).unwrap(), symbol as u16);
-                        }
-                        assert_eq!(tree.decode_msb(&mut bits).unwrap(), 0);
-                        bits.align_zero().unwrap();
-                    }
+                let mut bits = Bits::<MSB>::new(&mut cursor);
+                bits.read(prefix as u8).unwrap();
+                for symbol in 0..lengths.len() {
+                    assert_eq!(tree.decode(&mut bits).unwrap(), symbol as u16);
+                }
+                assert_eq!(tree.decode(&mut bits).unwrap(), 0);
+                if MSB {
+                    bits.align_zero().unwrap();
+                } else {
+                    bits.align_byte();
                 }
                 assert_eq!(cursor.position(), byte_count as u64);
                 if tail {
@@ -292,13 +292,11 @@ fn huffman_lookup_preserves_codes_eof_and_following_bytes() {
         let source = reader(vec![0xff]);
         let mut read = |offset, count| source.read_cached_at(offset, count);
         let mut cursor = ByteCursor::new(&mut read, 0, 1, CachedBytes::default());
-        let error = match order {
-            BitOrder::Lsb => tree.decode_lsb(&mut LsbBits::new(&mut cursor)),
-            BitOrder::Msb => tree.decode_msb(&mut MsbBits::new(&mut cursor)),
-        }
-        .unwrap_err();
+        let error = tree.decode(&mut Bits::<MSB>::new(&mut cursor)).unwrap_err();
         assert_eq!(error.code(), "unexpected_end_of_stream");
     }
+    check::<false>(15);
+    check::<true>(20);
 }
 
 #[test]

@@ -1,4 +1,5 @@
 // Windows/Thread.h
+// SunPack modifications recorded on 2027-01-01.
 
 #ifndef ZIP7_INC_WINDOWS_THREAD_H
 #define ZIP7_INC_WINDOWS_THREAD_H
@@ -22,6 +23,8 @@ public:
 
   WRes Create(THREAD_FUNC_TYPE startAddress, LPVOID param)
     { return Thread_Create(&thread, startAddress, param); }
+  WRes CreateOptional(THREAD_FUNC_TYPE startAddress, LPVOID param)
+    { return Thread_CreateOptional(&thread, startAddress, param); }
   WRes Create_With_Affinity(THREAD_FUNC_TYPE startAddress, LPVOID param, CAffinityMask affinity)
     { return Thread_Create_With_Affinity(&thread, startAddress, param, affinity); }
   WRes Create_With_CpuSet(THREAD_FUNC_TYPE startAddress, LPVOID param, const CCpuSet *cpuSet)

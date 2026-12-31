@@ -1,5 +1,6 @@
 /* XzDec.c -- Xz Decode
 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #include "Precomp.h"
 
@@ -1423,6 +1424,8 @@ void XzDecMtProps_Init(CXzDecMtProps *p)
 
   #ifndef Z7_ST
   p->numThreads = 1;
+  p->blocks = NULL;
+  p->numBlocks = 0;
   p->inBufSize_MT = 1 << 18;
   p->memUseMax = sizeof(size_t) << 28;
   #endif
@@ -1436,8 +1439,6 @@ void XzDecMtProps_Init(CXzDecMtProps *p)
 
 typedef struct
 {
-  Byte *outBuf;
-  size_t outBufSize;
   size_t outPreSize;
   size_t inPreSize;
   size_t inPreHeaderSize;
@@ -1475,7 +1476,6 @@ struct CXzDecMt
   ISzAllocPtr allocMid;
 
   CXzDecMtProps props;
-  size_t unpackBlockMaxSize;
   
   ISeqInStreamPtr inStream;
   ISeqOutStreamPtr outStream;
@@ -1551,7 +1551,6 @@ CXzDecMtHandle XzDecMt_Create(ISzAllocPtr alloc, ISzAllocPtr allocMid)
 
   XzUnpacker_Construct(&p->dec, &p->alignOffsetAlloc.vt);
 
-  p->unpackBlockMaxSize = 0;
 
   XzDecMtProps_Init(&p->props);
 
@@ -1563,36 +1562,12 @@ CXzDecMtHandle XzDecMt_Create(ISzAllocPtr alloc, ISzAllocPtr allocMid)
     {
       CXzDecMtThread *coder = &p->coders[i];
       coder->dec_created = False;
-      coder->outBuf = NULL;
-      coder->outBufSize = 0;
     }
   }
   #endif
 
   return (CXzDecMtHandle)p;
 }
-
-
-#ifndef Z7_ST
-
-static void XzDecMt_FreeOutBufs(CXzDecMt *p)
-{
-  unsigned i;
-  for (i = 0; i < MTDEC_THREADS_MAX; i++)
-  {
-    CXzDecMtThread *coder = &p->coders[i];
-    if (coder->outBuf)
-    {
-      ISzAlloc_Free(p->allocMid, coder->outBuf);
-      coder->outBuf = NULL;
-      coder->outBufSize = 0;
-    }
-  }
-  p->unpackBlockMaxSize = 0;
-}
-
-#endif
-
 
 
 static void XzDecMt_FreeSt(CXzDecMt *p)
@@ -1643,7 +1618,6 @@ void XzDecMt_Destroy(CXzDecMtHandle p)
       }
     }
   }
-  XzDecMt_FreeOutBufs(p);
 
   #endif
 
@@ -1748,26 +1722,37 @@ static void XzDecMt_Callback_Parse(void *obj, unsigned coderIndex, CMtDecCallbac
     
     if (coder->dec.headerParsedOk)
     {
-      const CXzBlock *block = &coder->dec.block;
-      if (XzBlock_HasUnpackSize(block)
-          // && block->unpackSize <= me->props.outBlockMax
-          && XzBlock_HasPackSize(block))
+      CXzBlock *block = &coder->dec.block;
+      const unsigned checkSize = XzFlags_GetCheckSize(coder->dec.streamFlags);
+      if (me->props.blocks && me->numTotalBlocks < me->props.numBlocks)
       {
+        /* The Index stores unpadded size, including header and check.
+           Never override conflicting header fields. The forward decoder
+           still verifies block data, padding, Index and stream footer. */
+        const CXzBlockInfo *entry = &me->props.blocks[(size_t)me->numTotalBlocks];
+        const unsigned overhead = coder->dec.blockHeaderSize + checkSize;
+        const UInt64 unpack = entry[1].UnpackPos - entry->UnpackPos;
+        if (entry->PackSize <= overhead ||
+            entry->StreamFlags != coder->dec.streamFlags ||
+            entry->PackPos != me->mtc.readProcessed - srcSize - coder->dec.blockHeaderSize ||
+            (XzBlock_HasPackSize(block) && block->packSize != entry->PackSize - overhead) ||
+            (XzBlock_HasUnpackSize(block) && block->unpackSize != unpack))
         {
-          if (me->mtc.numStartedThreads != 0 &&
-              block->unpackSize > me->props.memUseMax / 2 / me->mtc.numStartedThreads)
-          {
-            cc->state = MTDEC_PARSE_OVERFLOW;
-            return; // SZ_OK;
-          }
+          cc->state = MTDEC_PARSE_OVERFLOW;
+          return;
         }
-        {
+        block->packSize = entry->PackSize - overhead;
+        block->unpackSize = unpack;
+        block->flags |= XZ_BF_PACK_SIZE | XZ_BF_UNPACK_SIZE;
+      }
+      if (XzBlock_HasUnpackSize(block) && XzBlock_HasPackSize(block))
+      {
         const UInt64 packSize = block->packSize;
         const UInt64 packSizeAligned = packSize + ((0 - (unsigned)packSize) & 3);
-        const unsigned checkSize = XzFlags_GetCheckSize(coder->dec.streamFlags);
         const UInt64 blockPackSum = coder->inPreSize + packSizeAligned + checkSize;
-        // if (blockPackSum <= me->props.inBlockMax)
-        // unpackBlockMaxSize
+        const UInt64 limit = me->props.memUseMax /
+            (me->mtc.sunpackCpuContext ? 1 : me->mtc.numStartedThreads);
+        if (blockPackSum <= limit && block->unpackSize <= limit - blockPackSum)
         {
           coder->blockPackSize_for_Index = (size_t)(coder->dec.blockHeaderSize + packSize + checkSize);
           coder->blockPackTotal = (size_t)blockPackSum;
@@ -1776,7 +1761,6 @@ static void XzDecMt_Callback_Parse(void *obj, unsigned coderIndex, CMtDecCallbac
           me->streamFlags = coder->dec.streamFlags;
           coder->skipMode = True;
           break;
-        }
         }
       }
     }
@@ -1817,16 +1801,10 @@ static void XzDecMt_Callback_Parse(void *obj, unsigned coderIndex, CMtDecCallbac
       {
         cc->state = MTDEC_PARSE_NEW;
 
-        {
-          size_t blockMax = me->unpackBlockMaxSize;
-          if (blockMax < coder->outPreSize)
-            blockMax = coder->outPreSize;
-          {
-            UInt64 required = (UInt64)blockMax * (me->mtc.numStartedThreads + 1) * 2;
-            if (me->props.memUseMax < required)
-              cc->canCreateNewThread = False;
-          }
-        }
+        if (!me->mtc.sunpackCpuContext &&
+            coder->blockPackTotal + coder->outPreSize >
+                me->props.memUseMax / (me->mtc.numStartedThreads + 1))
+          cc->canCreateNewThread = False;
 
         if (me->outSize_Defined)
         {
@@ -1861,42 +1839,17 @@ static SRes XzDecMt_Callback_PreCode(void *pp, unsigned coderIndex)
 {
   CXzDecMt *me = (CXzDecMt *)pp;
   CXzDecMtThread *coder = &me->coders[coderIndex];
-  Byte *dest;
 
   if (!coder->dec.headerParsedOk)
     return SZ_OK;
 
-  dest = coder->outBuf;
-
-  if (!dest || coder->outBufSize < coder->outPreSize)
   {
-    if (dest)
-    {
-      ISzAlloc_Free(me->allocMid, dest);
-      coder->outBuf = NULL;
-      coder->outBufSize = 0;
-    }
-    {
-      size_t outPreSize = coder->outPreSize;
-      if (outPreSize == 0)
-        outPreSize = 1;
-      dest = (Byte *)ISzAlloc_Alloc(me->allocMid, outPreSize);
-    }
+    SRes res;
+    Byte *dest = MtDec_PrepareOutBuf(&me->mtc.threads[coderIndex], coder->outPreSize);
     if (!dest)
       return SZ_ERROR_MEM;
-    coder->outBuf = dest;
-    coder->outBufSize = coder->outPreSize;
-
-    if (coder->outBufSize > me->unpackBlockMaxSize)
-      me->unpackBlockMaxSize = coder->outBufSize;
-  }
-
-  // return SZ_ERROR_MEM;
-
-  XzUnpacker_SetOutBuf(&coder->dec, coder->outBuf, coder->outBufSize);
-
-  {
-    SRes res = XzDecMix_Init(&coder->dec.decoder, &coder->dec.block, coder->outBuf, coder->outBufSize);
+    XzUnpacker_SetOutBuf(&coder->dec, dest, coder->outPreSize);
+    res = XzDecMix_Init(&coder->dec.decoder, &coder->dec.block, dest, coder->outPreSize);
     // res = SZ_ERROR_UNSUPPORTED; // to test
     coder->codeRes = res;
     if (res != SZ_OK)
@@ -1945,7 +1898,7 @@ static SRes XzDecMt_Callback_Code(void *pp, unsigned coderIndex,
 
   if (!coder->dec.headerParsedOk)
     return SZ_OK;
-  if (!coder->outBuf)
+  if (!coder->dec.outBuf)
     return SZ_OK;
 
   if (coder->codeRes == SZ_OK)
@@ -2011,7 +1964,7 @@ static SRes XzDecMt_Callback_Write(void *pp, unsigned coderIndex,
   if (!needWriteToStream)
     return SZ_OK;
 
-  if (!coder->dec.headerParsedOk || !coder->outBuf)
+  if (!coder->dec.headerParsedOk || !coder->dec.outBuf)
   {
     if (me->finishedDecoderIndex < 0)
       me->finishedDecoderIndex = (int)coderIndex;
@@ -2028,7 +1981,7 @@ static SRes XzDecMt_Callback_Write(void *pp, unsigned coderIndex,
   {
     SRes res;
     size_t size = coder->outCodeSize;
-    Byte *data = coder->outBuf;
+    Byte *data = coder->dec.outBuf;
     
     // we use in me->dec: sha, numBlocks, indexSize
 
@@ -2369,7 +2322,6 @@ static SRes XzDecMt_Decode_ST(CXzDecMt *p
   #ifndef Z7_ST
   if (tMode)
   {
-    XzDecMt_FreeOutBufs(p);
     tMode = (BoolInt)MtDec_PrepareRead(&p->mtc);
   }
   #endif
@@ -2701,11 +2653,7 @@ SRes XzDecMt_Decode(CXzDecMtHandle p,
 
     p->mtc.progress = progress;
     p->mtc.inStream = inStream;
-    p->mtc.alloc = &p->alignOffsetAlloc.vt;
-    // p->mtc.inData = inData;
-    // p->mtc.inDataSize = inDataSize;
-    p->mtc.inBufSize = p->props.inBufSize_MT;
-    // p->mtc.inBlockMax = p->props.inBlockMax;
+    MtDec_PrepareBuffers(&p->mtc, p->allocMid, p->props.inBufSize_MT);
     p->mtc.numThreadsMax = p->props.numThreads;
 
     *isMT = True;
@@ -2716,7 +2664,7 @@ SRes XzDecMt_Decode(CXzDecMtHandle p,
     vt.Write = XzDecMt_Callback_Write;
 
 
-    res = MtDec_Code(&p->mtc);
+    res = MtDec_Code(&p->mtc, 0, 0);
 
 
     stat->InSize = p->mtc.inProcessed;

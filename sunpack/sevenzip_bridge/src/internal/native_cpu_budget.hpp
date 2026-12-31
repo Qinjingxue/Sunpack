@@ -26,6 +26,11 @@ public:
     std::size_t reserved_credits() const noexcept;
 #endif
     bool can_acquire_base() const noexcept;
+    std::size_t available_credits() const noexcept
+    {
+        const auto used = reserved_credits_.load(std::memory_order_relaxed);
+        return used < nominal_capacity_ ? nominal_capacity_ - used : 0;
+    }
 
 private:
     const std::size_t nominal_capacity_;
@@ -54,6 +59,7 @@ public:
     };
 
     NativeCpuJobContext(NativeCpuBudget &budget, OutputDrainHandoff handoff) noexcept;
+    std::size_t available_credits() const noexcept { return budget_.available_credits(); }
     bool may_handoff_output_drain() const noexcept
     {
         return output_drain_.begin &&

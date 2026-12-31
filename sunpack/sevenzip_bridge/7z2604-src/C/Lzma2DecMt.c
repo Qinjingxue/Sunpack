@@ -1,7 +1,9 @@
 /* Lzma2DecMt.c -- LZMA2 Decoder Multi-thread
 2023-04-13 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #include "Precomp.h"
+#include <string.h>
 
 // #define SHOW_DEBUG_INFO
 // #define Z7_ST
@@ -17,6 +19,7 @@
 
 #ifndef Z7_ST
 #include "MtDec.h"
+#include "internal/decoder_cpu_budget.h"
 
 #define LZMA2DECMT_OUT_BLOCK_MAX_DEFAULT (1 << 28)
 #endif
@@ -57,9 +60,6 @@ typedef struct
   CLzma2Dec dec;
   Byte dec_created;
   Byte needInit;
-  
-  Byte *outBuf;
-  size_t outBufSize;
 
   EMtDecParseState state;
   ELzma2ParseStatus parseStatus;
@@ -149,34 +149,12 @@ CLzma2DecMtHandle Lzma2DecMt_Create(ISzAllocPtr alloc, ISzAllocPtr allocMid)
     {
       CLzma2DecMtThread *t = &p->coders[i];
       t->dec_created = False;
-      t->outBuf = NULL;
-      t->outBufSize = 0;
     }
   }
   #endif
 
   return (CLzma2DecMtHandle)(void *)p;
 }
-
-
-#ifndef Z7_ST
-
-static void Lzma2DecMt_FreeOutBufs(CLzma2DecMt *p)
-{
-  unsigned i;
-  for (i = 0; i < MTDEC_THREADS_MAX; i++)
-  {
-    CLzma2DecMtThread *t = &p->coders[i];
-    if (t->outBuf)
-    {
-      ISzAlloc_Free(p->allocMid, t->outBuf);
-      t->outBuf = NULL;
-      t->outBufSize = 0;
-    }
-  }
-}
-
-#endif
 
 
 static void Lzma2DecMt_FreeSt(CLzma2DecMt *p)
@@ -223,7 +201,6 @@ void Lzma2DecMt_Destroy(CLzma2DecMtHandle p)
       }
     }
   }
-  Lzma2DecMt_FreeOutBufs(p);
 
   #endif
 
@@ -368,7 +345,12 @@ static void Lzma2DecMt_MtCallback_Parse(void *obj, unsigned coderIndex, CMtDecCa
     t->inPreSize += cc->srcSize;
     t->parseStatus = status;
 
-    if (overflow)
+    /* The end marker proves no subsequent block can overlap this lane.
+       Reuse the buffered input directly in the streaming decoder. */
+    if ((me->mtc.sunpackCpuContext && me->mtc.numStartedThreads == 1 &&
+         (int)status == LZMA_STATUS_FINISHED_WITH_MARK) ||
+        overflow || t->inPreSize > me->props.inBlockMax ||
+        (me->mtc.sunpackCpuContext && t->dec.decoder.dicPos > me->props.inBlockMax - t->inPreSize))
       cc->state = MTDEC_PARSE_OVERFLOW;
     else
     {
@@ -417,7 +399,7 @@ static SRes Lzma2DecMt_MtCallback_PreCode(void *pp, unsigned coderIndex)
 {
   CLzma2DecMt *me = (CLzma2DecMt *)pp;
   CLzma2DecMtThread *t = &me->coders[coderIndex];
-  Byte *dest = t->outBuf;
+
 
   if (t->inPreSize == 0)
   {
@@ -425,26 +407,9 @@ static SRes Lzma2DecMt_MtCallback_PreCode(void *pp, unsigned coderIndex)
     return t->codeRes;
   }
 
-  if (!dest || t->outBufSize < t->outPreSize)
-  {
-    if (dest)
-    {
-      ISzAlloc_Free(me->allocMid, dest);
-      t->outBuf = NULL;
-      t->outBufSize = 0;
-    }
-
-    dest = (Byte *)ISzAlloc_Alloc(me->allocMid, t->outPreSize
-        // + (1 << 28)
-        );
-    // Sleep(200);
-    if (!dest)
-      return SZ_ERROR_MEM;
-    t->outBuf = dest;
-    t->outBufSize = t->outPreSize;
-  }
-
-  t->dec.decoder.dic = dest;
+  t->dec.decoder.dic = MtDec_PrepareOutBuf(&me->mtc.threads[coderIndex], t->outPreSize);
+  if (!t->dec.decoder.dic)
+    return SZ_ERROR_MEM;
   t->dec.decoder.dicBufSize = (SizeT)t->outPreSize;
 
   t->needInit = True;
@@ -534,7 +499,7 @@ static SRes Lzma2DecMt_MtCallback_Write(void *pp, unsigned coderIndex,
   CLzma2DecMt *me = (CLzma2DecMt *)pp;
   const CLzma2DecMtThread *t = &me->coders[coderIndex];
   size_t size = t->outCodeSize;
-  const Byte *data = t->outBuf;
+  const Byte *data = t->dec.decoder.dic;
   BoolInt needContinue2 = True;
 
   UNUSED_VAR(src)
@@ -636,7 +601,7 @@ static SRes Lzma2Dec_Prepare_ST(CLzma2DecMt *p)
 
 static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
     #ifndef Z7_ST
-    , BoolInt tMode
+    , BoolInt tMode, BoolInt *startMt
     #endif
     )
 {
@@ -650,7 +615,6 @@ static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
   #ifndef Z7_ST
   if (tMode)
   {
-    Lzma2DecMt_FreeOutBufs(p);
     tMode = MtDec_PrepareRead(&p->mtc);
   }
   #endif
@@ -658,6 +622,9 @@ static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
   RINOK(Lzma2Dec_Prepare_ST(p))
 
   dec = &p->dec;
+  #ifndef Z7_ST
+  dec->stopAtReset = (Byte)(startMt != NULL);
+  #endif
 
   inPrev = p->inProcessed;
   outPrev = p->outProcessed;
@@ -698,6 +665,10 @@ static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
       {
         inPos = 0;
         inLim = p->inBufSize;
+        #ifndef Z7_ST
+        if (dec->stopAtReset && inLim > p->mtc.inBufSize)
+          inLim = p->mtc.inBufSize;
+        #endif
         inData = p->inBuf;
         p->readRes = ISeqInStream_Read(p->inStream, (void *)(p->inBuf), &inLim);
         // p->readProcessed += inLim;
@@ -739,6 +710,7 @@ static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
     outFinished = (p->outSize_Defined && p->outSize <= p->outProcessed);
 
     needStop = (res != SZ_OK
+        || (int)status == LZMA2_PARSE_STATUS_NEW_BLOCK
         || (inProcessed == 0 && outProcessed == 0)
         || status == LZMA_STATUS_FINISHED_WITH_MARK
         || (!p->finishMode && outFinished));
@@ -776,6 +748,23 @@ static SRes Lzma2Dec_Decode_ST(CLzma2DecMt *p
         if (!p->finishMode && outFinished)
           return SZ_OK;
 
+        #ifndef Z7_ST
+        if ((int)status == LZMA2_PARSE_STATUS_NEW_BLOCK && !outFinished)
+        {
+          /* The reset control byte is unconsumed. Hand off exactly the unread
+             suffix through the existing cross buffer, without seeking. */
+          Byte *cross = p->readWasFinished ? NULL : MtDec_GetCrossBuff(&p->mtc);
+          if (!cross)
+          {
+            dec->stopAtReset = False;
+            continue;
+          }
+          p->mtc.crossEnd = inLim - inPos;
+          memcpy(cross, inData + inPos, p->mtc.crossEnd);
+          *startMt = True;
+          return SZ_OK;
+        }
+        #endif
         if (status == LZMA_STATUS_NEEDS_MORE_INPUT)
           return SZ_ERROR_INPUT_EOF;
         
@@ -850,52 +839,33 @@ SRes Lzma2DecMt_Decode(CLzma2DecMtHandle p,
 
   tMode = False;
 
-  // p->mtc.parseRes = SZ_OK;
-
-  // p->mtc.numFilledThreads = 0;
-  // p->mtc.crossStart = 0;
-  // p->mtc.crossEnd = 0;
-  // p->mtc.allocError_for_Read_BlockIndex = 0;
-  // p->mtc.isAllocError = False;
-
   if (p->props.numThreads > 1)
   {
     IMtDecCallback2 vt;
-
-    Lzma2DecMt_FreeSt(p);
-
-    p->outProcessed_Parse = 0;
-
     if (!p->mtc_WasConstructed)
     {
       p->mtc_WasConstructed = True;
       MtDec_Construct(&p->mtc);
     }
-    
+    MtDec_PrepareBuffers(&p->mtc, p->allocMid, p->props.inBufSize_MT);
+
+    /* LZMA2 has no upfront block sizes. Produce the first block normally,
+       so a solid stream never buffers speculative input or output. */
+    if (sunpack_cpu_current_job_context())
+    {
+      BoolInt startMt = False;
+      SRes result = Lzma2Dec_Decode_ST(p, False, &startMt);
+      *inProcessed = p->inProcessed;
+      if (!startMt)
+        return (result == SZ_OK || result == SZ_ERROR_INPUT_EOF) && p->readRes != SZ_OK
+            ? p->readRes : result;
+    }
+    Lzma2DecMt_FreeSt(p);
+    p->outProcessed_Parse = p->outProcessed;
     p->mtc.progress = progress;
     p->mtc.inStream = inStream;
-
-    // p->outBuf = NULL;
-    // p->outBufSize = 0;
-    /*
-    if (!outStream)
-    {
-      // p->outBuf = outBuf;
-      // p->outBufSize = *outBufSize;
-      // *outBufSize = 0;
-      return SZ_ERROR_PARAM;
-    }
-    */
-
-    // p->mtc.inBlockMax = p->props.inBlockMax;
-    p->mtc.alloc = &p->alignOffsetAlloc.vt;
-      // p->alignOffsetAlloc.baseAlloc;
-    // p->mtc.inData = inData;
-    // p->mtc.inDataSize = inDataSize;
     p->mtc.mtCallback = &vt;
     p->mtc.mtCallbackObject = p;
-
-    p->mtc.inBufSize = p->props.inBufSize_MT;
 
     p->mtc.numThreadsMax = p->props.numThreads;
 
@@ -909,7 +879,7 @@ SRes Lzma2DecMt_Decode(CLzma2DecMtHandle p,
     {
       BoolInt needContinue = False;
 
-      SRes res = MtDec_Code(&p->mtc);
+      SRes res = MtDec_Code(&p->mtc, p->inProcessed, p->outProcessed);
 
       /*
       if (!outStream)
@@ -952,7 +922,7 @@ SRes Lzma2DecMt_Decode(CLzma2DecMtHandle p,
   {
     SRes res = Lzma2Dec_Decode_ST(p
         #ifndef Z7_ST
-        , tMode
+        , tMode, NULL
         #endif
         );
 

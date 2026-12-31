@@ -1,5 +1,6 @@
 /* MtDec.c -- Multi-thread Decoder
 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #include "Precomp.h"
 
@@ -14,6 +15,7 @@
 
 #include "MtDec.h"
 #include "internal/decoder_cpu_budget.h"
+#include "internal/decoder_memory.h"
 
 #ifndef Z7_ST
 
@@ -119,7 +121,7 @@ static SRes MtDecThread_CreateAndStart(CMtDecThread *t)
   {
     if (Thread_WasCreated(&t->thread))
       return SZ_OK;
-    wres = Thread_Create(&t->thread, MtDec_ThreadFunc, t);
+    wres = Thread_CreateOptional(&t->thread, MtDec_ThreadFunc, t);
     if (wres == 0)
       return SZ_OK;
   }
@@ -127,7 +129,7 @@ static SRes MtDecThread_CreateAndStart(CMtDecThread *t)
 }
 
 
-void MtDecThread_FreeInBufs(CMtDecThread *t)
+static void MtDecThread_FreeInBufs(CMtDecThread *t)
 {
   if (t->inBuf)
   {
@@ -164,13 +166,15 @@ static void MtDec_CloseThreads(CMtDec *p)
     MtDecThread_CloseThread(&p->threads[i]);
 }
 
-static void MtDecThread_Destruct(CMtDecThread *t)
+static void MtDecThread_FreeOutBuf(CMtDecThread *t)
 {
-  MtDecThread_CloseThread(t);
-  MtDecThread_FreeInBufs(t);
+  if (t->outBuf)
+  {
+    ISzAlloc_Free(t->mtDec->alloc, t->outBuf);
+    t->outBuf = NULL;
+    t->outBufSize = 0;
+  }
 }
-
-
 
 static SRes MtDec_GetError_Spec(CMtDec *p, UInt64 interruptIndex, BoolInt *wasInterrupted)
 {
@@ -212,12 +216,31 @@ static void MtDec_Interrupt(CMtDec *p, UInt64 interruptIndex)
   CriticalSection_Leave(&p->mtProgress.cs);
 }
 
+static void *MtDec_Alloc(CMtDec *p, size_t size)
+{
+  return sunpack_memory_current_context()
+      ? sunpack_memory_try_alloc(size)
+      : ISzAlloc_Alloc(p->alloc, size);
+}
+
+Byte *MtDec_PrepareOutBuf(CMtDecThread *t, size_t size)
+{
+  if (!t->outBuf || t->outBufSize < size)
+  {
+    MtDecThread_FreeOutBuf(t);
+    t->outBuf = (Byte *)MtDec_Alloc(t->mtDec, size ? size : 1);
+    if (t->outBuf)
+      t->outBufSize = size;
+  }
+  return t->outBuf;
+}
+
 Byte *MtDec_GetCrossBuff(CMtDec *p)
 {
   Byte *cr = p->crossBlock;
   if (!cr)
   {
-    cr = (Byte *)ISzAlloc_Alloc(p->alloc, MTDEC__LINK_DATA_OFFSET + p->inBufSize);
+    cr = (Byte *)MtDec_Alloc(p, MTDEC__LINK_DATA_OFFSET + p->inBufSize);
     if (!cr)
       return NULL;
     p->crossBlock = cr;
@@ -264,8 +287,10 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
     Byte *afterEndData = NULL;
     size_t afterEndData_Size = 0;
     BoolInt afterEndData_IsCross = False;
+    BoolInt afterEndData_IsFirst = False;
 
     BoolInt canCreateNewThread = False;
+    UInt64 outDataSize = 0;
     // CMtDecCallbackInfo parse;
     CMtDecThread *nextThread;
 
@@ -309,7 +334,7 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
         {
           if (!link)
           {
-            link = (CMtDecBufLink *)ISzAlloc_Alloc(p->alloc, MTDEC__LINK_DATA_OFFSET + p->inBufSize);
+            link = (CMtDecBufLink *)MtDec_Alloc(p, MTDEC__LINK_DATA_OFFSET + p->inBufSize);
             if (!link)
             {
               finish = True;
@@ -401,6 +426,8 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
 
               needWrite = True;
               canCreateNewThread = parse.canCreateNewThread;
+              if (parse.state == MTDEC_PARSE_NEW)
+                outDataSize = parse.outPos;
 
               // printf("\n\n%12I64u %12I64u", (UInt64)p->mtProgress.totalInSize, (UInt64)p->mtProgress.totalOutSize);
               
@@ -462,7 +489,10 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
                   // we reduce data size to required bytes (parsed only)
                   inDataSize -= afterEndData_Size;
                   if (!prev)
+                  {
+                    afterEndData_IsFirst = True;
                     inDataSize_Start = parse.srcSize;
+                  }
                   break;
                 }
 
@@ -552,11 +582,16 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
 
     if (!finish)
     {
-      if (p->numStartedThreads < p->numStartedThreads_Limit && canCreateNewThread)
+      /* Only the tail of the ring can dispatch to a new slot immediately.
+         Estimate the next slot with this block's packed and decoded sizes;
+         each actual allocation can still refuse without requesting replay. */
+      if (canCreateNewThread && t->index + 1 == p->numStartedThreads
+          && p->numStartedThreads < p->numStartedThreads_Limit)
       {
         CMtDecThread *candidate = &p->threads[p->numStartedThreads];
-        const unsigned granted = sunpack_cpu_acquire_extra_for_context(
-            p->sunpackCpuContext, 1, 1);
+        const size_t room = sunpack_memory_parallel_budget(p->sunpackCpuContext);
+        const unsigned granted = inDataSize <= room && outDataSize <= room - inDataSize
+            ? sunpack_cpu_acquire_extra_for_context(p->sunpackCpuContext, 1, 1) : 0;
 
         if (granted == 0)
         {
@@ -778,6 +813,14 @@ static WRes MtDec_ThreadFunc2(CMtDecThread *t)
         || p->numFilledThreads != 0
         || isErrorMode)
     {
+      /* A failed PreCode must replay the unread index/footer too. A
+         cross-buffer suffix remains available via MtDec_Read already. */
+      if (afterEndData_Size && !afterEndData_IsCross)
+      {
+        inDataSize += afterEndData_Size;
+        if (afterEndData_IsFirst)
+          inDataSize_Start += afterEndData_Size;
+      }
       if (p->numFilledThreads == 0)
         p->filledThreadStart = t->index;
       if (inDataSize != 0 || !finish)
@@ -874,25 +917,36 @@ static Z7_NO_INLINE THREAD_FUNC_DECL MtDec_ThreadFunc(void *pp)
 }
 
 
-int MtDec_PrepareRead(CMtDec *p)
+/* Only an in-place switch to streaming can consume the pending input.
+   Even the caller's staging buffers belong to this stream alone. */
+static void MtDec_ReleaseBuffers(CMtDec *p, BoolInt keepInput)
 {
+  unsigned i;
+  if (!keepInput)
+  {
+    p->numFilledThreads = 0;
+    p->crossStart = p->crossEnd = 0;
+  }
   if (p->crossBlock && p->crossStart == p->crossEnd)
   {
     ISzAlloc_Free(p->alloc, p->crossBlock);
     p->crossBlock = NULL;
   }
-    
+  for (i = 0; i < p->numStartedThreads; i++)
   {
-    unsigned i;
-    for (i = 0; i < MTDEC_THREADS_MAX; i++)
-      if (i > p->numStartedThreads
-          || p->numFilledThreads <=
-            (i >= p->filledThreadStart ?
-              i - p->filledThreadStart :
-              i + p->numStartedThreads - p->filledThreadStart))
-        MtDecThread_FreeInBufs(&p->threads[i]);
+    const unsigned offset = i >= p->filledThreadStart
+        ? i - p->filledThreadStart : i + p->numStartedThreads - p->filledThreadStart;
+    MtDecThread_FreeOutBuf(&p->threads[i]);
+    if (offset >= p->numFilledThreads)
+      MtDecThread_FreeInBufs(&p->threads[i]);
   }
+  if (!keepInput)
+    p->numStartedThreads = 0;
+}
 
+int MtDec_PrepareRead(CMtDec *p)
+{
+  MtDec_ReleaseBuffers(p, True);
   return (p->numFilledThreads != 0) || (p->crossStart != p->crossEnd);
 }
 
@@ -951,11 +1005,7 @@ const Byte *MtDec_Read(CMtDec *p, size_t *inLim)
       return data;
     }
     *inLim = 0;
-    if (p->crossBlock)
-    {
-      ISzAlloc_Free(p->alloc, p->crossBlock);
-      p->crossBlock = NULL;
-    }
+    MtDec_ReleaseBuffers(p, False);
     return NULL;
   }
 }
@@ -968,6 +1018,7 @@ void MtDec_Construct(CMtDec *p)
   p->inBufSize = (size_t)1 << 18;
 
   p->numThreadsMax = 0;
+  p->numStartedThreads = 0;
   p->sunpackCpuContext = NULL;
   p->sunpackCpuExtraCredits = 0;
 
@@ -988,14 +1039,14 @@ void MtDec_Construct(CMtDec *p)
   p->mtCallback = NULL;
   p->mtCallbackObject = NULL;
 
-  p->allocatedBufsSize = 0;
-
   for (i = 0; i < MTDEC_THREADS_MAX; i++)
   {
     CMtDecThread *t = &p->threads[i];
     t->mtDec = p;
     t->index = i;
     t->inBuf = NULL;
+    t->outBuf = NULL;
+    t->outBufSize = 0;
     Event_Construct(&t->canRead);
     Event_Construct(&t->canWrite);
     Thread_CONSTRUCT(&t->thread)
@@ -1007,40 +1058,27 @@ void MtDec_Construct(CMtDec *p)
 }
 
 
-static void MtDec_Free(CMtDec *p)
-{
-  unsigned i;
-
-  p->exitThread = True;
-
-  for (i = 0; i < MTDEC_THREADS_MAX; i++)
-    MtDecThread_Destruct(&p->threads[i]);
-
-  // Event_Close(&p->finishedEvent);
-
-  if (p->crossBlock)
-  {
-    ISzAlloc_Free(p->alloc, p->crossBlock);
-    p->crossBlock = NULL;
-  }
-}
-
-
 void MtDec_Destruct(CMtDec *p)
 {
-  MtDec_Free(p);
-
+  p->exitThread = True;
+  MtDec_CloseThreads(p);
+  MtDec_ReleaseBuffers(p, False);
   CriticalSection_Delete(&p->mtProgress.cs);
 }
 
 
-SRes MtDec_Code(CMtDec *p)
+void MtDec_PrepareBuffers(CMtDec *p, ISzAllocPtr alloc, size_t inBufSize)
 {
-  unsigned i;
+  MtDec_ReleaseBuffers(p, False);
+  p->inBufSize = inBufSize;
+  p->alloc = alloc;
+}
 
+SRes MtDec_Code(CMtDec *p, UInt64 inStart, UInt64 outStart)
+{
   p->sunpackCpuContext = sunpack_cpu_current_job_context();
 
-  p->inProcessed = 0;
+  p->inProcessed = inStart;
 
   p->blockIndex = 1; // it must be larger than not_defined index (0)
   p->isAllocError = False;
@@ -1053,13 +1091,10 @@ SRes MtDec_Code(CMtDec *p)
   p->needInterrupt = False;
   p->interruptIndex = (UInt64)(Int64)-1;
 
-  p->readProcessed = 0;
+  p->readProcessed = inStart + p->crossEnd;
   p->readRes = SZ_OK;
   p->codeRes = SZ_OK;
   p->wasInterrupted = False;
-
-  p->crossStart = 0;
-  p->crossEnd = 0;
 
   p->filledThreadStart = 0;
   p->numFilledThreads = 0;
@@ -1073,24 +1108,9 @@ SRes MtDec_Code(CMtDec *p)
     p->numStartedThreads = 0;
   }
 
-  if (p->inBufSize != p->allocatedBufsSize)
-  {
-    for (i = 0; i < MTDEC_THREADS_MAX; i++)
-    {
-      CMtDecThread *t = &p->threads[i];
-      if (t->inBuf)
-        MtDecThread_FreeInBufs(t);
-    }
-    if (p->crossBlock)
-    {
-      ISzAlloc_Free(p->alloc, p->crossBlock);
-      p->crossBlock = NULL;
-    }
-
-    p->allocatedBufsSize = p->inBufSize;
-  }
-
   MtProgress_Init(&p->mtProgress, p->progress);
+  p->mtProgress.totalInSize = inStart;
+  p->mtProgress.totalOutSize = outStart;
 
   // RINOK_THREAD(AutoResetEvent_OptCreate_And_Reset(&p->finishedEvent))
   p->exitThread = False;
@@ -1127,25 +1147,12 @@ SRes MtDec_Code(CMtDec *p)
     if (sres != 0)
       p->threadingErrorSRes = sres;
 
-    if (
-        // wres == 0
-        // wres != 0
-        // || p->mtc.codeRes == SZ_ERROR_MEM
-        p->isAllocError
-        || p->threadingErrorSRes != SZ_OK
-        || p->overflow)
-    {
-      // p->needContinue = True;
-    }
-    else
-      p->needContinue = False;
-    
-    if (p->needContinue)
+    if (p->needContinue && (p->isAllocError || p->threadingErrorSRes != SZ_OK || p->overflow))
       return SZ_OK;
 
-    // if (sres != SZ_OK)
+    p->needContinue = False;
+    MtDec_ReleaseBuffers(p, False);
     return sres;
-    // return SZ_ERROR_FAIL;
   }
 }
 

@@ -1,5 +1,7 @@
 """Verify solid RAR5 members that represent file identities without payloads."""
 
+import random
+
 from tests.helpers.native_fixture import assert_exact_tree, file_inventory
 from tests.helpers.real_archives import run_cmd
 from tests.helpers.tool_config import get_optional_rar
@@ -21,7 +23,10 @@ def test_solid_rar5_preserves_payload_and_empty_hardlink_groups(package, tmp_pat
         ("原件.bin", "links/副本.bin", "links/nested/third.bin"),
         ("empty.bin", "links/empty-link.bin"),
     ]
-    payload = bytes(range(256)) * 128
+    # Mix literals and matches so RAR crosses the block ring before the
+    # second copy refers back into the same solid dictionary.
+    rng = random.Random(53)
+    payload = b"".join(rng.randbytes(16384) + bytes([i]) * 8192 for i in range(32))
     for group, data in zip(groups, (payload, b""), strict=True):
         first, *links = group
         original = source / first

@@ -91,17 +91,14 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
         Ok(&self.buffer.as_ref()[start..])
     }
 
+    #[inline(always)]
     fn buffered_from(&self, at: u64) -> Option<&[u8]> {
         let start = usize::try_from(at.checked_sub(self.buffer_start)?).ok()?;
         self.buffer.as_ref().get(start..)
     }
 
-    fn take_buffered_word(&mut self) -> Option<u32> {
-        // Only consume bytes already in this cursor window. A short window
-        // still uses the byte path and its existing refill and EOF checks.
-        let word = *self.buffered_from(self.pos)?.first_chunk()?;
-        self.pos += 4;
-        Some(u32::from_be_bytes(word))
+    fn buffered_field<const N: usize>(&self) -> Option<&[u8; N]> {
+        self.buffered_from(self.pos)?.first_chunk()
     }
 
     // Keep refill policy out of the per-byte Huffman/deflate hot path.
@@ -156,6 +153,12 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
     }
 
     fn read_array<const N: usize>(&mut self) -> ValidationResult<[u8; N]> {
+        // Most fields fit wholly within the current cursor window.
+        if let Some(&field) = self.buffered_field() {
+            self.check_read_len(N)?;
+            self.pos += N as u64;
+            return Ok(field);
+        }
         let mut output = [0; N];
         let mut filled = 0;
         self.read_chunks(N, |chunk| {
@@ -172,7 +175,7 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
     ) -> ValidationResult<bool> {
         if self.pos == root { return Ok(true); }
         if self.limit.saturating_sub(self.pos) < N as u64 { return Ok(false); }
-        if let Some(head) = self.buffered_from(self.pos).and_then(|bytes| bytes.first_chunk()) {
+        if let Some(head) = self.buffered_field() {
             return Ok(accepts(head));
         }
         let probe = (self.read)(self.pos, N)?;
@@ -208,13 +211,18 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
     }
 }
 
-struct LsbBits<'a, 'b, B = CachedBytes> {
+// DEFLATE packs low bits first, BZip2 high bits first. Both keep the next
+// symbol at one end of the accumulator and return whole lookahead bytes.
+struct Bits<'a, 'b, const MSB: bool, B = CachedBytes> {
     cursor: &'a mut ByteCursor<'b, B>,
     bits: u64,
     count: u8,
 }
 
-impl<'a, 'b, B: AsRef<[u8]>> LsbBits<'a, 'b, B> {
+type LsbBits<'a, 'b, B = CachedBytes> = Bits<'a, 'b, false, B>;
+type MsbBits<'a, 'b, B = CachedBytes> = Bits<'a, 'b, true, B>;
+
+impl<'a, 'b, const MSB: bool, B: AsRef<[u8]>> Bits<'a, 'b, MSB, B> {
     fn new(cursor: &'a mut ByteCursor<'b, B>) -> Self {
         Self {
             cursor,
@@ -223,57 +231,9 @@ impl<'a, 'b, B: AsRef<[u8]>> LsbBits<'a, 'b, B> {
         }
     }
 
+    #[inline(always)]
     fn read(&mut self, count: u8) -> ValidationResult<u32> {
-        while self.count < count {
-            self.bits |= u64::from(self.cursor.read_byte()?) << self.count;
-            self.count += 8;
-        }
-        let mask = if count == 32 {
-            u64::from(u32::MAX)
-        } else {
-            (1u64 << count) - 1
-        };
-        let value = (self.bits & mask) as u32;
-        self.bits >>= count;
-        self.count -= count;
-        Ok(value)
-    }
-
-    fn align_byte(&mut self) {
-        // Lookup decoding may have fetched bytes beyond the current block.
-        // Drop padding bits, but return every unconsumed whole byte.
-        self.cursor.pos -= u64::from(self.count / 8);
-        self.bits = 0;
-        self.count = 0;
-    }
-
-    fn fill_available(&mut self, count: u8) -> ValidationResult<()> {
-        while self.count < count && self.cursor.pos < self.cursor.limit {
-            self.bits |= u64::from(self.cursor.read_byte()?) << self.count;
-            self.count += 8;
-        }
-        Ok(())
-    }
-}
-
-struct MsbBits<'a, 'b> {
-    cursor: &'a mut ByteCursor<'b>,
-    // Unconsumed bits occupy the high end of the word; consumption is one shift.
-    bits: u64,
-    count: u8,
-}
-
-impl<'a, 'b> MsbBits<'a, 'b> {
-    fn new(cursor: &'a mut ByteCursor<'b>) -> Self {
-        Self {
-            cursor,
-            bits: 0,
-            count: 0,
-        }
-    }
-
-    fn read(&mut self, count: u8) -> ValidationResult<u32> {
-        if count == 0 {
+        if MSB && count == 0 {
             return Ok(0);
         }
         self.fill_available(count)?;
@@ -286,27 +246,58 @@ impl<'a, 'b> MsbBits<'a, 'b> {
     }
 
     fn peek(&self, count: u8) -> u32 {
-        (self.bits >> (64 - count)) as u32
+        if MSB {
+            (self.bits >> (64 - count)) as u32
+        } else {
+            (self.bits & ((1u64 << count) - 1)) as u32
+        }
     }
 
     fn consume(&mut self, count: u8) {
-        self.bits <<= count;
+        if MSB {
+            self.bits <<= count;
+        } else {
+            self.bits >>= count;
+        }
         self.count -= count;
     }
 
+    #[inline(always)]
     fn fill_available(&mut self, count: u8) -> ValidationResult<()> {
-        if self.count < count {
-            if let Some(word) = self.cursor.take_buffered_word() {
-                self.bits |= u64::from(word) << (32 - self.count);
-                self.count += 32;
-                return Ok(());
-            }
+        if self.count >= count {
+            return Ok(());
         }
+        debug_assert!(count <= 32);
+        // As in libdeflate, read a full word but charge only the whole
+        // bytes that fit. Any extra bits start the next byte in this same
+        // window and will be ORed with identical bits on the next refill.
+        if let Some(&word) = self.cursor.buffered_field() {
+            self.bits |= if MSB {
+                u64::from_be_bytes(word) >> self.count
+            } else {
+                u64::from_le_bytes(word) << self.count
+            };
+            self.cursor.pos += u64::from(7 - self.count / 8);
+            self.count |= 56;
+            return Ok(());
+        }
+        self.fill_bytes(count)
+    }
+
+    #[cold]
+    fn fill_bytes(&mut self, count: u8) -> ValidationResult<()> {
         while self.count < count && self.cursor.pos < self.cursor.limit {
-            self.bits |= u64::from(self.cursor.read_byte()?) << (56 - self.count);
+            let byte = u64::from(self.cursor.read_byte()?);
+            self.bits |= byte << if MSB { 56 - self.count } else { self.count };
             self.count += 8;
         }
         Ok(())
+    }
+
+    fn align_byte(&mut self) {
+        self.cursor.pos -= u64::from(self.count / 8);
+        self.bits = 0;
+        self.count = 0;
     }
 
     fn align_zero(&mut self) -> ValidationResult<()> {
@@ -314,220 +305,156 @@ impl<'a, 'b> MsbBits<'a, 'b> {
         if padding != 0 && self.peek(padding) != 0 {
             return invalid("nonzero_stream_padding");
         }
-        self.cursor.pos -= u64::from(self.count / 8);
-        self.bits = 0;
-        self.count = 0;
+        self.align_byte();
         Ok(())
     }
 }
 
 const HUFFMAN_LOOKUP_BITS: u8 = 9;
+const MAX_CODE_BITS: usize = 20;
+const LONG_CODE_LENGTHS: usize = MAX_CODE_BITS - HUFFMAN_LOOKUP_BITS as usize;
 const HUFFMAN_LENGTH_BITS: u8 = 5;
 const HUFFMAN_LENGTH_MASK: u16 = (1 << HUFFMAN_LENGTH_BITS) - 1;
 
-#[derive(Clone, Copy)]
-enum BitOrder {
-    Lsb,
-    Msb,
+// Canonical codes of each length form a contiguous interval. Keep ranges
+// only for lengths not represented in the prefix table.
+#[derive(Clone, Copy, Default)]
+struct CodeRange {
+    first: u32,
+    end: u32,
+    offset: u16,
+    length: u8,
 }
 
-#[derive(Clone, Default)]
-struct Huffman {
-    counts: [u16; 24],
-    first_code: [u32; 24],
-    first_symbol: [usize; 24],
-    symbols: Vec<u16>,
-    max_len: usize,
-    lookup: Vec<u16>,
+#[derive(Default)]
+struct Huffman<const MSB: bool> {
+    lookup: Cow<'static, [u16]>,
     lookup_bits: u8,
+    ranges: [CodeRange; LONG_CODE_LENGTHS],
+    range_count: u8,
 }
 
-#[derive(Clone, Copy)]
-struct LsbHuffman<'a> {
-    counts: &'a [u16; 24],
-    first_code: &'a [u32; 24],
-    first_symbol: &'a [usize; 24],
-    symbols: &'a [u16],
-    max_len: usize,
-    lookup: &'a [u16],
-    lookup_bits: u8,
-}
-
-impl Huffman {
-    fn new(lengths: &[u8], max_allowed: usize, order: BitOrder) -> ValidationResult<Self> {
-        let mut table = Self::default();
-        table.rebuild(lengths, max_allowed, order)?;
-        Ok(table)
-    }
-
-    fn rebuild(
-        &mut self,
-        lengths: &[u8],
-        max_allowed: usize,
-        order: BitOrder,
-    ) -> ValidationResult<()> {
+impl<const MSB: bool> Huffman<MSB> {
+    fn rebuild(&mut self, lengths: &[u8], max_allowed: usize) -> ValidationResult<()> {
         debug_assert!(lengths.len() <= 1 << (u16::BITS - u32::from(HUFFMAN_LENGTH_BITS)));
-        let mut counts = [0u16; 24];
-        let mut max_len = 0usize;
+        let mut counts = [0u16; MAX_CODE_BITS + 1];
+        let mut max_len = 0;
         for &length in lengths {
-            let length = usize::from(length);
-            if length > max_allowed || length >= counts.len() {
+            let len = usize::from(length);
+            if len > max_allowed || len >= counts.len() {
                 return invalid("invalid_huffman_code_length");
             }
-            if length > 0 {
-                counts[length] += 1;
-                max_len = max_len.max(length);
-            }
+            counts[len] += 1;
+            max_len = max_len.max(len);
         }
         if max_len == 0 {
             return invalid("empty_huffman_tree");
         }
-        let mut left = 1i32;
-        for &count in counts.iter().take(max_len + 1).skip(1) {
-            left = (left << 1) - i32::from(count);
-            if left < 0 {
+        self.lookup_bits = HUFFMAN_LOOKUP_BITS.min(max_len as u8);
+        let width = self.lookup_bits;
+        self.range_count = 0;
+        let prefix_len = 1usize << width;
+        let mut total = prefix_len;
+        let mut next = [0u32; MAX_CODE_BITS + 1];
+        let mut code = 0u32;
+        for length in 1..=max_len {
+            code <<= 1;
+            let count = u32::from(counts[length]);
+            if code + count > 1 << length {
                 return invalid("oversubscribed_huffman_tree");
             }
-        }
-        let mut first_code = [0u32; 24];
-        let mut first_symbol = [0usize; 24];
-        let mut code = 0u32;
-        let mut symbol_index = 0usize;
-        for length in 1..=max_len {
-            code = (code + u32::from(counts[length - 1])) << 1;
-            first_code[length] = code;
-            first_symbol[length] = symbol_index;
-            symbol_index += usize::from(counts[length]);
-        }
-        // Place each symbol at the next position for its length in one pass.
-        self.symbols.clear();
-        self.symbols.resize(symbol_index, 0);
-        let mut next_symbol = first_symbol;
-        for (symbol, &length) in lengths.iter().enumerate() {
-            if length != 0 {
-                let slot = &mut next_symbol[usize::from(length)];
-                self.symbols[*slot] = symbol as u16;
-                *slot += 1;
+            // The same counters assign canonical codes for prefix entries
+            // and dense symbol indices for the remaining lengths.
+            if length <= usize::from(width) {
+                next[length] = code;
+            } else if count != 0 {
+                next[length] = total as u32;
+                self.ranges[usize::from(self.range_count)] = CodeRange {
+                    first: code,
+                    end: code + count,
+                    offset: total as u16,
+                    length: length as u8,
+                };
+                self.range_count += 1;
+                total += count as usize;
             }
+            code += count;
         }
-        // BZip2's fixed prefix removes a variable shift from each symbol.
-        // Each entry stores the full symbol and its code length in 16 bits.
-        let lookup_bits = match order {
-            BitOrder::Msb => HUFFMAN_LOOKUP_BITS,
-            BitOrder::Lsb => HUFFMAN_LOOKUP_BITS.min(max_len as u8),
-        };
-        self.lookup.clear();
-        self.lookup.resize(1usize << lookup_bits, 0);
-        for length in 1..=usize::from(lookup_bits) {
-            for index in 0..usize::from(counts[length]) {
-                let code = first_code[length] + index as u32;
-                let symbol = self.symbols[first_symbol[length] + index];
-                let entry = (symbol << HUFFMAN_LENGTH_BITS) | length as u16;
-                let suffix_bits = usize::from(lookup_bits) - length;
-                match order {
-                    BitOrder::Msb => {
-                        let first = (code as usize) << suffix_bits;
-                        self.lookup[first..first + (1 << suffix_bits)].fill(entry);
-                    }
-                    BitOrder::Lsb => {
-                        let first = code.reverse_bits() >> (u32::BITS - length as u32);
-                        for slot in self
-                            .lookup
-                            .iter_mut()
-                            .skip(first as usize)
-                            .step_by(1 << length)
-                        {
-                            *slot = entry;
-                        }
-                    }
+        let lookup = self.lookup.to_mut();
+        lookup.clear();
+        // Keep long symbols directly after the prefix entries and reuse
+        // this allocation for all blocks and members of the stream.
+        if total > lookup.capacity() && total > prefix_len {
+            // One slot per alphabet symbol is sufficient for any code lengths.
+            lookup.reserve_exact(prefix_len + lengths.len() - usize::from(counts[0]));
+        }
+        lookup.resize(total, 0);
+        for (symbol, &length) in lengths.iter().enumerate() {
+            if length == 0 {
+                continue;
+            }
+            let slot = &mut next[usize::from(length)];
+            let index = *slot;
+            *slot += 1;
+            if length > width {
+                lookup[index as usize] = symbol as u16;
+                continue;
+            }
+            let entry = ((symbol as u16) << HUFFMAN_LENGTH_BITS) | u16::from(length);
+            if MSB {
+                let suffix = width - length;
+                let first = (index as usize) << suffix;
+                lookup[first..first + (1 << suffix)].fill(entry);
+            } else {
+                let first = index.reverse_bits() >> (u32::BITS - u32::from(length));
+                for slot in lookup[..prefix_len]
+                    .iter_mut()
+                    .skip(first as usize)
+                    .step_by(1 << length)
+                {
+                    *slot = entry;
                 }
             }
         }
-        self.counts = counts;
-        self.first_code = first_code;
-        self.first_symbol = first_symbol;
-        self.max_len = max_len;
-        self.lookup_bits = lookup_bits;
         Ok(())
     }
 
-    fn lsb(&self) -> LsbHuffman<'_> {
-        LsbHuffman {
-            counts: &self.counts,
-            first_code: &self.first_code,
-            first_symbol: &self.first_symbol,
-            symbols: &self.symbols,
-            max_len: self.max_len,
-            lookup: &self.lookup,
-            lookup_bits: self.lookup_bits,
-        }
-    }
-
-    fn decode_lsb(&self, bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>) -> ValidationResult<u16> {
-        self.lsb().decode(bits)
-    }
-
     #[inline(always)]
-    fn decode_msb(&self, bits: &mut MsbBits<'_, '_>) -> ValidationResult<u16> {
-        const LOOKUP_BITS: u8 = HUFFMAN_LOOKUP_BITS;
-        if bits.count < LOOKUP_BITS {
-            bits.fill_available(LOOKUP_BITS)?;
-            if bits.count < LOOKUP_BITS {
-                return self.decode_msb_long(bits, 0, 0);
-            }
+    fn decode(&self, bits: &mut Bits<'_, '_, MSB, impl AsRef<[u8]>>) -> ValidationResult<u16> {
+        let width = self.lookup_bits;
+        if width == 0 {
+            return invalid("empty_huffman_tree");
         }
-        let code = bits.peek(LOOKUP_BITS);
-        let entry = self.lookup[code as usize];
-        if entry != 0 {
-            bits.consume((entry & HUFFMAN_LENGTH_MASK) as u8);
+        bits.fill_available(width)?;
+        // At EOF unused accumulator bits are zero. Only accept a lookup
+        // result if every bit of the code was actually in the input.
+        let entry = self.lookup[bits.peek(width) as usize];
+        let length = (entry & HUFFMAN_LENGTH_MASK) as u8;
+        if length != 0 && length <= bits.count {
+            bits.consume(length);
             return Ok(entry >> HUFFMAN_LENGTH_BITS);
         }
-        // An empty lookup slot rules out every shorter canonical code.
-        bits.consume(LOOKUP_BITS);
-        self.decode_msb_long(bits, code, usize::from(LOOKUP_BITS))
+        self.decode_long(bits)
     }
 
     #[cold]
-    fn decode_msb_long(
-        &self,
-        bits: &mut MsbBits<'_, '_>,
-        mut code: u32,
-        matched_bits: usize,
-    ) -> ValidationResult<u16> {
-        for length in matched_bits + 1..=self.max_len {
-            code = (code << 1) | bits.read(1)?;
-            let first = self.first_code[length];
-            let count = u32::from(self.counts[length]);
-            if code >= first && code - first < count {
-                return Ok(self.symbols[self.first_symbol[length] + (code - first) as usize]);
+    fn decode_long(&self, bits: &mut Bits<'_, '_, MSB, impl AsRef<[u8]>>) -> ValidationResult<u16> {
+        if bits.count < self.lookup_bits {
+            return invalid("unexpected_end_of_stream");
+        }
+        for group in &self.ranges[..usize::from(self.range_count)] {
+            bits.fill_available(group.length)?;
+            if bits.count < group.length {
+                return invalid("unexpected_end_of_stream");
             }
-        }
-        invalid("invalid_huffman_symbol")
-    }
-}
-
-impl LsbHuffman<'_> {
-    fn decode(&self, bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>) -> ValidationResult<u16> {
-        if self.max_len == 0 {
-            return invalid("empty_huffman_tree");
-        }
-        bits.fill_available(self.lookup_bits)?;
-        if bits.count >= self.lookup_bits {
-            let entry = self.lookup[(bits.bits & ((1u64 << self.lookup_bits) - 1)) as usize];
-            if entry != 0 {
-                let length = (entry & HUFFMAN_LENGTH_MASK) as u8;
-                bits.bits >>= length;
-                bits.count -= length;
-                return Ok(entry >> HUFFMAN_LENGTH_BITS);
-            }
-        }
-        let mut code = 0u32;
-        for length in 1..=self.max_len {
-            code = (code << 1) | bits.read(1)?;
-            let first = self.first_code[length];
-            let count = u32::from(self.counts[length]);
-            if code >= first && code - first < count {
-                return Ok(self.symbols[self.first_symbol[length] + (code - first) as usize]);
+            let code = if MSB {
+                bits.peek(group.length)
+            } else {
+                (bits.bits as u32).reverse_bits() >> (32 - group.length)
+            };
+            if code >= group.first && code < group.end {
+                bits.consume(group.length);
+                return Ok(self.lookup[usize::from(group.offset) + (code - group.first) as usize]);
             }
         }
         invalid("invalid_huffman_symbol")
@@ -537,24 +464,6 @@ impl LsbHuffman<'_> {
 // RFC 1951 fixed codes are input-independent protocol constants. Generate
 // their lookup entries at compile time and use the same LSB decoder as dynamic
 // tables, including its short-code fallback at the physical end of a stream.
-const fn fixed_literal_symbols() -> [u16; 288] {
-    let mut symbols = [0; 288];
-    let mut i = 0;
-    while i < symbols.len() {
-        symbols[i] = if i < 24 {
-            256 + i as u16
-        } else if i < 168 {
-            (i - 24) as u16
-        } else if i < 176 {
-            280 + (i - 168) as u16
-        } else {
-            144 + (i - 176) as u16
-        };
-        i += 1;
-    }
-    symbols
-}
-
 const fn fixed_lookup<const N: usize>(distance: bool) -> [u16; N] {
     let mut entries = [0; N];
     let mut i = 0;
@@ -579,42 +488,29 @@ const fn fixed_lookup<const N: usize>(distance: bool) -> [u16; N] {
     entries
 }
 
-const FIXED_LITERAL_SYMBOLS: [u16; 288] = fixed_literal_symbols();
-const FIXED_LITERAL_LOOKUP: [u16; 512] = fixed_lookup::<512>(false);
-const FIXED_DISTANCE_LOOKUP: [u16; 32] = fixed_lookup::<32>(true);
-const FIXED_LITERAL_TREE: LsbHuffman<'static> = LsbHuffman {
-    counts: &[
-        0, 0, 0, 0, 0, 0, 0, 24, 152, 112, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ],
-    first_code: &[
-        0, 0, 0, 0, 0, 0, 0, 0, 48, 400, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ],
-    first_symbol: &[
-        0, 0, 0, 0, 0, 0, 0, 0, 24, 176, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ],
-    symbols: &FIXED_LITERAL_SYMBOLS,
-    max_len: 9,
-    lookup: &FIXED_LITERAL_LOOKUP,
-    lookup_bits: 9,
-};
-const FIXED_DISTANCE_TREE: LsbHuffman<'static> = LsbHuffman {
-    counts: &[
-        0, 0, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ],
-    first_code: &[0; 24],
-    first_symbol: &[0; 24],
-    symbols: &[
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31,
-    ],
-    max_len: 5,
-    lookup: &FIXED_DISTANCE_LOOKUP,
-    lookup_bits: 5,
-};
+const fn fixed_tree(lookup: &'static [u16], lookup_bits: u8) -> Huffman<false> {
+    Huffman {
+        lookup: Cow::Borrowed(lookup),
+        lookup_bits,
+        ranges: [CodeRange {
+            first: 0,
+            end: 0,
+            offset: 0,
+            length: 0,
+        }; LONG_CODE_LENGTHS],
+        range_count: 0,
+    }
+}
+static FIXED_LITERAL_TREE: Huffman<false> = fixed_tree(&fixed_lookup::<512>(false), 9);
+static FIXED_DISTANCE_TREE: Huffman<false> = fixed_tree(&fixed_lookup::<32>(true), 5);
+
+// Reuse the literal, distance and code-length tables throughout one scan.
+type DeflateTables = [Huffman<false>; 3];
 
 fn dynamic_deflate_trees(
     bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>,
-) -> ValidationResult<(Huffman, Huffman)> {
+    [literal, distance, code]: &mut DeflateTables,
+) -> ValidationResult<()> {
     let literal_count = bits.read(5)? as usize + 257;
     let distance_count = bits.read(5)? as usize + 1;
     let code_count = bits.read(4)? as usize + 4;
@@ -625,55 +521,45 @@ fn dynamic_deflate_trees(
         16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
     ];
     let mut code_lengths = [0u8; 19];
-    for index in 0..code_count {
-        code_lengths[ORDER[index]] = bits.read(3)? as u8;
+    for &slot in &ORDER[..code_count] {
+        code_lengths[slot] = bits.read(3)? as u8;
     }
-    let code_tree = Huffman::new(&code_lengths, 7, BitOrder::Lsb)?;
+    code.rebuild(&code_lengths, 7)?;
     let total = literal_count + distance_count;
-    let mut lengths = Vec::with_capacity(total);
-    while lengths.len() < total {
-        match code_tree.decode_lsb(bits)? {
-            value @ 0..=15 => lengths.push(value as u8),
-            16 => {
-                let previous = *lengths.last().ok_or(ValidationError::Invalid(
-                    "deflate_repeat_without_previous_length",
-                ))?;
-                let repeat = bits.read(2)? as usize + 3;
-                if lengths.len() + repeat > total {
-                    return invalid("deflate_code_length_repeat_overflow");
-                }
-                lengths.extend(std::iter::repeat(previous).take(repeat));
-            }
-            17 => {
-                let repeat = bits.read(3)? as usize + 3;
-                if lengths.len() + repeat > total {
-                    return invalid("deflate_zero_repeat_overflow");
-                }
-                lengths.extend(std::iter::repeat(0).take(repeat));
-            }
-            18 => {
-                let repeat = bits.read(7)? as usize + 11;
-                if lengths.len() + repeat > total {
-                    return invalid("deflate_zero_repeat_overflow");
-                }
-                lengths.extend(std::iter::repeat(0).take(repeat));
-            }
+    let mut lengths = [0u8; 286 + 32];
+    let mut pos = 0;
+    while pos < total {
+        let symbol = code.decode(bits)?;
+        let (value, count) = match symbol {
+            0..=15 => (symbol as u8, 1),
+            16 if pos == 0 => return invalid("deflate_repeat_without_previous_length"),
+            16 => (lengths[pos - 1], bits.read(2)? as usize + 3),
+            17 => (0, bits.read(3)? as usize + 3),
+            18 => (0, bits.read(7)? as usize + 11),
             _ => return invalid("invalid_deflate_code_length_symbol"),
+        };
+        if pos + count > total {
+            return invalid(if symbol == 16 {
+                "deflate_code_length_repeat_overflow"
+            } else {
+                "deflate_zero_repeat_overflow"
+            });
         }
+        lengths[pos..pos + count].fill(value);
+        pos += count;
     }
     if lengths[256] == 0 {
         return invalid("deflate_end_code_missing");
     }
-    Ok((
-        Huffman::new(&lengths[..literal_count], 15, BitOrder::Lsb)?,
-        // A literal-only block may have no distance codes. Trying to decode
-        // a match through the empty tree still fails in the shared decoder.
-        if lengths[literal_count..].iter().all(|&length| length == 0) {
-            Huffman::default()
-        } else {
-            Huffman::new(&lengths[literal_count..], 15, BitOrder::Lsb)?
-        },
-    ))
+    literal.rebuild(&lengths[..literal_count], 15)?;
+    let distances = &lengths[literal_count..total];
+    if distances.iter().all(|&len| len == 0) {
+        // No matches allowed in this block. Invalidate any previous tree.
+        distance.lookup_bits = 0;
+    } else {
+        distance.rebuild(distances, 15)?;
+    }
+    Ok(())
 }
 
 const LENGTH_BASE: [u16; 29] = [
@@ -692,8 +578,6 @@ const DIST_EXTRA: [u8; 30] = [
     13,
 ];
 
-const DEFLATE_WINDOW_SIZE: u64 = 32 * 1024;
-
 fn add_decoded_size(size: u64, count: u64) -> ValidationResult<u64> {
     size.checked_add(count)
         .ok_or(ValidationError::Invalid("decoded_size_overflow"))
@@ -708,23 +592,26 @@ fn stored_deflate_length(header: &[u8; 4]) -> ValidationResult<u16> {
     Ok(length)
 }
 
-fn parse_deflate(bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>) -> ValidationResult<u64> {
+fn parse_deflate(
+    bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>,
+    tables: &mut DeflateTables,
+) -> ValidationResult<u64> {
     let mut decoded_size = 0u64;
     loop {
-        let final_block = bits.read(1)? != 0;
-        let block_type = bits.read(2)?;
+        let header = bits.read(3)?;
+        let final_block = header & 1 != 0;
+        let block_type = header >> 1;
         if block_type == 0 {
             bits.align_byte();
             let length = u64::from(stored_deflate_length(&bits.cursor.read_array()?)?);
             bits.cursor.skip(length)?;
             decoded_size = add_decoded_size(decoded_size, length)?;
         } else if block_type == 1 || block_type == 2 {
-            let dynamic_trees;
             let (literal_tree, distance_tree) = if block_type == 1 {
-                (FIXED_LITERAL_TREE, FIXED_DISTANCE_TREE)
+                (&FIXED_LITERAL_TREE, &FIXED_DISTANCE_TREE)
             } else {
-                dynamic_trees = dynamic_deflate_trees(bits)?;
-                (dynamic_trees.0.lsb(), dynamic_trees.1.lsb())
+                dynamic_deflate_trees(bits, tables)?;
+                (&tables[0], &tables[1])
             };
             loop {
                 let count = match literal_tree.decode(bits)? {
@@ -740,7 +627,8 @@ fn parse_deflate(bits: &mut LsbBits<'_, '_, impl AsRef<[u8]>>) -> ValidationResu
                         }
                         let distance = u64::from(DIST_BASE[distance_symbol])
                             + u64::from(bits.read(DIST_EXTRA[distance_symbol])?);
-                        if distance > decoded_size.min(DEFLATE_WINDOW_SIZE) {
+                        // A valid distance symbol and its extra bits encode at most 32768.
+                        if distance > decoded_size {
                             return invalid("deflate_distance_out_of_range");
                         }
                         length
@@ -976,10 +864,11 @@ pub(crate) fn validate_gzip_structure(
     let mut read = |offset, count| reader.read_cached_at(offset, count);
     let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
     let mut decoded_size = 0u64;
+    let mut tables = DeflateTables::default();
     while cursor.next_member::<3>(prefix.start, |head| head == GZIP_MAGIC)? {
         visit(cursor.position())?;
         read_gzip_header(&mut cursor)?;
-        let member_size = parse_deflate(&mut LsbBits::new(&mut cursor))?;
+        let member_size = parse_deflate(&mut LsbBits::new(&mut cursor), &mut tables)?;
         let trailer = cursor.read_array::<8>()?;
         let stored_size = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
         if stored_size != member_size as u32 {
@@ -1043,19 +932,12 @@ pub(crate) fn validate_bzip2_identity(prefix: &[u8], file_size: u64) -> Validati
             invalid("bzip2_combined_crc_mismatch")
         };
     }
-    let mut position = 14 * 8;
-    let (orig_ptr, n_in_use, group_count, selector_count) = read_bzip2_block_header(|count| {
-        let end = position + usize::from(count);
-        if end > prefix.len() * 8 {
-            return invalid("unexpected_end_of_stream");
-        }
-        let mut value = 0;
-        for bit in position..end {
-            value = (value << 1) | u32::from((prefix[bit / 8] >> (7 - bit % 8)) & 1);
-        }
-        position = end;
-        Ok(value)
-    })?;
+    // Use the same bit reader as the full walk, bounded to the existing prefix.
+    let mut no_more = |_, _| Ok(&[][..]);
+    let mut cursor = ByteCursor::new(&mut no_more, 14, prefix.len() as u64, &prefix[14..]);
+    let mut bits = MsbBits::new(&mut cursor);
+    let (orig_ptr, n_in_use, group_count, selector_count) = read_bzip2_block_header(&mut bits)?;
+    let position = bits.cursor.position() as usize * 8 - usize::from(bits.count);
     if orig_ptr >= block_limit {
         return invalid("bzip2_orig_ptr_out_of_range");
     }
@@ -1070,22 +952,22 @@ pub(crate) fn validate_bzip2_identity(prefix: &[u8], file_size: u64) -> Validati
 }
 
 fn read_bzip2_block_header(
-    mut read: impl FnMut(u8) -> ValidationResult<u32>,
+    bits: &mut MsbBits<'_, '_, impl AsRef<[u8]>>,
 ) -> ValidationResult<(usize, usize, usize, usize)> {
-    let _randomized = read(1)?;
-    let orig_ptr = read(24)? as usize;
-    let in_use16 = read(16)?;
+    let _randomized = bits.read(1)?;
+    let orig_ptr = bits.read(24)? as usize;
+    let in_use16 = bits.read(16)?;
     let mut n_in_use = 0usize;
     for group in 0..16 {
         if in_use16 & (1 << (15 - group)) != 0 {
-            n_in_use += read(16)?.count_ones() as usize;
+            n_in_use += bits.read(16)?.count_ones() as usize;
         }
     }
     if n_in_use == 0 {
         return invalid("bzip2_empty_symbol_map");
     }
-    let group_count = read(3)? as usize;
-    let selector_count = read(15)? as usize;
+    let group_count = bits.read(3)? as usize;
+    let selector_count = bits.read(15)? as usize;
     if !(2..=6).contains(&group_count) || selector_count == 0 {
         return invalid("bzip2_huffman_counts_invalid");
     }
@@ -1102,7 +984,7 @@ pub(crate) fn validate_bzip2_structure(
     let mut read = |offset, count| reader.read_cached_at(offset, count);
     let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
     let mut selectors = Vec::new();
-    let mut tables: [Huffman; 6] = std::array::from_fn(|_| Huffman::default());
+    let mut tables: [Huffman<true>; 6] = Default::default();
     let mut lengths = [0u8; 258];
     while cursor.next_member(prefix.start, |head| bzip2_header_block_limit(head).is_ok())? {
         visit(cursor.position())?;
@@ -1123,7 +1005,7 @@ pub(crate) fn validate_bzip2_structure(
             let block_crc = bits.read(32)?;
             combined_crc = combined_crc.rotate_left(1) ^ block_crc;
             let (orig_ptr, n_in_use, group_count, selector_count) =
-                read_bzip2_block_header(|count| bits.read(count))?;
+                read_bzip2_block_header(&mut bits)?;
             let alpha_size = n_in_use + 2;
             // bzip2 1.0.8 and 7-Zip consume extra selector records emitted
             // by lbzip2. At most 18,002 can be used by a 900 KB block.
@@ -1162,7 +1044,7 @@ pub(crate) fn validate_bzip2_structure(
                     }
                     *length = current as u8;
                 }
-                table.rebuild(lengths, 20, BitOrder::Msb)?;
+                table.rebuild(lengths, 20)?;
             }
 
             let eob = (n_in_use + 1) as u16;
@@ -1174,18 +1056,16 @@ pub(crate) fn validate_bzip2_structure(
                 for &selector in &selectors {
                     let table = &tables[usize::from(selector)];
                     for _ in 0..50 {
-                        let symbol = table.decode_msb(&mut bits)?;
-                        if symbol <= 1 {
-                            // Charge each run symbol immediately. Prior symbols
-                            // bounded nblock, and weight never exceeds nblock + 1.
-                            nblock += weight << symbol;
-                            weight <<= 1;
-                        } else if symbol == eob {
+                        let symbol = table.decode(&mut bits)?;
+                        if symbol == eob {
                             break 'symbols;
-                        } else {
-                            weight = 1;
-                            nblock += 1;
                         }
+                        // RUNA adds the current weight, RUNB its double.
+                        // Other symbols add one and reset the weight. Prior
+                        // symbols bounded nblock, so weight <= nblock + 1.
+                        let next_weight = if symbol <= 1 { weight << 1 } else { 1 };
+                        nblock += if symbol == 0 { weight } else { next_weight };
+                        weight = next_weight;
                         if nblock > block_limit {
                             return invalid("bzip2_block_size_exceeded");
                         }

@@ -1,5 +1,6 @@
 ; LzmaDecOpt.asm -- ASM version of LzmaDec_DecodeReal_3() function
 ; 2024-06-18: Igor Pavlov : Public domain
+; SunPack modifications recorded on 2027-01-01.
 ;
 ; 3 - is the code compatibility version of LzmaDec_DecodeReal_*()
 ; function for check at link time.
@@ -1010,6 +1011,9 @@ copy_match:
 
         ; const Byte *lim = dest + curLen;
         add     t0_R, dic
+        cmp     cnt, 8
+        ja      copy_long
+copy_short:
         movzx   sym, byte ptr[t0_R]
         add     t0_R, cnt_R
         neg     cnt_R
@@ -1233,6 +1237,23 @@ spec_loop:
         
         jmp     decode_dist_end
 
+
+; One word must fit in the history distance. Forward loads then see the
+; previous store even if the match overlaps. Leave 1..8 bytes to copy_common
+; for the last literal context, without reading or writing beyond the match.
+copy_long:
+        cmp     LOC rep0, 8
+        jb      copy_short
+        add     t0_R, cnt_R
+        neg     cnt_R
+@@:
+        mov     sym_R, [cnt_R + t0_R]
+        mov     [cnt_R + dicPos], sym_R
+        add     cnt_R, 8
+        cmp     cnt_R, -8
+        jl      @b
+        movzx   sym, byte ptr[cnt_R + t0_R]
+        jmp     copy_common
 
 ; ---------- COPY MATCH CROSS ----------
 copy_match_cross:

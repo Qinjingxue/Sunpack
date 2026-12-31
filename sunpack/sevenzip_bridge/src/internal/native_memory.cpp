@@ -1,4 +1,5 @@
 #include "native_memory.hpp"
+#include "native_cpu_budget.hpp"
 #include <Psapi.h>
 #include <algorithm>
 #include <limits>
@@ -13,7 +14,7 @@ struct BookkeepingScope {
     BookkeepingScope() { bookkeeping = true; }
     ~BookkeepingScope() { bookkeeping = false; }
 };
-struct Allocation { sunpack::sevenzip::NativeMemoryJob *job; std::size_t size; };
+struct Allocation { sunpack::sevenzip::NativeMemoryJob *job; std::size_t size, borrowed; };
 std::atomic<bool> allocations_ready{false};
 std::mutex allocations_mutex;
 std::unordered_map<void *, Allocation> allocations;
@@ -40,6 +41,7 @@ std::int64_t difference(std::uint64_t a, std::uint64_t b) noexcept {
 }
 
 namespace sunpack::sevenzip {
+using Workspace = NativeMemoryJob::Workspace;
 std::int64_t NativeMemoryManager::query_windows(std::uint64_t reserve) noexcept {
     MEMORYSTATUSEX memory{sizeof(memory)};
     if (!GlobalMemoryStatusEx(&memory)) return INT64_MAX;
@@ -68,8 +70,9 @@ NativeMemoryManager::NativeMemoryManager(std::uint64_t reserve, std::function<vo
 #ifdef SUP7Z_DEBUG
                                          , Query query
 #endif
-    )
+                                         , std::size_t cpu_credits)
     : reserve_bytes_(reserve),
+      optional_limit_(workspace_bytes(cpu_credits ? cpu_credits - 1 : 0)),
       recovery_margin_(static_cast<std::int64_t>((std::min)(reserve, small_workspace_bytes_per_credit))),
       reclaim_(std::move(reclaim))
 #ifdef SUP7Z_DEBUG
@@ -138,6 +141,7 @@ void NativeMemoryManager::begin(NativeMemoryJob &job) {
     job.failed_headroom = -1;
     job.retry_headroom = INT64_MAX;
     if (!job.revoked.load(std::memory_order_acquire)) {
+        job.workspace = Workspace::Normal;
         job.required = 0;
         job.retry_floor = 0;
     }
@@ -151,6 +155,14 @@ void NativeMemoryManager::begin(NativeMemoryJob &job) {
 void NativeMemoryManager::end(NativeMemoryJob &job) {
     std::lock_guard<std::mutex> lock(mutex_);
     job.running = false;
+    if (job.workspace == Workspace::Expanded && job.revoked.load(std::memory_order_relaxed)) {
+        // Concurrent dictionaries may never fit together. Retry without the
+        // optional work, keeping the largest mandatory allocation as a floor.
+        // A subsequent failure in this mode retains the full recovery gates.
+        job.workspace = Workspace::Compact;
+        job.required = job.retry_floor;
+        job.failed_headroom = -1;
+    }
     set_admission_locked(job, 0);
     job.wake = {};
     if (job.manager_index != SIZE_MAX) {
@@ -198,11 +210,14 @@ void *NativeMemoryManager::allocate(NativeMemoryJob &job, std::size_t size, bool
                                     void *commit_address) noexcept {
     try {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (job.revoked.load(std::memory_order_acquire)) return nullptr;
+        if (job.revoked.load(std::memory_order_acquire) || (optional && !job.may_expand())) return nullptr;
         const auto wanted = commitment(size);
+        // A run of small blocks may open many lanes before a large block
+        // arrives. Enforce the shared ceiling on actual, page-rounded growth.
+        if (optional && wanted > optional_limit_ - optional_bytes_) return nullptr;
         const auto total = wanted > UINT64_MAX - job.committed ? UINT64_MAX : job.committed + wanted;
         if (!optional) job.peak = (std::max)(job.peak, total);
-        const auto credit = (std::min)(wanted, job.admission);
+        const auto credit = optional ? 0 : (std::min)(wanted, job.admission);
         const auto unreserved = wanted - credit;
         const auto fits = [&](std::int64_t room) {
             // A funded mandatory allocation can finish rebuilding within the
@@ -251,16 +266,20 @@ void *NativeMemoryManager::allocate(NativeMemoryJob &job, std::size_t size, bool
             try {
                 std::lock_guard<std::mutex> allocation_lock(allocations_mutex);
                 BookkeepingScope bookkeeping_scope;
-                allocations.emplace(result, Allocation{&job, size});
+                allocations.emplace(result, Allocation{&job, size, optional ? wanted : 0});
             } catch (...) { VirtualFree(result, 0, MEM_RELEASE); throw; }
         }
         set_admission_locked(job, job.admission - credit);
         job.committed += wanted;
-        if (optional) job.peak = (std::max)(job.peak, total);
+        if (optional) {
+            job.workspace = Workspace::Expanded;
+            optional_bytes_ += wanted;
+            job.peak = (std::max)(job.peak, total);
+        }
         else if (job.retry_floor && wanted >= job.retry_floor && !job.denied.load(std::memory_order_relaxed))
             job.retry_floor = 0;
         cached_headroom_ -= static_cast<std::int64_t>(wanted);
-        if (job.admission && job.committed >= job.required) {
+        if (!optional && job.admission && job.committed >= job.required) {
             // The observed dictionary workspace is now funded. Reconcile the
             // small allocations made while rebuilding it, then return the
             // temporary cushion so it cannot suppress useful concurrency.
@@ -270,13 +289,29 @@ void *NativeMemoryManager::allocate(NativeMemoryJob &job, std::size_t size, bool
         return result;
     } catch (...) { if (!optional) retry(job); return nullptr; }
 }
-void NativeMemoryManager::released(NativeMemoryJob &job, void *address, std::size_t size) noexcept {
+std::size_t NativeMemoryManager::parallel_budget(NativeMemoryJob &job, std::size_t free_credits) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (job.revoked.load(std::memory_order_acquire) || !job.may_expand()) return 0;
+    // Size speculative growth by the worker's still-idle CPU workspaces. The
+    // OS reserve and all replay admissions remain intact. The actual allocations
+    // are charged independently, so concurrent decisions cannot spend OS room twice.
+    const auto room = sample_locked();
+    const auto capacity = (std::min)(optional_limit_, workspace_bytes(free_credits));
+    if (room <= 0 || optional_bytes_ >= capacity) return 0;
+    return static_cast<std::size_t>((std::min)(capacity - optional_bytes_, static_cast<std::uint64_t>(room)));
+}
+void NativeMemoryManager::consume_history(SunpackMemoryReservation &history) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    optional_bytes_ -= std::exchange(history.borrowed, 0);
+}
+void NativeMemoryManager::released(NativeMemoryJob &job, void *address, std::size_t size, std::size_t borrowed) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     // Keep the OS release and ledger refund indivisible with respect to a
     // fresh sample; otherwise an intervening query could refund it twice.
     if (!VirtualFree(address, 0, MEM_RELEASE)) return;
     const auto bytes = commitment(size);
     job.committed -= bytes;
+    optional_bytes_ -= borrowed;
     cached_headroom_ += static_cast<std::int64_t>(bytes);
     // A refund needs an immediate recheck only for parked jobs or live pressure.
     if (!waiters_.empty() || cached_headroom_ < static_cast<std::int64_t>(reserved_bytes_))
@@ -286,11 +321,14 @@ bool NativeMemoryManager::may_start_thread(NativeMemoryJob &job, bool optional,
                                            std::size_t optional_headroom) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (job.revoked.load(std::memory_order_acquire)) return false;
-    if (optional_headroom) {
+    if (optional) {
         // Pool threads can outlive this attempt. Never fund them from a
         // decoder's admission or turn an optional denial into a retry.
-        if (job.denied.load(std::memory_order_acquire)) return false;
-        if (can_fit(sample_locked(true), optional_headroom)) return true;
+        if (!job.may_expand()) return false;
+        if (can_fit(sample_locked(optional_headroom != 0), optional_headroom)) {
+            job.workspace = Workspace::Expanded;
+            return true;
+        }
         reclaim_requested_ = true;
         SetEvent(change_);
         return false;
@@ -298,7 +336,6 @@ bool NativeMemoryManager::may_start_thread(NativeMemoryJob &job, bool optional,
     auto headroom = sample_locked();
     if (headroom + static_cast<std::int64_t>(job.admission) < 0) headroom = sample_locked(true);
     if (headroom + static_cast<std::int64_t>(job.admission) >= 0) return true;
-    if (optional) return false;
     // No per-thread memory accounting. Avoid entering the Windows loader while
     // already under pressure; its initial stack growth cannot run our callbacks.
     job.denied.store(true, std::memory_order_release);
@@ -369,7 +406,7 @@ void NativeMemoryManager::monitor() {
                     else if (job->running && job->committed && (!victim || victim->committed < job->committed)) victim = job;
                 }
                 if (victim && retiring < static_cast<std::uint64_t>(-(headroom + recovery_margin_))) {
-                    failed_locked(*victim, victim->committed, headroom);
+                    failed_locked(*victim, victim->peak, headroom);
                     revoke_locked(*victim);
                 }
             }
@@ -477,6 +514,45 @@ int sunpack_memory_may_start_thread(void *value) {
     auto *job = static_cast<sunpack::sevenzip::NativeMemoryJob *>(value);
     return !job || job->owner.may_start_thread(*job);
 }
+int sunpack_memory_can_borrow(size_t size) {
+    return sunpack::sevenzip::native_current_job_allows_parallelism(size);
+}
+size_t sunpack_decoder_cache_share(unsigned streams) {
+    // A stream can migrate between cache domains. Do not sum the capacities
+    // of unrelated processor groups or assume that workers are pinned.
+    static const size_t cache = []() noexcept -> size_t {
+        DWORD bytes = 0;
+        GetLogicalProcessorInformationEx(RelationCache, nullptr, &bytes);
+        if (!bytes) return 0;
+        std::unique_ptr<BYTE[]> data(new (std::nothrow) BYTE[bytes]);
+        if (!data || !GetLogicalProcessorInformationEx(RelationCache,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(data.get()), &bytes))
+            return 0;
+        size_t smallest = SIZE_MAX;
+        for (size_t offset = 0; offset < bytes;) {
+            constexpr size_t minimum = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) +
+                                       sizeof(CACHE_RELATIONSHIP);
+            if (bytes - offset < minimum) return 0;
+            const auto &entry = *reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *>(data.get() + offset);
+            if (entry.Size < minimum || entry.Size > bytes - offset) return 0;
+            const auto &c = entry.Cache;
+            if (c.Level == 3 && (c.Type == CacheUnified || c.Type == CacheData) &&
+                c.CacheSize && c.CacheSize != MAXDWORD)
+                smallest = (std::min)(smallest, static_cast<size_t>(c.CacheSize));
+            offset += entry.Size;
+        }
+        return smallest == SIZE_MAX ? 0 : smallest;
+    }();
+    return cache && streams ? cache / streams
+                            : sunpack::sevenzip::NativeMemoryManager::small_workspace_bytes_per_credit;
+}
+size_t sunpack_memory_parallel_budget(void *cpu_context) {
+    auto *job = sunpack::sevenzip::current_native_memory_job();
+    auto *cpu = static_cast<sunpack::sevenzip::NativeCpuJobContext *>(cpu_context);
+    if (!job || !cpu) return SIZE_MAX;
+    const auto free = cpu->available_credits();
+    return free ? job->owner.parallel_budget(*job, free) : 0;
+}
 void *sunpack_memory_alloc(size_t size) {
     auto *job = static_cast<sunpack::sevenzip::NativeMemoryJob *>(context);
     return job ? job->owner.allocate(*job, size) : nullptr;
@@ -488,20 +564,42 @@ void *sunpack_memory_try_alloc(size_t size) {
 static int reserve_memory(SunpackMemoryReservation *reservation, size_t size) {
     void *base = VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS);
     if (!base) return 0;
-    *reservation = {base, sunpack_memory_current_context(), 0};
+    *reservation = {base, sunpack_memory_current_context(), 0, 0};
     return 1;
 }
-static int commit_memory(SunpackMemoryReservation *reservation, void *address, size_t size) {
+static int commit_range(SunpackMemoryReservation *reservation, void *address, size_t size, bool optional) {
     auto *job = static_cast<sunpack::sevenzip::NativeMemoryJob *>(reservation->owner);
-    void *result = job ? job->owner.allocate(*job, size, false, address)
+    void *result = job ? job->owner.allocate(*job, size, optional, address)
                        : VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE);
     if (!result) return 0;
     reservation->committed += size;
+    if (optional) reservation->borrowed += commitment(size);
     return 1;
+}
+static int commit_memory(SunpackMemoryReservation *reservation, void *address, size_t size) {
+    return commit_range(reservation, address, size, false);
+}
+int sunpack_memory_extend(SunpackMemoryReservation *reservation, size_t end, int optional) {
+    const auto start = reservation->committed;
+    end = commitment(end);
+    return end <= start || commit_range(reservation, static_cast<BYTE *>(reservation->base) + start,
+                                        end - start, optional != 0);
+}
+int sunpack_memory_grow_history(SunpackMemoryReservation *r, size_t end, size_t extent) {
+    if (end > extent) return 0;
+    const auto start = r->committed;
+    if (end <= start) return 1;
+    // Only the next increment can still be speculative. Grow geometrically
+    // up to one allocation quantum, falling back to the exact block on denial.
+    auto *job = static_cast<sunpack::sevenzip::NativeMemoryJob *>(r->owner);
+    if (job && r->borrowed) job->owner.consume_history(*r);
+    const auto ahead = start + (std::min)({start, extent - start, SUNPACK_LARGE_ALLOCATION});
+    return (ahead > end && sunpack_memory_extend(r, ahead, true)) ||
+           sunpack_memory_extend(r, end, false);
 }
 static void release_memory(SunpackMemoryReservation *reservation) {
     auto *job = static_cast<sunpack::sevenzip::NativeMemoryJob *>(reservation->owner);
-    if (job) job->owner.released(*job, reservation->base, reservation->committed);
+    if (job) job->owner.released(*job, reservation->base, reservation->committed, reservation->borrowed);
     else VirtualFree(reservation->base, 0, MEM_RELEASE);
     *reservation = {};
 }
@@ -532,7 +630,7 @@ int sunpack_memory_free(void *address) {
             catch (const std::bad_alloc &) { /* Keep the reusable empty table under pressure. */ }
         }
     }
-    allocation.job->owner.released(*allocation.job, address, allocation.size);
+    allocation.job->owner.released(*allocation.job, address, allocation.size, allocation.borrowed);
     return 1;
 }
 }

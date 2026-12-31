@@ -1,4 +1,5 @@
 // XzHandler.cpp
+// SunPack modifications recorded on 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -34,13 +35,7 @@ namespace NXz {
 #define k_LZMA2_Name "LZMA2"
 
 
-struct CBlockInfo
-{
-  unsigned StreamFlags;
-  UInt64 PackPos;
-  UInt64 PackSize; // pure value from Index record, it doesn't include pad zeros
-  UInt64 UnpackPos;
-};
+typedef CXzBlockInfo CBlockInfo;
 
 
 Z7_class_CHandler_final:
@@ -134,10 +129,13 @@ Z7_class_CHandler_final:
     #endif
     decoder._memUsage = _memUsage_Decompress;
 
+    // The seek table omits empty blocks and ends with one sentinel. Only a
+    // complete table is addressable by the forward decoder's block number.
+    const bool indexed = _blocks && _stat_defined && _blocksArraySize == _stat.NumBlocks + 1;
     const HRESULT hres = decoder.Decode(seqInStream, outStream,
         NULL, // *outSizeLimit
         true, // finishStream
-        progress);
+        progress, indexed ? _blocks : NULL, indexed ? _blocksArraySize - 1 : 0);
     
     if (decoder.MainDecodeSRes_wasUsed
         && decoder.MainDecodeSRes != SZ_ERROR_MEM

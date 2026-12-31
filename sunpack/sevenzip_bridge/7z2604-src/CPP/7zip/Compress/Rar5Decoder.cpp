@@ -1,6 +1,6 @@
 // Rar5Decoder.cpp
 // SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-09-23,
-// 2026-11-09.
+// 2026-11-09, 2027-01-01.
 // According to unRAR license, this code may not be used to develop
 // a program that creates RAR archives
 // Modified for SunPack on 2026-09-20: add an optional RAR5/RAR7 parallel
@@ -12,8 +12,6 @@
 #ifndef Z7_ST
 #include <algorithm>
 #include <condition_variable>
-#include <deque>
-#include <memory>
 #include <mutex>
 #include <new>
 #include <thread>
@@ -477,12 +475,6 @@ namespace NCompress
       }
 
       Z7_FORCE_INLINE
-      Byte ReadByte_InAligned()
-      {
-        return *_buf++;
-      }
-
-      Z7_FORCE_INLINE
       UInt32 GetValue(unsigned numBits) const
       {
         // 0 < numBits <= 17 : supported values
@@ -707,7 +699,6 @@ namespace NCompress
                            _lzEnd(0),
                            _writtenFileSize(0),
                            _filters(NULL),
-                           _winSize_Allocated(0),
                            _inputBuf(NULL)
 #ifndef Z7_ST
                            ,
@@ -736,14 +727,11 @@ namespace NCompress
       printf("\n");
 #endif
 
-#define Z7_RAR_FREE_WINDOW ::BigFree(_window);
-
 #ifndef Z7_ST
       DestroyRar5ParallelBlockPool(_mtPool);
       _mtPool = NULL;
 #endif
 
-      Z7_RAR_FREE_WINDOW
       z7_AlignedFree(_inputBuf);
       z7_AlignedFree(_filters);
     }
@@ -1100,12 +1088,6 @@ namespace NCompress
       return S_OK;
     }
 
-#define RIF(x)        \
-  {                   \
-    if (!(x))         \
-      return S_FALSE; \
-  }
-
 #if 1
 #define PRINT_CNT(name, skip)
 #else
@@ -1117,384 +1099,51 @@ namespace NCompress
   }
 #endif
 
-    HRESULT CDecoder::ReadTables(CBitDecoder &_bitStream)
+    struct CRar5BlockHeader
     {
-      if (_progress)
+      UInt32 BlockSize;
+      unsigned Flags;
+
+      static unsigned Width(unsigned flags) { return 3 + ((flags >> 3) & 3); }
+      bool HasTables() const { return (Flags & 0x80) != 0; }
+      bool IsLast() const { return (Flags & 0x40) != 0; }
+
+      HRESULT Parse(const Byte *bytes, unsigned width)
       {
-        const UInt64 packSize = _bitStream.GetProcessedSize();
-        if (packSize - _progress_Pack >= (1u << 24) || _writtenFileSize - _progress_Unpack >= (1u << 26))
+        Flags = bytes[0];
+        unsigned check = Flags ^ bytes[1];
+        BlockSize = 0;
+        for (unsigned i = 2; i < width; ++i)
         {
-          _progress_Pack = packSize;
-          _progress_Unpack = _writtenFileSize;
-          RINOK(_progress->SetRatioInfo(&_progress_Pack, &_writtenFileSize))
+          check ^= bytes[i];
+          BlockSize |= (UInt32)bytes[i] << (8 * (i - 2));
         }
-        // printf("\ntable read pos=%p packSize=%p _writtenFileSize = %p\n", (size_t)_winPos, (size_t)packSize, (size_t)_writtenFileSize);
+        return check == 0x5A ? S_OK : S_FALSE;
       }
 
-      // _bitStream is aligned already
-      _bitStream.Prepare();
+      void SetBlock(CBitDecoder &stream) const
       {
-        const unsigned flags = _bitStream.ReadByte_InAligned();
-        /* ((flags & 20) == 0) in all rar archives now,
-           but (flags & 20) flag can be used as some decoding hint in future versions of original rar.
-           So we ignore that bit here. */
-        unsigned checkSum = _bitStream.ReadByte_InAligned();
-        checkSum ^= flags;
-        const unsigned num = (flags >> 3) & 3;
-        if (num >= 3)
-          return S_FALSE;
-        UInt32 blockSize = _bitStream.ReadByte_InAligned();
-        checkSum ^= blockSize;
-        if (num != 0)
+        unsigned tail = (Flags + 1) & 7;
+        UInt32 whole = BlockSize;
+        if (tail)
         {
+          if (whole)
+            --whole;
+          else
           {
-            const unsigned b = _bitStream.ReadByte_InAligned();
-            checkSum ^= b;
-            blockSize += (UInt32)b << 8;
-          }
-          if (num > 1)
-          {
-            const unsigned b = _bitStream.ReadByte_InAligned();
-            checkSum ^= b;
-            blockSize += (UInt32)b << 16;
+            // As in UnRAR, defer a malformed empty block until the last block.
+            stream._minorError = true;
+            tail = 0;
           }
         }
-        if (checkSum != 0x5A)
-          return S_FALSE;
-        unsigned blockSizeBits7 = (flags & 7) + 1;
-        blockSize += (UInt32)(blockSizeBits7 >> 3);
-        if (blockSize == 0)
-        {
-          // it's error in data stream
-          // but original-unrar ignores that error
-          _bitStream._minorError = true;
-#if 1
-          // we ignore that error as original-unrar:
-          blockSizeBits7 = 0;
-          blockSize = 1;
-#else
-          // we can stop decoding:
-          return S_FALSE;
-#endif
-        }
-        blockSize--;
-        blockSizeBits7 &= 7;
-        PRINT_CNT("Blocks", 100)
-        /*
-        {
-          static unsigned g_prev = 0;
-          static unsigned g_cnt = 0;
-          unsigned proc = unsigned(_winPos);
-          if (g_cnt++ % 100 == 0) printf("  c_size = %8u  ", blockSize);
-          if (g_cnt++ % 100 == 1) printf("  unp_size = %8u", proc - g_prev);
-          g_prev = proc;
-        }
-        */
-        _bitStream._blockEndBits7 = blockSizeBits7;
-        _bitStream._blockEnd = _bitStream.GetProcessedSize_Round() + blockSize;
-        _bitStream.SetCheck_forBlock();
-        _isLastBlock = ((flags & 0x40) != 0);
-        if ((flags & 0x80) == 0)
-        {
-          if (!_tableWasFilled)
-            // if (blockSize != 0 || blockSizeBits7 != 0)
-            if (blockSize + blockSizeBits7 != 0)
-              return S_FALSE;
-          return S_OK;
-        }
-        _tableWasFilled = false;
+        stream._blockEndBits7 = tail;
+        stream._blockEnd = stream.GetProcessedSize_Round() + whole;
+        stream.SetCheck_forBlock();
       }
-
-      PRINT_CNT("Tables", 100);
-
-      const unsigned kLevelTableSize = 20;
-      const unsigned k_NumHufTableBits_Level = 6;
-      NHuffman::CDecoder256<kNumHufBits, kLevelTableSize, k_NumHufTableBits_Level> m_LevelDecoder;
-      const unsigned kTablesSizesSum_MAX = kMainTableSize + kDistTableSize_MAX + kAlignTableSize + kLenTableSize;
-      Byte lens[kTablesSizesSum_MAX];
-      {
-        // (kLevelTableSize + 16 < kTablesSizesSum). So we use lens[] array for (Level) table
-        // Byte lens2[kLevelTableSize + 16];
-        unsigned i = 0;
-        do
-        {
-          if (_bitStream._buf >= _bitStream._bufCheck_Block)
-          {
-            _bitStream.Prepare();
-            if (_bitStream.IsBlockOverRead())
-              return S_FALSE;
-          }
-          const unsigned len = (unsigned)_bitStream.ReadBits_9fix(4);
-          if (len == 15)
-          {
-            unsigned num = (unsigned)_bitStream.ReadBits_9fix(4);
-            if (num != 0)
-            {
-              num += 2;
-              num += i;
-              // we are allowed to overwrite to lens[] for extra 16 bytes after kLevelTableSize
-#if 0
-          if (num > kLevelTableSize)
-          {
-            // we ignore this error as original-unrar
-            num = kLevelTableSize;
-            // return S_FALSE;
-          }
-#endif
-              do
-                lens[i++] = 0;
-              while (i < num);
-              continue;
-            }
-          }
-          lens[i++] = (Byte)len;
-        } while (i < kLevelTableSize);
-        if (_bitStream.IsBlockOverRead())
-          return S_FALSE;
-        RIF(m_LevelDecoder.Build(lens, NHuffman::k_BuildMode_Full))
-      }
-
-      unsigned i = 0;
-      const unsigned tableSize = _is_v7 ? kTablesSizesSum_MAX : kTablesSizesSum_MAX - kExtraDistSymbols_v7;
-      do
-      {
-        if (_bitStream._buf >= _bitStream._bufCheck_Block)
-        {
-          // if (_bitStream._buf >= _bitStream._bufCheck)
-          _bitStream.Prepare();
-          if (_bitStream.IsBlockOverRead())
-            return S_FALSE;
-        }
-        const unsigned sym = m_LevelDecoder.DecodeFull(&_bitStream);
-        if (sym < 16)
-          lens[i++] = (Byte)sym;
-#if 0
-    else if (sym > kLevelTableSize)
-      return S_FALSE;
-#endif
-        else
-        {
-          unsigned num = ((sym /* - 16 */) & 1) * 4;
-          num += num + 3 + (unsigned)_bitStream.ReadBits9(num + 3);
-          num += i;
-          if (num > tableSize)
-          {
-            // we ignore this error as original-unrar
-            num = tableSize;
-            // return S_FALSE;
-          }
-          unsigned v = 0;
-          if (sym < 16 + 2)
-          {
-            if (i == 0)
-              return S_FALSE;
-            v = lens[(size_t)i - 1];
-          }
-          do
-            lens[i++] = (Byte)v;
-          while (i < num);
-        }
-      } while (i < tableSize);
-
-      if (_bitStream.IsBlockOverRead())
-        return S_FALSE;
-      if (_bitStream.InputEofError())
-        return S_FALSE;
-
-      /* We suppose that original-rar encoder can create only two cases for Huffman:
-          1) Empty Huffman tree (if num_used_symbols == 0)
-          2) Full  Huffman tree (if num_used_symbols != 0)
-         Usually the block contains at least one symbol for m_MainDecoder.
-         So original-rar-encoder creates full Huffman tree for m_MainDecoder.
-         But we suppose that (num_used_symbols == 0) is possible for m_MainDecoder,
-         because file must be finished with (_isLastBlock) flag,
-         even if there are no symbols in m_MainDecoder.
-         So we use k_BuildMode_Full_or_Empty for m_MainDecoder.
-      */
-      const NHuffman::enum_BuildMode buildMode = NHuffman::
-          k_BuildMode_Full_or_Empty; // strict check
-                                     // k_BuildMode_Partial;    // non-strict check (ignore errors)
-
-      RIF(m_MainDecoder.Build(&lens[0], buildMode))
-      if (!_is_v7)
-      {
-#if 1
-        /* we use this manual loop to avoid compiler BUG.
-           GCC 4.9.2 compiler has BUG with overlapping memmove() to right in local array. */
-        Byte *dest = lens + kMainTableSize + kDistTableSize_v6 +
-                     kAlignTableSize + kLenTableSize - 1;
-        unsigned num = kAlignTableSize + kLenTableSize;
-        do
-        {
-          dest[kExtraDistSymbols_v7] = dest[0];
-          dest--;
-        } while (--num);
-#else
-        memmove(lens + kMainTableSize + kDistTableSize_v6 + kExtraDistSymbols_v7,
-                lens + kMainTableSize + kDistTableSize_v6,
-                kAlignTableSize + kLenTableSize);
-#endif
-        memset(lens + kMainTableSize + kDistTableSize_v6, 0, kExtraDistSymbols_v7);
-      }
-
-      RIF(m_DistDecoder.Build(&lens[kMainTableSize], buildMode))
-      RIF(m_LenDecoder.Build(&lens[kMainTableSize + kDistTableSize_MAX + kAlignTableSize], buildMode))
-
-      _useAlignBits = false;
-      for (i = 0; i < kAlignTableSize; i++)
-        if (lens[kMainTableSize + kDistTableSize_MAX + (size_t)i] != kNumAlignBits)
-        {
-          RIF(m_AlignDecoder.Build(&lens[kMainTableSize + kDistTableSize_MAX], buildMode))
-          _useAlignBits = true;
-          break;
-        }
-
-      _tableWasFilled = true;
-      return S_OK;
-    }
-
-    static inline CLenType SlotToLen(CBitDecoder &_bitStream, CLenType slot)
-    {
-      const unsigned numBits = ((unsigned)slot >> 2) - 1;
-      return ((4 | (slot & 3)) << numBits) + (CLenType)_bitStream.ReadBits9(numBits);
-    }
-
-    static const unsigned kSymbolRep = 258;
-    static const unsigned kMaxMatchLen = 0x1001 + 3;
-
-    enum enum_exit_type
-    {
-      Z7_RAR_EXIT_TYPE_NONE,
-      Z7_RAR_EXIT_TYPE_ADD_FILTER
     };
 
-#define LZ_RESTORE                        \
-  {                                       \
-    _reps[0] = rep0;                      \
-    _winPos = (size_t)(winPos - _window); \
-    _buf_Res = _bitStream._buf;           \
-    _bitPos_Res = _bitStream._bitPos;     \
-  }
-
-#define LZ_LOOP_BREAK_OK \
-  {                      \
-    break;               \
-  }
-// #define LZ_LOOP_BREAK_ERROR { _lzError = LZ_ERROR_TYPE_SYM; break; }
-// #define LZ_LOOP_BREAK_ERROR { LZ_RESTORE; return S_FALSE; }
-#define LZ_LOOP_BREAK_ERROR \
-  {                         \
-    goto decode_error;      \
-  }
-    // goto decode_error; }
-    // #define LZ_LOOP_BREAK_ERROR { break; }
-
-#define Z7_RAR_HUFF_DECODE_CHECK_break(sym, huf, kNumTableBits, bitStream) \
-  Z7_HUFF_DECODE_CHECK(sym, huf, kNumHufBits, kNumTableBits, bitStream, {LZ_LOOP_BREAK_ERROR})
-
-#ifndef Z7_ST
-
-    static const unsigned kMaxRar5ParallelWorkers = 8;
-    static const unsigned kRar5MtBlocksPerWorker = 2;
-
-    enum ERar5ParallelDecodedType
+    HRESULT CRar5Tables::Read(CBitDecoder &bitStream, bool isV7)
     {
-      RAR5_MT_LITERAL = 0,
-      RAR5_MT_MATCH,
-      RAR5_MT_REP,
-      RAR5_MT_FULLREP,
-      RAR5_MT_FILTER
-    };
-
-    struct CRar5ParallelDecodedItem
-    {
-      Byte Type;
-      Byte FilterType;
-      Byte FilterChannels;
-      UInt16 Length;
-      union { UInt32 FilterSize; UInt32 LiteralSize; };
-      union { size_t Distance; size_t LiteralOffset; };
-
-      CRar5ParallelDecodedItem() : Type(RAR5_MT_LITERAL),
-                                   FilterType(0),
-                                   FilterChannels(0),
-                                   Length(0),
-                                   FilterSize(0),
-                                   Distance(0)
-      {}
-    };
-
-    struct CRar5ParallelTables
-    {
-      NHuffman::CDecoder<kNumHufBits, kMainTableSize, k_NumHufTableBits_Main> Main;
-      NHuffman::CDecoder256<kNumHufBits, kDistTableSize_MAX, k_NumHufTableBits_Dist> Dist;
-      NHuffman::CDecoder256<kNumHufBits, kAlignTableSize, k_NumHufTableBits_Align> Align;
-      NHuffman::CDecoder256<kNumHufBits, kLenTableSize, k_NumHufTableBits_Len> Len;
-      bool UseAlignBits;
-
-      CRar5ParallelTables() : UseAlignBits(false) {}
-    };
-
-    static HRESULT ReadRar5ParallelTables(
-        CBitDecoder &bitStream,
-        bool isV7,
-        bool &tableWasFilled,
-        CRar5ParallelTables &tables,
-        bool &isLastBlock)
-    {
-      bitStream.Prepare();
-
-      const unsigned flags = bitStream.ReadByte_InAligned();
-      unsigned checkSum = bitStream.ReadByte_InAligned();
-      checkSum ^= flags;
-
-      const unsigned num = (flags >> 3) & 3;
-      if (num >= 3)
-        return S_FALSE;
-
-      UInt32 blockSize = bitStream.ReadByte_InAligned();
-      checkSum ^= blockSize;
-      if (num != 0)
-      {
-        const unsigned b = bitStream.ReadByte_InAligned();
-        checkSum ^= b;
-        blockSize += (UInt32)b << 8;
-        if (num > 1)
-        {
-          const unsigned b2 = bitStream.ReadByte_InAligned();
-          checkSum ^= b2;
-          blockSize += (UInt32)b2 << 16;
-        }
-      }
-
-      if (checkSum != 0x5A)
-        return S_FALSE;
-
-      unsigned blockSizeBits7 = (flags & 7) + 1;
-      blockSize += (UInt32)(blockSizeBits7 >> 3);
-      if (blockSize == 0)
-      {
-        bitStream._minorError = true;
-        blockSizeBits7 = 0;
-        blockSize = 1;
-      }
-      blockSize--;
-      blockSizeBits7 &= 7;
-
-      bitStream._blockEndBits7 = blockSizeBits7;
-      bitStream._blockEnd = bitStream.GetProcessedSize_Round() + blockSize;
-      bitStream.SetCheck_forBlock();
-
-      isLastBlock = (flags & 0x40) != 0;
-      if ((flags & 0x80) == 0)
-      {
-        if (!tableWasFilled && blockSize + blockSizeBits7 != 0)
-          return S_FALSE;
-        return S_OK;
-      }
-
-      tableWasFilled = false;
-
       const unsigned kLevelTableSize = 20;
       const unsigned k_NumHufTableBits_Level = 6;
       NHuffman::CDecoder256<kNumHufBits, kLevelTableSize, k_NumHufTableBits_Level> levelDecoder;
@@ -1576,7 +1225,7 @@ namespace NCompress
         return S_FALSE;
 
       const NHuffman::enum_BuildMode buildMode = NHuffman::k_BuildMode_Full_or_Empty;
-      if (!tables.Main.Build(&lens[0], buildMode))
+      if (!Main.Build(&lens[0], buildMode))
         return S_FALSE;
 
       if (!isV7)
@@ -1593,42 +1242,141 @@ namespace NCompress
         memset(lens + kMainTableSize + kDistTableSize_v6, 0, kExtraDistSymbols_v7);
       }
 
-      if (!tables.Dist.Build(&lens[kMainTableSize], buildMode))
+      if (!Dist.Build(&lens[kMainTableSize], buildMode))
         return S_FALSE;
-      if (!tables.Len.Build(
+      if (!Len.Build(
               &lens[kMainTableSize + kDistTableSize_MAX + kAlignTableSize],
               buildMode))
         return S_FALSE;
 
-      tables.UseAlignBits = false;
+      UseAlignBits = false;
       for (i = 0; i < kAlignTableSize; i++)
       {
         if (lens[kMainTableSize + kDistTableSize_MAX + (size_t)i] != kNumAlignBits)
         {
-          if (!tables.Align.Build(
+          if (!Align.Build(
                   &lens[kMainTableSize + kDistTableSize_MAX],
                   buildMode))
             return S_FALSE;
-          tables.UseAlignBits = true;
+          UseAlignBits = true;
           break;
         }
       }
 
-      tableWasFilled = true;
       return S_OK;
     }
 
+    HRESULT CDecoder::ReadTables(CBitDecoder &_bitStream)
+    {
+      if (_progress)
+      {
+        const UInt64 packSize = _bitStream.GetProcessedSize();
+        if (packSize - _progress_Pack >= (1u << 24) || _writtenFileSize - _progress_Unpack >= (1u << 26))
+        {
+          _progress_Pack = packSize;
+          _progress_Unpack = _writtenFileSize;
+          RINOK(_progress->SetRatioInfo(&_progress_Pack, &_writtenFileSize))
+        }
+        // printf("\ntable read pos=%p packSize=%p _writtenFileSize = %p\n", (size_t)_winPos, (size_t)packSize, (size_t)_writtenFileSize);
+      }
+
+      _bitStream.Prepare();
+      if (_bitStream._buf >= _bitStream._bufLim)
+        return S_FALSE;
+      const unsigned width = CRar5BlockHeader::Width(*_bitStream._buf);
+      if (width > 5 || (size_t)(_bitStream._bufLim - _bitStream._buf) < width)
+        return S_FALSE;
+      CRar5BlockHeader header;
+      RINOK(header.Parse(_bitStream._buf, width))
+      _bitStream._buf += width;
+      header.SetBlock(_bitStream);
+      _isLastBlock = header.IsLast();
+      if (!header.HasTables())
+        return _tableWasFilled || !header.BlockSize ? S_OK : S_FALSE;
+
+      _tableWasFilled = false;
+      RINOK(_tables.Read(_bitStream, _is_v7))
+      _tableWasFilled = true;
+      return S_OK;
+    }
+
+    static inline CLenType SlotToLen(CBitDecoder &_bitStream, CLenType slot)
+    {
+      const unsigned numBits = ((unsigned)slot >> 2) - 1;
+      return ((4 | (slot & 3)) << numBits) + (CLenType)_bitStream.ReadBits9(numBits);
+    }
+
+    static const unsigned kSymbolRep = 258;
+    static const unsigned kMaxMatchLen = 0x1001 + 3;
+
+    enum enum_exit_type
+    {
+      Z7_RAR_EXIT_TYPE_NONE,
+      Z7_RAR_EXIT_TYPE_ADD_FILTER
+    };
+
+#define LZ_RESTORE                        \
+  {                                       \
+    _reps[0] = rep0;                      \
+    _winPos = (size_t)(winPos - _window); \
+    _buf_Res = _bitStream._buf;           \
+    _bitPos_Res = _bitStream._bitPos;     \
+  }
+
+#define LZ_LOOP_BREAK_OK \
+  {                      \
+    break;               \
+  }
+// #define LZ_LOOP_BREAK_ERROR { _lzError = LZ_ERROR_TYPE_SYM; break; }
+// #define LZ_LOOP_BREAK_ERROR { LZ_RESTORE; return S_FALSE; }
+#define LZ_LOOP_BREAK_ERROR \
+  {                         \
+    goto decode_error;      \
+  }
+    // goto decode_error; }
+    // #define LZ_LOOP_BREAK_ERROR { break; }
+
+#define Z7_RAR_HUFF_DECODE_CHECK_break(sym, huf, kNumTableBits, bitStream) \
+  Z7_HUFF_DECODE_CHECK(sym, huf, kNumHufBits, kNumTableBits, bitStream, {LZ_LOOP_BREAK_ERROR})
+
+#ifndef Z7_ST
+
+    static const unsigned kMaxRar5ParallelWorkers = 8;
+    static const unsigned kRar5MtBlocksPerWorker = 2;
+
+    enum ERar5ParallelDecodedType
+    {
+      RAR5_MT_LITERAL = 0,
+      RAR5_MT_MATCH,
+      RAR5_MT_REP,
+      RAR5_MT_FULLREP,
+      RAR5_MT_FILTER
+    };
+
+    struct CRar5ParallelDecodedItem
+    {
+      Byte Type;
+      Byte FilterType;
+      Byte FilterChannels;
+      union { UInt16 Length; UInt32 FilterSize; UInt32 LiteralSize; };
+      union { size_t Distance; size_t LiteralOffset; };
+
+      CRar5ParallelDecodedItem() : Type(RAR5_MT_LITERAL),
+                                   FilterType(0),
+                                   FilterChannels(0),
+                                   FilterSize(0),
+                                   Distance(0)
+      {}
+    };
+
     struct CRar5ParallelBlockJob
     {
-      std::vector<Byte> Data;
-      CBitDecoder BitState;
-      CRar5ParallelTables Tables;
+      CAlignedBuffer Data;
+      CRar5BlockHeader Header;
+      CRar5Tables Tables;
       std::vector<CRar5ParallelDecodedItem> Decoded;
       std::vector<Byte> Literals;
       UInt64 PackPos;
-      bool LastBlock;
-      bool TablePresent;
-      bool InitialTablesValid;
       bool IsV7;
       bool MinorError;
       HRESULT Result;
@@ -1638,26 +1386,8 @@ namespace NCompress
       bool TablesReady;
       bool Done;
 
-      CRar5ParallelBlockJob() : PackPos(0),
-                                LastBlock(false),
-                                TablePresent(false),
-                                InitialTablesValid(false),
-                                IsV7(false),
-                                MinorError(false),
-                                Result(S_OK),
-                                TablesReady(false),
-                                Done(false)
-      {
-      }
-
       void Reset()
       {
-        Decoded.clear();
-        PackPos = 0;
-        LastBlock = false;
-        TablePresent = false;
-        InitialTablesValid = false;
-        IsV7 = false;
         MinorError = false;
         Result = S_OK;
         std::lock_guard<std::mutex> lock(Mutex);
@@ -1672,25 +1402,25 @@ namespace NCompress
         try
         {
           Decoded.clear();
-          Decoded.reserve(0x4100);
           Literals.clear();
 
-          CBitDecoder bitStream = BitState;
-          bool tableWasFilled = InitialTablesValid;
-          bool workerLastBlock = false;
-          result = ReadRar5ParallelTables(
-              bitStream,
-              IsV7,
-              tableWasFilled,
-              Tables,
-              workerLastBlock);
+          CBitDecoder bitStream;
+          bitStream._stream = NULL;
+          bitStream._bufBase = Data;
+          bitStream.Init();
+          bitStream._bufLim = bitStream._bufBase + Header.BlockSize;
+          bitStream._bufCheck = bitStream._bufLim;
+          bitStream._wasFinished = true;
+          bitStream._hres = S_OK;
+          Header.SetBlock(bitStream);
 
-          if (result == S_OK && tableWasFilled)
+          if (Header.HasTables())
+            result = Tables.Read(bitStream, IsV7);
+          if (result == S_OK && Header.HasTables())
           {
             {
               std::lock_guard<std::mutex> lock(Mutex);
               TablesReady = true;
-              LastBlock = workerLastBlock;
             }
             FinishedEvent.notify_all();
           }
@@ -1887,7 +1617,7 @@ namespace NCompress
         FinishedEvent.notify_all();
       }
 
-      HRESULT WaitTables(CRar5ParallelTables &tables)
+      HRESULT WaitTables(CRar5Tables &tables)
       {
         std::unique_lock<std::mutex> lock(Mutex);
         FinishedEvent.wait(lock, [this]
@@ -1913,156 +1643,124 @@ namespace NCompress
       }
     };
 
+    // Prepared blocks are contiguous. The reader's ordered retirement
+    // window bounds the queue and keeps each slot alive until its last use.
     class CRar5ParallelBlockPool
     {
-      std::vector<std::thread> _threads;
-      std::vector<std::unique_ptr<CRar5ParallelBlockJob>> _jobs;
-      std::deque<CRar5ParallelBlockJob *> _queue;
+      static constexpr size_t kRingSize =
+          kMaxRar5ParallelWorkers * kRar5MtBlocksPerWorker;
+      CRar5ParallelBlockJob _jobs[kRingSize];
+      std::thread _threads[kMaxRar5ParallelWorkers];
       std::mutex _mutex;
-      std::condition_variable _workEvent;
-      std::condition_variable _idleEvent;
-      size_t _pending;
-      unsigned _activeWorkers;
-      unsigned _runningWorkers;
-      bool _stop;
+      std::condition_variable _work;
+      std::condition_variable _idle;
+      UInt64 _next = 0;
+      UInt64 _end = 0;
+      unsigned _running = 0;
+      bool _stop = false;
+      void *_memory = nullptr;
 
       void WorkerLoop()
       {
+        std::unique_lock<std::mutex> lock(_mutex);
         for (;;)
         {
-          CRar5ParallelBlockJob *job = NULL;
-          {
-            std::unique_lock<std::mutex> lock(_mutex);
-            _workEvent.wait(lock, [this]
-                            {
-                              return _stop ||
-                                  (!_queue.empty() &&
-                                   _runningWorkers < _activeWorkers);
-                            });
-            if (_stop && _queue.empty())
-              return;
-            if (_queue.empty() || _runningWorkers >= _activeWorkers)
-              continue;
-            job = _queue.front();
-            _queue.pop_front();
-            ++_runningWorkers;
-          }
-
-          job->Process();
-
-          {
-            std::lock_guard<std::mutex> lock(_mutex);
-            if (_runningWorkers != 0)
-              --_runningWorkers;
-            if (_pending != 0)
-              --_pending;
-            if (_pending == 0)
-              _idleEvent.notify_all();
-            else if (!_queue.empty() && _runningWorkers < _activeWorkers)
-              _workEvent.notify_one();
-          }
+          _work.wait(lock, [this] {
+            return _stop || (_next != _end && _running < ActiveWorkers);
+          });
+          if (_stop)
+            return;
+          CRar5ParallelBlockJob &job = JobAt(_next++);
+          ++_running;
+          lock.unlock();
+          void *previous = sunpack_memory_exchange_context(_memory);
+          job.Process();
+          sunpack_memory_exchange_context(previous);
+          lock.lock();
+          if (--_running == 0 && _next == _end)
+            _idle.notify_one();
         }
       }
 
     public:
-      CRar5ParallelBlockPool()
-          : _pending(0),
-            _activeWorkers(0),
-            _runningWorkers(0),
-            _stop(false)
-      {
-      }
+      // Only the reader changes the grant. Worker reads hold _mutex.
+      unsigned ActiveWorkers = 0;
 
       ~CRar5ParallelBlockPool()
       {
-        Stop();
-      }
-
-      bool PrepareJobs(size_t ringSize)
-      {
-        if (_jobs.size() >= ringSize)
-          return true;
-
-        try
-        {
-          _jobs.reserve(ringSize);
-          while (_jobs.size() < ringSize)
-            _jobs.push_back(
-                std::unique_ptr<CRar5ParallelBlockJob>(
-                    new CRar5ParallelBlockJob()));
-        }
-        catch (...)
-        {
-          return false;
-        }
-        return true;
-      }
-
-      bool EnsureWorkerCount(unsigned numWorkers)
-      {
-        try
-        {
-          _threads.reserve(numWorkers);
-          while (_threads.size() < numWorkers)
-            _threads.emplace_back([this]
-                                  { WorkerLoop(); });
-        }
-        catch (...)
-        {
-          return false;
-        }
-        return true;
-      }
-
-      void SetActiveWorkers(unsigned numWorkers)
-      {
         {
           std::lock_guard<std::mutex> lock(_mutex);
-          _activeWorkers =
-              (std::min)(numWorkers, (unsigned)_threads.size());
-        }
-        _workEvent.notify_all();
-      }
-
-      void WaitIdle()
-      {
-        std::unique_lock<std::mutex> lock(_mutex);
-        _idleEvent.wait(lock, [this]
-                        { return _pending == 0; });
-      }
-
-      void Stop()
-      {
-        WaitIdle();
-        {
-          std::lock_guard<std::mutex> lock(_mutex);
-          _activeWorkers = 0;
           _stop = true;
         }
-        _workEvent.notify_all();
-
-        for (std::thread &thread : _threads)
+        _work.notify_all();
+        for (auto &thread : _threads)
           if (thread.joinable())
             thread.join();
-
-        _threads.clear();
-        _queue.clear();
-        _jobs.clear();
       }
 
-      CRar5ParallelBlockJob &JobAt(size_t index)
+      CRar5ParallelBlockJob &JobAt(UInt64 index)
       {
-        return *_jobs[index];
+        return _jobs[index % kRingSize];
       }
 
-      void Submit(CRar5ParallelBlockJob *job)
+      bool Grow(void *cpu, UInt64 retired)
+      {
+        if (!sunpack_cpu_acquire_extra_for_context(cpu, 1, 1))
+          return false;
+        auto &thread = _threads[ActiveWorkers];
+        if (!thread.joinable())
+        {
+          try
+          {
+            if (sunpack_memory_can_borrow(0))
+              thread = std::thread(&CRar5ParallelBlockPool::WorkerLoop, this);
+          }
+          catch (...)
+          {
+            // A thread creation failure can use the same caller fallback
+            // as a declined memory grant.
+          }
+          if (!thread.joinable())
+          {
+            sunpack_cpu_release_extra_for_context(cpu, 1);
+            return false;
+          }
+        }
+        {
+          std::lock_guard<std::mutex> lock(_mutex);
+          if (!ActiveWorkers)
+          {
+            _next = _end = retired;
+            _memory = sunpack_memory_current_context();
+          }
+          ++ActiveWorkers;
+          if (_next == _end)
+            return true;
+        }
+        _work.notify_one();
+        return true;
+      }
+
+      void Publish(UInt64 prepared)
       {
         {
           std::lock_guard<std::mutex> lock(_mutex);
-          ++_pending;
-          _queue.push_back(job);
+          _end = prepared;
         }
-        _workEvent.notify_one();
+        _work.notify_one();
+      }
+
+      void Finish(void *cpu)
+      {
+        if (!ActiveWorkers)
+          return;
+        std::unique_lock<std::mutex> lock(_mutex);
+        _idle.wait(lock, [this] { return _next == _end && !_running; });
+        const unsigned credits = ActiveWorkers;
+        ActiveWorkers = 0;
+        _memory = nullptr;
+        lock.unlock();
+        sunpack_cpu_release_extra_for_context(cpu, credits);
       }
     };
 
@@ -2071,62 +1769,72 @@ namespace NCompress
       delete pool;
     }
 
-struct CRar5RawBlockHeader
+#endif // !Z7_ST
+
+static const size_t kWindowPad = kMaxMatchLen + 64;
+
+// Commit through the next write boundary, including a match that starts
+// just before it and the copy routine's trailing stores. Until the first
+// wrap, a valid distance always points into this committed prefix.
+HRESULT CDecoder::PrepareWindow(size_t pos)
 {
-  Byte Bytes[5];
-  unsigned HeaderSize;
-  UInt32 BlockSize;
-  bool LastBlock;
-  bool TablePresent;
-
-  CRar5RawBlockHeader() : HeaderSize(0),
-                          BlockSize(0),
-                          LastBlock(false),
-                          TablePresent(false)
-  {
-  }
-};
-
-static HRESULT ReadRar5RawBlockHeader(
-    ISequentialInStream *stream,
-    CRar5RawBlockHeader &header)
-{
-  RINOK(ReadStream_FALSE(stream, header.Bytes, 3))
-
-  const unsigned flags = header.Bytes[0];
-  const unsigned num = (flags >> 3) & 3;
-  if (num >= 3)
-    return S_FALSE;
-
-  header.HeaderSize = 3 + num;
-  if (num != 0)
-    RINOK(ReadStream_FALSE(stream, header.Bytes + 3, num))
-
-  unsigned checkSum = flags ^ header.Bytes[1];
-  UInt32 blockSize = header.Bytes[2];
-  checkSum ^= header.Bytes[2];
-
-  if (num >= 1)
-  {
-    blockSize |= (UInt32)header.Bytes[3] << 8;
-    checkSum ^= header.Bytes[3];
-  }
-  if (num >= 2)
-  {
-    blockSize |= (UInt32)header.Bytes[4] << 16;
-    checkSum ^= header.Bytes[4];
-  }
-
-  if (checkSum != 0x5A)
-    return S_FALSE;
-
-  header.BlockSize = blockSize;
-  header.LastBlock = (flags & 0x40) != 0;
-  header.TablePresent = (flags & 0x80) != 0;
+  const size_t room = _winSize - pos;
+  _limit = pos + (room < kWriteStep ? room : kWriteStep);
+  if (!_history.grow(_winSize + kWindowPad, _limit + kWindowPad))
+    return E_OUTOFMEMORY;
+  _window = static_cast<Byte *>(_history.base);
   return S_OK;
 }
 
-#endif // !Z7_ST
+HRESULT CDecoder::AdvanceWindow(size_t &pos)
+{
+  _winPos = pos < _winSize ? pos : _winSize;
+  RINOK(WriteBuf())
+  if (_unpackSize_Defined && _writtenFileSize > _unpackSize)
+    return S_FALSE;
+  if (_winPos < _winSize)
+    return PrepareWindow(pos);
+
+  _lzSize += _winSize;
+  pos -= _winSize;
+  if (pos)
+    memcpy(_window, _window + _winSize, pos);
+  _winPos = pos;
+  _limit = kWriteStep;
+  return S_OK;
+}
+
+Z7_FORCE_INLINE
+void CDecoder::CopyHistory(size_t distance, Byte *dest, Byte *end)
+{
+  const size_t pos = (size_t)(dest - _window);
+  if (distance > _dictSize_forCheck || (distance > pos && !_lzSize))
+  {
+    _lzError = LZ_ERROR_TYPE_DIST;
+    do
+      *dest++ = 0;
+    while (dest < end);
+    return;
+  }
+
+  const Byte *src;
+  if (distance > pos)
+  {
+    size_t back = distance - pos;
+    src = dest + (_winSize - distance);
+    if (back < (size_t)(end - dest))
+    {
+      Z7_PRAGMA_OPT_DISABLE_LOOP_UNROLL_VECTORIZE
+      do
+        *dest++ = *src++;
+      while (--back);
+      src = dest - distance;
+    }
+  }
+  else
+    src = dest - distance;
+  CopyMatch(distance, dest, src, end);
+}
 
 /*
   DecodeLZ2() will stop decoding if it reaches limit when (_winPos >= _limit)
@@ -2185,10 +1893,10 @@ HRESULT CDecoder::DecodeLZ2(const CBitDecoder &bitStream) throw()
     }
 
 #if 0
-    const unsigned sym = m_MainDecoder.Decode(&_bitStream);
+    const unsigned sym = _tables.Main.Decode(&_bitStream);
 #else
     unsigned sym;
-    Z7_RAR_HUFF_DECODE_CHECK_break(sym, &m_MainDecoder, k_NumHufTableBits_Main, &_bitStream)
+    Z7_RAR_HUFF_DECODE_CHECK_break(sym, &_tables.Main, k_NumHufTableBits_Main, &_bitStream)
 #endif
 
         if (sym < 256)
@@ -2231,11 +1939,11 @@ HRESULT CDecoder::DecodeLZ2(const CBitDecoder &bitStream) throw()
           }
         }
 #if 0
-        len = m_LenDecoder.Decode(&_bitStream);
+        len = _tables.Len.Decode(&_bitStream);
         if (len >= kLenTableSize)
           LZ_LOOP_BREAK_ERROR
 #else
-        Z7_RAR_HUFF_DECODE_CHECK_break(len, &m_LenDecoder, k_NumHufTableBits_Len, &_bitStream)
+        Z7_RAR_HUFF_DECODE_CHECK_break(len, &_tables.Len, k_NumHufTableBits_Len, &_bitStream)
 #endif
             if (len >= 8)
                 len = SlotToLen(_bitStream, len);
@@ -2276,9 +1984,9 @@ HRESULT CDecoder::DecodeLZ2(const CBitDecoder &bitStream) throw()
       // _lastLen = (UInt32)len;
 
 #if 0
-      rep0 = (UInt32)m_DistDecoder.Decode(&_bitStream);
+      rep0 = (UInt32)_tables.Dist.Decode(&_bitStream);
 #else
-      Z7_RAR_HUFF_DECODE_CHECK_break(rep0, &m_DistDecoder, k_NumHufTableBits_Dist, &_bitStream)
+      Z7_RAR_HUFF_DECODE_CHECK_break(rep0, &_tables.Dist, k_NumHufTableBits_Dist, &_bitStream)
 #endif
 
           if (rep0 >= 4)
@@ -2328,17 +2036,17 @@ HRESULT CDecoder::DecodeLZ2(const CBitDecoder &bitStream) throw()
               len += (numBits >= 17);
 #endif
           // _lastLen = (UInt32)len;
-          if (_useAlignBits)
+          if (_tables.UseAlignBits)
           {
             // if (numBits > kNumAlignBits)
             rep0 += (_bitStream.ReadBits_Big25(numBits - kNumAlignBits, v) << kNumAlignBits);
 #if 0
-            const unsigned a = m_AlignDecoder.Decode(&_bitStream);
+            const unsigned a = _tables.Align.Decode(&_bitStream);
             if (a >= kAlignTableSize)
               LZ_LOOP_BREAK_ERROR
 #else
             unsigned a;
-            Z7_RAR_HUFF_DECODE_CHECK_break(a, &m_AlignDecoder, k_NumHufTableBits_Align, &_bitStream)
+            Z7_RAR_HUFF_DECODE_CHECK_break(a, &_tables.Align, k_NumHufTableBits_Align, &_bitStream)
 #endif
                 rep0 += a;
           }
@@ -2367,41 +2075,8 @@ HRESULT CDecoder::DecodeLZ2(const CBitDecoder &bitStream) throw()
       }
 #endif
 
-      Byte *dest = winPos;
+      CopyHistory(rep0, winPos, winPos + len);
       winPos += len;
-      if (rep0 <= _dictSize_forCheck)
-      {
-        const Byte *src;
-        const size_t winPos_temp = (size_t)(dest - _window);
-        if (rep0 > winPos_temp)
-        {
-          if (_lzSize == 0)
-            goto error_dist;
-          size_t back = rep0 - winPos_temp;
-          // STAT_INC(g_NumOver)
-          src = dest + (_winSize - rep0);
-          if (back < len)
-          {
-            // len -= (CLenType)back;
-            Z7_PRAGMA_OPT_DISABLE_LOOP_UNROLL_VECTORIZE
-            do
-              *dest++ = *src++;
-            while (--back);
-            src = dest - rep0;
-          }
-        }
-        else
-          src = dest - rep0;
-        CopyMatch(rep0, dest, src, winPos);
-        continue;
-      }
-
-    error_dist:
-      // LZ_LOOP_BREAK_ERROR;
-      _lzError = LZ_ERROR_TYPE_DIST;
-      do
-        *dest++ = 0;
-      while (dest < winPos);
       continue;
     }
   }
@@ -2429,6 +2104,13 @@ return:
 */
 HRESULT CDecoder::DecodeLZ()
 {
+  if (!_inputBuf)
+  {
+    _inputBuf = (Byte *)z7_AlignedAlloc(kInputBufSize + kInputBufferPadZone);
+    if (!_inputBuf)
+      return E_OUTOFMEMORY;
+  }
+
   CBitDecoder _bitStream;
   _bitStream._stream = _inStream;
   _bitStream._bufBase = _inputBuf;
@@ -2436,50 +2118,12 @@ HRESULT CDecoder::DecodeLZ()
 
   // _reps[*] can be larger than _winSize, if _winSize was reduced in solid stream.
   size_t winPos = _winPos;
-  Byte *win = _window;
-  size_t limit;
-  {
-    size_t rem = _winSize - winPos;
-    if (rem > kWriteStep)
-      rem = kWriteStep;
-    limit = winPos + rem;
-  }
-
   for (;;)
   {
-    if (winPos >= limit)
+    if (winPos >= _limit)
     {
-      _winPos = winPos < _winSize ? winPos : _winSize;
-      // _winPos == min(winPos, _winSize)
-      // we will not write data after _winSize
-      RINOK(WriteBuf())
-      if (_unpackSize_Defined && _writtenFileSize > _unpackSize)
-        break; // return S_FALSE;
-      const size_t wp = _winPos;
-      size_t rem = _winSize - wp;
-      if (rem == 0)
-      {
-        _lzSize += wp;
-        winPos -= wp;
-        // (winPos < kMaxMatchLen < _winSize)
-        // so memmove is not required here
-        if (winPos)
-          memcpy(win, win + _winSize, winPos);
-        limit = _winSize;
-        if (limit >= kWriteStep)
-        {
-          limit = kWriteStep;
-          continue;
-        }
-        rem = _winSize - winPos;
-      }
-      if (rem > kWriteStep)
-        rem = kWriteStep;
-      limit = winPos + rem;
-      continue;
+      RINOK(AdvanceWindow(winPos))
     }
-
-    // (winPos < limit)
 
     if (_bitStream._buf >= _bitStream._bufCheck_Block)
     {
@@ -2535,7 +2179,6 @@ HRESULT CDecoder::DecodeLZ()
         break; // return S_FALSE;
     }
 
-    _limit = limit;
     _winPos = winPos;
     RINOK(DecodeLZ2(_bitStream))
     _bitStream._buf = _buf_Res;
@@ -2571,14 +2214,11 @@ HRESULT CDecoder::DecodeLZParallel()
   if (maxWorkers == 0)
     return DecodeLZ();
 
-  const size_t ringSize =
-      (size_t)kMaxRar5ParallelWorkers * kRar5MtBlocksPerWorker;
-
   if (!_mtPool)
   {
     try
     {
-      _mtPool = new CRar5ParallelBlockPool();
+      _mtPool = new CRar5ParallelBlockPool;
     }
     catch (const std::bad_alloc &)
     {
@@ -2586,162 +2226,36 @@ HRESULT CDecoder::DecodeLZParallel()
     }
   }
 
-  if (!_mtPool->PrepareJobs(ringSize))
-    return E_OUTOFMEMORY;
-
-  struct CRar5ParallelSessionScope
+  CRar5ParallelBlockPool &pool = *_mtPool;
+  struct CSession
   {
     CRar5ParallelBlockPool &Pool;
-    void *CpuContext;
-    unsigned Credits;
-    unsigned ActiveWorkers;
-
-    CRar5ParallelSessionScope(
-        CRar5ParallelBlockPool &pool,
-        void *cpuContext)
-        : Pool(pool),
-          CpuContext(cpuContext),
-          Credits(0),
-          ActiveWorkers(0)
-    {
-    }
-
-    ~CRar5ParallelSessionScope()
-    {
-      Pool.WaitIdle();
-      Pool.SetActiveWorkers(0);
-      if (CpuContext && Credits)
-        sunpack_cpu_release_extra_for_context(
-            CpuContext, Credits);
-    }
-  } session(*_mtPool, cpuContext);
-
-  auto growWorker = [&]() -> bool
-  {
-    if (session.ActiveWorkers >= maxWorkers)
-      return false;
-
-    unsigned granted = 1;
-    if (cpuContext)
-      granted =
-          sunpack_cpu_acquire_extra_for_context(
-              cpuContext, 1, 1);
-    if (granted == 0)
-      return false;
-
-    const unsigned nextWorkers = session.ActiveWorkers + 1;
-    if (!_mtPool->EnsureWorkerCount(nextWorkers))
-    {
-      if (cpuContext)
-        sunpack_cpu_release_extra_for_context(
-            cpuContext, granted);
-      return false;
-    }
-
-    session.ActiveWorkers = nextWorkers;
-    if (cpuContext)
-      session.Credits += granted;
-    _mtPool->SetActiveWorkers(session.ActiveWorkers);
-    return true;
-  };
+    void *Cpu;
+    ~CSession() { Pool.Finish(Cpu); }
+  } session{pool, cpuContext};
 
   UInt64 prepared = 0;
   UInt64 retired = 0;
   UInt64 packedRead = 0;
   bool minorError = false;
-  bool parallelActive = false;
   CRar5ParallelBlockJob *stagedJob = NULL;
 
-  CRar5ParallelTables inheritedTables;
-  bool inheritedTablesValid = _tableWasFilled;
+  const CRar5Tables *inherited = _tableWasFilled ? &_tables : NULL;
   CRar5ParallelBlockJob *pendingTableJob = NULL;
-  if (inheritedTablesValid)
-  {
-    inheritedTables.Main = m_MainDecoder;
-    inheritedTables.Dist = m_DistDecoder;
-    inheritedTables.Align = m_AlignDecoder;
-    inheritedTables.Len = m_LenDecoder;
-    inheritedTables.UseAlignBits = _useAlignBits;
-  }
 
   size_t winPos = _winPos;
-  size_t limit;
-  {
-    size_t rem = _winSize - winPos;
-    if (rem > kWriteStep)
-      rem = kWriteStep;
-    limit = winPos + rem;
-  }
-
   auto normalizeWindow = [&]() -> HRESULT
   {
-    while (winPos >= limit)
-    {
-      _winPos = winPos < _winSize ? winPos : _winSize;
-      RINOK(WriteBuf())
-      if (_unpackSize_Defined && _writtenFileSize > _unpackSize)
-        return S_FALSE;
-
-      const size_t wp = _winPos;
-      size_t rem = _winSize - wp;
-      if (rem == 0)
-      {
-        _lzSize += wp;
-        winPos -= wp;
-        if (winPos)
-          memcpy(_window, _window + _winSize, winPos);
-        limit = _winSize;
-        if (limit >= kWriteStep)
-        {
-          limit = kWriteStep;
-          continue;
-        }
-        rem = _winSize - winPos;
-      }
-      if (rem > kWriteStep)
-        rem = kWriteStep;
-      limit = winPos + rem;
-    }
+    if (winPos >= _limit)
+      return AdvanceWindow(winPos);
     _winPos = winPos;
     return S_OK;
   };
 
-  auto copyMatchRetired = [&](size_t distance, UInt32 len) -> HRESULT
+  auto copyMatchRetired = [&](size_t distance, UInt32 len)
   {
-    Byte *dest = _window + winPos;
+    CopyHistory(distance, _window + winPos, _window + winPos + len);
     winPos += len;
-
-    if (distance <= _dictSize_forCheck)
-    {
-      const Byte *src;
-      const size_t winPosTemp = (size_t)(dest - _window);
-      if (distance > winPosTemp)
-      {
-        if (_lzSize == 0)
-          goto error_dist;
-        size_t back = distance - winPosTemp;
-        src = dest + (_winSize - distance);
-        if (back < len)
-        {
-          do
-            *dest++ = *src++;
-          while (--back);
-          src = dest - distance;
-        }
-      }
-      else
-        src = dest - distance;
-
-      CopyMatch(distance, dest, src, _window + winPos);
-      return S_OK;
-    }
-
-  error_dist:
-    _lzError = LZ_ERROR_TYPE_DIST;
-    do
-      *dest++ = 0;
-    while (dest < _window + winPos);
-    return S_OK;
   };
 
   auto addFilterRetired = [&](const CRar5ParallelDecodedItem &item) -> HRESULT
@@ -2796,21 +2310,17 @@ HRESULT CDecoder::DecodeLZParallel()
     const HRESULT waitRes = job.Wait();
     if (waitRes != S_OK)
     {
-      if (job.TablePresent)
+      if (job.Header.HasTables())
         _tableWasFilled = false;
       return waitRes;
     }
 
-    if (job.TablePresent)
+    if (job.Header.HasTables())
     {
-      m_MainDecoder = job.Tables.Main;
-      m_DistDecoder = job.Tables.Dist;
-      m_AlignDecoder = job.Tables.Align;
-      m_LenDecoder = job.Tables.Len;
-      _useAlignBits = job.Tables.UseAlignBits;
+      _tables = job.Tables;
       _tableWasFilled = true;
     }
-    _isLastBlock = job.LastBlock;
+    _isLastBlock = job.Header.IsLast();
 
     for (const CRar5ParallelDecodedItem &item : job.Decoded)
     {
@@ -2824,7 +2334,7 @@ HRESULT CDecoder::DecodeLZParallel()
         size_t remaining = item.LiteralSize;
         for (;;)
         {
-          const size_t count = (std::min)(remaining, limit - winPos);
+          const size_t count = (std::min)(remaining, _limit - winPos);
           memcpy(_window + winPos, data, count);
           winPos += count;
           remaining -= count;
@@ -2844,7 +2354,7 @@ HRESULT CDecoder::DecodeLZParallel()
         _reps[1] = _reps[0];
         _reps[0] = distance;
         _lastLen = item.Length;
-        RINOK(copyMatchRetired(distance, item.Length))
+        copyMatchRetired(distance, item.Length);
         break;
       }
 
@@ -2858,13 +2368,13 @@ HRESULT CDecoder::DecodeLZParallel()
           _reps[i] = _reps[i - 1];
         _reps[0] = distance;
         _lastLen = item.Length;
-        RINOK(copyMatchRetired(distance, item.Length))
+        copyMatchRetired(distance, item.Length);
         break;
       }
 
       case RAR5_MT_FULLREP:
         if (_lastLen != 0)
-          RINOK(copyMatchRetired(_reps[0], _lastLen))
+          copyMatchRetired(_reps[0], _lastLen);
         break;
 
       case RAR5_MT_FILTER:
@@ -2891,7 +2401,7 @@ HRESULT CDecoder::DecodeLZParallel()
     }
 
     minorError = minorError || job.MinorError;
-    if (job.LastBlock && minorError)
+    if (job.Header.IsLast() && minorError)
       return S_FALSE;
 
     return S_OK;
@@ -2901,8 +2411,7 @@ HRESULT CDecoder::DecodeLZParallel()
   {
     while (retired < prepared)
     {
-      CRar5ParallelBlockJob &job =
-          _mtPool->JobAt((size_t)(retired % ringSize));
+      CRar5ParallelBlockJob &job = pool.JobAt(retired);
       RINOK(retireOne(job))
       retired++;
     }
@@ -2911,229 +2420,128 @@ HRESULT CDecoder::DecodeLZParallel()
 
   auto growForBacklog = [&]()
   {
-    while (parallelActive &&
-           prepared - retired > session.ActiveWorkers &&
-           session.ActiveWorkers < maxWorkers)
+    while (pool.ActiveWorkers &&
+           prepared - retired > pool.ActiveWorkers &&
+           pool.ActiveWorkers < maxWorkers)
     {
-      CRar5ParallelBlockJob &oldest =
-          _mtPool->JobAt((size_t)(retired % ringSize));
-      if (oldest.IsDone() || !growWorker())
+      CRar5ParallelBlockJob &oldest = pool.JobAt(retired);
+      if (oldest.IsDone() || !pool.Grow(cpuContext, retired))
         break;
     }
   };
 
   for (;;)
   {
-    if (parallelActive)
+    if (pool.ActiveWorkers &&
+        prepared - retired >= (UInt64)pool.ActiveWorkers * kRar5MtBlocksPerWorker)
     {
-      growForBacklog();
-
-      const UInt64 inFlight = prepared - retired;
-      const UInt64 inFlightLimit =
-          (UInt64)(std::max)(1u, session.ActiveWorkers) *
-          kRar5MtBlocksPerWorker;
-      if (inFlight >= inFlightLimit)
-      {
-        CRar5ParallelBlockJob &oldest =
-            _mtPool->JobAt((size_t)(retired % ringSize));
-
-        // If work is really backlogged, prefer adding one worker before
-        // blocking on ordered retirement. Otherwise retire completed work.
-        if (!oldest.IsDone() &&
-            prepared - retired > session.ActiveWorkers &&
-            growWorker())
-          continue;
-
-        RINOK(retireOne(oldest))
-        retired++;
-        continue;
-      }
+      RINOK(retireOne(pool.JobAt(retired)))
+      ++retired;
+      continue;
     }
 
-    CRar5RawBlockHeader rawHeader;
-    RINOK(ReadRar5RawBlockHeader(_inStream, rawHeader))
-    packedRead += rawHeader.HeaderSize;
+    Byte bytes[5];
+    RINOK(ReadStream_FALSE(_inStream, bytes, 3))
+    const unsigned width = CRar5BlockHeader::Width(bytes[0]);
+    if (width > sizeof(bytes))
+      return S_FALSE;
+    if (width > 3)
+      RINOK(ReadStream_FALSE(_inStream, bytes + 3, width - 3))
 
-    CRar5ParallelBlockJob &job =
-        _mtPool->JobAt((size_t)(prepared % ringSize));
+    CRar5BlockHeader header;
+    RINOK(header.Parse(bytes, width))
+    packedRead += width + header.BlockSize;
+
+    CRar5ParallelBlockJob &job = pool.JobAt(prepared);
     job.Reset();
 
-    try
+    if (!header.HasTables() && pendingTableJob)
     {
-      if (!rawHeader.TablePresent && !inheritedTablesValid)
+      // Before a pool exists, a table dependency proves that the staged
+      // block and the current block cannot be entropy-decoded in parallel.
+      // Decode that staged block on the caller instead of starting a worker.
+      if (!pool.ActiveWorkers && stagedJob == pendingTableJob)
+        stagedJob->Process();
+
+      const HRESULT tableWaitRes =
+          pendingTableJob->WaitTables(job.Tables);
+      if (tableWaitRes != S_OK)
       {
-        if (!pendingTableJob)
-          return S_FALSE;
+        _tableWasFilled = false;
+        return tableWaitRes;
+      }
+      inherited = &job.Tables;
 
-        // Before a pool exists, a table dependency proves that the staged
-        // block and the current block cannot be entropy-decoded in parallel.
-        // Decode that staged block on the caller instead of starting a worker.
-        if (!parallelActive && stagedJob == pendingTableJob)
-          stagedJob->Process();
-
-        const HRESULT tableWaitRes =
-            pendingTableJob->WaitTables(inheritedTables);
-        if (tableWaitRes != S_OK)
-        {
-          _tableWasFilled = false;
-          return tableWaitRes;
-        }
-        inheritedTablesValid = true;
-
-        if (!parallelActive && stagedJob == pendingTableJob)
-        {
-          RINOK(retireOne(*stagedJob))
-          retired++;
-          stagedJob = NULL;
-        }
-
-        pendingTableJob = NULL;
+      if (!pool.ActiveWorkers && stagedJob == pendingTableJob)
+      {
+        RINOK(retireOne(*stagedJob))
+        retired++;
+        stagedJob = NULL;
       }
 
-      const size_t logicalSize =
-          (size_t)rawHeader.HeaderSize + rawHeader.BlockSize;
-      // The read and padding overwrite this range. Reuse initialized storage.
-      if (job.Data.size() < logicalSize + kInputBufferPadZone)
-        job.Data.resize(logicalSize + kInputBufferPadZone);
-      memcpy(job.Data.data(), rawHeader.Bytes, rawHeader.HeaderSize);
-      RINOK(ReadStream_FALSE(
-          _inStream,
-          job.Data.data() + rawHeader.HeaderSize,
-          rawHeader.BlockSize))
-      memset(
-          job.Data.data() + logicalSize,
-          0xFF,
-          kInputBufferPadZone);
-      packedRead += rawHeader.BlockSize;
-
-      CBitDecoder bitStream;
-      bitStream._stream = NULL;
-      bitStream._bufBase = job.Data.data();
-      bitStream.Init();
-      bitStream._bufLim = job.Data.data() + logicalSize;
-      bitStream._bufCheck = bitStream._bufLim;
-      bitStream._bufCheck_Block = bitStream._bufCheck;
-      bitStream._wasFinished = true;
-      bitStream._hres = S_OK;
-
-      job.BitState = bitStream;
-      job.TablePresent = rawHeader.TablePresent;
-      job.InitialTablesValid =
-          !rawHeader.TablePresent && inheritedTablesValid;
-      job.IsV7 = _is_v7;
-      if (!rawHeader.TablePresent && inheritedTablesValid)
-        job.Tables = inheritedTables;
-      job.PackPos = packedRead;
-      job.LastBlock = rawHeader.LastBlock;
-      job.MinorError = false;
+      pendingTableJob = NULL;
     }
-    catch (const std::bad_alloc &)
+    else if (!header.HasTables())
     {
-      return E_OUTOFMEMORY;
+      // Adjacent blocks have distinct slots. Copy before publishing the next one.
+      if (inherited)
+      {
+        job.Tables = *inherited;
+        inherited = &job.Tables;
+      }
+      else if (header.BlockSize)
+        return S_FALSE;
     }
+
+    // Keep the payload and the bit decoder's lookahead padding. The
+    // validated header already delimits this input.
+    job.Data.AllocAtLeast(header.BlockSize + kInputBufferPadZone);
+    if (!job.Data.IsAllocated())
+      return E_OUTOFMEMORY;
+    Byte *const data = job.Data;
+    if (header.BlockSize)
+      RINOK(ReadStream_FALSE(_inStream, data, header.BlockSize))
+    memset(data + header.BlockSize, 0xFF, kInputBufferPadZone);
+
+    job.Header = header;
+    job.IsV7 = _is_v7;
+    job.PackPos = packedRead;
 
     prepared++;
 
-    if (rawHeader.TablePresent)
-    {
+    if (header.HasTables())
       pendingTableJob = &job;
-      inheritedTablesValid = false;
-    }
 
-    if (!parallelActive)
+    // Stage the first block. Start parallel work only after another block
+    // can run independently, otherwise process the oldest on the caller.
+    if (!pool.ActiveWorkers && (!stagedJob || !pool.Grow(cpuContext, retired)))
     {
-      if (!stagedJob)
-      {
-        stagedJob = &job;
-
-        // A single RAR5 block never starts an extra worker.
-        if (rawHeader.LastBlock)
-        {
-          stagedJob->Process();
-          RINOK(retireOne(*stagedJob))
-          retired++;
-          stagedJob = NULL;
-          break;
-        }
-        continue;
-      }
-
-      // Two independent parsed blocks establish real parallel backlog.
-      // Only now do we request the first extra execution lane.
-      if (!growWorker())
+      if (stagedJob)
       {
         stagedJob->Process();
         RINOK(retireOne(*stagedJob))
-        retired++;
-        stagedJob = &job;
-
-        if (rawHeader.LastBlock)
-        {
-          stagedJob->Process();
-          RINOK(retireOne(*stagedJob))
-          retired++;
-          stagedJob = NULL;
-          break;
-        }
-        continue;
+        ++retired;
       }
-
-      _mtPool->Submit(stagedJob);
-      _mtPool->Submit(&job);
-      stagedJob = NULL;
-      parallelActive = true;
-      growForBacklog();
+      if (header.IsLast())
+      {
+        job.Process();
+        RINOK(retireOne(job))
+        ++retired;
+        break;
+      }
+      stagedJob = &job;
+      continue;
     }
-    else
-    {
-      _mtPool->Submit(&job);
-      growForBacklog();
-    }
-
-    if (rawHeader.LastBlock)
-      break;
-  }
-
-  if (stagedJob)
-  {
-    stagedJob->Process();
-    RINOK(retireOne(*stagedJob))
-    retired++;
     stagedJob = NULL;
+    pool.Publish(prepared);
+    growForBacklog();
+    if (header.IsLast())
+      break;
   }
 
   RINOK(retireUntilEmpty())
   RINOK(normalizeWindow())
   return S_OK;
-}
-
-HRESULT CDecoder::CodeRealParallel()
-{
-  _unsupportedFilter = false;
-  _writeError = false;
-  _isLastBlock = false;
-
-  InitFilters();
-
-  _filterEnd = 0;
-  _writtenFileSize = 0;
-  const UInt64 lzSize = _lzSize + _winPos;
-  _lzFileStart = lzSize;
-  _lzWritten = lzSize;
-
-  HRESULT res = DecodeLZParallel();
-
-  HRESULT res2 = S_OK;
-  if (!_writeError && res != E_OUTOFMEMORY)
-    res2 = WriteBuf();
-
-  if (res == S_OK)
-    res = res2;
-
-  if (res == S_OK && _unpackSize_Defined && _writtenFileSize != _unpackSize)
-    return S_FALSE;
-
-  return res;
 }
 
 #endif // !Z7_ST
@@ -3165,7 +2573,16 @@ HRESULT CDecoder::CodeReal()
   _lzFileStart = lzSize;
   _lzWritten = lzSize;
 
-  HRESULT res = DecodeLZ();
+  // Decide before reading any block. The serial decoder needs no staged
+  // Huffman tables, literal vectors or retirement queue on a compact retry.
+  HRESULT res;
+#ifndef Z7_ST
+  void *const cpu = sunpack_cpu_current_job_context();
+  if (cpu ? sunpack_memory_parallel_budget(cpu) && sunpack_memory_can_borrow(0) : _numThreads > 1)
+    res = DecodeLZParallel();
+  else
+#endif
+    res = DecodeLZ();
 
   HRESULT res2 = S_OK;
   if (!_writeError && res != E_OUTOFMEMORY)
@@ -3253,6 +2670,8 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
         // if (_window)
         {
           UInt64 rem = _lzEnd - lzSize;
+          // A solid continuation can fill a gap left by a failed member.
+          RINOK(PrepareWindow(rem >= ws - _winPos ? ws : _winPos + (size_t)rem))
           if (rem >= ws)
           {
             My_ZeroMemory(_window, ws);
@@ -3330,43 +2749,24 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
         return E_OUTOFMEMORY;
     }
     // (!_isSolid || !_window)
-    const size_t allocSize = newSize + kMaxMatchLen + 64;
-    if (allocSize < newSize)
+    if (newSize + kWindowPad < newSize)
       return E_OUTOFMEMORY;
-    if (!_window || allocSize > _winSize_Allocated)
+    if (_winSize != newSize)
     {
-      Z7_RAR_FREE_WINDOW
+      _history.release();
       _window = NULL;
-      _winSize_Allocated = 0;
-      Byte *win = (Byte *)::BigAlloc(allocSize);
-      if (!win)
-        return E_OUTOFMEMORY;
-      _window = win;
-      _winSize_Allocated = allocSize;
+      _winSize = newSize;
     }
-    _winSize = newSize;
   }
 
-  if (!_inputBuf)
-  {
-    _inputBuf = (Byte *)z7_AlignedAlloc(kInputBufSize + kInputBufferPadZone);
-    if (!_inputBuf)
-      return E_OUTOFMEMORY;
-  }
-
+  RINOK(PrepareWindow(_winPos))
   _inStream = inStream;
   _outStream = outStream;
   _progress = progress;
   _progress_Pack = 0;
   _progress_Unpack = 0;
 
-  HRESULT res;
-#ifndef Z7_ST
-  if (sunpack_cpu_current_job_context() || _numThreads > 1)
-    res = CodeRealParallel();
-  else
-#endif
-    res = CodeReal();
+  const HRESULT res = CodeReal();
 
   if (res != S_OK)
     return res;

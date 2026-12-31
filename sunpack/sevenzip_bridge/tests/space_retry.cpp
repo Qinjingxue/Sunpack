@@ -183,7 +183,8 @@ void r1_to_r6_and_r20_pause_and_resume(const std::filesystem::path &directory) {
     // 在第 3 次 WriteFile 上注入一次空间失败（前两次成功 → 覆盖多 buffer 场景）。
     writer.set_write_fault_for_test(ERROR_DISK_FULL, 1, 2);
 
-    const auto job = writer.make_job(8 * kMib);
+    // A four-block window keeps the third I/O reachable even before close.
+    const auto job = writer.make_job(kPayload);
     const auto file = writer.make_file(job, path.wstring(), 0);
 
     std::uint32_t processed = 0;
@@ -945,7 +946,7 @@ void r23_hot_path_never_enters_the_gate(const std::filesystem::path &directory) 
         auto &writer = *harness.writer;
 
         const auto path = directory / L"r23-hot-path.bin";
-        const auto job = writer.make_job(8 * kMib);
+        const auto job = writer.make_job(kPayload);
         const auto file = writer.make_file(job, path.wstring(), 0);
         std::uint32_t processed = 0;
         check(writer.write(file, payload.data(), static_cast<std::uint32_t>(payload.size()),

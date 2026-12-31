@@ -1,5 +1,6 @@
 """Real format, codec and layout interoperability through the installed launcher."""
 
+import bz2
 import gzip
 import shutil
 from collections import Counter
@@ -187,6 +188,25 @@ def test_stream_codec_headers(package, tmp_path, archive_format, level, options)
         tmp_path, "header", archive_format, compression_level=level, **options,
     )
     assert_archive_round_trip(package, case, tmp_path / "out")
+
+
+def test_bzip2_continues_a_huffman_table_across_input_windows(package, tmp_path):
+    # In this BZh1 encoding of "hello", the first length deltas start at
+    # bit 193. Repeated 10/11 pairs raise and restore it without changing
+    # any symbol. Cross the full BZh1 lookahead even on a many-core worker.
+    member = (
+        bytes.fromhex("425a68313141592653591931653d00000081000244a00021")
+        + b"\xdd" * (4 << 20)
+        + bytes.fromhex("9a68334d07338bb9229c28480c98b29e80")
+    )
+    stream = member + bz2.compress(b" world")
+    assert bz2.decompress(stream) == b"hello world"
+    source = tmp_path / "archive.disguised"
+    source.write_bytes(b"prefix" + stream + b"suffix")
+    output = tmp_path / "out"
+    report = extract_report(package, source, output)
+    assert report["summary"]["success_count"] == 1, report
+    assert [path.read_bytes() for path in output.rglob("*") if path.is_file()] == [b"hello world"]
 
 
 @pytest.mark.parametrize("name_len", [300, 8192], ids=["unusable-name", "oversized-header"])

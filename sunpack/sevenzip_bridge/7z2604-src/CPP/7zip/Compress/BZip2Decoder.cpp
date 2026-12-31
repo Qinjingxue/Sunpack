@@ -1,18 +1,16 @@
 // BZip2Decoder.cpp
 // SunPack modifications recorded on 2026-09-19, 2026-09-20, 2026-09-22,
-// 2026-09-23, 2026-09-25, 2026-11-09, 2026-11-10.
+// 2026-09-23, 2026-09-25, 2026-11-09, 2026-11-10, 2027-01-01.
 
+#include <Windows.h>
 #include "StdAfx.h"
 
 #ifndef Z7_ST
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <memory>
-#include <mutex>
 #include <new>
-#include <thread>
 #include <vector>
 #endif
 
@@ -55,8 +53,29 @@ namespace NBZip2 {
 
 static const UInt32 kInBufSize = (UInt32)1 << 17;
 static const size_t kOutBufSize = (size_t)1 << 20;
+static size_t CounterBytes(UInt32 capacity)
+{
+  return (256 + capacity) * sizeof(UInt32)
+    #ifdef BZIP2_BYTE_MODE
+      + capacity
+    #endif
+      + 256;
+}
 
 static const UInt32 kProgressStep = (UInt32)1 << 16;
+
+bool CBase::PrepareCounters(bool optional)
+{
+  // The scout may be filling the next symbol array while the caller
+  // consumes the previous BWT table. Keep its address and high-water mark.
+  if (CounterCapacity < blockSizeMax)
+  {
+    if (!Workspace.grow(CounterBytes(kBlockSizeMax), CounterBytes(blockSizeMax), optional))
+      return false;
+    CounterCapacity = blockSizeMax;
+  }
+  return true;
+}
 
 MY_ALIGN(64)
 static const UInt16 kRandNums[512] = {
@@ -298,6 +317,9 @@ SRes CBase::ReadBlockSignature2()
 NO_INLINE
 SRes CBase::ReadBlock2()
 {
+  #ifdef BZIP2_BYTE_MODE
+  Byte *const symbols = Symbols();
+  #endif
   if (state != STATE_BLOCK_SYMBOLS) {
   PRIN("ReadBlock2")
 
@@ -455,7 +477,7 @@ SRes CBase::ReadBlock2()
     while (++state2 < numTables);
 
     {
-      UInt32 *counters = this->Counters;
+      UInt32 *counters = Counters();
       for (unsigned i = 0; i < 256; i++)
         counters[i] = 0;
     }
@@ -524,14 +546,14 @@ SRes CBase::ReadBlock2()
         continue;
       }
 
-      UInt32 *counters = this->Counters;
+      UInt32 *counters = Counters();
       if (RUN_COUNTER != 0)
       {
         UInt32 b = (UInt32)(mtf.Buf[0] & 0xFF);
         counters[b] += RUN_COUNTER;
         runPower = 0;
         #ifdef BZIP2_BYTE_MODE
-          Byte *dest = (Byte *)(&counters[256 + kBlockSizeMax]) + BLOCK_SIZE;
+          Byte *dest = symbols + BLOCK_SIZE;
           const Byte *limit = dest + RUN_COUNTER;
           BLOCK_SIZE += RUN_COUNTER;
           RUN_COUNTER = 0;
@@ -575,7 +597,7 @@ SRes CBase::ReadBlock2()
         CMtfVar prev = (next >> pos) & 0xFF;
         
         #ifdef BZIP2_BYTE_MODE
-          ((Byte *)(counters + 256 + kBlockSizeMax))[BLOCK_SIZE++] = (Byte)prev;
+          symbols[BLOCK_SIZE++] = (Byte)prev;
         #else
           (counters + 256)[BLOCK_SIZE++] = (UInt32)prev;
         #endif
@@ -616,7 +638,7 @@ SRes CBase::ReadBlock2()
 
     // we write additional item that will be read in DecodeBlock1 for prefetching
     #ifdef BZIP2_BYTE_MODE
-      ((Byte *)(Counters + 256 + kBlockSizeMax))[BLOCK_SIZE] = 0;
+      symbols[BLOCK_SIZE] = 0;
     #else
       (counters + 256)[BLOCK_SIZE] = 0;
     #endif
@@ -635,8 +657,9 @@ SRes CBase::ReadBlock2()
 
 
 NO_INLINE
-static void DecodeBlock1(UInt32 *counters, UInt32 blockSize)
+static void DecodeBlock1(const CBase &decoder, UInt32 blockSize)
 {
+  UInt32 *const counters = decoder.Counters();
   {
     UInt32 sum = 0;
     for (UInt32 i = 0; i < 256; i++)
@@ -654,15 +677,16 @@ static void DecodeBlock1(UInt32 *counters, UInt32 blockSize)
 
   #ifdef BZIP2_BYTE_MODE
 
-  unsigned c = ((const Byte *)(tt + kBlockSizeMax))[0];
+  const Byte *const symbols = decoder.Symbols();
+  unsigned c = symbols[0];
   
   for (UInt32 i = 0; i < blockSize; i++)
   {
     unsigned c1 = c;
     const UInt32 pos = counters[c];
-    c = ((const Byte *)(tt + kBlockSizeMax))[(size_t)i + 1];
+    c = symbols[(size_t)i + 1];
     counters[c1] = pos + 1;
-    tt[pos] = (i << 8) | ((const Byte *)(tt + kBlockSizeMax))[pos];
+    tt[pos] = (i << 8) | symbols[pos];
   }
 
   /*
@@ -670,7 +694,7 @@ static void DecodeBlock1(UInt32 *counters, UInt32 blockSize)
   {
     const UInt32 pos = counters[c];
     counters[c] = pos + 1;
-    tt[pos] = (blockSize << 8) | ((const Byte *)(tt + kBlockSizeMax))[pos];
+    tt[pos] = (blockSize << 8) | symbols[pos];
   }
   */
 
@@ -702,9 +726,9 @@ static void DecodeBlock1(UInt32 *counters, UInt32 blockSize)
   for (UInt32 i = 0; i < blockSize; i++)
   {
     #ifdef BZIP2_BYTE_MODE
-      const unsigned c = ((const Byte *)(tt + kBlockSizeMax))[i];
+      const unsigned c = symbols[i];
       const UInt32 pos = counters[c]++;
-      tt[pos] = (i << 8) | ((const Byte *)(tt + kBlockSizeMax))[pos];
+      tt[pos] = (i << 8) | symbols[pos];
     #else
       const unsigned c = (unsigned)(tt[i] & 0xFF);
       const UInt32 pos = counters[c]++;
@@ -834,7 +858,7 @@ Byte * CSpecState::Decode(Byte *data, size_t size) throw()
 
 #ifndef Z7_ST
 
-static const unsigned kStreamingBZipMaxLanes = 4;
+static const unsigned kStreamingBZipMaxLanes = SUNPACK_CPU_MANAGED_THREAD_HINT;
 
 class CStreamingBZipConcurrency
 {
@@ -855,11 +879,14 @@ public:
   unsigned Limit(unsigned lanes) const
   {
     const unsigned active = Managed ? Active.load(std::memory_order_relaxed) : 0;
-    // Concurrent streams compete for cache space during inverse BWT. Keep
-    // the speculative width small when archive-level parallelism is high.
-    if (active >= 6) return (std::min)(lanes, 2u);
-    if (active >= 4) return (std::min)(lanes, 3u);
-    return lanes;
+    /* Inverse BWT walks its counters in data-dependent order. Bound the
+       helper working sets sharing the same cache across active streams.
+       Retained lanes can have seen larger blocks in a preceding stream,
+       so count their maximum capacity even when the current header is small. */
+    if (!active)
+      return lanes;
+    const size_t helpers = sunpack_decoder_cache_share(active) / CounterBytes(kBlockSizeMax);
+    return (unsigned)(std::min)(size_t(lanes), 1 + helpers);
   }
 };
 
@@ -869,14 +896,6 @@ static const size_t kStreamingBZipCommitChunk = (size_t)1 << 18;
 static const UInt64 kStreamingBZipBlockMagic = UINT64_CONST(0x314159265359);
 static const UInt64 kStreamingBZipEndMagic = UINT64_CONST(0x177245385090);
 static const UInt64 kStreamingBZipMagicMask = UINT64_CONST(0x0000FFFFFFFFFFFF);
-// A valid block contains at most kBlockSizeMax decoded Huffman symbols and
-// each symbol is at most kMaxHuffmanLen bits. Leave generous metadata slack.
-static const UInt64 kStreamingBZipEncodedLookahead =
-    ((UInt64)kBlockSizeMax * kMaxHuffmanLen + 7) / 8 + ((UInt64)1 << 16);
-static const UInt64 kStreamingBZipMaxWindowBytes =
-    kStreamingBZipEncodedLookahead * kStreamingBZipMaxLanes +
-    2 * kStreamingBZipReadChunk;
-
 
 struct CStreamingBZipMarker
 {
@@ -928,7 +947,9 @@ class CStreamingBZipInput
   bool &_inputFinished;
   HRESULT &_inputRes;
 
-  std::vector<Byte> _data;
+  SunpackMemoryWindow _data;
+  size_t _begin = 0, _size = 0;
+  Byte *Storage() const { return (Byte *)_data.base; }
   UInt64 _baseByte;
   UInt64 _scanByte;
   bool _eof;
@@ -944,12 +965,12 @@ class CStreamingBZipInput
 
   void ScanNew()
   {
-    if (_data.size() < 7)
+    if (_size < 7)
       return;
 
     const UInt64 firstPossible = _baseByte;
     const UInt64 lastPossible =
-        _baseByte + (UInt64)_data.size() - 7;
+        _baseByte + (UInt64)_size - 7;
 
     if (_scanByte < firstPossible)
       _scanByte = firstPossible;
@@ -960,13 +981,13 @@ class CStreamingBZipInput
     {
       const size_t local = (size_t)(_scanByte - _baseByte);
       const unsigned word =
-          ((unsigned)_data[local] << 8) |
-          (unsigned)_data[local + 1];
+          ((unsigned)Data()[local] << 8) |
+          (unsigned)Data()[local + 1];
 
       Byte shifts = prefix[word];
       if (shifts != 0)
       {
-        const UInt64 window = Load56(_data.data() + local);
+        const UInt64 window = Load56(Data() + local);
         while (shifts != 0)
         {
           unsigned shift = 0;
@@ -1005,47 +1026,52 @@ public:
       _scanByte(0),
       _eof(false)
   {
-    try
-    {
-      _data.reserve((size_t)8 << 20);
-    }
-    catch (...) {}
   }
 
-  const std::vector<Byte> &Data() const { return _data; }
+  const Byte *Data() const { return Storage() + _begin; }
+  size_t Size() const { return _size; }
   UInt64 BaseByte() const { return _baseByte; }
-  UInt64 EndByte() const { return _baseByte + (UInt64)_data.size(); }
+  UInt64 EndByte() const { return _baseByte + (UInt64)_size; }
   bool Eof() const { return _eof; }
   const std::vector<CStreamingBZipMarker> &Markers() const { return _markers; }
+
+  bool EnsureChunk(bool optional)
+  {
+    if (_data.committed - _begin - _size >= kStreamingBZipReadChunk)
+      return true;
+    if (_data.committed - _size < kStreamingBZipReadChunk)
+    {
+      // The speculative window can end part way through a read. Leave
+      // another chunk for refilling a split signature at its boundary.
+      constexpr size_t extent = kStreamingBZipMaxLanes * kBlockSizeMax + 2 * kStreamingBZipReadChunk;
+      if (!_data.grow(extent, _data.committed + kStreamingBZipReadChunk, optional))
+        return false;
+    }
+    if (_begin && _size)
+      memmove(Storage(), Data(), _size);
+    _begin = 0;
+    return true;
+  }
 
   HRESULT ReadMore()
   {
     if (_eof)
       return S_OK;
-
-    const size_t oldSize = _data.size();
-    try
-    {
-      _data.resize(oldSize + kStreamingBZipReadChunk);
-    }
-    catch (const std::bad_alloc &)
-    {
+    if (!EnsureChunk(false))
       return E_OUTOFMEMORY;
-    }
 
     UInt32 size = 0;
     const HRESULT result = _stream->Read(
-        _data.data() + oldSize,
+        Storage() + _begin + _size,
         (UInt32)kStreamingBZipReadChunk,
         &size);
     if (result != S_OK)
     {
-      _data.resize(oldSize);
       _inputRes = result;
       return result;
     }
 
-    _data.resize(oldSize + size);
+    _size += size;
     _processed += size;
     _inputFinished = (size == 0);
     if (size == 0)
@@ -1080,7 +1106,7 @@ public:
     const UInt64 byteOffset = localBit >> 3;
     const unsigned shift = (unsigned)(localBit & 7);
     const unsigned need = (shift + 32 + 7) >> 3;
-    if (byteOffset + need > _data.size())
+    if (byteOffset + need > _size)
       return false;
 
     value = 0;
@@ -1089,7 +1115,7 @@ public:
       const UInt64 bit = localBit + i;
       const size_t byteIndex = (size_t)(bit >> 3);
       value = (value << 1) |
-          ((_data[byteIndex] >> (7 - (bit & 7))) & 1);
+          ((Data()[byteIndex] >> (7 - (bit & 7))) & 1);
     }
     return true;
   }
@@ -1116,10 +1142,10 @@ public:
       return;
 
     const UInt64 drop64 =
-        (std::min)(keepByte - _baseByte, (UInt64)_data.size());
+        (std::min)(keepByte - _baseByte, (UInt64)_size);
     const size_t drop = (size_t)drop64;
-    if (drop != 0)
-      _data.erase(_data.begin(), _data.begin() + drop);
+    _begin += drop;
+    _size -= drop;
     _baseByte += drop64;
 
     _markers.erase(
@@ -1141,122 +1167,79 @@ public:
 
 struct CStreamingParallelBlockJob
 {
-  UInt32 *Counters;
-  bool OwnCounters;
-  Byte *Compact;
+  CBase Decoder;
+  Byte *Compact = NULL;
   #ifndef BZIP2_BYTE_MODE
   std::unique_ptr<Byte[]> CompactStorage;
   #endif
   UInt32 CompactSize;
   bool HasRunLengths;
 
-  const Byte *Input;
-  size_t InputSize;
-  UInt64 InputBaseByte;
   UInt64 StartBit;
   UInt64 EndBit;
-  UInt32 BlockSizeMax;
-  UInt32 ExpectedCrc;
+  UInt64 LimitByte;
   UInt32 CalculatedCrc;
-  CBlockProps Props;
   HRESULT Result;
-  bool NeedMoreInput;
 
-  std::mutex Mutex;
-  std::condition_variable FinishedEvent;
-  bool Done;
-
-  CStreamingParallelBlockJob():
-      Counters(NULL),
-      OwnCounters(false),
-      Compact(NULL),
-      CompactSize(0),
-      HasRunLengths(false),
-      Input(NULL),
-      InputSize(0),
-      InputBaseByte(0),
-      StartBit(0),
-      EndBit(0),
-      BlockSizeMax(0),
-      ExpectedCrc(0),
-      CalculatedCrc(0),
-      Result(S_OK),
-      NeedMoreInput(false),
-      Done(false)
-  {}
+  void *Cpu = nullptr;
+  PTP_WORK Task = nullptr;
 
   ~CStreamingParallelBlockJob()
   {
-    if (OwnCounters)
-      BigFree(Counters);
+    if (Task)
+    {
+      WaitForThreadpoolWorkCallbacks(Task, FALSE);
+      CloseThreadpoolWork(Task);
+    }
   }
 
-  bool Allocate(UInt32 *borrowedCounters = NULL)
+  bool Allocate(UInt32 capacity, bool optional)
   {
-    if (Counters && Compact)
-      return true;
-
-    if (borrowedCounters)
-    {
-      Counters = borrowedCounters;
-      OwnCounters = false;
-    }
-    else
-    {
-      const size_t size =
-          (256 + kBlockSizeMax) * sizeof(UInt32)
-        #ifdef BZIP2_BYTE_MODE
-          + kBlockSizeMax
-        #endif
-          + 256;
-      Counters = (UInt32 *)(size >= SUNPACK_LARGE_ALLOCATION && sunpack_memory_current_context()
-          ? sunpack_memory_try_alloc(size) : ::BigAlloc(size));
-      OwnCounters = true;
-      if (!Counters)
-        return false;
-    }
-
+    Decoder.blockSizeMax = capacity;
+    if (!Decoder.PrepareCounters(optional))
+      return false;
     #ifdef BZIP2_BYTE_MODE
     // DecodeBlock1 consumes this byte workspace before BuildCompact writes it.
-    Compact = (Byte *)(Counters + 256 + kBlockSizeMax);
+    Compact = Decoder.Symbols();
     #else
-    CompactStorage.reset(new (std::nothrow) Byte[kBlockSizeMax]);
+    CompactStorage.reset(new (std::nothrow) Byte[capacity]);
     Compact = CompactStorage.get();
     #endif
     return Compact != NULL;
   }
 
-  void Reset(
-      const Byte *input,
-      size_t inputSize,
-      UInt64 inputBaseByte,
-      UInt64 startBit,
-      UInt32 blockSizeMax,
-      UInt32 expectedCrc)
+  void SetInput(const CStreamingBZipInput &input, UInt64 startByte)
   {
-    Input = input;
-    InputSize = inputSize;
-    InputBaseByte = inputBaseByte;
+    Decoder._buf = input.Data() + (size_t)(startByte - input.BaseByte());
+    Decoder._lim = input.Data() + input.Size();
+    LimitByte = input.EndByte();
+  }
+
+  void Reset(const CStreamingBZipInput &input, UInt64 startBit)
+  {
     StartBit = startBit;
     EndBit = 0;
-    BlockSizeMax = blockSizeMax;
-    ExpectedCrc = expectedCrc;
-    CalculatedCrc = 0;
-    CompactSize = 0;
     HasRunLengths = false;
-    Props = CBlockProps();
-    Result = S_OK;
-    NeedMoreInput = false;
-
-    std::lock_guard<std::mutex> lock(Mutex);
-    Done = false;
+    Decoder.state = STATE_BLOCK_SIGNATURE;
+    Decoder.state2 = 0;
+    Decoder.IsBz = false;
+    Decoder.CombinedCrc.Init();
+    Decoder.InitBitDecoder();
+    SetInput(input, startBit >> 3);
+    const unsigned shift = (unsigned)(startBit & 7);
+    if (shift)
+    {
+      Decoder._value = (UInt32)*Decoder._buf++ << (24 + shift);
+      Decoder._numBits = 8 - shift;
+    }
   }
 
   HRESULT BuildCompact()
   {
-    DecodeBlock1(Counters, Props.blockSize);
+    const CBlockProps &Props = Decoder.Props;
+    DecodeBlock1(Decoder, Props.blockSize);
 
-    UInt32 *tt = Counters + 256;
+    UInt32 *tt = Decoder.Counters() + 256;
     UInt32 tPos = tt[tt[Props.origPtr] >> 8];
 
     int randToGo = -1;
@@ -1315,194 +1298,41 @@ struct CStreamingParallelBlockJob
 
   HRESULT Process()
   {
-    HRESULT result = S_OK;
-
-    try
+    // Only complete signatures are dispatched. ReadBlock2 preserves the
+    // Huffman tables, symbol counters and pending bits on a short read.
+    if (Decoder.state == STATE_BLOCK_SIGNATURE)
     {
-      if (!Input || !Counters || !Compact)
-      {
-        result = E_FAIL;
-      }
-      else if (StartBit < InputBaseByte * 8)
-      {
-        result = E_FAIL;
-      }
-      else
-      {
-        const UInt64 localBit = StartBit - InputBaseByte * 8;
-        const size_t byteOffset = (size_t)(localBit >> 3);
-        const unsigned bitShift = (unsigned)(localBit & 7);
-
-        if (byteOffset >= InputSize)
-          result = S_FALSE;
-        else
-        {
-          CBase base;
-          base.Counters = Counters;
-          base.blockSizeMax = BlockSizeMax;
-          base.state = STATE_BLOCK_SIGNATURE;
-          base.state2 = 0;
-          base.IsBz = false;
-          base.CombinedCrc.Init();
-          base.InitBitDecoder();
-          base._buf = Input + byteOffset;
-          base._lim = Input + InputSize;
-
-          if (bitShift != 0)
-          {
-            base._value = (UInt32)(*base._buf++) << 24;
-            base._numBits = 8;
-            base._value <<= bitShift;
-            base._numBits -= bitShift;
-          }
-
-          const SRes signatureRes = base.ReadBlockSignature2();
-          if (signatureRes != SZ_OK || base.state != STATE_BLOCK_START)
-            result = S_FALSE;
-          else if (base.crc != ExpectedCrc)
-            result = S_FALSE;
-          else
-          {
-            base.Props.randMode = 1;
-            const SRes blockRes = base.ReadBlock2();
-            if (blockRes != SZ_OK || base.state != STATE_BLOCK_SIGNATURE)
-            {
-              if (blockRes == SZ_OK &&
-                  base.state != STATE_BLOCK_SIGNATURE &&
-                  base._buf == base._lim)
-                NeedMoreInput = true;
-              result = S_FALSE;
-            }
-            else
-            {
-              EndBit =
-                  InputBaseByte * 8 +
-                  (UInt64)(base._buf - Input) * 8 -
-                  base._numBits;
-              Props = base.Props;
-
-              if (EndBit <= StartBit ||
-                  Props.blockSize == 0 ||
-                  Props.blockSize > BlockSizeMax)
-                result = S_FALSE;
-              else
-                result = BuildCompact();
-            }
-          }
-        }
-      }
+      if (Decoder.ReadBlockSignature2() != SZ_OK || Decoder.state != STATE_BLOCK_START)
+        return S_FALSE;
+      Decoder.Props.randMode = 1;
     }
-    catch (...)
-    {
-      result = E_FAIL;
-    }
-
-    return result;
+    if (Decoder.ReadBlock2() != SZ_OK)
+      return S_FALSE;
+    if (Decoder.state != STATE_BLOCK_SIGNATURE)
+      return S_OK; // EndBit stays zero until this block is complete.
+    EndBit = (LimitByte - (UInt64)(Decoder._lim - Decoder._buf)) * 8 - Decoder._numBits;
+    return BuildCompact();
   }
 
-  void Complete(HRESULT result)
+  static void CALLBACK Work(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK)
   {
-    std::lock_guard<std::mutex> lock(Mutex);
-    Result = result;
-    Done = true;
-    FinishedEvent.notify_one();
+    auto &job = *static_cast<CStreamingParallelBlockJob *>(context);
+    job.Result = job.Process();
+    sunpack_cpu_release_extra_for_context(job.Cpu, 1);
+  }
+
+  bool PrepareWorker(void *cpu)
+  {
+    Cpu = cpu;
+    if (!Task && sunpack_memory_can_borrow(0))
+      Task = CreateThreadpoolWork(Work, this, nullptr);
+    return Task != nullptr;
   }
 
   HRESULT Wait()
   {
-    std::unique_lock<std::mutex> lock(Mutex);
-    FinishedEvent.wait(lock, [this] { return Done; });
+    WaitForThreadpoolWorkCallbacks(Task, FALSE);
     return Result;
-  }
-};
-
-
-class CStreamingParallelBlockPool
-{
-  std::vector<std::thread> _threads;
-  // One activation per submitted helper. The caller drains the batch before
-  // republishing or modifying the input borrowed by these jobs.
-  std::array<CStreamingParallelBlockJob *, kStreamingBZipMaxLanes - 1> _ready{};
-  unsigned _readyCount = 0;
-  std::mutex _mutex;
-  std::condition_variable _workEvent;
-  bool _stop;
-  void *const _cpuContext;
-
-  void WorkerLoop()
-  {
-    for (;;)
-    {
-      CStreamingParallelBlockJob *job = NULL;
-      {
-        std::unique_lock<std::mutex> lock(_mutex);
-        _workEvent.wait(lock, [this] { return _stop || _readyCount != 0; });
-        if (_readyCount == 0)
-          return;
-        job = _ready[--_readyCount];
-      }
-
-      const HRESULT result = job->Process();
-      // This activation has ended. The OS thread stays parked unless it
-      // claims another explicitly credited activation.
-      sunpack_cpu_release_extra_for_context(_cpuContext, 1);
-      job->Complete(result);
-    }
-  }
-
-public:
-  explicit CStreamingParallelBlockPool(void *cpuContext):
-      _stop(false),
-      _cpuContext(cpuContext)
-  {}
-
-  ~CStreamingParallelBlockPool()
-  {
-    Stop();
-  }
-
-  bool EnsureWorkers(unsigned numThreads)
-  {
-    try
-    {
-      while (_threads.size() < numThreads)
-        _threads.emplace_back([this] { WorkerLoop(); });
-    }
-    catch (...)
-    {
-      return false;
-    }
-    return true;
-  }
-
-  template<class Jobs>
-  void Activate(const Jobs &jobs, unsigned count)
-  {
-    if (count == 0)
-      return;
-    {
-      std::lock_guard<std::mutex> lock(_mutex);
-      for (unsigned i = 0; i < count; ++i)
-        _ready[i] = jobs[count - i].get();
-      _readyCount = count;
-    }
-    for (unsigned i = 0; i < count; ++i)
-      _workEvent.notify_one();
-  }
-
-  void Stop()
-  {
-    {
-      std::lock_guard<std::mutex> lock(_mutex);
-      _stop = true;
-    }
-    _workEvent.notify_all();
-
-    for (std::thread &thread: _threads)
-      if (thread.joinable())
-        thread.join();
-
-    _threads.clear();
   }
 };
 
@@ -1529,7 +1359,7 @@ HRESULT CDecoder::DecodeBlock(const CBlockProps &props)
   CSpecState block;
 
   block._blockSize = props.blockSize;
-  block._tt = _counters + 256;
+  block._tt = Base.Counters() + 256;
 
   block.Init(props.origPtr, props.randMode);
 
@@ -1574,8 +1404,7 @@ HRESULT CDecoder::DecodeBlock(const CBlockProps &props)
 CDecoder::CDecoder():
     _outBuf(NULL),
     FinishMode(false),
-    _outSizeDefined(false),
-    _counters(NULL)
+    _outSizeDefined(false)
   #ifndef Z7_ST
     , NumThreads(1),
       _sunpackScoutCpuContext(NULL),
@@ -1616,7 +1445,6 @@ CDecoder::~CDecoder()
   
   #endif
 
-  BigFree(_counters);
   MidFree(_outBuf);
   MidFree(_inBuf);
 }
@@ -1697,6 +1525,8 @@ HRESULT CDecoder::ReadBlockSignature()
 
 HRESULT CDecoder::ReadBlock()
 {
+  if (!Base.PrepareCounters(false))
+    return E_OUTOFMEMORY;
   for (;;)
   {
     RINOK(ReadInput())
@@ -1868,7 +1698,7 @@ HRESULT CDecoder::DecodeStreams(ICompressProgressInfo *progress)
       if (props.blockSize != 0)
       {
         TICKS_START
-        DecodeBlock1(_counters, props.blockSize);
+        DecodeBlock1(Base, props.blockSize);
         TICKS_UPDATE(1)
       }
       
@@ -1924,25 +1754,10 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
   unsigned maxLanes = kStreamingBZipMaxLanes;
   if (!cpuContext)
   {
-    if (NumThreads < 2)
-      return DecodeStreams(progress);
     maxLanes = (unsigned)std::min<UInt32>(
         NumThreads,
         kStreamingBZipMaxLanes);
   }
-
-  std::array<std::unique_ptr<CStreamingParallelBlockJob>,
-      kStreamingBZipMaxLanes> jobs;
-
-  for (unsigned i = 0; i < maxLanes; i++)
-  {
-    jobs[i].reset(new (std::nothrow) CStreamingParallelBlockJob());
-    if (!jobs[i])
-      return E_OUTOFMEMORY;
-  }
-
-  if (!jobs[0]->Allocate(_counters))
-    return E_OUTOFMEMORY;
 
   std::unique_ptr<Byte[]> commitBuffer;
 
@@ -1952,9 +1767,9 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
       _inputFinished,
       _inputRes);
 
-  // Workers can refer to both jobs and input until the pool has joined.
+  // On every exit the jobs join their callbacks before input is released.
   CStreamingBZipConcurrency concurrency(cpuContext != NULL);
-  CStreamingParallelBlockPool pool(cpuContext);
+  std::array<std::unique_ptr<CStreamingParallelBlockJob>, kStreamingBZipMaxLanes> jobs;
   unsigned helperLanes = maxLanes;
   unsigned helperRetryBlocks = 1;
   UInt64 helperRetryAt = 0;
@@ -1964,6 +1779,13 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
   UInt64 expectedBit = 0;
   UInt32 combinedCrc = 0;
   UInt32 streamBlockSizeMax = 0;
+
+  auto allocate = [&](unsigned i) -> bool
+  {
+    if (!jobs[i])
+      jobs[i].reset(new (std::nothrow) CStreamingParallelBlockJob);
+    return jobs[i] && jobs[i]->Allocate(streamBlockSizeMax, i != 0);
+  };
 
   auto ensureHeaderAt =
       [&](UInt64 byteOffset, bool initial) -> HRESULT
@@ -1980,7 +1802,7 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
     }
 
     const size_t local = (size_t)(byteOffset - input.BaseByte());
-    const auto &data = input.Data();
+    const Byte *data = input.Data();
 
     if (data[local] != kArSig0 ||
         data[local + 1] != kArSig1 ||
@@ -2084,36 +1906,27 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
     return flush();
   };
 
-  HRESULT result = ensureHeaderAt(0, true);
-  if (result != S_OK)
-    return result;
+  auto ensureBits = [&](UInt64 endBit) -> HRESULT
+  {
+    const HRESULT res = input.EnsureBit(endBit);
+    if (res == S_FALSE)
+      Base.NeedMoreInput = true;
+    return res;
+  };
 
+  RINOK(ensureHeaderAt(0, true))
   for (;;)
   {
-    // An authoritative marker is only 48 bits. Read just enough to let the
-    // incremental scanner classify that exact bit position; never scan to EOF
-    // looking for a marker that should already be here.
-    const HRESULT markerInputRes =
-        input.EnsureBit(expectedBit + 56);
-    if (markerInputRes != S_OK)
-    {
-      Base.NeedMoreInput = true;
-      return S_FALSE;
-    }
+    // Both block and end markers carry a 32-bit CRC after the 48-bit signature.
+    RINOK(ensureBits(expectedBit + 80))
 
     const CStreamingBZipMarker *authoritative =
         input.FindMarker(expectedBit);
     if (!authoritative)
-    {
-      if (input.EndByte() * 8 < expectedBit + 48)
-        Base.NeedMoreInput = true;
       return S_FALSE;
-    }
 
     if (authoritative->IsEnd)
     {
-      RINOK(input.EnsureBit(expectedBit + 80))
-
       UInt32 storedCombined = 0;
       if (!input.ReadBits32(expectedBit + 48, storedCombined))
       {
@@ -2201,48 +2014,18 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
       continue;
     }
 
-    // Gather a small speculative batch. The last candidate gets enough
-    // compressed lookahead for the maximum legal Huffman-coded block, so a
-    // worker can parse a complete block without seeking or rereading input.
-    const unsigned lanes = concurrency.Limit(
+    if (!allocate(0))
+      return E_OUTOFMEMORY;
+    const unsigned lanes = !sunpack_memory_parallel_budget(cpuContext) ? 1 : concurrency.Limit(
         Base.NumBlocks < helperRetryAt ? helperLanes : maxLanes);
-    for (;;)
-    {
-      unsigned blockCandidates = 0;
-      UInt64 lastCandidateBit = expectedBit;
 
-      for (const CStreamingBZipMarker &marker: input.Markers())
-      {
-        if (marker.BitOffset < expectedBit || marker.IsEnd)
-          continue;
-        blockCandidates++;
-        lastCandidateBit = marker.BitOffset;
-        if (blockCandidates >= lanes)
-          break;
-      }
-
-      if (blockCandidates >= lanes)
-      {
-        const UInt64 requiredByte =
-            (lastCandidateBit >> 3) +
-            kStreamingBZipEncodedLookahead;
-        if (input.EndByte() >= requiredByte || input.Eof())
-          break;
-      }
-
-      // EOS remains speculative until an authoritative full-block decode lands
-      // exactly on it. Never stop input merely because the scanner saw an EOS
-      // bit pattern inside compressed payload.
-      const UInt64 authoritativeByte = expectedBit >> 3;
-      if (input.EndByte() >=
-          authoritativeByte + kStreamingBZipMaxWindowBytes)
-        break;
-
-      if (input.Eof())
-        break;
-
+    // Prefetch up to one block per lane. This is a target, never a bound on
+    // the encoded data: even a Huffman length can take arbitrarily many deltas.
+    const UInt64 target = (expectedBit >> 3) + (UInt64)lanes * streamBlockSizeMax;
+    while (lanes > 1 && input.EndByte() < target && !input.Eof() &&
+        input.Markers().size() <= lanes && !input.Markers().back().IsEnd &&
+        input.EnsureChunk(true))
       RINOK(input.ReadMore())
-    }
 
     std::array<UInt64, kStreamingBZipMaxLanes> starts = {};
     unsigned candidateCount = 0;
@@ -2250,9 +2033,8 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
     {
       if (marker.BitOffset < expectedBit)
         continue;
-      if (marker.IsEnd)
-        break;
-      if (candidateCount == lanes)
+      if (marker.IsEnd || candidateCount == lanes ||
+          marker.BitOffset + 80 > input.EndByte() * 8)
         break;
       starts[candidateCount++] = marker.BitOffset;
     }
@@ -2260,35 +2042,14 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
     if (candidateCount == 0 || starts[0] != expectedBit)
       return S_FALSE;
 
-    unsigned extraWorkers = 0;
-    if (candidateCount > 1)
-    {
-      if (cpuContext)
-      {
-        extraWorkers =
-            sunpack_cpu_acquire_extra_for_context(
-                cpuContext,
-                candidateCount - 1,
-                1);
-      }
-      else
-      {
-        extraWorkers =
-            (std::min)(
-                candidateCount - 1,
-                maxLanes - 1);
-      }
-    }
-
     // Start helpers only when this batch has both CPU and workspace for them.
+    const unsigned extraWorkers = candidateCount > 1
+        ? sunpack_cpu_acquire_extra_for_context(cpuContext, candidateCount - 1, 1) : 0;
     unsigned activeJobs = 1;
     for (; activeJobs <= extraWorkers; activeJobs++)
-      if (!jobs[activeJobs]->Allocate() || !pool.EnsureWorkers(activeJobs))
+      if (!allocate(activeJobs) || !jobs[activeJobs]->PrepareWorker(cpuContext))
       {
-        if (cpuContext)
-          sunpack_cpu_release_extra_for_context(
-              cpuContext,
-              extraWorkers + 1 - activeJobs);
+        sunpack_cpu_release_extra_for_context(cpuContext, extraWorkers + 1 - activeJobs);
         helperLanes = activeJobs;
         helperRetryAt = Base.NumBlocks + helperRetryBlocks;
         // Retry as decoding advances without asking the allocator every block
@@ -2301,73 +2062,48 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
       helperLanes = activeJobs;
       helperRetryBlocks = 1;
     }
-    extraWorkers = activeJobs - 1;
+    for (unsigned i = 0; i < activeJobs; ++i)
+      jobs[i]->Reset(input, starts[i]);
 
-    // All job pointers refer to input.Data(). No reads or vector growth are
-    // allowed until the batch has completed.
-    for (unsigned i = 0; i < activeJobs; i++)
+    for (unsigned i = 1; i < activeJobs; ++i)
+      SubmitThreadpoolWork(jobs[i]->Task);
+
+    // Candidate offsets are ordered but may include false markers. Commit
+    // each verified block immediately, draining even the skipped candidates
+    // before the input window moves.
+    for (unsigned i = 0; i < activeJobs; ++i)
     {
-      UInt32 expectedCrc = 0;
-      if (!input.ReadBits32(starts[i] + 48, expectedCrc))
+      CStreamingParallelBlockJob *job = jobs[i].get();
+      const HRESULT jobRes = i == 0 ? job->Process() : job->Wait();
+      if (job->StartBit != expectedBit)
+        continue;
+      RINOK(jobRes)
+
+      if (!job->EndBit || job->EndBit + 56 > input.EndByte() * 8)
       {
-        if (cpuContext && extraWorkers)
-          sunpack_cpu_release_extra_for_context(
-              cpuContext,
-              extraWorkers);
-        Base.NeedMoreInput = true;
-        return S_FALSE;
-      }
-
-      jobs[i]->Reset(
-          input.Data().data(),
-          input.Data().size(),
-          input.BaseByte(),
-          starts[i],
-          streamBlockSizeMax,
-          expectedCrc);
-    }
-
-    pool.Activate(jobs, extraWorkers);
-
-    jobs[0]->Complete(jobs[0]->Process());
-
-    // Wait observes both completion and retirement of this batch's helpers.
-    // The caller's base credit covers job 0.
-    for (unsigned i = 1; i < activeJobs; i++)
-      jobs[i]->Wait();
-
-    bool advanced = false;
-
-    for (;;)
-    {
-      CStreamingParallelBlockJob *job = NULL;
-      for (unsigned i = 0; i < activeJobs; i++)
-        if (jobs[i]->StartBit == expectedBit)
+        // A continuation owns the tail of the window. Drain speculative
+        // readers before recycling its storage, retaining only pending bits.
+        while (activeJobs > i + 1)
+          jobs[--activeJobs]->Wait();
+        while (!job->EndBit)
         {
-          job = jobs[i].get();
-          break;
+          const UInt64 next = input.EndByte();
+          input.TrimBeforeBit(next * 8 - job->Decoder._numBits);
+          RINOK(ensureBits(next * 8 + 1))
+          job->SetInput(input, next);
+          RINOK(job->Process())
         }
-
-      if (!job)
-        break;
-
-      const HRESULT jobRes = job->Wait();
-      if (jobRes != S_OK)
-      {
-        if (job->NeedMoreInput && input.Eof())
-          Base.NeedMoreInput = true;
-        return jobRes;
+        input.TrimBeforeBit(job->EndBit);
+        RINOK(ensureBits(job->EndBit + 56))
       }
 
-      if (job->CalculatedCrc != job->ExpectedCrc)
+      if (job->CalculatedCrc != job->Decoder.crc)
       {
         BlockCrcError = true;
         return S_FALSE;
       }
 
-      const CStreamingBZipMarker *nextMarker =
-          input.FindMarker(job->EndBit);
-      if (!nextMarker)
+      if (!input.FindMarker(job->EndBit))
         return S_FALSE;
 
       RINOK(writeCompact(*job))
@@ -2376,10 +2112,9 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
       combinedCrc =
           ((combinedCrc << 1) |
            (combinedCrc >> 31)) ^
-          job->ExpectedCrc;
+          job->Decoder.crc;
 
       expectedBit = job->EndBit;
-      advanced = true;
 
       if (progress)
       {
@@ -2397,13 +2132,7 @@ HRESULT CDecoder::DecodeStreamsParallel(ICompressProgressInfo *progress)
           outPrev = outCur;
         }
       }
-
-      if (nextMarker->IsEnd)
-        break;
     }
-
-    if (!advanced)
-      return E_FAIL;
 
     input.TrimBeforeBit(expectedBit);
   }
@@ -2421,18 +2150,6 @@ bool CDecoder::CreateInputBufer()
       return false;
     Base._buf = _inBuf;
     Base._lim = _inBuf;
-  }
-  if (!_counters)
-  {
-    const size_t size = (256 + kBlockSizeMax) * sizeof(UInt32)
-      #ifdef BZIP2_BYTE_MODE
-        + kBlockSizeMax
-      #endif
-        + 256;
-    _counters = (UInt32 *)::BigAlloc(size);
-    if (!_counters)
-      return false;
-    Base.Counters = _counters;
   }
   return true;
 }
@@ -2482,17 +2199,16 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
 
   InitInputBuffer();
 
-  if (!CreateInputBufer())
-    return E_OUTOFMEMORY;
-
   #ifndef Z7_ST
-  const bool useParallelBlocks =
-      (sunpack_cpu_current_job_context() || NumThreads > 1) &&
-      !_outSizeDefined &&
-      Base.DecodeAllStreams;
+  // Keep ordered CRC-before-write even when only the caller can run.
+  const bool useParallelBlocks = !_outSizeDefined && Base.DecodeAllStreams &&
+      (sunpack_cpu_current_job_context() || NumThreads > 1);
   #else
   const bool useParallelBlocks = false;
   #endif
+
+  if (!CreateInputBufer())
+    return E_OUTOFMEMORY;
 
   if (!useParallelBlocks && !_outBuf)
   {
@@ -2581,6 +2297,8 @@ static THREAD_FUNC_DECL RunScout2(void *p) { ((CDecoder *)p)->RunScout(); return
 HRESULT CDecoder::CreateThread()
 {
   void *context = sunpack_cpu_current_job_context();
+  if (!sunpack_memory_parallel_budget(context))
+    return S_FALSE;
   const unsigned granted = sunpack_cpu_acquire_extra_for_context(context, 1, 1);
   if (granted == 0)
     return S_FALSE;
@@ -2588,11 +2306,11 @@ HRESULT CDecoder::CreateThread()
   {
     WRes wres = DecoderEvent.CreateIfNotCreated_Reset();
     if (wres == 0) wres = ScoutEvent.CreateIfNotCreated_Reset();
-    if (wres == 0) wres = Thread.Create(RunScout2, this);
+    if (wres == 0) wres = Thread.CreateOptional(RunScout2, this);
     if (wres != 0)
     {
       sunpack_cpu_release_extra_for_context(context, granted);
-      return HRESULT_FROM_WIN32(wres);
+      return S_FALSE;
     }
   }
   _sunpackScoutCpuContext = context;
@@ -2871,10 +2589,10 @@ Z7_COM7F_IMF(CDecoder::Read(void *data, UInt32 size, UInt32 *processedSize))
       if (ErrorResult != S_OK)
         return ErrorResult;
       
-      DecodeBlock1(_counters, Base.Props.blockSize);
+      DecodeBlock1(Base, Base.Props.blockSize);
       
       _spec._blockSize = Base.Props.blockSize;
-      _spec._tt = _counters + 256;
+      _spec._tt = Base.Counters() + 256;
       _spec.Init(Base.Props.origPtr, Base.Props.randMode);
 
       _blockFinished = false;
@@ -2986,10 +2704,10 @@ Z7_COM7F_IMF(CNsisDecoder::Read(void *data, UInt32 size, UInt32 *processedSize))
       if (ErrorResult != S_OK)
         return ErrorResult;
       
-      DecodeBlock1(_counters, Base.Props.blockSize);
+      DecodeBlock1(Base, Base.Props.blockSize);
       
       _spec._blockSize = Base.Props.blockSize;
-      _spec._tt = _counters + 256;
+      _spec._tt = Base.Counters() + 256;
       _spec.Init(Base.Props.origPtr, Base.Props.randMode);
       
       _blockFinished = false;

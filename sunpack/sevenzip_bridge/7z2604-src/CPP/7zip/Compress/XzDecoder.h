@@ -1,4 +1,5 @@
 // XzDecoder.h
+// SunPack modifications recorded on 2027-01-01.
 
 #ifndef ZIP7_INC_XZ_DECODER_H
 #define ZIP7_INC_XZ_DECODER_H
@@ -42,7 +43,8 @@ struct CDecoder
      check also (Stat.DataAfterEnd) flag */
 
   HRESULT Decode(ISequentialInStream *seqInStream, ISequentialOutStream *outStream,
-      const UInt64 *outSizeLimit, bool finishStream, ICompressProgressInfo *compressProgress);
+      const UInt64 *outSizeLimit, bool finishStream, ICompressProgressInfo *compressProgress,
+      const CXzBlockInfo *blocks = NULL, size_t numBlocks = 0);
 };
 
 

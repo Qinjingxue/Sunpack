@@ -1,5 +1,5 @@
 // XzDecoder.cpp
-// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-11-09.
+// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-11-09, 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -36,7 +36,8 @@ static HRESULT SResToHRESULT_Code(SRes res) throw()
 
 
 HRESULT CDecoder::Decode(ISequentialInStream *seqInStream, ISequentialOutStream *outStream,
-    const UInt64 *outSizeLimit, bool finishStream, ICompressProgressInfo *progress)
+    const UInt64 *outSizeLimit, bool finishStream, ICompressProgressInfo *progress,
+    const CXzBlockInfo *blocks, size_t numBlocks)
 {
   MainDecodeSRes = SZ_OK;
   MainDecodeSRes_wasUsed = false;
@@ -56,18 +57,20 @@ HRESULT CDecoder::Decode(ISequentialInStream *seqInStream, ISequentialOutStream 
 
   #ifndef Z7_ST
   {
-    const bool creditManaged =
-        sunpack_cpu_current_job_context() != NULL;
+    void *const cpu = sunpack_cpu_current_job_context();
     const UInt32 numThreads =
-        creditManaged ? SUNPACK_CPU_MANAGED_THREAD_HINT : _numThreads;
+        cpu ? SUNPACK_CPU_MANAGED_THREAD_HINT : _numThreads;
 
     props.numThreads = numThreads;
 
-    if (creditManaged)
+    if (cpu)
     {
-      // The decoder budgets packed and unpacked storage together.
-      props.memUseMax = 2 * SUNPACK_MT_DECODE_BLOCK_LIMIT;
-      isMT = True;
+      props.blocks = blocks;
+      props.numBlocks = numBlocks;
+      props.memUseMax = sunpack_memory_parallel_budget(cpu);
+      if (!props.memUseMax || (blocks && numBlocks <= 1))
+        props.numThreads = 1;
+      isMT = props.numThreads > 1;
     }
     else if (_tryMt && numThreads > 1)
     {

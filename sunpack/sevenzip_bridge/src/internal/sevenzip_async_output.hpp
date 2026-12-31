@@ -161,6 +161,8 @@ namespace sunpack::sevenzip
                 return cancel_token && cancel_token->load(std::memory_order_acquire);
             }
             const bool capture_inventory;
+            // A helper can open later members on a different pool thread.
+            const bool track_replay = current_extraction_replay != nullptr;
 #ifdef SUP7Z_DEBUG
             const std::size_t max_inflight_bytes;
             PipelineTiming *pipeline_timing = nullptr;
@@ -270,6 +272,12 @@ namespace sunpack::sevenzip
             Buffer *staging_buffer = nullptr;
             std::size_t inflight_bytes = 0;
             std::size_t outstanding_data = 0;
+            // Keep at most two blocks in flight per producer.
+            std::size_t write_room() const noexcept
+            {
+                assert(inflight_bytes <= 2 * staging_limit);
+                return 2 * staging_limit - inflight_bytes;
+            }
 #ifdef SUP7Z_DEBUG
             UInt64 accepted_bytes = 0;
             std::size_t active_data_writes = 0;
@@ -322,29 +330,22 @@ namespace sunpack::sevenzip
         {
             Buffer() { request.buffer = this; }
 
-            void reserve_payload(std::size_t required, std::size_t limit)
+            unsigned char *data() const noexcept { return static_cast<unsigned char *>(payload.base); }
+
+            bool reserve_payload(std::size_t required) noexcept
             {
-                const auto new_capacity = required <= kSmallBufferSize ? kSmallBufferSize : limit;
-                // The volume pool can reuse or release this allocation after
-                // the producer's NativeMemoryJob has been destroyed.
+                if (payload.committed >= required) return true;
+                assert(required <= kStreamBufferSize);
+                // Grow the committed prefix in place. Every pooled payload can
+                // serve an aligned direct write, including a padded final sector.
+                auto capacity = kDirectAlignment;
+                while (capacity < required) capacity *= 2;
+                // The volume pool outlives the current decoder's memory job.
                 NativeMemoryScope pool_memory(nullptr);
-                Payload payload(static_cast<unsigned char *>(
-                    ::operator new(new_capacity, std::align_val_t{kDirectAlignment})));
-                if (size) std::memcpy(payload.get(), data.get(), size);
-                data = std::move(payload);
-                capacity = new_capacity;
+                return payload.grow(kStreamBufferSize, capacity);
             }
 
-            struct DeletePayload
-            {
-                void operator()(unsigned char *ptr) const noexcept
-                {
-                    ::operator delete(ptr, std::align_val_t{kDirectAlignment});
-                }
-            };
-            using Payload = std::unique_ptr<unsigned char, DeletePayload>;
-            Payload data;
-            std::size_t capacity = 0;
+            SunpackMemoryWindow payload;
             IoRequest request;
             // Completion can be dequeued before WriteFile returns. Serialize
             // that handoff, including synchronous success, before recycling.
@@ -369,8 +370,8 @@ namespace sunpack::sevenzip
               directory_pool_(std::move(directory_pool)),
 #ifdef SUP7Z_DEBUG
               writer_count_((std::max)(std::size_t{1}, config.threads_per_volume)),
-              queue_limit_((std::max)(std::size_t{1}, config.queue_limit)),
               buffered_output_(config.buffered_output),
+              queue_limit_(config.queue_limit ? config.queue_limit : buffers_.size()),
 #endif
               write_through_(config.write_through)
         {
@@ -416,6 +417,22 @@ namespace sunpack::sevenzip
             return job;
         }
 
+        // Only a partially filled block needs its producer to make progress.
+        // Issued blocks drain independently. Leave each producer enough room
+        // to finish even the largest staging block.
+        unsigned member_capacity(const JobStatePtr &job) const noexcept
+        {
+            return static_cast<unsigned>((std::min)(buffers_.size(), job->max_inflight_bytes / kStreamBufferSize));
+        }
+
+        bool has_member_window(const JobStatePtr &job) noexcept
+        {
+            // Pending writes and closes share the volume's IOCP. Only lend
+            // spare slots. Base producers never wait on this check.
+            std::lock_guard<std::mutex> lock(mutex_);
+            return active_files_.size() < member_capacity(job);
+        }
+
         FileStatePtr make_file(
             const JobStatePtr &job,
             std::filesystem::path path,
@@ -433,10 +450,7 @@ namespace sunpack::sevenzip
             constexpr std::size_t long_stream = 16U << 20;
             const auto direct_threshold = size_hint % kDirectAlignment ? long_stream : kStreamBufferSize;
             file->prefer_buffered = size_hint && size_hint < direct_threshold;
-            if (size_hint >= long_stream && !(replay && replay->created) &&
-                job->max_inflight_bytes >= kDefaultFileInFlightBytes)
-                file->staging_limit = kStreamBufferSize;
-            file->track_replay = replay || current_extraction_replay;
+            file->track_replay = replay || job->track_replay;
             if (replay) {
                 file->written_ranges_ = replay->written;
                 file->written_bytes = replay->written.bytes();
@@ -444,7 +458,12 @@ namespace sunpack::sevenzip
                 file->mtime_ns = replay->mtime;
                 file->padded_eof = replay->padded_eof;
             }
-            std::lock_guard<std::mutex> lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
+            // A close must always be able to publish its tail. Apply the
+            // queue limit to the next open, including zero-length outputs.
+            producer_cv_.wait(lock, [&] {
+                return queued_work_count_locked() < queue_limit_ || terminal_result(job) != S_OK;
+            });
             file->active_index = active_files_.size();
             // A burst of pending closes can grow this shared index beyond
             // the decoder allocation threshold. The next lease can outlive
@@ -452,8 +471,14 @@ namespace sunpack::sevenzip
             std::optional<NativeMemoryScope> pool_memory;
             if (active_files_.size() == active_files_.capacity()) pool_memory.emplace(nullptr);
             active_files_.push_back(file);
-            ++file->job->pending_files;
-            ++file->job->unsealed_files;
+            // Fix the block size before writing. Switching when the async
+            // open confirms direct I/O would split aligned streams and force
+            // the pool to release and recommit pages on every short tail.
+            if (!file->prefer_buffered && !job->unsealed_files &&
+                job->max_inflight_bytes >= kDefaultFileInFlightBytes)
+                file->staging_limit = kStreamBufferSize;
+            ++job->pending_files;
+            ++job->unsealed_files;
             return file;
         }
 
@@ -473,7 +498,7 @@ namespace sunpack::sevenzip
         std::size_t idle_memory_bytes() noexcept {
             std::lock_guard<std::mutex> lock(mutex_);
             std::size_t bytes = 0;
-            for (const auto *buffer : free_buffers_) bytes += buffer->capacity;
+            for (const auto *buffer : free_buffers_) bytes += buffer->payload.committed;
             return bytes;
         }
 
@@ -538,7 +563,6 @@ namespace sunpack::sevenzip
 
             while (consumed < size)
             {
-                bool newly_acquired_staging = false;
                 UInt32 previous_size = 0;
                 UInt32 chunk = 0;
                 Buffer *buffer = nullptr;
@@ -571,13 +595,11 @@ namespace sunpack::sevenzip
                     previous_size = buffer ? buffer->size : 0;
                     const std::size_t job_available = job->max_inflight_bytes -
                         (std::min)(job->inflight_bytes, job->max_inflight_bytes);
-                    const std::size_t file_available = kDefaultFileInFlightBytes -
-                        (std::min)(file->inflight_bytes, kDefaultFileInFlightBytes);
                     const std::size_t chunk_size = (std::min)({
                         static_cast<std::size_t>(size - consumed),
                         file->staging_limit - previous_size,
                         job_available,
-                        file_available,
+                        file->write_room(),
                     });
                     if (chunk_size == 0) continue;
 
@@ -586,29 +608,23 @@ namespace sunpack::sevenzip
                         buffer = free_buffers_.back();
                         free_buffers_.pop_back();
                         buffer->file = file;
-                        buffer->size = 0;
                         file->staging_buffer = buffer;
-                        newly_acquired_staging = true;
                     }
                     chunk = static_cast<UInt32>(chunk_size);
                     job->inflight_bytes += chunk_size;
                     file->inflight_bytes += chunk_size;
                 }
 
-                bool allocation_failed = false;
-                // The producer mutex owns this staging buffer until enqueue.
-                // Growing it cannot block completions or other producers.
-                if (buffer->capacity < previous_size + chunk) {
-                    try { buffer->reserve_payload(previous_size + chunk, file->staging_limit); }
-                    catch (...) { allocation_failed = true; }
-                }
-                if (!allocation_failed)
-                    std::memcpy(buffer->data.get() + previous_size, source + consumed, chunk);
+                // The producer owns staging until enqueue. Commit and copy
+                // outside the shared writer lock.
+                const bool allocated = buffer->reserve_payload(previous_size + chunk);
+                if (allocated)
+                    std::memcpy(buffer->data() + previous_size, source + consumed, chunk);
 
                 HRESULT enqueue_result = S_OK;
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
-                    if (allocation_failed) {
+                    if (!allocated) {
                         fail_file_locked(file, E_OUTOFMEMORY);
                     }
                     const HRESULT error = terminal_result(job);
@@ -616,13 +632,7 @@ namespace sunpack::sevenzip
                     {
                         job->inflight_bytes -= chunk;
                         file->inflight_bytes -= chunk;
-                        if (newly_acquired_staging)
-                        {
-                            file->staging_buffer = nullptr;
-                            buffer->file.reset();
-                            buffer->size = 0;
-                            free_buffers_.push_back(buffer);
-                        }
+                        if (!previous_size) discard_staging_locked(file);
                         enqueue_result = error == S_OK ? E_ABORT : error;
                     }
                     else
@@ -701,7 +711,8 @@ namespace sunpack::sevenzip
                 {
                     wake_producers = !enqueue_staging_locked(file, true);
                 }
-                if (file->outstanding_data == 0) direct_close = !enqueue_close_locked(file);
+                // Otherwise the final data completion owns close.
+                if (!file->outstanding_data) direct_close = !post_work_locked(file, kClosePacket, file.get());
             }
             if (direct_close)
             {
@@ -911,13 +922,13 @@ namespace sunpack::sevenzip
             for (auto it = free_buffers_.rbegin(); it != free_buffers_.rend(); ++it)
             {
                 auto *buffer = *it;
-                if (buffer->capacity <= remaining && buffer->capacity <= max_payload)
+                const auto bytes = buffer->payload.committed;
+                if (bytes && bytes <= remaining && bytes <= max_payload)
                 {
-                    remaining -= buffer->capacity;
+                    remaining -= bytes;
                     continue;
                 }
-                buffer->data.reset();
-                buffer->capacity = 0;
+                buffer->payload.release();
             }
         }
 
@@ -1038,7 +1049,7 @@ namespace sunpack::sevenzip
                 return queued_work_count_locked() < queue_limit_;
             }
             return job->inflight_bytes < job->max_inflight_bytes &&
-                   file->inflight_bytes < kDefaultFileInFlightBytes &&
+                   file->write_room() != 0 &&
                    (file->staging_buffer || !free_buffers_.empty());
         }
 
@@ -1099,46 +1110,47 @@ namespace sunpack::sevenzip
             }
         }
 
+        FileStatePtr recycle_buffer_locked(Buffer *buffer) noexcept
+        {
+            auto file = std::move(buffer->file);
+            if (buffer->size)
+            {
+                assert(file->inflight_bytes >= buffer->size);
+                assert(file->job->inflight_bytes >= buffer->size);
+                assert(file->outstanding_data != 0);
+                file->inflight_bytes -= buffer->size;
+                file->job->inflight_bytes -= buffer->size;
+                --file->outstanding_data;
+                // A short write or a retry only advances the confirmed prefix.
+                // Publish it once, including on cancellation and terminal errors.
+                file->written_bytes += buffer->transferred;
+                if (file->track_replay && buffer->transferred)
+                {
+                    const auto offset = buffer->output_offset;
+                    try { file->written_ranges_.add(offset, offset + buffer->transferred); }
+                    catch (...)
+                    {
+                        fail_file_locked(file, E_OUTOFMEMORY);
+                        // finish_job may already be draining a space-blocked retry.
+                        if (!retry_queue_.empty()) space_wake_->wake();
+                    }
+                }
+#ifdef SUP7Z_DEBUG
+                if (buffer->size > buffer->transferred)
+                    account_discarded_locked(buffer->size - buffer->transferred);
+#endif
+                large_payload_used_ |= buffer->transferred > kSmallBufferSize;
+            }
+            buffer->size = 0;
+            buffer->transferred = 0;
+            free_buffers_.push_back(buffer);
+            return file;
+        }
+
         void discard_staging_locked(const FileStatePtr &file) noexcept
         {
-            if (!file || !file->staging_buffer)
-            {
-                return;
-            }
-            Buffer *buffer = file->staging_buffer;
-            file->staging_buffer = nullptr;
-            if (buffer->size != 0)
-            {
-#ifdef SUP7Z_DEBUG
-                account_discarded_locked(buffer->size);
-#endif
-                if (file->inflight_bytes >= buffer->size)
-                {
-                    file->inflight_bytes -= buffer->size;
-                }
-                else
-                {
-                    file->inflight_bytes = 0;
-                }
-                if (file->outstanding_data != 0)
-                {
-                    --file->outstanding_data;
-                }
-                if (file->job)
-                {
-                    if (file->job->inflight_bytes >= buffer->size)
-                    {
-                        file->job->inflight_bytes -= buffer->size;
-                    }
-                    else
-                    {
-                        file->job->inflight_bytes = 0;
-                    }
-                }
-            }
-            buffer->file.reset();
-            buffer->size = 0;
-            free_buffers_.push_back(buffer);
+            if (auto *buffer = std::exchange(file->staging_buffer, nullptr))
+                recycle_buffer_locked(buffer);
         }
 
         bool enqueue_staging_locked(
@@ -1163,7 +1175,6 @@ namespace sunpack::sevenzip
                 return false;
             }
             buffer->output_offset = output_offset;
-            buffer->transferred = 0;
             if (!post_work_locked(file, kDataPacket, buffer))
             {
                 discard_staging_locked(file);
@@ -1171,20 +1182,7 @@ namespace sunpack::sevenzip
             }
             file->staging_buffer = nullptr;
             file->next_write_offset += buffer->size;
-            // Unknown-length streams grow only between blocks. Keep room for
-            // two full writes in the existing per-file and per-job windows.
-            if (file->direct_output && file->next_write_offset >= kStreamBufferSize &&
-                file->job->max_inflight_bytes >= kDefaultFileInFlightBytes)
-                file->staging_limit = kStreamBufferSize;
             return true;
-        }
-
-        bool enqueue_close_locked(const FileStatePtr &file) noexcept
-        {
-            // Under mutex_ only the first close request or the last buffer
-            // release, whichever comes second, can make this transition.
-            assert(file->close_requested && file->outstanding_data == 0);
-            return post_work_locked(file, kClosePacket, file.get());
         }
 
         // Only WriteFile completions have an OVERLAPPED. For control
@@ -1278,13 +1276,6 @@ namespace sunpack::sevenzip
 
         void dispatch_close(FileStatePtr file, ProbeLease lease = {}) noexcept
         {
-#ifdef SUP7Z_DEBUG
-            if (writer_count_ == 1)
-            {
-                process_close(std::move(file), std::move(lease));
-                return;
-            }
-#endif
             bool owns_slot = false;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -1297,9 +1288,9 @@ namespace sunpack::sevenzip
                 {
                     try
                     {
-                        pending_closes_.emplace_back();
-                        pending_closes_.back().file = std::move(file);
-                        pending_closes_.back().lease = std::move(lease);
+                        auto &pending = pending_closes_.emplace_back();
+                        pending.file = std::move(file);
+                        pending.lease = std::move(lease);
                         return;
                     }
                     catch (...)
@@ -1327,19 +1318,14 @@ namespace sunpack::sevenzip
                     --active_closes_;
                     return;
                 }
-                constexpr std::size_t max_batch = 32;
-                ClosingFile batch[max_batch];
+                ClosingFile batch[32];
                 std::size_t count = 0;
                 const bool full = queued_work_count_locked() >= queue_limit_;
-                const auto &first = pending_closes_.front();
-                const auto bytes = first.file->next_write_offset;
-                // Size is a scheduling hint, never an assumption about allocation.
-                const auto limit = bytes && bytes < 1024 && !first.lease.valid() ? max_batch : 1;
+                const auto limit = pending_closes_.front().lease.valid() ? 1 : std::size(batch);
                 do
                 {
                     auto &next = pending_closes_.front();
-                    if (count && (next.lease.valid() || next.file->next_write_offset >= kBufferSize))
-                        break;
+                    if (count && next.lease.valid()) break;
                     batch[count].file = std::move(next.file);
                     batch[count].lease = std::move(next.lease);
                     pending_closes_.pop_front();
@@ -1365,15 +1351,28 @@ namespace sunpack::sevenzip
 
         void finish_data_attempt(Buffer *buffer, AttemptResult result) noexcept
         {
-            const auto file = buffer->file;
             const bool held_probe = buffer->probe_lease.valid();
-            settle_space_attempt(buffer->probe_lease, result, file->path.native());
+            settle_space_attempt(buffer->probe_lease, result, buffer->file->path.native());
             if (result.kind == AttemptResult::Kind::SpaceFailure)
             {
                 defer_space_work({buffer, {}}, held_probe ? 0 : result.win32_error);
                 return;
             }
-            release_buffer(buffer, file, result.kind);
+            // Short outputs can inherit stream-sized allocations. Release
+            // excess outside the writer lock once the actual block is known.
+            if (buffer->payload.committed > kSmallBufferSize && buffer->size <= buffer->payload.committed / 2)
+                buffer->payload.release();
+            FileStatePtr file;
+            bool close;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                file = recycle_buffer_locked(buffer);
+                close = file->close_requested && file->outstanding_data == 0;
+            }
+            producer_cv_.notify_all();
+            // Already on a writer. Use the same bounded close slots without
+            // posting and dequeuing another packet for the last completion.
+            if (close) dispatch_close(std::move(file));
         }
 
         void complete_data_write(Buffer *buffer, DWORD bytes, DWORD error) noexcept
@@ -1381,11 +1380,11 @@ namespace sunpack::sevenzip
             AttemptResult result;
             {
                 std::lock_guard<std::mutex> io_lock(buffer->io_mutex);
-                const auto file = buffer->file;
+                const auto &file = buffer->file;
 #ifdef SUP7Z_DEBUG
                 if (file && file->job->pipeline_timing)
                     file->job->pipeline_timing->end(PipelineStage::Output);
-                end_data_write(file);
+                const auto previous = buffer->transferred;
 #endif
                 if (error != ERROR_SUCCESS)
                     result = classify_data_failure(file, error);
@@ -1403,11 +1402,11 @@ namespace sunpack::sevenzip
                         result = {AttemptResult::Kind::PermanentFailure, ERROR_WRITE_FAULT};
                     }
                     else
-                    {
-                        add_written_bytes(file, confirmed, buffer->output_offset + buffer->transferred);
                         buffer->transferred += confirmed;
-                    }
                 }
+#ifdef SUP7Z_DEBUG
+                end_data_write(file, buffer->transferred - previous);
+#endif
             }
             if (result.kind == AttemptResult::Kind::Succeeded && buffer->transferred < buffer->size)
                 dispatch_data(buffer); // short write continues at the confirmed prefix
@@ -1676,32 +1675,15 @@ namespace sunpack::sevenzip
         }
 
 #ifdef SUP7Z_DEBUG
-        void end_data_write(const FileStatePtr &file) noexcept
+        void end_data_write(const FileStatePtr &file, DWORD written = 0) noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (file && file->active_data_writes != 0)
-            {
-                --file->active_data_writes;
-            }
-        }
-#endif
-
-        void add_written_bytes(const FileStatePtr &file, DWORD written, UInt64 offset) noexcept
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-#ifdef SUP7Z_DEBUG
             test_meters_.written_bytes += written;
             test_meters_.pending_bytes -= written;
-#endif
-            if (file)
-            {
-                file->written_bytes += written;
-                if (file->track_replay) {
-                    try { file->written_ranges_.add(offset, offset + written); }
-                    catch (...) { set_job_error_locked(file->job, E_OUTOFMEMORY); }
-                }
-            }
+            if (file && file->active_data_writes != 0)
+                --file->active_data_writes;
         }
+#endif
 
         // Submit exactly one request. A successful submit (including TRUE)
         // is NOT a completed write: IOCP owns its memory until dequeued.
@@ -1744,7 +1726,7 @@ namespace sunpack::sevenzip
             buffer->request.overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32U);
             const DWORD remaining = buffer->size - buffer->transferred;
             DWORD size = aligned_transfer(remaining, file->direct_output);
-            auto *data = buffer->data.get() + buffer->transferred;
+            auto *data = buffer->data() + buffer->transferred;
             if (size != remaining) std::memset(data + remaining, 0, size - remaining);
 #ifdef SUP7Z_DEBUG
             const auto chunk = max_write_chunk_.load(std::memory_order_relaxed);
@@ -2009,36 +1991,6 @@ namespace sunpack::sevenzip
             if (job_drained || result.kind != AttemptResult::Kind::Succeeded) producer_cv_.notify_all();
         }
 
-        void release_buffer(Buffer *buffer, const FileStatePtr &file,
-                            [[maybe_unused]] AttemptResult::Kind result) noexcept
-        {
-            bool direct_close = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-#ifdef SUP7Z_DEBUG
-                if (result != AttemptResult::Kind::Succeeded && buffer->size > buffer->transferred)
-                    account_discarded_locked(buffer->size - buffer->transferred);
-#endif
-                file->inflight_bytes -= buffer->size;
-                assert(file->outstanding_data != 0);
-                --file->outstanding_data;
-                file->job->inflight_bytes -= buffer->size;
-                large_payload_used_ |= buffer->size > kSmallBufferSize;
-                buffer->file.reset();
-                buffer->size = 0;
-                free_buffers_.push_back(buffer);
-                if (file->close_requested && file->outstanding_data == 0)
-                {
-                    direct_close = !enqueue_close_locked(file);
-                }
-            }
-            if (direct_close)
-            {
-                process_close(file);
-            }
-            producer_cv_.notify_all();
-        }
-
         void record_failure(const FileStatePtr &file, HRESULT hr) noexcept
         {
             {
@@ -2084,12 +2036,11 @@ namespace sunpack::sevenzip
         const std::shared_ptr<DirectorySyncPool> directory_pool_;
 #ifdef SUP7Z_DEBUG
         const std::size_t writer_count_;
-        const std::size_t queue_limit_;
         const bool buffered_output_;
 #else
         static constexpr std::size_t writer_count_ = AsyncWriterConfig::kThreadsPerVolume;
-        static constexpr std::size_t queue_limit_ = AsyncWriterConfig::kQueueLimit;
 #endif
+        const std::size_t queue_limit_ = buffers_.size();
         const bool write_through_;
         std::once_flag direct_output_checked_;
         bool direct_output_supported_ = false;

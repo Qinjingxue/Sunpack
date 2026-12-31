@@ -1,5 +1,6 @@
 /* LzmaDec.c -- LZMA Decoder
 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #include "Precomp.h"
 
@@ -7,7 +8,6 @@
 
 /* #include "CpuArch.h" */
 #include "LzmaDec.h"
-#include "internal/decoder_memory.h"
 
 // #define kNumTopBits 24
 #define kTopValue ((UInt32)1 << 24)
@@ -954,12 +954,29 @@ When the decoder lookahead, and the lookahead symbol is not end_marker, we have 
   // return SZ_OK; // for relaxed mode
 
 
+/* A history reference cannot precede the decoded prefix. Once the
+   decoder wraps the ring, that entire range has been committed. */
+SRes LzmaDec_CommitDic(CLzmaDec *p, SizeT limit)
+{
+  SunpackMemoryReservation *r = &p->reservation;
+  if (r->base && limit > r->committed)
+  {
+    const SizeT mask = ((SizeT)1 << 16) - 1;
+    SizeT end = (limit + mask) & ~mask;
+    if (end > p->dicBufSize) end = p->dicBufSize;
+    if (!sunpack_memory_extend(r, end, False))
+      return SZ_ERROR_MEM;
+  }
+  return SZ_OK;
+}
+
 SRes LzmaDec_DecodeToDic(CLzmaDec *p, SizeT dicLimit, const Byte *src, SizeT *srcLen,
     ELzmaFinishMode finishMode, ELzmaStatus *status)
 {
   SizeT inSize = *srcLen;
   (*srcLen) = 0;
   *status = LZMA_STATUS_NOT_SPECIFIED;
+  RINOK(LzmaDec_CommitDic(p, dicLimit))
 
   if (p->remainLen > kMatchSpecLenStart)
   {
@@ -1250,7 +1267,9 @@ void LzmaDec_FreeProbs(CLzmaDec *p, ISzAllocPtr alloc)
 
 static void LzmaDec_FreeDict(CLzmaDec *p, ISzAllocPtr alloc)
 {
-  if (!sunpack_memory_free(p->dic))
+  if (p->reservation.base)
+    sunpack_memory_reservation_ops.release(&p->reservation);
+  else
     ISzAlloc_Free(alloc, p->dic);
   p->dic = NULL;
 }
@@ -1334,9 +1353,13 @@ SRes LzmaDec_Allocate(CLzmaDec *p, const Byte *props, unsigned propsSize, ISzAll
     /* Several sub-4-MiB dictionaries can dominate a multi-stream graph.
        Manage these variable workspaces at 2 MiB without tracking fixed IO
        buffers or rounding their requested size up to the dispatch threshold. */
-    p->dic = (Byte *)(dicBufSize >= ((SizeT)2 << 20) && sunpack_memory_current_context()
-        ? sunpack_memory_alloc(dicBufSize)
-        : ISzAlloc_Alloc(alloc, dicBufSize));
+    if (dicBufSize >= ((SizeT)2 << 20) && sunpack_memory_current_context())
+    {
+      if (sunpack_memory_reservation_ops.reserve(&p->reservation, dicBufSize))
+        p->dic = (Byte *)p->reservation.base;
+    }
+    else
+      p->dic = (Byte *)ISzAlloc_Alloc(alloc, dicBufSize);
     if (!p->dic)
     {
       LzmaDec_FreeProbs(p, alloc);

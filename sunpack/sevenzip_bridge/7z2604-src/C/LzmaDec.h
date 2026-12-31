@@ -1,10 +1,12 @@
 /* LzmaDec.h -- LZMA Decoder
 2023-04-02 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #ifndef ZIP7_INC_LZMA_DEC_H
 #define ZIP7_INC_LZMA_DEC_H
 
 #include "7zTypes.h"
+#include "internal/decoder_memory.h"
 
 EXTERN_C_BEGIN
 
@@ -71,9 +73,14 @@ typedef struct
   UInt32 numProbs;
   unsigned tempBufSize;
   Byte tempBuf[LZMA_REQUIRED_INPUT_MAX];
+  /* Keep the ASM-visible prefix unchanged. Caller-provided MT output
+     buffers and small SDK allocations have no reservation. */
+  SunpackMemoryReservation reservation;
 } CLzmaDec;
 
-#define LzmaDec_CONSTRUCT(p) { (p)->dic = NULL; (p)->probs = NULL; }
+SRes LzmaDec_CommitDic(CLzmaDec *p, SizeT limit);
+
+#define LzmaDec_CONSTRUCT(p) { (p)->dic = NULL; (p)->probs = NULL; (p)->reservation.base = NULL; }
 #define LzmaDec_Construct(p) LzmaDec_CONSTRUCT(p)
 
 void LzmaDec_Init(CLzmaDec *p);

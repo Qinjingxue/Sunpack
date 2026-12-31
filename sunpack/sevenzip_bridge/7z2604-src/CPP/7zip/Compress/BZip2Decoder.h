@@ -1,11 +1,12 @@
 // Compress/BZip2Decoder.h
 // SunPack modifications recorded on 2026-09-19, 2026-09-20, 2026-09-22,
-// 2026-11-09.
+// 2026-11-09, 2027-01-01.
 
 #ifndef ZIP7_INC_COMPRESS_BZIP2_DECODER_H
 #define ZIP7_INC_COMPRESS_BZIP2_DECODER_H
 
 #include "../../Common/MyCom.h"
+#include "internal/decoder_memory.h"
 
 // #define Z7_NO_READ_FROM_CODER
 // #define Z7_ST
@@ -96,8 +97,12 @@ struct CBase: public CBitDecoder
   UInt32 runCounter;
   UInt32 blockSize;
 
-  UInt32 *Counters;
+  SunpackMemoryWindow Workspace;
+  UInt32 CounterCapacity = 0;
   UInt32 blockSizeMax;
+  UInt32 *Counters() const { return (UInt32 *)Workspace.base; }
+  Byte *Symbols() const { return (Byte *)(Counters() + 256 + CounterCapacity); }
+  bool PrepareCounters(bool optional);
 
   unsigned state;
   UInt32 state2;
@@ -261,7 +266,6 @@ public:
   UInt64 _outPosTotal;
 
   CSpecState _spec;
-  UInt32 *_counters;
 
   #ifndef Z7_ST
 

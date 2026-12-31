@@ -1,9 +1,12 @@
 // ZipHandler.cpp
-// SunPack modifications recorded on 2026-11-18, 2026-11-19.
+// SunPack modifications recorded on 2026-11-18, 2026-11-19, 2027-01-01.
 //
 // Modified by SunPack, 2026-09-20:
 // route selected ZIP Deflate entries through the external zlib-ng decoder while
 // preserving the upstream 7-Zip decoder for near-store streams.
+
+#include <Windows.h>
+#include <functional>
 
 #include "StdAfx.h"
 
@@ -45,6 +48,9 @@
 
 #include "internal/zlib_ng_deflate_decoder.h"
 #include "internal/password_proof_property.hpp"
+#include "internal/independent_members.hpp"
+#include "internal/decoder_cpu_budget.h"
+#include "internal/decoder_memory.h"
 
 using namespace NWindows;
 
@@ -903,7 +909,6 @@ class CZipDecoder
   CMyComPtr2<ICompressFilter, NCrypto::NWzAes::CDecoder> _wzAesDecoder;
 
   CMyComPtr2<ISequentialInStream, CFilterCoder> filterStream;
-  CMyComPtr<ICryptoGetTextPassword> getTextPassword;
   CObjectVector<CMethodItem> methodItems;
 
   CLzmaDecoder *lzmaDecoderSpec;
@@ -914,9 +919,9 @@ public:
 
   HRESULT Decode(
     DECL_EXTERNAL_CODECS_LOC_VARS
-    CInArchive &archive, const CItemEx &item,
+    ISequentialInStream *packStream, const CItemEx &item,
     ISequentialOutStream *realOutStream,
-    IArchiveExtractCallback *extractCallback,
+    ICryptoGetTextPassword *getTextPassword,
     ICompressProgressInfo *compressProgress,
     #ifndef Z7_ST
     UInt32 numThreads, UInt64 memUsage,
@@ -1014,9 +1019,9 @@ Z7_COM7F_IMF(COutStreamWithPadPKCS7::Write(const void *data, UInt32 size, UInt32
 
 HRESULT CZipDecoder::Decode(
     DECL_EXTERNAL_CODECS_LOC_VARS
-    CInArchive &archive, const CItemEx &item,
+    ISequentialInStream *packStream, const CItemEx &item,
     ISequentialOutStream *realOutStream,
-    IArchiveExtractCallback *extractCallback,
+    ICryptoGetTextPassword *getTextPassword,
     ICompressProgressInfo *compressProgress,
     #ifndef Z7_ST
     UInt32 numThreads, UInt64 memUsage,
@@ -1075,7 +1080,6 @@ HRESULT CZipDecoder::Decode(
   outStream->SetStream(realOutStream);
   outStream->Init(needCRC);
   
-  CMyComPtr<ISequentialInStream> packStream;
   CMyComPtr2_Create<ISequentialInStream, CLimitedSequentialInStream> inStream;
 
   {
@@ -1086,7 +1090,6 @@ HRESULT CZipDecoder::Decode(
         return S_OK;
       packSize -= NCrypto::NWzAes::kMacSize;
     }
-    RINOK(archive.GetItemStream(item, true, packStream))
     if (!packStream)
     {
       res = NExtract::NOperationResult::kUnavailable;
@@ -1129,10 +1132,7 @@ HRESULT CZipDecoder::Decode(
     RINOK(cryptoFilter.QueryInterface(IID_ICryptoSetPassword, &cryptoSetPassword))
     if (!cryptoSetPassword)
       return E_FAIL;
-    
-    if (!getTextPassword)
-      extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&getTextPassword);
-    
+
     if (getTextPassword)
     {
       CMyComBSTR_Wipe password;
@@ -1629,16 +1629,122 @@ HRESULT CZipDecoder::Decode(
     else if (badDescriptor)
       res = NExtract::NOperationResult::kUnexpectedEnd;
 
-    // CheckDescriptor() supports only data descriptor with signature and
-    // it doesn't support "old" pkzip's data descriptor without signature.
-    // So we disable that check.
-    /*
-    if (item.HasDescriptor() && archive.CheckDescriptor(item) != S_OK)
-      res = NExtract::NOperationResult::kHeadersError;
-    */
   }
 
   return S_OK;
+}
+
+
+// Member names, local headers and seek/read pairs are ordered. Only the
+// independent Code() calls overlap, sharing the worker's CPU/memory context.
+struct CZipBatch
+{
+  std::mutex Mutex;
+  CMyComPtr<ISunpackMemberResults> Results;
+  CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> Progress;
+  IInStream *Input;
+  void *Cpu = sunpack_cpu_current_job_context();
+  void *Memory = sunpack_memory_current_context();
+  std::function<HRESULT(CZipDecoder &, std::unique_lock<std::mutex> &)> Run;
+  PTP_WORK Task = nullptr;
+  HRESULT Result = S_OK;
+  unsigned Lanes = 1;
+  unsigned Capacity = 1;
+  unsigned Streaming = 0;
+  UInt32 Next = 0;
+  UInt32 Count;
+
+  void Process()
+  {
+    CZipDecoder decoder;
+    std::unique_lock<std::mutex> lock(Mutex);
+    const HRESULT res = Run(decoder, lock);
+    if (res != S_OK)
+    {
+      if (!lock.owns_lock()) lock.lock();
+      if (Result == S_OK) Result = res;
+    }
+  }
+
+  static void CALLBACK Work(PTP_CALLBACK_INSTANCE, void *context, PTP_WORK)
+  {
+    auto &batch = *static_cast<CZipBatch *>(context);
+    void *cpu = sunpack_cpu_exchange_current_job_context(batch.Cpu);
+    void *memory = sunpack_memory_exchange_context(batch.Memory);
+    batch.Process();
+    sunpack_memory_exchange_context(memory);
+    sunpack_cpu_exchange_current_job_context(cpu);
+    sunpack_cpu_release_extra_for_context(batch.Cpu, 1);
+  }
+
+  // A member that finishes in one pass needs no helper. Expand only when
+  // every current lane is still decoding and another member is available.
+  bool StartStreaming()
+  {
+    if (Streaming + 1 != Lanes || Next == Count || Lanes >= Capacity || Result != S_OK)
+      return true;
+    // Busy CPUs can become available at the next decoder progress event.
+    if (!sunpack_cpu_acquire_extra_for_context(Cpu, 1, 1)) return false;
+    if (Results->CanAddMember(Input, Lanes == 1) &&
+        (Task || (Task = CreateThreadpoolWork(Work, this, nullptr)) != nullptr))
+    {
+      ++Lanes;
+      SubmitThreadpoolWork(Task);
+    }
+    else
+      sunpack_cpu_release_extra_for_context(Cpu, 1);
+    return true;
+  }
+
+  HRESULT Execute()
+  {
+    Process();
+    if (Task)
+    {
+      WaitForThreadpoolWorkCallbacks(Task, FALSE);
+      CloseThreadpoolWork(Task);
+    }
+    return Result;
+  }
+};
+
+
+// Convert per-member positions to a single archive progress count.
+Z7_CLASS_IMP_COM_1(CMemberProgress, ICompressProgressInfo)
+public:
+  CZipBatch *Batch;
+  UInt64 In = 0, Out = 0, Size = 0;
+  bool Streaming = false;
+
+  void Update(UInt64 inSize, UInt64 outSize)
+  {
+    Batch->Progress->InSize += inSize - In;
+    Batch->Progress->OutSize += outSize - Out;
+    In = inSize;
+    Out = outSize;
+  }
+
+  HRESULT Finish(UInt64 packedSize)
+  {
+    Update(packedSize, Size);
+    In = Out = 0;
+    if (Streaming) --Batch->Streaming;
+    Streaming = false;
+    return Batch->Progress->SetCur();
+  }
+};
+
+Z7_COM7F_IMF(CMemberProgress::SetRatioInfo(const UInt64 *inSize, const UInt64 *outSize))
+{
+  std::lock_guard<std::mutex> lock(Batch->Mutex);
+  Update(inSize ? *inSize : In, outSize ? *outSize : Out);
+  RINOK(Batch->Progress->SetCur())
+  if (!Streaming && Out < Size && (In || Out) && Batch->StartStreaming())
+  {
+    Streaming = true;
+    ++Batch->Streaming;
+  }
+  return Batch->Result;
 }
 
 
@@ -1661,101 +1767,126 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   }
   RINOK(extractCallback->SetTotal(total))
 
-  CZipDecoder myDecoder;
-  UInt64 cur_Unpacked, cur_Packed;
-  
-  CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> lps;
-  lps->Init(extractCallback, false);
+  CZipBatch batch;
+  batch.Input = m_Archive.GetBaseStream();
+  batch.Count = numItems;
+  batch.Progress->Init(extractCallback, false);
+  CMyComPtr<ICryptoGetTextPassword> password;
+  if (!testMode && numItems > 1 && batch.Cpu)
+    extractCallback->QueryInterface(IID_ISunpackMemberResults, (void **)&batch.Results);
+  if (batch.Results) batch.Capacity = batch.Results->MemberCapacity();
 
-  for (i = 0;; i++,
-      lps->OutSize += cur_Unpacked,
-      lps->InSize += cur_Packed)
+  auto run = [&](CZipDecoder &myDecoder, std::unique_lock<std::mutex> &lock) -> HRESULT
   {
-    RINOK(lps->SetCur())
-    if (i >= numItems)
-      return S_OK;
-    const UInt32 index = allFilesMode ? i : indices[i];
-    CItemEx item = m_Items[index];
-    cur_Unpacked = item.Size;
-    cur_Packed = item.PackSize;
-
-    const bool isLocalOffsetOK = m_Archive.IsLocalOffsetOK(item);
-    const bool skip = !isLocalOffsetOK && !item.IsDir();
-    const Int32 askMode = skip ?
-        NExtract::NAskMode::kSkip : testMode ?
-        NExtract::NAskMode::kTest :
-        NExtract::NAskMode::kExtract;
-
-    Int32 opRes;
+    COM_TRY_BEGIN
+    CMyComPtr2_Create<ICompressProgressInfo, CMemberProgress> progress;
+    progress->Batch = &batch;
+    CMyComPtr2<ISequentialInStream, CVolStream> cursor;
+    if (batch.Capacity > 1)
     {
-    CMyComPtr<ISequentialOutStream> realOutStream;
-    RINOK(extractCallback->GetStream(index, &realOutStream, askMode))
-
-    if (!isLocalOffsetOK)
-    {
-      RINOK(extractCallback->PrepareOperation(askMode))
-      realOutStream.Release();
-      RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kUnavailable))
-      continue;
+      cursor.Create_if_Empty();
+      cursor->Mutex = &batch.Mutex;
     }
-
-    bool headersError = false;
-    
-    if (!item.FromLocal)
+    UInt64 cur_Packed = 0;
+    for (;;)
     {
-      CInArchive::CLocalItemRead result;
-      const HRESULT hres = m_Archive.Read_LocalItem_After_CdItem(item, result, headersError);
-      if (hres == S_FALSE)
+      RINOK(progress->Finish(cur_Packed))
+      if (batch.Next == numItems || batch.Result != S_OK)
+        return S_OK;
+      const UInt32 position = batch.Next++;
+      const UInt32 index = allFilesMode ? position : indices[position];
+      CItemEx item = m_Items[index];
+      progress->Size = item.Size;
+      cur_Packed = item.PackSize;
+
+      const bool isLocalOffsetOK = m_Archive.IsLocalOffsetOK(item);
+      const bool skip = !isLocalOffsetOK && !item.IsDir();
+      const Int32 askMode = skip ?
+          NExtract::NAskMode::kSkip : testMode ?
+          NExtract::NAskMode::kTest :
+          NExtract::NAskMode::kExtract;
+
+      Int32 opRes;
+      CMyComPtr<ISequentialOutStream> realOutStream;
+      RINOK(extractCallback->GetStream(index, &realOutStream, askMode))
+
+      if (!isLocalOffsetOK)
       {
-        if (item.IsDir() || realOutStream || testMode)
-        {
-          RINOK(extractCallback->PrepareOperation(askMode))
-          realOutStream.Release();
-          const Int32 failure = result == CInArchive::CLocalItemRead::Unavailable ?
-              NExtract::NOperationResult::kUnavailable :
-              (result == CInArchive::CLocalItemRead::Conflict && testMode == kSunpackVerifyMember ?
-                  kSunpackZipLocalHeaderConflict : NExtract::NOperationResult::kHeadersError);
-          RINOK(extractCallback->SetOperationResult(failure))
-        }
+        RINOK(extractCallback->PrepareOperation(askMode))
+        realOutStream.Release();
+        RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kUnavailable))
         continue;
       }
-      RINOK(hres)
-    }
 
-    if (item.IsDir())
-    {
-      // if (!testMode)
+      bool headersError = false;
+
+      if (!item.FromLocal)
+      {
+        CInArchive::CLocalItemRead result;
+        const HRESULT hres = m_Archive.Read_LocalItem_After_CdItem(item, result, headersError);
+        if (hres == S_FALSE)
+        {
+          if (item.IsDir() || realOutStream || testMode)
+          {
+            RINOK(extractCallback->PrepareOperation(askMode))
+            realOutStream.Release();
+            const Int32 failure = result == CInArchive::CLocalItemRead::Unavailable ?
+                NExtract::NOperationResult::kUnavailable :
+                (result == CInArchive::CLocalItemRead::Conflict && testMode == kSunpackVerifyMember ?
+                    kSunpackZipLocalHeaderConflict : NExtract::NOperationResult::kHeadersError);
+            RINOK(extractCallback->SetOperationResult(failure))
+          }
+          continue;
+        }
+        RINOK(hres)
+      }
+
+      if (item.IsDir())
       {
         RINOK(extractCallback->PrepareOperation(askMode))
         realOutStream.Release();
         RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kOK))
+        continue;
       }
-      continue;
+
+      if (!testMode && !realOutStream)
+        continue;
+
+      RINOK(extractCallback->PrepareOperation(askMode))
+
+      if (item.IsEncrypted() && !password)
+        extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&password);
+      CMyComPtr<ISequentialInStream> packStream;
+      RINOK(m_Archive.GetItemStream(item, true, packStream, cursor.ClsPtr()))
+      ICryptoGetTextPassword *getPassword = password;
+      lock.unlock();
+      const HRESULT hres = myDecoder.Decode(
+          EXTERNAL_CODECS_VARS
+          packStream, item, realOutStream, getPassword,
+          progress,
+          #ifndef Z7_ST
+          _props._numThreads, _props._memUsage_Decompress,
+          #endif
+          testMode == kSunpackVerifyMember, opRes);
+
+      lock.lock();
+      RINOK(hres)
+      if (opRes == NExtract::NOperationResult::kOK && headersError)
+        opRes = NExtract::NOperationResult::kHeadersError;
+      if (batch.Task)
+      {
+        RINOK(batch.Results->FinishMember(realOutStream.Detach(), opRes))
+      }
+      else
+      {
+        realOutStream.Release();
+        RINOK(extractCallback->SetOperationResult(opRes))
+      }
     }
-
-    if (!testMode && !realOutStream)
-      continue;
-
-    RINOK(extractCallback->PrepareOperation(askMode))
-
-    const HRESULT hres = myDecoder.Decode(
-        EXTERNAL_CODECS_VARS
-        m_Archive, item, realOutStream, extractCallback,
-        lps,
-        #ifndef Z7_ST
-        _props._numThreads, _props._memUsage_Decompress,
-        #endif
-        testMode == kSunpackVerifyMember, opRes);
-    
-    RINOK(hres)
-    // realOutStream.Release();
-    
-    if (opRes == NExtract::NOperationResult::kOK && headersError)
-      opRes = NExtract::NOperationResult::kHeadersError;
-    }
-    RINOK(extractCallback->SetOperationResult(opRes))
-  }
-
+    COM_TRY_END
+  };
+  batch.Run = std::ref(run);
+  return batch.Execute();
   COM_TRY_END
 }
 

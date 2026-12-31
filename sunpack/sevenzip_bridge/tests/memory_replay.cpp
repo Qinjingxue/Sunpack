@@ -5,10 +5,17 @@
 #include "internal/native_cpu_budget.hpp"
 #include "internal/sevenzip_callbacks.hpp"
 #include "../7z2604-src/C/Alloc.h"
+#include "../7z2604-src/C/Lzma2Dec.h"
+#include "../7z2604-src/C/Lzma2DecMt.h"
 #include "../7z2604-src/C/Ppmd7.h"
+#include "../7z2604-src/C/XzEnc.h"
+#include "7zip/Common/CWrappers.h"
 #include "7zip/Common/StreamObjects.h"
 #include "7zip/Compress/BZip2Decoder.h"
 #include "7zip/Compress/BZip2Encoder.h"
+#include "7zip/Compress/Rar5Decoder.h"
+#include "7zip/Compress/ZstdDecoder.h"
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
 #include <fstream>
@@ -156,6 +163,35 @@ void simultaneous_scaled_machine_budgets() {
     }
 }
 
+void shared_decoder_workspace() {
+    NativeMemoryManager manager(0, {}, [] { return 64 * MiB; }, 2);
+    NativeMemoryJob first(manager), second(manager);
+    manager.begin(first);
+    manager.begin(second);
+    const auto slot = NativeMemoryManager::small_workspace_bytes_per_credit;
+    NativeMemoryScope scope(&first);
+    SunpackMemoryWindow input;
+    require(input.grow(4 * MiB, MiB) && input.grow(4 * MiB, 2 * MiB, true),
+            "failed to grow a decoder input window with borrowed pages");
+    auto *staged = manager.allocate(first, slot - MiB - 1, true);
+    require(staged && !manager.allocate(second, 1, true) && !second.denied,
+            "concurrent decoders exceeded their shared page-rounded staging allowance");
+    // Only 1 MiB of staging is available after consuming the borrowed prefix.
+    // The larger speculative step must give way to the actual history page.
+    require(sunpack_memory_grow_history(&input, 2 * MiB + 1, 4 * MiB) &&
+                first.committed == slot + MiB + 4096 && manager.parallel_budget(second, 1) == MiB && !first.denied,
+            "history failed to return staging capacity or fall back to the required page");
+    require(input.grow(4 * MiB, 3 * MiB, true), "could not reuse consumed history credit");
+    input.release();
+    require(manager.parallel_budget(second, 1) == MiB, "released required pages as borrowed capacity");
+    auto *dictionary = manager.allocate(second, MiB);
+    require(dictionary && sunpack_memory_free(staged) && manager.parallel_budget(second, 1) == slot,
+            "borrowed staging blocked a dictionary or was not refunded");
+    sunpack_memory_free(dictionary);
+    manager.end(first);
+    manager.end(second);
+}
+
 void batched_waiter_admission() {
     std::atomic<std::int64_t> capacity{0};
     NativeMemoryManager manager(0, {}, [&] { return capacity.load(); });
@@ -299,6 +335,97 @@ void restart_working_set() {
     require(dictionary, "lower-memory execution could not consume its admission");
     sunpack_memory_free(dictionary);
     manager.end(job);
+    manager.stop();
+}
+
+// Two independent decoders can both pass the thread gate, yet their
+// dictionaries only fit one at a time. No external growth is coming.
+void concurrent_dictionaries() {
+    NativeMemoryJob *active = nullptr;
+    NativeMemoryManager manager(0, {}, [&] {
+        return std::int64_t{48 * MiB} - static_cast<std::int64_t>(active ? active->committed : 0);
+    });
+    NativeMemoryJob job(manager);
+    active = &job;
+    NativeMemoryScope scope(&job);
+    // A 64 MiB dictionary property for a 32 MiB stream. Copy chunks grow
+    // the history without calling the LZMA range decoder.
+    std::vector<Byte> chunk(3 + 65536, 0x47);
+    chunk[1] = chunk[2] = 0xff;
+    const auto decode = [&](CLzma2Dec &decoder) {
+        Lzma2Dec_CONSTRUCT(&decoder)
+        require(Lzma2Dec_Allocate(&decoder, 28, &g_Alloc) == SZ_OK,
+            "a dictionary reservation spent the entire declared capacity");
+        Lzma2Dec_Init(&decoder);
+        while (decoder.decoder.dicPos < 32 * MiB) {
+            chunk[0] = decoder.decoder.dicPos ? 2 : 1;
+            SizeT size = chunk.size();
+            ELzmaStatus status;
+            const auto result = Lzma2Dec_DecodeToDic(&decoder, 32 * MiB, chunk.data(),
+                &size, LZMA_FINISH_ANY, &status);
+            if (result != SZ_OK) return result;
+            require(size == chunk.size(), "copy chunk did not advance the dictionary");
+        }
+        return static_cast<SRes>(SZ_OK);
+    };
+    CLzma2Dec first, second;
+    manager.begin(job);
+    require(decode(first) == SZ_OK && native_current_job_allows_parallelism(NativeMemoryManager::small_workspace_bytes_per_credit),
+        "could not start an independent decoder");
+    // Neither declared window fits beside LZMA2. The actual history crosses
+    // multiple write boundaries and fits in the remaining memory.
+    const auto previous = job.committed;
+    const auto check_history = [&](ICompressCoder &codec, const auto &packed) {
+        CBufInStream input;
+        input.Init(packed, sizeof(packed));
+        const UInt64 size = 300000;
+        std::vector<Byte> output(size);
+        CBufPtrSeqOutStream sink;
+        sink.Init(output.data(), output.size());
+        return codec.Code(&input, &sink, nullptr, &size, nullptr) == S_OK && sink.GetPos() == size &&
+               std::all_of(output.begin(), output.end(), [](Byte b) { return b == 'a'; }) && job.committed > previous;
+    };
+    {
+        // RAR 6.22 -ma5 -m1, 64 MiB history.
+        NCompress::NRar5::CDecoder rar;
+        const Byte properties[] = {9, 0};
+        const Byte packed[] = {
+            0xc2,0x87,0x1f,0x02,0x43,0xfc,0x41,0x56,0xcf,0xe1,0x56,0x23,0xea,0x66,0xbe,0x5a,0xff,
+            0x80,0x00,0x00,0x00,0xfe,0xf5,0xff,0x00,0x00,0x00,0x01,0xfd,0xfb,0xfe,0x00,0xea,0xa0
+        };
+        require(static_cast<ICompressSetDecoderProperties2 &>(rar).SetDecoderProperties2(properties, sizeof(properties)) == S_OK &&
+                check_history(rar, packed), "RAR5 did not decode within the remaining shared memory");
+    }
+    require(job.committed == previous, "RAR5 did not refund its history");
+    {
+        // Zstandard 1.5.7, 128 MiB window, no content size, compressed and RLE blocks.
+        NCompress::NZstd::CDecoder zstd;
+        const Byte packed[] = {
+            0x28,0xb5,0x2f,0xfd,0x04,0x88,0x54,0x00,0x00,0x10,0x61,0x61,0x01,0x00,0xfb,0xff,
+            0x39,0xc0,0x02,0x02,0x00,0x10,0x61,0x03,0x9f,0x04,0x61,0x8d,0x5f,0x04,0xa6
+        };
+        require(check_history(zstd, packed), "Zstd did not decode within the remaining shared memory");
+    }
+    require(job.committed == previous, "Zstd did not refund its history");
+    require(decode(second) == SZ_ERROR_MEM && job.denied, "concurrent dictionaries exceeded capacity");
+    manager.retry(job);
+    Lzma2Dec_Free(&second, &g_Alloc);
+    Lzma2Dec_Free(&first, &g_Alloc);
+    manager.end(job);
+    std::atomic<bool> cancel{false};
+    std::promise<bool> resume;
+    auto resumed = resume.get_future();
+    manager.park(job, cancel, [&](bool value) { resume.set_value(value); });
+    require(ready(resumed), "parallel demand stranded a feasible replay");
+    manager.begin(job);
+    for (int i = 0; i < 2; ++i) {
+        require(decode(first) == SZ_OK && !native_current_job_allows_parallelism() &&
+            !manager.parallel_budget(job, 2) && !sunpack_memory_try_alloc(MiB) && !job.denied,
+            "replay re-enabled the borrowed workspace");
+        Lzma2Dec_Free(&first, &g_Alloc);
+    }
+    manager.end(job);
+    require(!job.committed, "replayed dictionaries leaked");
     manager.stop();
 }
 
@@ -477,8 +604,98 @@ void disk_and_memory(const std::filesystem::path &directory, bool memory_first) 
     manager.stop();
 }
 
+void block_decoder_optional_workspace() {
+    // The only input buffer contains both the block and the XZ index. Deny
+    // staging the output after parsing that buffer, then verify that the
+    // streaming fallback still sees the entire footer and uses no replay.
+    std::vector<Byte> data(4 * MiB);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<Byte>(i % 9);
+    CBufInStream input;
+    input.Init(data.data(), data.size());
+    CDynBufSeqOutStream packed;
+    CSeqInStreamWrap source;
+    CSeqOutStreamWrap dest;
+    source.Init(&input);
+    dest.Init(&packed);
+    CXzProps props;
+    XzProps_Init(&props);
+    props.lzma2Props.lzmaProps.dictSize = 4096;
+    props.blockSize = data.size();
+    props.numTotalThreads = 1;
+    props.forceWriteSizesInHeader = True;
+    require(Xz_Encode(&dest.vt, &source.vt, &props, nullptr) == SZ_OK, "XZ fixture compression failed");
+
+    // Reuse the XZ payload as the final independent LZMA2 block, after a
+    // streaming prefix and one block small enough to stage. A refusal on
+    // the next lane must neither duplicate the prefix nor drop buffered data.
+    const auto *header = packed.GetBuffer() + XZ_STREAM_HEADER_SIZE;
+    CXzBlock block{};
+    require(XzBlock_Parse(&block, header) == SZ_OK && XzBlock_HasPackSize(&block),
+            "XZ fixture has no packed size");
+    const auto *body = header + (header[0] + 1) * 4;
+    std::vector<Byte> raw{1, 0, 0, 0xAB, 1, 0xFF, 0xFF};
+    raw.insert(raw.end(), data.begin(), data.begin() + 65536);
+    raw.insert(raw.end(), body, body + block.packSize);
+    std::vector<Byte> expected{0xAB};
+    expected.insert(expected.end(), data.begin(), data.begin() + 65536);
+    expected.insert(expected.end(), data.begin(), data.end());
+    std::vector<Byte> decoded(expected.size());
+
+    NativeMemoryManager manager(0, {}, [] { return 2 * MiB; });
+    NativeMemoryJob job(manager);
+    NativeCpuBudget budget(2);
+    require(budget.try_acquire_base(), "XZ base CPU credit unavailable");
+    NativeCpuJobContext cpu(budget, {});
+    std::vector<Byte> output(data.size());
+    manager.begin(job);
+    {
+        NativeMemoryScope memory_scope(&job);
+        NativeCpuContextScope cpu_scope(&cpu);
+        CBufPtrSeqOutStream sink;
+        sink.Init(output.data(), output.size());
+        input.Init(packed.GetBuffer(), packed.GetSize());
+        source.Init(&input);
+        dest.Init(&sink);
+        auto decoder = XzDecMt_Create(&g_Alloc, &g_MidAlloc);
+        require(decoder != nullptr, "XZ decoder creation failed");
+        CXzDecMtProps options;
+        XzDecMtProps_Init(&options);
+        options.numThreads = 2;
+        CXzStatInfo stat{};
+        int mt = True;
+        const auto res = XzDecMt_Decode(decoder, &options, nullptr, True, &dest.vt, &source.vt, &stat, &mt, nullptr);
+        XzDecMt_Destroy(decoder);
+        require(res == SZ_OK && stat.InSize == packed.GetSize() && sink.GetPos() == data.size() && output == data,
+                "XZ lost buffered input after a staging denial");
+
+        input.Init(raw.data(), raw.size());
+        sink.Init(decoded.data(), decoded.size());
+        source.Init(&input);
+        dest.Init(&sink);
+        auto lzma2 = Lzma2DecMt_Create(&g_Alloc, &g_MidAlloc);
+        require(lzma2 != nullptr, "LZMA2 decoder creation failed");
+        CLzma2DecMtProps lanes;
+        Lzma2DecMtProps_Init(&lanes);
+        lanes.numThreads = 2;
+        const UInt64 size = decoded.size();
+        UInt64 consumed = 0;
+        const auto status = Lzma2DecMt_Decode(lzma2, 0, &lanes, &dest.vt, &size, True,
+                                              &source.vt, &consumed, &mt, nullptr);
+        Lzma2DecMt_Destroy(lzma2);
+        require(status == SZ_OK && consumed == raw.size() && decoded == expected &&
+                    cpu.snapshot().peak_extra_credits && !mt,
+                "LZMA2 damaged the stream across a parallel handoff and fallback");
+    }
+    budget.release(1);
+    manager.end(job);
+    require(!job.denied && !job.revoked && !job.committed && !budget.reserved_credits(),
+            "block decoder fallback leaked workspace or requested a replay");
+}
+
 void bzip2_optional_workspace() {
-    std::vector<Byte> payload(2 * MiB);
+    // Several incompressible blocks force the speculative input window
+    // to grow while there is room for only the first set of BWT counters.
+    std::vector<Byte> payload(3 * MiB);
     UInt32 state = 1;
     for (auto &byte : payload) {
         state ^= state << 13;
@@ -517,8 +734,8 @@ void bzip2_optional_workspace() {
         require(static_cast<ICompressCoder &>(decoder).Code(&input, &sink, nullptr, nullptr, nullptr) == S_OK &&
                 sink.GetPos() == payload.size() && output == payload,
                 "BZip2 must finish with correct output when only its base workspace fits");
-        require(cpu.snapshot().peak_extra_credits != 0 && !memory.denied && !memory.revoked &&
-                    budget.reserved_credits() == 1,
+        require(cpu.snapshot().peak_extra_credits != 0, "BZip2 never attempted a speculative block");
+        require(!memory.denied && !memory.revoked && budget.reserved_credits() == 1,
                 "BZip2 did not return optional credits after a workspace denial");
     }
     budget.release(1);
@@ -533,9 +750,12 @@ int main() {
     admission_and_recovery();
     rar_ppmd_growth_under_pressure();
     simultaneous_scaled_machine_budgets();
+    shared_decoder_workspace();
     batched_waiter_admission();
     recovery_margin();
     restart_working_set();
+    concurrent_dictionaries();
+    block_decoder_optional_workspace();
     bzip2_optional_workspace();
     sparse_replay(directory);
     replay_trims_already_written_tail(directory);

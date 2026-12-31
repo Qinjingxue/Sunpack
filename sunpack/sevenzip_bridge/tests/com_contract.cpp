@@ -244,11 +244,22 @@ void check_completed_outputs_release_past_decoder_failure()
         auto *raw = new ExtractToDiskCallback(
             archive.Interface(), L"", win32_extended_path(root.wstring()), {}, trace, 65, writer);
         CMyComPtr<IArchiveExtractCallback> callback(raw);
-        for (UInt32 index = 0; index < 64; ++index)
+        // Duplicate paths are reserved in archive order. Finish the second
+        // first so a delayed failure cannot be attached to the newest file.
+        CMyComPtr<ISunpackMemberResults> members;
+        CMyComPtr<ISequentialOutStream> first, second;
+        check(callback->QueryInterface(IID_ISunpackMemberResults, (void **)&members) == S_OK && members &&
+              callback->GetStream(0, &first, kExtractMode) == S_OK && first &&
+              callback->GetStream(1, &second, kExtractMode) == S_OK && second &&
+              members->FinishMember(second.Detach(), kOpOk) == S_OK &&
+              members->FinishMember(first.Detach(), kOpDataError) == S_OK &&
+              trace.items[0].output_path != trace.items[1].output_path && trace.items[1].done,
+              "out-of-order decoder results stay with their reserved output");
+        for (UInt32 index = 2; index < 64; ++index)
         {
             CMyComPtr<ISequentialOutStream> stream;
             check(callback->GetStream(index, &stream, kExtractMode) == S_OK && stream &&
-                  callback->SetOperationResult(index == 0 ? kOpDataError : kOpOk) == S_OK,
+                  callback->SetOperationResult(kOpOk) == S_OK,
                   "decoder receipt reached the writer");
         }
         // Close-only jobs share the same FIFO with one writer. Draining this
@@ -747,7 +758,7 @@ void check_prefetch_lifetime_and_seek()
               HRESULT_FROM_WIN32(ERROR_NEGATIVE_SEEK),
           "relative Seek after prefetch rejects a logical offset that overflows");
     check(stream->Seek(-129, FILE_CURRENT, &position) == S_OK && position == 63,
-          "backward relative Seek recalibrates the decoder handle");
+          "backward relative Seek uses the logical offset");
     unsigned char expected[65]{};
     InputPrefetchConfig disabled{false, 64};
     auto *direct_raw = new FileInStream(executable, nullptr, disabled);
@@ -796,15 +807,14 @@ void check_prefetch_virtual_inputs()
         stream->Seek(0, FILE_BEGIN, nullptr);
         correct &= stream->Read(bytes, 1, &read) == S_OK && read == 1;
         check(correct, "single-file double buffers preserve bytes across windows, fallback, EOF and seek");
-        // The decoder handle must be lazily repositioned on a cache miss:
-        // two direct reads, a prefetch hit, then a request exceeding
-        // both available windows without an intervening Seek.
+        // After two direct reads and a cache hit, exceed both windows
+        // without an intervening Seek. The read must resume at byte 82.
         stream->Seek(0, FILE_BEGIN, nullptr);
-        bool lazy_sync = stream->Read(bytes, 1, &read) == S_OK && read == 1;
-        lazy_sync &= stream->Read(bytes + 1, 64, &read) == S_OK && read == 64;
-        lazy_sync &= stream->Read(bytes + 65, 17, &read) == S_OK && read == 17;
-        lazy_sync &= stream->Read(bytes + 82, 175, &read) == S_OK && read == 175;
-        check(lazy_sync && !std::memcmp(bytes, payload, 257),
+        bool resumed = stream->Read(bytes, 1, &read) == S_OK && read == 1;
+        resumed &= stream->Read(bytes + 1, 64, &read) == S_OK && read == 64;
+        resumed &= stream->Read(bytes + 65, 17, &read) == S_OK && read == 17;
+        resumed &= stream->Read(bytes + 82, 175, &read) == S_OK && read == 175;
+        check(resumed && !std::memcmp(bytes, payload, 257),
               "prefetch hit followed by direct fallback keeps the logical file offset");
         // Both the seek above and destruction below can retire live requests.
         const std::wstring path = first.wstring();

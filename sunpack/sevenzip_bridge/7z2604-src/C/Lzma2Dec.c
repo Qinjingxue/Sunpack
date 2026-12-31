@@ -1,5 +1,6 @@
 /* Lzma2Dec.c -- LZMA2 Decoder
 2024-03-01 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 /* #define SHOW_DEBUG_INFO */
 
@@ -86,11 +87,17 @@ void Lzma2Dec_Init(CLzma2Dec *p)
 {
   p->state = LZMA2_STATE_CONTROL;
   p->needInitLevel = 0xE0;
+  p->stopAtReset = False;
   p->isExtraMode = False;
   p->unpackSize = 0;
   
   // p->decoder.dicPos = 0; // we can use it instead of full init
   LzmaDec_Init(&p->decoder);
+}
+
+static BoolInt Lzma2Dec_IsReset(Byte control)
+{
+  return control == LZMA2_CONTROL_COPY_RESET_DIC || control >= 0xE0;
 }
 
 // ELzma2State
@@ -207,6 +214,12 @@ SRes Lzma2Dec_DecodeToDic(CLzma2Dec *p, SizeT dicLimit,
         *status = LZMA_STATUS_NEEDS_MORE_INPUT;
         return SZ_OK;
       }
+      if (p->stopAtReset && p->state == LZMA2_STATE_CONTROL &&
+          p->needInitLevel != 0xE0 && Lzma2Dec_IsReset(*src))
+      {
+        *status = (ELzmaStatus)LZMA2_PARSE_STATUS_NEW_BLOCK;
+        return SZ_OK;
+      }
       (*srcLen)++;
       p->state = Lzma2Dec_UpdateState(p, *src++);
       if (dicPos == dicLimit && p->state != LZMA2_STATE_FINISHED)
@@ -244,6 +257,8 @@ SRes Lzma2Dec_DecodeToDic(CLzma2Dec *p, SizeT dicLimit,
         if (inCur == 0)
           break;
 
+        /* Copy chunks bypass LzmaDec_DecodeToDic. */
+        RINOK(LzmaDec_CommitDic(&p->decoder, dicPos + inCur))
         LzmaDec_UpdateWithUncompressed(&p->decoder, src, inCur);
 
         src += inCur;
@@ -274,6 +289,7 @@ SRes Lzma2Dec_DecodeToDic(CLzma2Dec *p, SizeT dicLimit,
         outCur = p->decoder.dicPos - dicPos;
         p->unpackSize -= (UInt32)outCur;
 
+        if (res == SZ_ERROR_MEM) return res;
         if (res != 0)
           break;
         
@@ -333,7 +349,7 @@ ELzma2ParseStatus Lzma2Dec_Parse(CLzma2Dec *p,
       if (p->state == LZMA2_STATE_UNPACK0)
       {
         // if (p->decoder.dicPos != 0)
-        if (p->control == LZMA2_CONTROL_COPY_RESET_DIC || p->control >= 0xE0)
+        if (Lzma2Dec_IsReset(p->control))
           return LZMA2_PARSE_STATUS_NEW_BLOCK;
         // if (outSize == 0) return LZMA_STATUS_NOT_FINISHED;
       }

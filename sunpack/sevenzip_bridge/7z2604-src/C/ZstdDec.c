@@ -5,7 +5,9 @@ original zstd decoder code: Copyright (c) Facebook, Inc. All rights reserved.
 This source code is licensed under BSD 3-Clause License.
 */
 
+/* SunPack modifications recorded on 2027-01-01. */
 #include "Precomp.h"
+#include "internal/decoder_memory.h"
 
 #include <string.h>
 #include <stdlib.h>
@@ -2768,6 +2770,7 @@ struct CZstdDec
   Byte *inTemp;
   SizeT winBufSize_Allocated;
   Byte *win_Base;
+  SunpackMemoryReservation history;
 
   ISzAllocPtr alloc_Small;
   ISzAllocPtr alloc_Big;
@@ -2785,7 +2788,10 @@ static void ZstdDec_FreeWindow(CZstdDec * const p)
 {
   if (p->win_Base)
   {
-    ISzAlloc_Free(p->alloc_Big, p->win_Base);
+    if (p->history.base)
+      sunpack_memory_reservation_ops.release(&p->history);
+    else
+      ISzAlloc_Free(p->alloc_Big, p->win_Base);
     p->win_Base = NULL;
     // p->decoder.win = NULL;
     p->winBufSize_Allocated = 0;
@@ -2802,6 +2808,7 @@ CZstdDecHandle ZstdDec_Create(ISzAllocPtr alloc_Small, ISzAllocPtr alloc_Big)
   p->alloc_Big = alloc_Big;
   // ZstdDec_CONSTRUCT(p)
   p->inTemp = NULL;
+  memset(&p->history, 0, sizeof(p->history));
   p->win_Base = NULL;
   p->winBufSize_Allocated = 0;
   p->disableHash = False;
@@ -3279,6 +3286,16 @@ static SRes ZstdDec_DecodeBlock(CZstdDec * const p, CZstdDecState * const ds,
       }
       */
       // p->decoder.winPos <= winLimit
+      /* Even frames without a content size have a per-block output bound.
+         Until the first wrap all legal matches refer to the written prefix. */
+      if (p->history.base && !ds->outBuf_fromCaller)
+      {
+        const SizeT end = p->decoder.winPos +
+            (p->blockType == kBlockType_Compressed ? p->curBlockUnpackRem : p->blockSize);
+        if (end > p->history.committed &&
+            !sunpack_memory_grow_history(&p->history, end, p->winBufSize_Allocated))
+          return SZ_ERROR_MEM;
+      }
       
       if (p->blockType != kBlockType_Compressed)
       {
@@ -3975,7 +3992,14 @@ SRes ZstdDec_Decode(CZstdDecHandle dec, CZstdDecState *p)
           }
           // RINOK(ZstdDec_AllocateWindow(dec, d))
           ZstdDec_FreeWindow(dec);
-          dec->win_Base = (Byte *)ISzAlloc_Alloc(dec->alloc_Big, d);
+          if (d >= SUNPACK_LARGE_ALLOCATION && sunpack_memory_current_context())
+          {
+            if (!sunpack_memory_reservation_ops.reserve(&dec->history, d))
+              return SZ_ERROR_MEM;
+            dec->win_Base = (Byte *)dec->history.base;
+          }
+          else
+            dec->win_Base = (Byte *)ISzAlloc_Alloc(dec->alloc_Big, d);
           if (!dec->win_Base)
             return SZ_ERROR_MEM;
           dec->decoder.win = dec->win_Base;

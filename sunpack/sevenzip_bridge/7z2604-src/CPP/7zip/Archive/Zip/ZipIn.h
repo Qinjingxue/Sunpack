@@ -1,9 +1,10 @@
 // Archive/ZipIn.h
-// SunPack modifications recorded on 2026-10-10, 2026-11-19.
+// SunPack modifications recorded on 2026-10-10, 2026-11-19, 2027-01-01.
 
 #ifndef ZIP7_INC_ZIP_IN_H
 #define ZIP7_INC_ZIP_IN_H
 
+#include <mutex>
 #include "../../../Common/MyBuffer2.h"
 #include "../../../Common/MyCom.h"
 
@@ -174,8 +175,6 @@ struct CVols
                      // -2 for ZipStream at multivol detection code
                      // >=0 volume index in multivol
   
-  bool NeedSeek;
-
   bool DisableVolsSearch;
   bool StartIsExe;  // is .exe
   bool StartIsZ;    // is .zip or .zNN
@@ -214,7 +213,6 @@ struct CVols
   void Clear()
   {
     StreamIndex = -1;
-    NeedSeek = false;
 
     DisableVolsSearch = false;
     StartIsExe = false;
@@ -237,8 +235,6 @@ struct CVols
   }
 
   HRESULT ParseArcName(IArchiveOpenVolumeCallback *volCallback);
-
-  HRESULT Read(void *data, UInt32 size, UInt32 *processedSize);
 };
 
 
@@ -247,7 +243,12 @@ Z7_CLASS_IMP_COM_1(
   , ISequentialInStream
 )
 public:
+  // The archive owns the streams. Each decoder owns its disk and offset.
   CVols *Vols;
+  IInStream *Stream;
+  UInt32 Disk;
+  UInt64 Pos;
+  std::mutex *Mutex = nullptr;
 };
 
 
@@ -430,7 +431,8 @@ public:
   HRESULT Read_LocalItem_After_CdItem(CItemEx &item, CLocalItemRead &result, bool &headersError);
   HRESULT Read_LocalItem_After_CdItem_Full(CItemEx &item);
 
-  HRESULT GetItemStream(const CItemEx &item, bool seekPackData, CMyComPtr<ISequentialInStream> &stream);
+  HRESULT GetItemStream(const CItemEx &item, bool seekPackData,
+      CMyComPtr<ISequentialInStream> &stream, CVolStream *cursor = nullptr);
 
   IInStream *GetBaseStream() { return StreamRef; }
 

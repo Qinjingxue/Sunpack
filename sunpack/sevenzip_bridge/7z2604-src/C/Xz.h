@@ -1,5 +1,6 @@
 /* Xz.h - Xz interface
 Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #ifndef ZIP7_INC_XZ_H
 #define ZIP7_INC_XZ_H
@@ -416,6 +417,16 @@ BoolInt XzUnpacker_IsBlockFinished(const CXzUnpacker *p);
 
 /* ---- Single-Thread and Multi-Thread xz Decoding with Input/Output Streams ---- */
 
+/* Seek table owned by the archive handler. The final entry holds the end
+   position so block size is always the difference of adjacent positions. */
+typedef struct
+{
+  unsigned StreamFlags;
+  UInt64 PackPos;
+  UInt64 PackSize;  /* unpadded size, including block header and check */
+  UInt64 UnpackPos;
+} CXzBlockInfo;
+
 /*
   if (CXzDecMtProps::numThreads > 1), the decoder can try to use
   Multi-Threading. The decoder analyses xz block header, and if
@@ -448,6 +459,8 @@ typedef struct
   
   #ifndef Z7_ST
   unsigned numThreads;    // the number of threads for Multi-Thread decoding. if (umThreads == 1) it will use Single-thread decoding
+  const CXzBlockInfo *blocks;
+  size_t numBlocks;
   size_t inBufSize_MT;    // size of small input data buffers for Multi-Thread decoding. Big number of such small buffers can be created
   size_t memUseMax;       // the limit of total memory usage for Multi-Thread decoding.
                           // it's recommended to set (memUseMax) manually to value that is smaller of total size of RAM in computer.

@@ -1,5 +1,5 @@
 // Lzma2Decoder.cpp
-// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-11-09.
+// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-11-09, 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -108,39 +108,27 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
   #ifndef Z7_ST
   {
     props.numThreads = 1;
-    const bool creditManaged =
-        sunpack_cpu_current_job_context() != NULL;
-    UInt32 numThreads =
-        creditManaged ? SUNPACK_CPU_MANAGED_THREAD_HINT : _numThreads;
-
-    if (creditManaged || (_tryMt && numThreads >= 1))
+    void *const cpu = sunpack_cpu_current_job_context();
+    if (cpu)
     {
-      const UInt32 dictSize = LZMA2_DIC_SIZE_FROM_PROP_FULL(_prop);
-      UInt64 expectedBlockSize64 = Get_ExpectedBlockSize_From_Dict(dictSize);
-      // The MT parser already falls back to streaming when a block exceeds
-      // this limit. Smaller independent blocks can still borrow CPU credits.
-      if (creditManaged && expectedBlockSize64 > SUNPACK_MT_DECODE_BLOCK_LIMIT)
-        expectedBlockSize64 = SUNPACK_MT_DECODE_BLOCK_LIMIT;
-      const size_t expectedBlockSize = (size_t)expectedBlockSize64;
-      const size_t inBlockMax = expectedBlockSize + expectedBlockSize / 16;
-      if (expectedBlockSize == expectedBlockSize64 && inBlockMax >= expectedBlockSize)
+      const size_t available = sunpack_memory_parallel_budget(cpu);
+      if (available)
       {
-        props.outBlockMax = expectedBlockSize;
-        props.inBlockMax = inBlockMax;
-
-        if (!creditManaged)
-        {
-          const UInt64 useLimit = _memUsage;
-          const size_t kOverheadSize = props.inBufSize_MT + (1 << 16);
-          const UInt64 okThreads =
-              useLimit / (props.outBlockMax + props.inBlockMax + kOverheadSize);
-          if (numThreads > okThreads)
-            numThreads = (UInt32)okThreads;
-          if (numThreads == 0)
-            numThreads = 1;
-        }
-
-        props.numThreads = numThreads;
+        props.outBlockMax = available;
+        props.inBlockMax = available;
+        props.numThreads = SUNPACK_CPU_MANAGED_THREAD_HINT;
+      }
+    }
+    else if (_tryMt && _numThreads > 1)
+    {
+      const UInt64 blockSize = Get_ExpectedBlockSize_From_Dict(LZMA2_DIC_SIZE_FROM_PROP_FULL(_prop));
+      const UInt64 total = blockSize + blockSize + blockSize / 16 + props.inBufSize_MT + (1 << 16);
+      const UInt64 okThreads = _memUsage / total;
+      if (okThreads > 1 && total <= (size_t)-1)
+      {
+        props.outBlockMax = (size_t)blockSize;
+        props.inBlockMax = (size_t)(blockSize + blockSize / 16);
+        props.numThreads = _numThreads > okThreads ? (UInt32)okThreads : _numThreads;
       }
     }
   }

@@ -21,6 +21,10 @@ struct NativeMemoryJob final {
     std::atomic<bool> denied{false};
     std::function<void()> wake;
     // The manager mutex protects all non-atomic fields.
+    enum class Workspace { Normal, Expanded, Compact } workspace = Workspace::Normal;
+    bool may_expand() const noexcept {
+        return workspace != Workspace::Compact && !denied.load(std::memory_order_relaxed);
+    }
     std::uint64_t committed = 0, peak = 0, admission = 0;
     std::uint64_t required = 0; // observed failed workspace, retained across early replay withdrawals
     std::uint64_t retry_floor = 0; // denied mandatory allocation, excluding other live workspace
@@ -40,21 +44,23 @@ public:
     using WaitNotice = std::function<void(bool)>;
 #endif
     static constexpr std::uint64_t small_workspace_bytes_per_credit = 16ULL << 20;
+    static constexpr std::uint64_t fixed_reserve = 128ULL << 20;
+    static constexpr std::uint64_t workspace_bytes(std::size_t credits) noexcept {
+        constexpr auto maximum = (std::uint64_t{INT64_MAX} - fixed_reserve) / small_workspace_bytes_per_credit;
+        return (credits > maximum ? maximum : credits) * small_workspace_bytes_per_credit;
+    }
     // Fixed recovery room plus the measured small-workspace growth per CPU
     // credit. Use nominal capacity, not live credits: releasing an attempt
     // must not lower its own recovery threshold or cause reserve oscillation.
     static constexpr std::uint64_t default_reserve_bytes(std::size_t cpu_credits = 1) noexcept {
-        constexpr std::uint64_t base = 128ULL << 20, per_credit = small_workspace_bytes_per_credit;
-        const auto credits = cpu_credits == 0 ? std::size_t{1} : cpu_credits;
-        const auto maximum = (std::uint64_t{INT64_MAX} - base) / per_credit;
-        return base + (credits > maximum ? maximum : credits) * per_credit;
+        return fixed_reserve + workspace_bytes(cpu_credits ? cpu_credits : 1);
     }
     explicit NativeMemoryManager(std::uint64_t reserve_bytes = default_reserve_bytes(),
                                  std::function<void()> reclaim = {}
 #ifdef SUP7Z_DEBUG
                                  , Query query = {}
 #endif
-                                 );
+                                 , std::size_t cpu_credits = SIZE_MAX);
     ~NativeMemoryManager();
     NativeMemoryManager(const NativeMemoryManager &) = delete;
     NativeMemoryManager &operator=(const NativeMemoryManager &) = delete;
@@ -73,7 +79,9 @@ public:
                    void *commit_address = nullptr) noexcept;
     bool may_start_thread(NativeMemoryJob &job, bool optional = false,
                           std::size_t optional_headroom = 0) noexcept;
-    void released(NativeMemoryJob &job, void *address, std::size_t size) noexcept;
+    std::size_t parallel_budget(NativeMemoryJob &job, std::size_t free_credits) noexcept;
+    void consume_history(SunpackMemoryReservation &history) noexcept;
+    void released(NativeMemoryJob &job, void *address, std::size_t size, std::size_t borrowed) noexcept;
     static std::int64_t query_windows(std::uint64_t reserve_bytes) noexcept;
 
 private:
@@ -85,6 +93,7 @@ private:
     void revoke_locked(NativeMemoryJob &job);
     void monitor();
     const std::uint64_t reserve_bytes_;
+    const std::uint64_t optional_limit_;
     const std::int64_t recovery_margin_;
     std::function<void()> reclaim_;
 #ifdef SUP7Z_DEBUG
@@ -106,6 +115,7 @@ private:
     bool reclaim_requested_ = false;
     std::int64_t cached_headroom_ = 0;
     std::uint64_t reserved_bytes_ = 0;
+    std::uint64_t optional_bytes_ = 0;
     ULONGLONG sampled_at_ = 0;
     std::atomic<bool> resample_{true};
 };

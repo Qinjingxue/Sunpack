@@ -13,6 +13,7 @@
 #include <exception>
 
 #include "password_proof_property.hpp"
+#include "independent_members.hpp"
 #include "Windows/PropVariant.h"
 
 #include <algorithm>
@@ -362,6 +363,8 @@ namespace sunpack::sevenzip
               prefix_limit_(file_ && file_->job->capture_inventory ? 512 : 0)
         {}
 
+        const AsyncFileWriter::FileStatePtr &file() const noexcept { return file_; }
+
         ~AsyncFileOutStream()
         {
             if (writer_ && file_)
@@ -655,9 +658,9 @@ namespace sunpack::sevenzip
         return std::filesystem::path(std::move(normalized));
     }
 
-    class ExtractToDiskCallback final : public CMyUnknownImp, public IArchiveExtractCallback, public ICryptoGetTextPassword
+    class ExtractToDiskCallback final : public CMyUnknownImp, public IArchiveExtractCallback, public ICryptoGetTextPassword, public ISunpackMemberResults
     {
-        Z7_COM_UNKNOWN_IMP_3(IArchiveExtractCallback, IProgress, ICryptoGetTextPassword)
+        Z7_COM_UNKNOWN_IMP_4(IArchiveExtractCallback, IProgress, ICryptoGetTextPassword, ISunpackMemberResults)
         
 
     public:
@@ -1166,20 +1169,52 @@ namespace sunpack::sevenzip
     public:
         HRESULT STDMETHODCALLTYPE PrepareOperation(Int32) noexcept override { return S_OK; }
 
+        unsigned STDMETHODCALLTYPE MemberCapacity() const noexcept override
+        {
+            // Unconfirmed reads belong to the current member. A composition
+            // trial must stop before opening anything past its first error.
+            if (replay_ && (replay_->has_unconfirmed_volumes || replay_->volumes.started))
+                return 1;
+            return async_writer_->member_capacity(async_job_);
+        }
+
+        bool STDMETHODCALLTYPE CanAddMember(IInStream *input, bool first) noexcept override
+        {
+            if (!async_writer_->has_member_window(async_job_) ||
+                (memory_ && !memory_->owner.may_start_thread(*memory_, true,
+                    NativeMemoryManager::small_workspace_bytes_per_credit))) return false;
+            if (first)
+                if (auto *stream = dynamic_cast<ArchiveInput *>(input)) stream->stop_prefetch();
+            return true;
+        }
+
+        HRESULT STDMETHODCALLTYPE FinishMember(ISequentialOutStream *stream, Int32 opRes) noexcept override
+        {
+            auto file = static_cast<AsyncFileOutStream *>(stream)->file();
+            stream->Release();
+            std::lock_guard<std::recursive_mutex> lock(state_mutex_);
+            current_trace_index_ = file->trace_index;
+            current_index_ = output_trace_.items[current_trace_index_].index;
+            return finish_operation(file, opRes);
+        }
+
         HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) noexcept override
         {
-
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
+            if (!async_files_.empty() && async_files_.back()->trace_index == current_trace_index_)
+                return finish_operation(async_files_.back(), opRes);
+            return finish_operation({}, opRes);
+        }
 
+    private:
+        HRESULT finish_operation(const AsyncFileWriter::FileStatePtr &file, Int32 opRes) noexcept
+        {
             if (async_job_->cancelled())
             {
                 return E_ABORT;
             }
 
-            // Only the last pending file can belong to this decoder callback.
-            // Directory and link callbacks do not add a pending file.
-            const bool had_data = !async_files_.empty() && async_files_.back()->trace_index == current_trace_index_ &&
-                async_writer_->record_operation_result(async_files_.back(), opRes);
+            const bool had_data = async_writer_->record_operation_result(file, opRes);
 
             if (replay_ && replay_->has_unconfirmed_volumes && opRes != kOpOk &&
                 !unsupported_method(opRes) && !replay_->failed_member_read_unconfirmed.has_value()) {
@@ -1189,9 +1224,13 @@ namespace sunpack::sevenzip
                 replay_->failed_member_passed_verifier = replay_->member_has_mac && opRes == kOpCrcError;
             }
 
-            if (opRes != kOpOk || operation_result_ == kOpOk)
+            // Retain the last failure in archive order, even when a later
+            // member finishes first. A skipped member may have no trace.
+            const auto order = current_trace_index_ == kNoTrace ? output_trace_.items.size() : current_trace_index_;
+            if (opRes != kOpOk && order >= failure_index_)
             {
-
+                failure_index_ = order;
+                failed_item_had_data_ = had_data;
                 operation_result_ = opRes;
             }
 
@@ -1208,7 +1247,6 @@ namespace sunpack::sevenzip
                     output_trace_.resolution_member_qpc = resolution_qpc();
 #endif
             }
-            if (opRes != kOpOk) failed_item_had_data_ = had_data;
 
             const auto progress_result = emit(opRes == kOpOk ? "item_done" : "item_failed");
 
@@ -1822,6 +1860,7 @@ namespace sunpack::sevenzip
 
         std::filesystem::path output_root_;
         ExtractionReplay *replay_ = nullptr;
+        NativeMemoryJob *const memory_ = current_native_memory_job();
 
         bool output_root_initially_empty_ = false;
 
@@ -1845,6 +1884,7 @@ namespace sunpack::sevenzip
 
         static constexpr auto kNoTrace = (std::numeric_limits<std::size_t>::max)();
         std::size_t current_trace_index_ = kNoTrace;
+        std::size_t failure_index_ = 0;
 
         bool failed_item_had_data_ = false;
 

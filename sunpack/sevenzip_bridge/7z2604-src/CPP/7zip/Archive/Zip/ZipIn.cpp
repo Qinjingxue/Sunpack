@@ -1,5 +1,5 @@
 // Archive/ZipIn.cpp
-// SunPack modifications recorded on 2026-10-10, 2026-11-19.
+// SunPack modifications recorded on 2026-10-10, 2026-11-19, 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -359,7 +359,6 @@ HRESULT CInArchive::ReadFromCache(Byte *data, unsigned size, unsigned &processed
       break;
     Vols.StreamIndex++;
     _streamPos = 0;
-    // Vols.NeedSeek = false;
 
     Stream = s.Stream;
   }
@@ -930,7 +929,6 @@ HRESULT CInArchive::LookAhead(size_t minRequired)
     Vols.StreamIndex++;
     _streamPos = 0;
     Stream = s.Stream;
-    // Vols.NeedSeek = false;
   }
 }
 
@@ -2488,46 +2486,28 @@ HRESULT CInArchive::ReadVols()
 
 
 
-HRESULT CVols::Read(void *data, UInt32 size, UInt32 *processedSize)
-{
-  if (processedSize)
-    *processedSize = 0;
-  if (size == 0)
-    return S_OK;
-
-  for (;;)
-  {
-    if (StreamIndex < 0)
-      return S_OK;
-    if ((unsigned)StreamIndex >= Streams.Size())
-      return S_OK;
-    const CVols::CSubStreamInfo &s = Streams[(unsigned)StreamIndex];
-    if (!s.Stream)
-      return S_FALSE;
-    if (NeedSeek)
-    {
-      RINOK(s.SeekToStart())
-      NeedSeek = false;
-    }
-    UInt32 realProcessedSize = 0;
-    HRESULT res = s.Stream->Read(data, size, &realProcessedSize);
-    if (processedSize)
-      *processedSize = realProcessedSize;
-    if (res != S_OK)
-      return res;
-    if (realProcessedSize != 0)
-      return res;
-    StreamIndex++;
-    NeedSeek = true;
-  }
-}
-
 Z7_COM7F_IMF(CVolStream::Read(void *data, UInt32 size, UInt32 *processedSize))
 {
-  return Vols->Read(data, size, processedSize);
+  if (processedSize) *processedSize = 0;
+  if (!size) return S_OK;
+  std::unique_lock<std::mutex> lock;
+  if (Mutex) lock = std::unique_lock<std::mutex>(*Mutex);
+  for (;;)
+  {
+    if (!Stream) return S_FALSE;
+    if (Mutex || Pos == 0)
+    {
+      RINOK(InStream_SeekSet(Stream, Pos))
+    }
+    UInt32 read = 0;
+    const HRESULT res = Stream->Read(data, size, &read);
+    Pos += read;
+    if (processedSize) *processedSize = read;
+    if (read || res != S_OK || !Vols || Disk + 1 >= Vols->Streams.Size()) return res;
+    Stream = Vols->Streams[++Disk].Stream;
+    Pos = 0;
+  }
 }
-
-
 
 
 #define COPY_ECD_ITEM_16(n) if (!isZip64 || !ZIP64_IS_16_MAX(ecd. n))     cdInfo. n = ecd. n;
@@ -3471,39 +3451,44 @@ HRESULT CInArchive::Open(IInStream *stream, const UInt64 *searchLimit,
 }
 
 
-HRESULT CInArchive::GetItemStream(const CItemEx &item, bool seekPackData, CMyComPtr<ISequentialInStream> &stream)
+HRESULT CInArchive::GetItemStream(const CItemEx &item, bool seekPackData,
+    CMyComPtr<ISequentialInStream> &stream, CVolStream *cursor)
 {
   stream.Release();
-
   UInt64 pos = item.LocalHeaderPos;
   if (seekPackData)
     pos += item.LocalFullHeaderSize;
-
+  IInStream *base;
   if (!IsMultiVol)
   {
     if (UseDisk_in_SingleVol && item.Disk != EcdVolIndex)
       return S_OK;
     pos = (UInt64)((Int64)pos + ArcInfo.Base);
-    RINOK(InStream_SeekSet(StreamRef, pos))
-    stream = StreamRef;
-    return S_OK;
+    base = StreamRef;
   }
-
-  if (item.Disk >= Vols.Streams.Size())
-    return S_OK;
-    
-  IInStream *str2 = Vols.Streams[item.Disk].Stream;
-  if (!str2)
-    return S_OK;
-  RINOK(InStream_SeekSet(str2, pos))
-    
-  Vols.NeedSeek = false;
-  Vols.StreamIndex = (int)item.Disk;
-    
-  CVolStream *volsStreamSpec = new CVolStream;
-  volsStreamSpec->Vols = &Vols;
-  stream = volsStreamSpec;
-  
+  else
+  {
+    if (item.Disk >= Vols.Streams.Size())
+      return S_OK;
+    base = Vols.Streams[item.Disk].Stream;
+    if (!base)
+      return S_OK;
+  }
+  if (!cursor)
+  {
+    RINOK(InStream_SeekSet(base, pos))
+    if (!IsMultiVol)
+    {
+      stream = base;
+      return S_OK;
+    }
+    cursor = new CVolStream;
+  }
+  cursor->Vols = IsMultiVol ? &Vols : nullptr;
+  cursor->Stream = base;
+  cursor->Disk = item.Disk;
+  cursor->Pos = pos;
+  stream = cursor;
   return S_OK;
 }
 

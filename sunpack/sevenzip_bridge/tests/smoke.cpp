@@ -29,8 +29,10 @@ bool check_pooled_output_lifetime() {
     manager.begin(job);
     {
         NativeMemoryScope scope(&job);
-        buffer.reserve_payload(AsyncFileWriter::kStreamBufferSize, AsyncFileWriter::kStreamBufferSize);
-        if (current_native_memory_job() != &job) return false;
+        if (!buffer.reserve_payload(1)) return false;
+        buffer.data()[0] = 0x5a;
+        if (!buffer.reserve_payload(AsyncFileWriter::kStreamBufferSize) ||
+            buffer.data()[0] != 0x5a || current_native_memory_job() != &job) return false;
     }
     manager.end(job);
     // A retained charge would dereference a destroyed job when a later

@@ -1,9 +1,10 @@
 // Rar5Decoder.h
-// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-09-23.
+// SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-09-23, 2027-01-01.
 // According to unRAR license, this code may not be used to develop
 // a program that creates RAR archives
 // Modified for SunPack on 2026-09-20: add an optional UnRAR-style parallel
-// entropy-decode / ordered-retire path without changing the serial decoder.
+// entropy-decode / ordered-retire path. Both decoders now share block
+// headers and Huffman table construction, including solid continuations.
 
 #ifndef ZIP7_INC_COMPRESS_RAR5_DECODER_H
 #define ZIP7_INC_COMPRESS_RAR5_DECODER_H
@@ -14,6 +15,7 @@
 #include "../ICoder.h"
 
 #include "HuffmanDecoder.h"
+#include "internal/decoder_memory.h"
 
 namespace NCompress {
 namespace NRar5 {
@@ -50,6 +52,17 @@ const unsigned k_NumHufTableBits_Align = 6;
 
 const unsigned DICT_SIZE_BITS_MAX = 40;
 
+struct CRar5Tables
+{
+  NHuffman::CDecoder<kNumHufBits, kMainTableSize, k_NumHufTableBits_Main> Main;
+  NHuffman::CDecoder256<kNumHufBits, kDistTableSize_MAX, k_NumHufTableBits_Dist> Dist;
+  NHuffman::CDecoder256<kNumHufBits, kAlignTableSize, k_NumHufTableBits_Align> Align;
+  NHuffman::CDecoder256<kNumHufBits, kLenTableSize, k_NumHufTableBits_Len> Len;
+  bool UseAlignBits = false;
+
+  HRESULT Read(CBitDecoder &stream, bool isV7);
+};
+
 #ifndef Z7_ST
 Z7_CLASS_IMP_NOQIB_3(
   CDecoder
@@ -64,7 +77,6 @@ Z7_CLASS_IMP_NOQIB_2(
   , ICompressSetDecoderProperties2
 )
 #endif
-  bool _useAlignBits;
   bool _isLastBlock;
   bool _unpackSize_Defined;
   // bool _packSize_Defined;
@@ -111,7 +123,7 @@ Z7_CLASS_IMP_NOQIB_2(
   CAlignedBuffer _filterDst;
 
   CFilter *_filters;
-  size_t _winSize_Allocated;
+  SunpackMemoryWindow _history;
   ISequentialInStream *_inStream;
   ISequentialOutStream *_outStream;
   ICompressProgressInfo *_progress;
@@ -121,10 +133,7 @@ Z7_CLASS_IMP_NOQIB_2(
   CRar5ParallelBlockPool *_mtPool;
 #endif
 
-  NHuffman::CDecoder<kNumHufBits, kMainTableSize,  k_NumHufTableBits_Main>  m_MainDecoder;
-  NHuffman::CDecoder256<kNumHufBits, kDistTableSize_MAX,  k_NumHufTableBits_Dist>  m_DistDecoder;
-  NHuffman::CDecoder256<kNumHufBits, kAlignTableSize,     k_NumHufTableBits_Align> m_AlignDecoder;
-  NHuffman::CDecoder256<kNumHufBits, kLenTableSize,       k_NumHufTableBits_Len>   m_LenDecoder;
+  CRar5Tables _tables;
   Byte m_LenPlusTable[DICT_SIZE_BITS_MAX];
 
   void InitFilters()
@@ -138,15 +147,15 @@ Z7_CLASS_IMP_NOQIB_2(
   HRESULT WriteBuf();
   HRESULT AddFilter(CBitDecoder &_bitStream);
   HRESULT ReadTables(CBitDecoder &_bitStream);
+  HRESULT PrepareWindow(size_t pos);
+  HRESULT AdvanceWindow(size_t &pos);
+  void CopyHistory(size_t distance, Byte *dest, Byte *end);
   HRESULT DecodeLZ2(const CBitDecoder &_bitStream) throw();
   HRESULT DecodeLZ();
 #ifndef Z7_ST
   HRESULT DecodeLZParallel();
 #endif
   HRESULT CodeReal();
-#ifndef Z7_ST
-  HRESULT CodeRealParallel();
-#endif
 public:
   CDecoder();
   ~CDecoder();

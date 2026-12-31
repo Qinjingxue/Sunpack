@@ -1,5 +1,6 @@
 /* Lzma2Dec.h -- LZMA2 Decoder
 2023-03-03 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #ifndef ZIP7_INC_LZMA2_DEC_H
 #define ZIP7_INC_LZMA2_DEC_H
@@ -16,7 +17,7 @@ typedef struct
   Byte control;
   Byte needInitLevel;
   Byte isExtraMode;
-  Byte _pad_;
+  Byte stopAtReset;  /* stop before the next independent block */
   UInt32 packSize;
   UInt32 unpackSize;
   CLzmaDec decoder;
@@ -43,6 +44,7 @@ Returns:
       LZMA_STATUS_FINISHED_WITH_MARK
       LZMA_STATUS_NOT_FINISHED
       LZMA_STATUS_NEEDS_MORE_INPUT
+      LZMA2_PARSE_STATUS_NEW_BLOCK - stopAtReset only, control byte unconsumed
   SZ_ERROR_DATA - Data error
 */
 

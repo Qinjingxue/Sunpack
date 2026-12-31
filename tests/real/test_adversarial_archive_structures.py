@@ -89,7 +89,13 @@ def test_zip64_stream_descriptors_with_reverse_central_directory(package, tmp_pa
     # An empty ZIP64 member's descriptor has the same initial bytes as a
     # classic descriptor. It is physically followed by another local record,
     # while the central directory points to the local records in reverse order.
-    entries = {"first.txt": b"first local member", "empty.bin": b"", "last.txt": b"last local member"}
+    # Both payloads span multiple reads. Interleaving their cursors must
+    # preserve the bytes on either side of the empty member's descriptor.
+    entries = {
+        "first.txt": b"first local member" * 16384,
+        "empty.bin": b"",
+        "last.txt": b"last local member" * 65536,
+    }
     writer = _NonSeekableZipWriter()
     with zipfile.ZipFile(writer, "w") as archive:
         for name, data in entries.items():

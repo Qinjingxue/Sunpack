@@ -1,5 +1,6 @@
 /* MtDec.h -- Multi-thread Decoder
 2023-04-02 : Igor Pavlov : Public domain */
+/* SunPack modifications recorded on 2027-01-01. */
 
 #ifndef ZIP7_INC_MT_DEC_H
 #define ZIP7_INC_MT_DEC_H
@@ -43,6 +44,8 @@ typedef struct
   struct CMtDec_ *mtDec;
   unsigned index;
   void *inBuf;
+  Byte *outBuf;
+  size_t outBufSize;
 
   size_t inDataSize_Start; // size of input data in start block
   UInt64 inDataSize;       // total size of input data in all blocks
@@ -53,7 +56,6 @@ typedef struct
   void  *allocaPtr;
 } CMtDecThread;
 
-void MtDecThread_FreeInBufs(CMtDecThread *t);
 
 
 typedef enum
@@ -123,8 +125,6 @@ typedef struct CMtDec_
   
   size_t inBufSize;        /* size of input block */
   unsigned numThreadsMax;
-  // size_t inBlockMax;
-  unsigned numThreadsMax_2;
 
   ISeqInStreamPtr inStream;
   // const Byte *inData;
@@ -139,8 +139,6 @@ typedef struct CMtDec_
   
   /* internal variables */
   
-  size_t allocatedBufsSize;
-
   BoolInt exitThread;
   WRes exitThreadWRes;
 
@@ -184,6 +182,8 @@ typedef struct CMtDec_
 } CMtDec;
 
 
+/* MT staging is optional. A denial reuses the buffered input in streaming mode. */
+Byte *MtDec_PrepareOutBuf(CMtDecThread *t, size_t size);
 void MtDec_Construct(CMtDec *p);
 void MtDec_Destruct(CMtDec *p);
 
@@ -193,7 +193,8 @@ MtDec_Code() returns:
   MY_SRes_HRESULT_FROM_WRes(WRes_error) - in case of unexpected error in threading function
 */
   
-SRes MtDec_Code(CMtDec *p);
+void MtDec_PrepareBuffers(CMtDec *p, ISzAllocPtr alloc, size_t inBufSize);
+SRes MtDec_Code(CMtDec *p, UInt64 inStart, UInt64 outStart);
 Byte *MtDec_GetCrossBuff(CMtDec *p);
 
 int MtDec_PrepareRead(CMtDec *p);
