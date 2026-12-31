@@ -226,7 +226,7 @@ bool check_rar5_short_keyed_member_password_proof() {
     const bool metadata_preserved = [&] {
         auto input = open_archive_stream(path.wstring(), {});
         CMyComPtr<IInArchive> handler;
-        CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(candidates[1]));
+        CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(candidates[1].c_str()));
         const auto formats = extraction_formats_for_hint(L"rar5");
         if (!input || create_in_archive(formats[0], &handler) != S_OK ||
             handler->Open(input, nullptr, callback) != S_OK)
@@ -326,7 +326,7 @@ bool check_rar5_encrypted_comment_password_fallback() {
     const bool comment_metadata_preserved = [&] {
         auto input = open_archive_stream(path.wstring(), {});
         CMyComPtr<IInArchive> handler;
-        CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(keys[1]));
+        CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(keys[1].c_str()));
         const auto formats = extraction_formats_for_hint(L"rar5");
         UInt32 items = 0;
         if (!input || create_in_archive(formats[0], &handler) != S_OK ||

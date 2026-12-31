@@ -3,7 +3,8 @@ use std::error::Error;
 use std::fmt;
 use std::io::{self, Read, Seek, SeekFrom};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum FieldLocation {
     Head,
     Body,
@@ -24,9 +25,16 @@ impl FieldLocation {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ReadCause {
+    Short,
+    InvalidField,
+    Io(io::ErrorKind),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ReadFault {
-    pub(crate) code: &'static str,
+    cause: ReadCause,
     pub(crate) operation: &'static str,
     pub(crate) field: &'static str,
     pub(crate) location: FieldLocation,
@@ -36,7 +44,6 @@ pub(crate) struct ReadFault {
     pub(crate) source_len: u64,
     pub(crate) volume_number: Option<u32>,
     pub(crate) missing_volume_hint: bool,
-    pub(crate) io_kind: io::ErrorKind,
     pub(crate) os_error: Option<i32>,
     pub(crate) detail: Cow<'static, str>,
 }
@@ -51,12 +58,10 @@ impl ReadFault {
         error: &io::Error,
     ) -> Self {
         Self {
-            code: if error.kind() == io::ErrorKind::UnexpectedEof {
-                "unexpected_eof"
-            } else {
-                "io_error"
+            cause: match error.kind() {
+                io::ErrorKind::UnexpectedEof => ReadCause::Short,
+                kind => ReadCause::Io(kind),
             },
-            io_kind: error.kind(),
             os_error: error.raw_os_error(),
             detail: error.to_string().into(),
             ..Self::short_read(operation, offset, requested, actual, source_len)
@@ -71,7 +76,7 @@ impl ReadFault {
         source_len: u64,
     ) -> Self {
         Self {
-            code: "unexpected_eof",
+            cause: ReadCause::Short,
             operation,
             field: "",
             location: FieldLocation::Body,
@@ -81,7 +86,6 @@ impl ReadFault {
             source_len,
             volume_number: None,
             missing_volume_hint: false,
-            io_kind: io::ErrorKind::UnexpectedEof,
             os_error: None,
             detail: "requested bytes extend beyond available input".into(),
         }
@@ -95,8 +99,7 @@ impl ReadFault {
         detail: impl Into<Cow<'static, str>>,
     ) -> Self {
         Self {
-            code: "invalid_field",
-            io_kind: io::ErrorKind::InvalidData,
+            cause: ReadCause::InvalidField,
             detail: detail.into(),
             ..Self::short_read(operation, offset, field_size, field_size, source_len)
         }
@@ -136,8 +139,28 @@ impl ReadFault {
         }
     }
 
+    pub(crate) fn is_io_error(&self) -> bool {
+        matches!(self.cause, ReadCause::Io(_))
+    }
+
+    pub(crate) fn code(&self) -> &'static str {
+        match self.cause {
+            ReadCause::Short => "unexpected_eof",
+            ReadCause::InvalidField => "invalid_field",
+            ReadCause::Io(_) => "io_error",
+        }
+    }
+
+    pub(crate) fn io_kind(&self) -> io::ErrorKind {
+        match self.cause {
+            ReadCause::Short => io::ErrorKind::UnexpectedEof,
+            ReadCause::InvalidField => io::ErrorKind::InvalidData,
+            ReadCause::Io(kind) => kind,
+        }
+    }
+
     pub(crate) fn into_io_error(self) -> io::Error {
-        io::Error::new(self.io_kind, self)
+        io::Error::new(self.io_kind(), self)
     }
 }
 
@@ -146,7 +169,7 @@ impl fmt::Display for ReadFault {
         write!(
             formatter,
             "{} field={} location={} offset={} requested={} actual={} source_len={}: {}",
-            self.code,
+            self.code(),
             self.field,
             self.location.as_str(),
             self.offset,

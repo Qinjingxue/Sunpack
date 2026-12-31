@@ -191,15 +191,13 @@ pub fn broker_volume_cursor(volume_guid: &str) -> io::Result<(u64, i64)> {
 
 pub fn broker_read_change_reasons(
     volume_guid: &str,
-    file_id: [u8; FILE_ID_BYTES],
-    file_id_len: u8,
+    file_id: &[u8],
     previous_usn: i64,
     current_usn: i64,
 ) -> io::Result<ChangeReasons> {
     let mut request = Request::simple(Opcode::ReadChangeReasons, next_request_id());
     request.volume_guid = volume_guid;
     request.file_id = file_id;
-    request.file_id_len = file_id_len;
     request.previous_usn = previous_usn;
     request.current_usn = current_usn;
     let response = transact_request(&request, None, &mut Vec::new())?;
@@ -408,6 +406,7 @@ fn ensure_ok(response: Response) -> io::Result<Response> {
     let kind = match response.status {
         Status::InvalidRequest => io::ErrorKind::InvalidInput,
         Status::NotFound => io::ErrorKind::NotFound,
+        Status::Unsupported => io::ErrorKind::Unsupported,
         _ => io::ErrorKind::Other,
     };
     Err(io::Error::new(

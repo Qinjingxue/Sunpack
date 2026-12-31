@@ -125,7 +125,6 @@ impl InputExtent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct InputPart {
-    #[serde(default)]
     pub role: InputRole,
     #[serde(flatten)]
     pub extent: InputExtent,
@@ -135,10 +134,9 @@ pub(crate) struct InputPart {
     pub canonical_name: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum InputRole {
-    #[default]
     Main,
     First,
     Member,
@@ -184,7 +182,6 @@ pub(crate) enum AnalysisOrigin {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct AnalysisFacts {
-    #[serde(default)]
     pub origin: AnalysisOrigin,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zip_directory_id: Option<Arc<str>>,
@@ -216,7 +213,6 @@ pub(crate) struct ArchiveInput {
     pub entry_path: String,
     pub logical_name: String,
     pub format_hint: String,
-    #[serde(default)]
     pub volume_style: String,
     pub mode: OpenMode,
     pub parts: Box<[InputPart]>,
@@ -227,18 +223,14 @@ pub(crate) struct ArchiveInput {
 impl ArchiveInput {
     pub(crate) fn view_tags(&self) -> Vec<ViewReport> {
         use crate::collections::SmallOrderedSet;
-        let mut tags = None::<SmallOrderedSet<ViewReport>>;
+        let mut tags = SmallOrderedSet::default();
         let mut plain = false;
         for extent in self.source_extents() {
             if let Some(view) = &extent.view {
-                let tag = ViewReport::from(view.as_ref());
-                match &mut tags {
-                    Some(tags) => tags.insert(tag),
-                    None => tags = Some(SmallOrderedSet::One(tag)),
-                }
+                tags.insert(ViewReport::from(view.as_ref()));
             } else { plain = true; }
         }
-        let Some(tags) = tags else { return Vec::new() };
+        if tags.is_empty() { return Vec::new(); }
         let plain = plain.then_some(ViewReport { method: crate::io::view::ViewMethod::Plain, depth: 0 });
         plain.into_iter().chain(tags.iter().copied()).collect()
     }

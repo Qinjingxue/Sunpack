@@ -551,7 +551,7 @@ namespace sunpack::sevenzip
             HRESULT &hr, Int32 &operation)
         {
             const auto measure_item = !final_read_only && selection.measure_coverage ? selection.index : std::nullopt;
-            auto *raw_callback = new ExtractCallback(password, measure_item);
+            auto *raw_callback = new ExtractCallback(password.c_str(), measure_item);
             CMyComPtr<IArchiveExtractCallback> callback(raw_callback);
             hr = S_OK;
             if (final_read_only) {
@@ -849,7 +849,7 @@ namespace sunpack::sevenzip
             }
 
             auto *raw_open_callback = new OpenCallback(
-                password, handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
+                password.c_str(), handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
                 part_paths, canonical_names, InputPrefetchConfig{false}, native_job_cancel_token(), input_ranges,
                 volumes.observer(), !final_read_only);
             CMyComPtr<IArchiveOpenCallback> open_callback(raw_open_callback);

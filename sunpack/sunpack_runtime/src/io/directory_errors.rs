@@ -29,7 +29,11 @@ impl DirectoryReadErrors {
     }
 
     pub(crate) fn merge_report(&mut self, other: Self) {
-        self.extend(other.messages);
+        if self.messages.is_empty() && self.keys.is_some() == other.keys.is_some() {
+            *self = other;
+        } else {
+            self.extend(other.messages);
+        }
     }
 
     fn record(&mut self, error: DirectoryReadError) {

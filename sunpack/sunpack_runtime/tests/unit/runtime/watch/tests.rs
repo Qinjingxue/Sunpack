@@ -401,7 +401,8 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
     mapped.scan_layout.head_view = Some(view);
     cache.remember(capture(&tail), false, 2, std::slice::from_ref(&mapped), None);
     fs::rename(&tail, &arrived).unwrap();
-    cache.rename(&key(&tail), &key(&arrived));
+    let current = watch_candidate_for_path(&arrived, None).unwrap().unwrap();
+    cache.rename(&SourceMoves::from([(key(&tail), (key(&arrived), current))]));
     let renamed = capture(&arrived);
     assert!(cache.contains(&renamed, false, 1));
     assert!(cache.covers(&arrived, false, None));
@@ -555,16 +556,16 @@ fn coalescing_keeps_the_first_native_event_and_its_rename_source() {
     // diagnostic throttle would, until this Signals burst is consumed.
     let mut signals = Signals::default();
     signals.changes.root_changed("root", [(path.to_owned(), PathChange {
-        modified_only: false, event: Some(moved), observation: None,
+        event: Some(moved), ..PathChange::default()
     })]);
     signals.changes.root_changed("root", [(path.to_owned(), PathChange {
-        modified_only: true, event: Some(CandidateEvent::Modified), observation: None,
+        state: PathState::ModifiedOnly, event: Some(CandidateEvent::Modified), observation: None,
     })]);
-    assert_eq!(signals.changes.paths[path].event.as_ref().unwrap().kind(), "moved");
-    assert!(!signals.changes.paths[path].modified_only);
+    assert_eq!(signals.changes.changed_roots["root"][path].event.as_ref().unwrap().kind(), "moved");
+    assert!(signals.changes.changed_roots["root"][path].state == PathState::Named);
     let captured = std::mem::take(&mut signals);
-    assert!(signals.changes.paths.is_empty());
-    assert_eq!(captured.changes.paths[path].event.as_ref().unwrap().source(), "source.zip");
+    assert!(signals.changes.changed_roots.is_empty());
+    assert_eq!(captured.changes.changed_roots["root"][path].event.as_ref().unwrap().source(), "source.zip");
 }
 
 #[test]
@@ -728,7 +729,7 @@ fn flatten_recovery_keeps_intent_after_local_probe_failure() {
             owner: "owner".into(), root: root.to_string_lossy().into_owned(),
             work_paths: vec![work.to_string_lossy().into_owned()],
             leaf: root.join("leaf").to_string_lossy().into_owned(), destination: root.to_string_lossy().into_owned(),
-            old_identity: "old".into(), new_identity: "new".into(), continuation: None, cleanup_batch: None,
+            old_identity: (1, [1; 16]), new_identity: (1, [2; 16]), continuation: None, cleanup_batch: None,
             outputs_rebased: false,
         }))));
         Ok(operations)
@@ -750,18 +751,18 @@ fn modified_directories_wait_for_merged_maintenance_but_topology_recovers() {
     let missing = directory.join("departed.zip");
     let mut signals = Signals::default();
     signals.changes.root_changed("root", [directory.clone(), file.clone(), missing.clone()]
-        .map(|path| (path, PathChange { modified_only: true, ..PathChange::default() })));
-    assert!(signals.changes.prepare(|_, _| false).is_some());
-    assert!(!signals.changes.changed_roots["root"].contains(&directory));
-    assert!(signals.changes.changed_roots["root"].contains(&file));
+        .map(|path| (path, PathChange { state: PathState::ModifiedOnly, ..PathChange::default() })));
+    assert!(!signals.changes.needs_checkpoint(|_, _| false));
+    assert!(!signals.changes.changed_roots["root"].contains_key(&directory));
+    assert!(signals.changes.changed_roots["root"].contains_key(&file));
     for path in [directory.clone(), missing] {
         let mut signals = Signals::default();
         signals.changes.root_changed("root", [(path, PathChange::default())]);
-        assert!(signals.changes.prepare(|_, _| false).is_none());
+        assert!(signals.changes.needs_checkpoint(|_, _| false));
     }
     let mut signals = Signals::default();
     signals.changes.topology_changed("root".into());
-    assert!(signals.changes.prepare(|_, _| false).is_none());
+    assert!(signals.changes.needs_checkpoint(|_, _| false));
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(directory).unwrap();
 }
@@ -834,7 +835,7 @@ fn native_burst_updates_activity_before_scheduler_drains_its_coalesced_signal() 
     let catalog = Arc::new(NativeWatchCatalog::new(journal.state(), None));
     let hub = Arc::new(Hub::new());
     let source = watched.join("growing.zip");
-    let activity = hub.activities.bind(&key(&source), quiet::Activity::default);
+    let activity = hub.activities.bind(&key(&source), || None);
     let observer = RootObserver::start(&watched, &root, root.scope(vec![state.to_string_lossy().into_owned()]),
         &watched.join("builtin_passwords.json"), &hub, &journal, &catalog, false).unwrap();
     let mut file = fs::File::create(&source).unwrap();
@@ -846,7 +847,8 @@ fn native_burst_updates_activity_before_scheduler_drains_its_coalesced_signal() 
         file.sync_data().unwrap();
         let signals = hub.signals.lock().unwrap();
         let (_signals, wait) = hub.wake.wait_timeout_while(signals, Duration::from_secs(5), |signals| {
-            !signals.changes.paths.get(&source).and_then(|change| change.observation.as_deref())
+            !signals.changes.changed_roots.get(&key(&watched)).and_then(|paths| paths.get(&source))
+                .and_then(|change| change.observation.as_deref())
                 .is_some_and(|(_, value)| value.candidate.baseline.size == size)
                 || activity.observed_size() != Some(size)
         }).unwrap();
@@ -1075,8 +1077,9 @@ fn content_batches_do_not_invalidate_topology_but_overflow_does() {
     assert_eq!(signals.changes.topology_roots, HashSet::from(["root-a".to_owned()]));
     assert_eq!(signals.changes.changed_roots["root-a"].len(), 1);
     let path = PathBuf::from("root-a/archive.zip");
-    signals.changes.root_changed("root-b", [(path.clone(), PathChange { modified_only: true, ..PathChange::default() })]);
-    assert!(!signals.changes.paths[&path].modified_only);
+    signals.changes.root_changed("root-b", [(path.clone(), PathChange { state: PathState::ModifiedOnly, ..PathChange::default() })]);
+    assert!(signals.changes.changed_roots["root-a"][&path].state == PathState::Named);
+    assert!(signals.changes.changed_roots["root-b"][&path].state == PathState::ModifiedOnly);
 }
 
 #[test]
@@ -1229,8 +1232,8 @@ fn scan_diagnostics_do_not_override_watch_completion() {
     });
     let paths = completion_input_errors(&errors, &outputs, &HashMap::new(), &HashMap::new());
     assert_eq!(paths.len(), 2);
-    assert_eq!(paths[&key(root)].failure.as_ref().unwrap().kind, FailureKind::FilesystemError);
-    assert_eq!(paths[&key(nested)].message, "embedded read failed");
+    assert_eq!(paths[key(root).as_str()].failure.as_ref().unwrap().kind, FailureKind::FilesystemError);
+    assert_eq!(paths[key(nested).as_str()].message, "embedded read failed");
     // The projection borrows; CLI and diagnostics retain the original data.
     assert_eq!(errors.len(), 2);
     assert_eq!(errors[0].message, "scan denied");
@@ -1530,18 +1533,18 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
 fn admission_round_is_bounded_ordered_and_leaves_backlog_untouched() {
     let now = Instant::now();
     let old = now - std::time::Duration::from_secs(1);
-    let mut due = (0..8).map(|index| ((old, format!("input-{index}")), ()))
-        .collect::<BTreeMap<_, _>>();
-    due.insert((now + std::time::Duration::from_secs(1), "future".into()), ());
+    let mut due = (0..8).map(|index| (old, format!("input-{index}").into()))
+        .collect::<AdmissionDeadlines>();
+    due.insert((now + std::time::Duration::from_secs(1), "future".into()));
     let original = due.clone();
     let selected = due_admissions(&due, now, 2, |path| path != "input-0" && path != "input-2");
-    assert_eq!(selected.iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>(),
+    assert_eq!(selected.iter().map(|(_, path)| path.as_ref()).collect::<Vec<_>>(),
         ["input-1", "input-3"]);
     assert_eq!(due, original, "selection must not remove durable backlog or change its order");
     assert!(due_admissions(&due, now, 0, |_| panic!("full window probed an input")).is_empty());
     for entry in selected { due.remove(&entry); }
     assert_eq!(due_admissions(&due, now, 2, |path| path != "input-0" && path != "input-2")
-        .iter().map(|(_, path)| path.as_str()).collect::<Vec<_>>(), ["input-4", "input-5"]);
+        .iter().map(|(_, path)| path.as_ref()).collect::<Vec<_>>(), ["input-4", "input-5"]);
     assert_eq!(due_admissions(&due, now, usize::MAX, |_| true).len(), 6);
 }
 
@@ -1821,7 +1824,8 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
         .map(|path| (key(path), Arc::clone(&group))).collect();
     let now = Instant::now();
     let mut pending = HashMap::new();
-    let mut due = BTreeMap::new();
+    let mut due = AdmissionDeadlines::new();
+    let activities = Arc::new(quiet::Activities::default());
     let mut unpublished = HashSet::new();
     for (index, path) in group.members.iter().enumerate().skip(1) {
         let id = key(path);
@@ -1830,10 +1834,10 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
             candidate: WatchCandidateRow { path: path.clone(), baseline: FileBaseline { size: 42, mtime: 1.0,
                     file_id: Default::default(), change_usn: index as i64 },
                 change_reasons: None },
-            quiet: quiet::Activity::default(), due: deadline, force: false, recovery: None,
+            quiet: activities.bind(&id, || None), due: deadline, force: false, recovery: None,
         });
-        due.insert((deadline, id.clone()), ());
-        unpublished.insert(id);
+        due.insert(pending[&id].deadline());
+        unpublished.insert(pending[&id].quiet.key());
     }
     for pending in pending.values_mut() {
         for at in [0.0, 5.0, 10.0, 15.0, 20.0] {
@@ -1871,7 +1875,7 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     assert!(inputs.is_empty());
     assert_eq!(input.candidate.path, "split.002");
     assert_eq!(pending.len(), 1);
-    assert_eq!(unpublished, HashSet::from([changed.clone()]));
+    assert_eq!(unpublished, HashSet::from([Arc::from(changed.as_str())]));
     assert!(due.is_empty());
     let queued = pending.get(&changed).unwrap();
     // The same sealed observation is also the baseline for dirty siblings
@@ -1879,11 +1883,11 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     let sealed = captured.remove(&changed).unwrap().unwrap();
     assert!(!sealed.baseline.content_changed(&sealed));
     assert!(sealed.baseline.content_changed(&queued.candidate));
-    due.insert((queued.due, changed.clone()), ());
+    due.insert(queued.deadline());
     // A late claim wake cannot remove the now-released new generation.
     park_claimed_deadlines(&pending, &mut due, &HashMap::new(), HashSet::from([changed.clone()]));
     assert_eq!(due.len(), 1);
-    assert_eq!(due.keys().next().unwrap().1, changed);
+    assert_eq!(due.first().unwrap().1.as_ref(), changed);
 }
 
 #[test]
@@ -1891,30 +1895,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     let marker = crate::test_support::temp_file("watch_candidate_budget", b"");
     let base = marker.with_extension("dir");
     fs::create_dir_all(&base).unwrap();
-    let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
-    let settings = Arc::new(Config::default());
-    let mut scheduler = Scheduler {
-        dedup_rebuild: None, dedup_job_id: 0,
-        dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-        resuming: false, baseline_roots: HashSet::new(),
-        candidate_diagnostics: CandidateDiagnostics::default(), admission_checkpoint: None,
-        root_scope_records: HashMap::new(),
-        cwd: base.clone(), root_file: base.join(ROOTS_FILE),
-        roots: BTreeMap::new(), available_roots: HashSet::new(),
-        settings,
-        engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-        catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-        options: Some(NativeDirectoryScanOptions::default()),
-        deep_options: NativeDirectoryScanOptions::default(),
-        passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-        root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-        parent_observers: HashMap::new(),
-        dependency_observers: HashMap::new(), config_observers: Vec::new(),
-        pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-        active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-        external: Arc::default(), broker_lease: None,
-    };
+    let mut scheduler = admission_tests::isolated_scheduler(&base, &base, None);
     let limit = scheduler.admission_available();
     let driver = crate::pipeline::Scheduler::new();
     let batch = |id, name: &str, names: Vec<String>, failed: bool| {
@@ -2381,8 +2362,8 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         crate::pipeline::block_on(observer.register_output(&archive, &nested_output, true)).unwrap();
         assert!(nested_output.is_dir());
         assert_eq!(observer.owner_for_path(&nested_output).as_deref(), Some(owner));
-        assert!(journal.state().pending(owner).unwrap().outputs().active_outputs
-            .values().any(|path| key(Path::new(path)) == key(&nested_output)));
+        assert!(journal.state().pending(owner).unwrap().outputs().paths[key(&nested_output).as_str()]
+            .tasks.contains(nested.to_str().unwrap()));
 
         // main retains zero-verified-file payload on disk but retires its
         // Watch registration with keep=false. It is not a committed tree
@@ -2395,14 +2376,13 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
         crate::pipeline::block_on(observer.after_outputs(std::iter::once((&failed, None)), None)).unwrap();
         assert!(failed_output.join("unverified.zip").is_file());
         let pending = journal.state().pending(owner).unwrap();
-        assert!(!pending.outputs().active_outputs.values().any(|path| key(Path::new(path)) == key(&failed_output)));
-        assert!(!pending.outputs().committed_roots.contains(failed_output.to_str().unwrap()));
+        assert!(!pending.outputs().paths.contains_key(key(&failed_output).as_str()));
     }
     {
         let journal = journal::Journal::open(&directory, 7).unwrap();
         let failed_output = directory.join("failed-output");
         let pending = journal.state().pending(owner).unwrap();
-        assert!(!pending.outputs().committed_roots.contains(failed_output.to_str().unwrap()));
+        assert!(!pending.outputs().paths.contains_key(key(&failed_output).as_str()));
         assert!(failed_output.join("unverified.zip").is_file());
     }
     fs::remove_dir_all(directory).unwrap();
@@ -2480,13 +2460,12 @@ fn flatten_recovery_rebases_durable_output_identities() {
         assert_eq!(
             pending
                 .outputs()
-                .committed_roots
-                .iter()
-                .map(String::as_str)
+                .committed()
+                .map(|(key, row)| row.path(key))
                 .collect::<Vec<_>>(),
             [root_text]
         );
-        assert!(recovery_output_matches(&pending, root_text));
+        assert!(recovery_output_matches(root_text, pending.outputs().paths[key(root_text).as_str()].identity).unwrap());
     }
     fs::remove_dir(alias).unwrap();
     fs::remove_dir_all(directory).unwrap();

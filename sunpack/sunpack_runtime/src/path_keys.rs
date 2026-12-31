@@ -45,6 +45,16 @@ pub(crate) fn path_key(value: &str) -> String {
     key
 }
 
+pub(crate) fn absolute_path_key<P: AsRef<std::path::Path> + ?Sized>(path: &P) -> String {
+    let path = path.as_ref();
+    let absolute = if path.as_os_str().is_empty() {
+        std::env::current_dir()
+    } else {
+        std::path::absolute(path)
+    };
+    path_key(&absolute.as_deref().unwrap_or(path).to_string_lossy())
+}
+
 pub(crate) fn path_key_into(value: &str, key: &mut String) {
     case_key_into(value, key);
     if let Some(first) = memchr::memchr(b'/', key.as_bytes()) {
@@ -118,8 +128,14 @@ pub(crate) fn path_ancestors(key: &str) -> impl Iterator<Item = &str> {
 
 pub(crate) fn descendant_key_range(key: &str) -> std::ops::Range<String> {
     let base = key.trim_end_matches('\\');
+    let bound = |suffix| {
+        let mut path = String::with_capacity(base.len() + 1);
+        path.push_str(base);
+        path.push(suffix);
+        path
+    };
     // ']' immediately follows '\\' in byte order.
-    format!("{base}\\")..format!("{base}]")
+    bound('\\')..bound(']')
 }
 
 pub(crate) fn normalize_windows_extended_prefix(mut path: String) -> String {

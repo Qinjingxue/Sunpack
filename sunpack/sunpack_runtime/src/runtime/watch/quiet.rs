@@ -22,7 +22,8 @@ pub(super) struct Observation {
 
 struct ActivityInner {
     state: std::sync::Mutex<ActivityState>,
-    registration: std::sync::OnceLock<(Arc<str>, std::sync::Weak<Activities>)>,
+    key: Arc<str>,
+    registry: std::sync::Weak<Activities>,
 }
 
 #[derive(Default)]
@@ -63,55 +64,51 @@ impl RetryHeads {
 
 impl Drop for ActivityInner {
     fn drop(&mut self) {
-        if let Some((key, registry)) = self.registration.get() {
-            if let Some(registry) = registry.upgrade() {
-                let mut entries = registry.0.lock().unwrap();
-                if entries.get(key).is_some_and(|value| std::ptr::eq(value.as_ptr(), self)) {
-                    entries.remove(key);
-                    crate::collections::trim_map(&mut entries);
-                }
+        if let Some(registry) = self.registry.upgrade() {
+            let mut entries = registry.0.lock().unwrap();
+            if entries.get(&self.key).is_some_and(|value| std::ptr::eq(value.as_ptr(), self)) {
+                entries.remove(&self.key);
+                crate::collections::trim_map(&mut entries);
             }
         }
     }
 }
 
 impl Activities {
-    pub(super) fn bind(self: &Arc<Self>, key: &str, make: impl FnOnce() -> Activity) -> Activity {
+    pub(super) fn bind(self: &Arc<Self>, key: &str, saved: impl FnOnce() -> Option<NativeWatchObservation>) -> Activity {
         if let Some(inner) = self.0.lock().unwrap().get(key).and_then(std::sync::Weak::upgrade) {
             return Activity(inner);
         }
         // Initializing from the catalog can wait for inventory publication.
         // Only the same path's winning registration needs to share its sample.
-        let activity = make();
+        let saved = saved();
         let mut entries = self.0.lock().unwrap();
         if let Some(inner) = entries.get(key).and_then(std::sync::Weak::upgrade) {
             return Activity(inner);
         }
         let key = Arc::<str>::from(key);
-        activity.0.registration.get_or_init(|| (Arc::clone(&key), Arc::downgrade(self)));
+        let activity = Activity::new(Arc::clone(&key), Arc::downgrade(self), saved);
         entries.insert(key, std::sync::Arc::downgrade(&activity.0));
         activity
     }
 }
 
+#[cfg(test)]
 impl Default for Activity {
-    fn default() -> Self { Self::from_state(ActivityState::default()) }
+    fn default() -> Self { Self::new(Arc::default(), std::sync::Weak::new(), None) }
 }
 
 impl Activity {
-    fn from_state(state: ActivityState) -> Self {
-        Self(std::sync::Arc::new(ActivityInner {
-            state: std::sync::Mutex::new(state), registration: std::sync::OnceLock::new(),
-        }))
-    }
-
-    pub(super) fn saved(value: &NativeWatchObservation) -> Self {
-        Self::from_state(ActivityState {
+    fn new(key: Arc<str>, registry: std::sync::Weak<Activities>, saved: Option<NativeWatchObservation>) -> Self {
+        let state = saved.map_or_else(ActivityState::default, |value| ActivityState {
             quiet: Quiet { summary: value.quiet, samples: None },
             baseline: Some(value.baseline),
             ..Default::default()
-        })
+        });
+        Self(Arc::new(ActivityInner { state: std::sync::Mutex::new(state), key, registry }))
     }
+
+    pub(super) fn key(&self) -> Arc<str> { Arc::clone(&self.0.key) }
 
     // Probe and timestamp on the collection thread, before WAL/catalog work.
     // Serializing this small per-path operation also prevents an older probe

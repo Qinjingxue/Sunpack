@@ -1,11 +1,9 @@
 use std::path::Path;
 
-// Keep native little-endian identifiers, including the USN record width,
-// through admission, the broker protocol and binary persistence.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+// Identity is independent of which USN record version supplied the bytes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct FileId {
     pub(crate) bytes: [u8; sunpack_usn_core::protocol::FILE_ID_BYTES],
-    len: u8,
 }
 
 impl FileId {
@@ -13,22 +11,23 @@ impl FileId {
         debug_assert!(matches!(raw.len(), 8 | 16));
         let mut bytes = [0; 16];
         bytes[..raw.len()].copy_from_slice(raw);
-        Self { bytes, len: raw.len() as u8 }
+        Self { bytes }
+    }
+
+    fn encoded(&self) -> &[u8] {
+        sunpack_usn_core::protocol::short_file_id(&self.bytes)
+            .map_or(&self.bytes[..], |short| &short[..])
     }
 
     pub(crate) fn change_reasons(&self, volume: &str, previous: i64, current: i64) -> Option<sunpack_usn_core::ChangeReasons> {
         if previous <= 0 || previous >= current { return None; }
-        sunpack_usn_core::broker_read_change_reasons(volume, self.bytes, self.len, previous, current).ok()
+        sunpack_usn_core::broker_read_change_reasons(volume, self.encoded(), previous, current).ok()
     }
-}
-
-impl Default for FileId {
-    fn default() -> Self { Self::from_bytes(&[0; 8]) }
 }
 
 impl serde::Serialize for FileId {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_bytes(&self.bytes[..usize::from(self.len)])
+        serializer.serialize_bytes(self.encoded())
     }
 }
 
@@ -77,9 +76,8 @@ pub(crate) fn resolve_output_volume_key(path: &str) -> Option<String> {
     windows::resolve_output_volume(Path::new(path)).ok()
 }
 
-pub(crate) fn format_object_id((volume, id): (u64, [u8; 16])) -> String {
-    format!("{volume:016x}|{:032x}", u128::from_le_bytes(id))
-}
+/// Volume serial and FILE_ID_128, as returned by FileIdInfo.
+pub(crate) type ObjectId = (u64, [u8; 16]);
 
 /// Identities are valid only across contiguous, successfully read intervals.
 /// Changed subtrees are evicted before the next query; roots are always checked.

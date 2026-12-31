@@ -35,7 +35,7 @@ impl<'a> ScopedCandidates<'a> {
         // suppressed by a directory, even if the global dictionary is large.
         for bucket in buckets.iter().rev() {
             if !disabled.is_empty() {
-                for value in bucket.values.iter() {
+                for value in bucket.values().iter() {
                     disabled.remove(value.as_ref());
                 }
             }
@@ -49,7 +49,7 @@ impl<'a> ScopedCandidates<'a> {
     }
 
     fn enabled(&self) -> impl Iterator<Item = &Arc<str>> {
-        self.buckets.iter().flat_map(|bucket| &*bucket.values).filter(|value| self.allows(value))
+        self.buckets.iter().flat_map(|bucket| bucket.values()).filter(|value| self.allows(value))
     }
 }
 
@@ -477,7 +477,7 @@ impl CandidateSet {
                     } else if result
                         .read_fault
                         .as_ref()
-                        .is_some_and(|fault| fault.code == "io_error")
+                        .is_some_and(|fault| fault.is_io_error())
                     {
                         FailureKind::FilesystemError
                     } else {

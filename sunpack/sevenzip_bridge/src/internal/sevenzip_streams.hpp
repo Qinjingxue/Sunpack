@@ -214,11 +214,9 @@ namespace sunpack::sevenzip
         OverlappedPrefetcher &operator=(const OverlappedPrefetcher &) = delete;
         ~OverlappedPrefetcher() { close(); }
 
-        bool enabled() const noexcept { return enabled_; }
-
         bool consume(UInt64 offset, void *data, UInt32 size)
         {
-            if (!enabled() || !size)
+            if (!enabled_ || !size)
             {
                 return false;
             }
@@ -371,7 +369,7 @@ namespace sunpack::sevenzip
 
         void advance(UInt64 end)
         {
-            if (!enabled() || end > virtual_size_) return;
+            if (end > virtual_size_) return;
             for (auto &slot : slots_)
                 if (slot.state != State::Empty && slot.offset + slot.size <= end) retire(slot);
             if (std::all_of(slots_.begin(), slots_.end(), [](const Slot &slot) { return slot.state == State::Empty; }))
@@ -471,8 +469,9 @@ namespace sunpack::sevenzip
             std::unique_ptr<void, decltype(&CloseHandle)> handle_owner(handle_, &CloseHandle);
 
             LARGE_INTEGER size{};
+            // Lookahead only starts after a full window of contiguous reads.
             const bool prefetch = prefetch_config.enabled && prefetch_config.window_bytes &&
-                GetFileSizeEx(handle_, &size) && size.QuadPart > 0;
+                GetFileSizeEx(handle_, &size) && size.QuadPart > prefetch_config.window_bytes;
             // Named volumes without prefetch report errors through their
             // shared HRESULT and need no private copy of the physical path.
             if (trace_ || prefetch) path_ = path;
@@ -724,7 +723,7 @@ namespace sunpack::sevenzip
         explicit MultiRangeInStream(
             const std::vector<ExtractInputRange> &ranges,
             ExtractInputTrace *trace = nullptr,
-            InputPrefetchConfig prefetch_config = InputPrefetchConfig{false, 512 * 1024},
+            InputPrefetchConfig prefetch_config = InputPrefetchConfig{false},
             VolumeReadUncertainty *probe_reads = nullptr,
             ArchiveOpenMode mode = ArchiveOpenMode::NativeVolumes)
             : MultiRangeInStream(ranges.data(), uses_named_volume_streams(mode) && !ranges.empty()
@@ -1059,7 +1058,8 @@ namespace sunpack::sevenzip
         {
             if (ranges_.empty()) open_hresult_ = E_FAIL;
 
-            if (is_open() && total_size_ && prefetch_config.enabled &&
+            if (is_open() && prefetch_config.enabled && prefetch_config.window_bytes &&
+                total_size_ > prefetch_config.window_bytes &&
                 std::any_of(ranges_.begin(), ranges_.end(), [](const auto& range) { return !range.reversed; }))
             {
                 prefetch_ = std::make_unique<OverlappedPrefetcher>(prefetch_config, total_size_,

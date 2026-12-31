@@ -1,4 +1,4 @@
-use crate::protocol::{FILE_ID_BYTES, MAX_DIRECTORY_RESPONSE_BYTES};
+use crate::protocol::{short_file_id, FILE_ID_BYTES, MAX_DIRECTORY_RESPONSE_BYTES};
 use crate::{ChangeReasons, UsnRecord};
 use std::collections::{hash_map::Entry, HashMap};
 use std::ffi::c_void;
@@ -51,9 +51,9 @@ impl DirectoryParents {
             }
             // Sample a fixed prefix before allocating. Dense queries get one
             // initial allocation, recurring IDs grow only as keys arrive.
-            let short = short_directory_id(first).is_some();
+            let short = short_file_id(first).is_some();
             if ids.iter().take(8).enumerate().all(|(i, id)| {
-                short_directory_id(id).is_some() == short && !ids[..i].contains(id)
+                short_file_id(id).is_some() == short && !ids[..i].contains(id)
             }) {
                 let capacity = total.min(2 * ids.len());
                 if short {
@@ -80,7 +80,7 @@ impl DirectoryParents {
     }
 
     fn insert(&mut self, id: [u8; FILE_ID_BYTES], index: u16) {
-        if let Some(short) = short_directory_id(&id) {
+        if let Some(short) = short_file_id(&id) {
             self.short.insert(*short, index);
         } else {
             self.wide.insert(id, index);
@@ -97,24 +97,19 @@ impl DirectoryParents {
 
     pub fn get(&self, id: &[u8]) -> Option<u16> {
         if let Some(single) = &self.single {
-            return (id == single || (id.len() == 8 && short_directory_id(single).is_some_and(|short| id == short)))
+            return (id == single || (id.len() == 8 && short_file_id(single).is_some_and(|short| id == short)))
                 .then_some(0);
         }
         if let Ok(short) = <&[u8; 8]>::try_from(id) {
             return self.short.get(short).copied();
         }
         let wide = id.try_into().ok()?;
-        if let Some(short) = short_directory_id(wide) {
+        if let Some(short) = short_file_id(wide) {
             self.short.get(short).copied()
         } else {
             self.wide.get(wide).copied()
         }
     }
-}
-
-fn short_directory_id(id: &[u8; FILE_ID_BYTES]) -> Option<&[u8; 8]> {
-    // NTFS pads the same 64-bit ID in a V3 record and in FILE_ID_INFO.
-    (id[8..] == [0; 8]).then(|| id[..8].try_into().unwrap())
 }
 
 const ERROR_INVALID_HANDLE: i32 = 6;
@@ -204,14 +199,13 @@ impl JournalReader {
 
     pub fn read_change_reasons(
         &mut self,
-        expected_file_id: &[u8; FILE_ID_BYTES],
-        expected_file_id_len: u8,
+        expected_file_id: &[u8],
         previous_usn: i64,
         current_usn: i64,
     ) -> io::Result<(u64, ChangeReasons)> {
         if previous_usn <= 0
             || current_usn <= previous_usn
-            || !matches!(expected_file_id_len, 8 | 16)
+            || !matches!(expected_file_id.len(), 8 | FILE_ID_BYTES)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -221,7 +215,7 @@ impl JournalReader {
         self.with_volume(|volume, _| {
             let (journal_id, _) = query_journal(volume)?;
             let reasons = scan_change_reasons(
-                file_id_value(&expected_file_id[..usize::from(expected_file_id_len)]),
+                file_id_value(expected_file_id),
                 previous_usn,
                 current_usn,
                 |cursor, output| read_journal_page(volume, journal_id, cursor, output),

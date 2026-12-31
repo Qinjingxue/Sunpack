@@ -202,7 +202,7 @@ fn replay(base: &Path, input: Replay) -> Value {
     let started = Instant::now();
     loop {
         let delivery = events.peek().map(|event| quiet::after(epoch, event.0));
-        let deadline = scheduler.due.first_key_value().map(|((at, _), _)| *at);
+        let deadline = scheduler.due.first().map(|(at, _)| *at);
         let Some(at) = delivery
             .into_iter()
             .chain(deadline)
@@ -219,19 +219,12 @@ fn replay(base: &Path, input: Replay) -> Value {
             let (_, index, directory) = events.next().unwrap();
             let path = &paths[index];
             let path_text = path.to_str().unwrap();
-            let mut activity = None;
             let mut captured = None;
             if directory {
                 let id = key(path);
-                let tracker = scheduler.hub.activities.bind(&id, || {
-                    scheduler
-                        .catalog
-                        .observation(path_text)
-                        .as_ref()
-                        .map_or_else(quiet::Activity::default, quiet::Activity::saved)
-                });
-                captured = tracker.capture(path, &scheduler.hub.claims, &id).unwrap();
-                activity = Some(tracker);
+                let tracker = scheduler.hub.activities.bind(&id, || scheduler.catalog.observation(path_text));
+                captured = tracker.capture(path, &scheduler.hub.claims, &id).unwrap()
+                    .map(|observation| Box::new((tracker, observation)));
             }
             scheduler
                 .observe_candidate_with_event(
@@ -240,7 +233,6 @@ fn replay(base: &Path, input: Replay) -> Value {
                     CandidateAdmission::Observe,
                     None,
                     None,
-                    activity,
                     None,
                     captured,
                 )
@@ -252,7 +244,7 @@ fn replay(base: &Path, input: Replay) -> Value {
                 let index = VIRTUAL.with_borrow(|state| state.as_ref().unwrap().indices[&id]);
                 proposals[index].push(at.duration_since(epoch).as_secs_f64());
                 scheduler.retire_admitted_observation(&id, &pending);
-                scheduler.unpublished.remove(&id);
+                scheduler.unpublished.remove(id.as_str());
             }
         }
         VIRTUAL.with_borrow_mut(|state| {

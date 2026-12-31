@@ -129,23 +129,23 @@ namespace sunpack::sevenzip
     class AsyncFileWriter final
     {
     public:
+        static constexpr std::size_t kDefaultJobInFlightBytes = 32U << 20;
+
         struct JobState
         {
             static constexpr std::size_t kUnregistered = static_cast<std::size_t>(-1);
 
             explicit JobState(
-                std::size_t budget,
                 std::shared_ptr<std::atomic<bool>> external_cancel,
                 bool record_inventory
 #ifdef SUP7Z_DEBUG
-                , PipelineTiming *pipeline_timing = nullptr
+                , std::size_t budget, PipelineTiming *timing
 #endif
                 )
-                : max_inflight_bytes(budget),
-                  cancel_token(std::move(external_cancel)),
+                : cancel_token(std::move(external_cancel)),
                   capture_inventory(record_inventory)
 #ifdef SUP7Z_DEBUG
-                  , pipeline_timing(pipeline_timing)
+                  , max_inflight_bytes(budget ? budget : kDefaultJobInFlightBytes), pipeline_timing(timing)
 #endif
                   {}
 
@@ -156,14 +156,16 @@ namespace sunpack::sevenzip
             std::size_t pending_files = 0;
             std::size_t unsealed_files = 0;
             std::size_t active_index = kUnregistered;
-            const std::size_t max_inflight_bytes;
             std::shared_ptr<std::atomic<bool>> cancel_token;
             bool cancelled() const noexcept {
                 return cancel_token && cancel_token->load(std::memory_order_acquire);
             }
             const bool capture_inventory;
 #ifdef SUP7Z_DEBUG
+            const std::size_t max_inflight_bytes;
             PipelineTiming *pipeline_timing = nullptr;
+#else
+            static constexpr std::size_t max_inflight_bytes = kDefaultJobInFlightBytes;
 #endif
         };
 
@@ -355,7 +357,6 @@ namespace sunpack::sevenzip
         };
 
         static constexpr std::size_t kBufferSize = 1U << 20;
-        static constexpr std::size_t kDefaultJobInFlightBytes = 32U << 20;
         static constexpr std::size_t kDefaultFileInFlightBytes = 8U << 20;
         static constexpr std::size_t kStreamBufferSize = kDefaultFileInFlightBytes / 2;
 
@@ -391,7 +392,9 @@ namespace sunpack::sevenzip
         AsyncFileWriter &operator=(const AsyncFileWriter &) = delete;
 
         JobStatePtr make_job(
+#ifdef SUP7Z_DEBUG
             std::size_t max_inflight_bytes = 0,
+#endif
             std::shared_ptr<std::atomic<bool>> cancel_token = nullptr,
             bool capture_inventory = true
 #ifdef SUP7Z_DEBUG
@@ -399,16 +402,11 @@ namespace sunpack::sevenzip
 #endif
             )
         {
-            if (max_inflight_bytes == 0)
-            {
-                max_inflight_bytes = kDefaultJobInFlightBytes;
-            }
             auto job = std::make_shared<JobState>(
-                max_inflight_bytes,
                 std::move(cancel_token),
                 capture_inventory
 #ifdef SUP7Z_DEBUG
-                , pipeline_timing
+                , max_inflight_bytes, pipeline_timing
 #endif
                 );
             std::lock_guard<std::mutex> lock(mutex_);
@@ -448,6 +446,11 @@ namespace sunpack::sevenzip
             }
             std::lock_guard<std::mutex> lock(mutex_);
             file->active_index = active_files_.size();
+            // A burst of pending closes can grow this shared index beyond
+            // the decoder allocation threshold. The next lease can outlive
+            // the decoder that grew it, just like the pooled buffer payloads.
+            std::optional<NativeMemoryScope> pool_memory;
+            if (active_files_.size() == active_files_.capacity()) pool_memory.emplace(nullptr);
             active_files_.push_back(file);
             ++file->job->pending_files;
             ++file->job->unsealed_files;

@@ -24,8 +24,8 @@ fn shared_samples_survive_coalescing_and_retire_with_the_last_owner() {
     let mut owner = None;
     let signal = registry.bind("path", || {
         assert!(registry.0.try_lock().is_ok());
-        owner = Some(registry.bind("path", Activity::default));
-        Activity::default()
+        owner = Some(registry.bind("path", || None));
+        None
     });
     let owner = owner.unwrap();
     assert!(Arc::ptr_eq(&owner.0, &signal.0));

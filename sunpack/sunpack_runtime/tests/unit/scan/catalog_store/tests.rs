@@ -8,7 +8,7 @@ fn checkpoint_reopens_the_live_catalog_but_leaves_the_closed_catalog_recoverable
     let scope = r"C:\watched";
     let mut store = CatalogStore::open(&folder, &mut catalogs).unwrap();
     for (next_usn, reopen) in [(10, true), (20, false)] {
-        let stamp = Stamp { identity: "root".into(), depth: None, excluded: None, cursor: ("volume".into(), 1, next_usn) };
+        let stamp = Stamp { identity: (1, [1; 16]), depth: None, excluded: None, cursor: ("volume".into(), 1, next_usn) };
         store.append(DeltaView { scope, removed: &[], rows: Vec::new(), stamp: Some(stamp) }).unwrap();
         store.checkpoint(&catalogs, reopen).unwrap();
         assert_eq!(store.handle.is_some(), reopen);

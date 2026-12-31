@@ -228,12 +228,6 @@ fn configure_shared_reader(options: &mut std::fs::OpenOptions) {
 }
 
 impl TrackedFile {
-    pub(crate) fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::open_with(path, |options| {
-            options.read(true);
-        })
-    }
-
     pub(crate) fn open_with<F>(
         path: impl AsRef<Path>,
         configure: F,
@@ -255,7 +249,6 @@ impl TrackedFile {
     pub(crate) fn open_reader(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::open_with(path, configure_shared_reader)
     }
-
 }
 
 impl Deref for TrackedFile {
@@ -296,9 +289,9 @@ impl Seek for TrackedFile {
 
 /// Read one UTF-8 snapshot without blocking an atomic replacement of its path.
 pub(crate) fn read_shared_utf8_text(path: &Path) -> io::Result<String> {
-    let mut file = TrackedFile::open_reader(path)?;
+    let mut source = TrackedFile::open_reader(path)?;
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    source.file.read_to_string(&mut text)?;
     Ok(text)
 }
 

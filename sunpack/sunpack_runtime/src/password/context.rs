@@ -113,7 +113,7 @@ impl PreparedStatus {
 
     pub(super) fn transient(&self) -> bool {
         match self {
-            Self::ReadFault(fault) => fault.code == "io_error",
+            Self::ReadFault(fault) => fault.is_io_error(),
             Self::Status(_, message) => message.starts_with("resource_unavailable:"),
         }
     }

@@ -91,7 +91,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
         fs::create_dir(base.join("inner")).unwrap();
         fs::write(base.join("inner/alias"), b"pre-existing user file").unwrap();
         let payload_identity = output_identity(nested_output.to_str().unwrap()).unwrap();
-        fs::write(base.join("identity"), payload_identity).unwrap();
+        fs::write(base.join("identity"), rmp_serde::to_vec(&payload_identity).unwrap()).unwrap();
         let journal = journal::Journal::open(&base.join("state"), 7).unwrap();
         let owner_text = owner.to_str().unwrap();
         journal.commit(true, |_| {
@@ -110,7 +110,7 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
                     output.to_string_lossy().into_owned(), OutputAction::Start { exclusive: false, unpublished: &mut None })?.unwrap());
             }
             store_source_cleanup(&mut operations, source_cleanup_id("crashed", 2), owner_text,
-                (nested_output.to_str().unwrap(), &fs::read_to_string(base.join("identity"))?),
+                (nested_output.to_str().unwrap(), payload_identity),
                 None, &[CleanupSource { recycle: false, path: settled_child.clone(), generation: capture_file_generation(&settled_child)? }]);
             Ok(operations)
         }).unwrap();
@@ -180,15 +180,15 @@ fn hard_death_recovers_flatten_publication_and_rebase_boundaries() {
             assert_eq!(fs::read(base.join("inner/alias")).unwrap(), b"pre-existing user file");
             assert_eq!(root.exists(), destination == root);
             assert_eq!(output_identity(destination.join("nested").to_str().unwrap()).unwrap(),
-                fs::read_to_string(base.join("identity")).unwrap());
+                rmp_serde::from_slice::<ObjectId>(&fs::read(base.join("identity")).unwrap()).unwrap());
             assert!(!work.exists(), "{phase}/{reopen}");
             assert!(journal.state().runtime_keys("flatten|").is_empty());
             let pending = journal.state().pending(owner.to_str().unwrap()).unwrap();
-            assert!(recovery_output_matches(&pending, destination.to_str().unwrap()));
-            assert!(pending.outputs().active_outputs.iter().any(|(task, output)|
-                Path::new(task) == base.join("segment.bin") && Path::new(output) == destination));
-            assert!(pending.outputs().active_outputs.iter().any(|(task, output)|
-                Path::new(task) == destination.join("nested.zip") && Path::new(output) == destination.join("nested")));
+            let paths = &pending.outputs().paths;
+            let receipt = &paths[key(&destination).as_str()];
+            assert!(recovery_output_matches(destination.to_str().unwrap(), receipt.identity).unwrap());
+            assert!(receipt.tasks.contains(base.join("segment.bin").to_str().unwrap()));
+            assert!(paths[key(&destination.join("nested")).as_str()].tasks.contains(destination.join("nested.zip").to_str().unwrap()));
             // Only the recovering process reserves the live output. The
             // second cold open reads the committed receipt without replay.
             assert_eq!(journal.state().owns_path(destination.to_str().unwrap()), reopen == 0, "{phase}/{reopen}");
@@ -243,7 +243,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
         archive.source_paths.extend(deletes.iter().skip(1).map(|source| source.path.clone()));
         crate::pipeline::block_on(observer.register_output(&archive, &output, true)).unwrap();
         fs::write(output.join("payload"), b"delivered").unwrap();
-        fs::write(base.join("output_identity"), output_identity(target).unwrap()).unwrap();
+        fs::write(base.join("output_identity"), rmp_serde::to_vec(&output_identity(target).unwrap()).unwrap()).unwrap();
         archive.output = Some(output);
         let before = journal.frontier_seq_for_test();
         crate::pipeline::block_on(observer.after_outputs(std::iter::once((&archive, None)), Some(CleanupReceipt { id: 1, sources: &deletes }))).unwrap();
@@ -306,7 +306,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
             assert!(journal.state().runtime_record(&id).is_none(), "{case}: did not settle the original receipt");
             if case != "replace_output" {
                 assert_eq!(output_identity(output.to_str().unwrap()).unwrap(),
-                    fs::read_to_string(base.join("output_identity")).unwrap());
+                    rmp_serde::from_slice::<ObjectId>(&fs::read(base.join("output_identity")).unwrap()).unwrap());
             }
             if matches!(case, "ordinary" | "busy") { assert!(!source.exists()); }
             if matches!(case, "replace_source" | "after_delete") { assert_eq!(fs::read(&source).unwrap(), b"replacement"); }
@@ -348,32 +348,9 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         let mut captured = ClaimedSources::default();
         captured.capture(&old.path, &[old.path.clone(), same.path.clone()],
             vec![Some(old.clone()), Some(same.clone())]).unwrap();
-        let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
-        let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-        let settings = Arc::new(Config::default());
-            let mut scheduler = Scheduler {
-                dedup_rebuild: None, dedup_job_id: 0,
-                dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-                resuming: false, baseline_roots: HashSet::new(),
-                candidate_diagnostics: CandidateDiagnostics::default(),
-                root_scope_records: HashMap::new(),
-                admission_checkpoint: None,
-                cwd: base.clone(), root_file: base.join(ROOTS_FILE),
-                roots: BTreeMap::from([(key(&watched), (Root { enabled: true, path: watched.clone(), output: None,
-                    recursive: true, deep: true, scanned: true }, scope))]),
-                available_roots: HashSet::from([key(&watched)]),
-                settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-                catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: None,
-                deep_options: NativeDirectoryScanOptions::default(),
-                passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-                root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-                parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-                pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-                active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-                external: Arc::default(), broker_lease: None,
-            };
+        let mut scheduler = admission_tests::isolated_scheduler(&base, &base, Some(&watched));
+        scheduler.roots.get_mut(&key(&watched)).unwrap().0.deep = true;
+        scheduler.options = None;
 
         let mut interrupted = NativeWatchOperations::empty();
         interrupted.put_entry(Arc::new(observed_entry(&old, EntryStatus::Interrupted)));

@@ -304,19 +304,7 @@ const STALE_BATCH: usize = 16;
 type RecordIds = SmallOrderedSet<u64>;
 
 #[derive(Default)]
-struct SizeBucket { count: usize, unhashed: Option<RecordIds> }
-
-impl SizeBucket {
-    fn pending(&self) -> impl Iterator<Item = &u64> + '_ {
-        self.unhashed.iter().flat_map(RecordIds::iter)
-    }
-
-    fn remove_pending(&mut self, id: u64) {
-        if self.unhashed.as_mut().is_some_and(|ids| ids.remove(&id)) {
-            self.unhashed = None;
-        }
-    }
-}
+struct SizeBucket { count: usize, unhashed: RecordIds }
 
 pub(super) struct Index {
     views: ConfiguredViews,
@@ -464,7 +452,7 @@ impl Index {
             .and_then(|other| other.digest)
     }
     fn unhashed_representative(&self, record: &Record) -> Option<Record> {
-        let mut representative = self.sizes.get(&self.signature(record))?.pending()
+        let mut representative = self.sizes.get(&self.signature(record))?.unhashed.iter()
             .filter_map(|id| self.records.get(id)).find(|other| other.owner != record.owner)?.clone();
         representative.digest = self.cached_digest(&representative, |other| {
             representative.same_source_versions(other) || other.current()
@@ -484,8 +472,8 @@ impl Index {
         }
         let signature = self.signature(&rep);
         self.append(&Delta::Put(Cow::Borrowed(&rep)))?;
-        self.sizes.get_mut(&signature).expect("indexed size bucket").remove_pending(rep.id);
-        self.hashes.entry((signature, digest)).or_insert(RecordIds::One(rep.id)).insert(rep.id);
+        self.sizes.get_mut(&signature).expect("indexed size bucket").unhashed.remove(&rep.id);
+        self.hashes.entry((signature, digest)).or_default().insert(rep.id);
         self.records.insert(rep.id, rep);
         Ok(())
     }
@@ -712,18 +700,18 @@ impl Index {
         for source in r.sources.iter() {
             path_key_into(&source.path, &mut key);
             let path = if key == r.owner.as_ref() { Arc::clone(&r.owner) } else { Arc::from(key.as_str()) };
-            self.paths.entry(path).or_insert(RecordIds::One(r.id)).insert(r.id);
+            self.paths.entry(path).or_default().insert(r.id);
         }
         if self.mode == WatchDeduplication::Hash {
             let bucket = self.sizes.entry(signature.clone()).or_default();
             bucket.count += 1;
             if let Some(digest) = r.digest {
-                self.hashes.entry((signature.clone(), digest)).or_insert(RecordIds::One(r.id)).insert(r.id);
+                self.hashes.entry((signature.clone(), digest)).or_default().insert(r.id);
             } else {
-                bucket.unhashed.get_or_insert(RecordIds::One(r.id)).insert(r.id);
+                bucket.unhashed.insert(r.id);
             }
         }
-        self.objects.entry((signature, Arc::clone(&r.identities))).or_insert(RecordIds::One(r.id)).insert(r.id);
+        self.objects.entry((signature, Arc::clone(&r.identities))).or_default().insert(r.id);
         self.records.insert(r.id, r);
     }
     fn remove(&mut self, id: u64) {
@@ -733,13 +721,13 @@ impl Index {
         let mut key = String::new();
         for source in r.sources.iter() {
             path_key_into(&source.path, &mut key);
-            if self.paths.get_mut(key.as_str()).is_some_and(|ids| ids.remove(&id)) {
+            if self.paths.get_mut(key.as_str()).is_some_and(|ids| ids.remove_last(&id)) {
                 self.paths.remove(key.as_str());
             }
         }
         if let Some(bucket) = self.sizes.get_mut(&signature) {
             bucket.count -= 1;
-            if r.digest.is_none() { bucket.remove_pending(id); }
+            if r.digest.is_none() { bucket.unhashed.remove(&id); }
             if bucket.count == 0 { self.sizes.remove(&signature); }
         }
         remove_bucket(&mut self.objects, &(signature.clone(), r.identities), id);
@@ -797,7 +785,7 @@ impl Index {
     }
 }
 fn remove_bucket<K: std::hash::Hash + Eq>(map: &mut HashMap<K, RecordIds>, key: &K, id: u64) {
-    if map.get_mut(key).is_some_and(|ids| ids.remove(&id)) { map.remove(key); }
+    if map.get_mut(key).is_some_and(|ids| ids.remove_last(&id)) { map.remove(key); }
 }
 fn describe(owner: &str, scope: &str, inputs: &[&ArchiveInput]) -> io::Result<Option<Record>> {
     describe_with_snapshots(owner, scope, inputs, |path| {

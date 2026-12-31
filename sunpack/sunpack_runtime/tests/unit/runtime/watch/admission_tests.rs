@@ -18,29 +18,42 @@ pub(super) fn before_readiness(path: &str) {
 pub(super) fn audit_scheduler(base: &Path, worker: PathBuf) -> Scheduler {
     let watched = base.join("input");
     fs::create_dir_all(&watched).unwrap();
-    let root = key(&watched);
-    let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-    let mut settings = Config::default();
-    settings.post_extract.archive_cleanup_mode = crate::core::config::CleanupMode::Keep;
-    let journal = Arc::new(journal::Journal::open(&base.join("state"), 7).unwrap());
+    let mut scheduler = test_scheduler(base, base, Some(&watched), worker, BuiltinStore::fixture(base));
+    scheduler.roots.get_mut(&key(&watched)).unwrap().0.output = Some(base.join("output"));
+    Arc::make_mut(&mut scheduler.settings).post_extract.archive_cleanup_mode = config::CleanupMode::Keep;
+    scheduler
+}
+
+pub(super) fn isolated_scheduler(base: &Path, directory: &Path, watched: Option<&Path>) -> Scheduler {
+    test_scheduler(base, directory, watched, base.join("unused-worker.exe"), BuiltinStore::shared(base).unwrap())
+}
+
+fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker: PathBuf,
+    passwords: Arc<BuiltinStore>) -> Scheduler {
+    let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
+    let roots: BTreeMap<_, _> = watched.into_iter().map(|path| {
+        let root = Root { enabled: true, path: path.into(), output: None,
+            recursive: true, deep: false, scanned: true };
+        let scope = root.scope(Vec::new());
+        (key(path), (root, scope))
+    }).collect();
     Scheduler {
         dedup_rebuild: None, dedup_job_id: 0,
-        dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
+        dedup: Arc::new(Mutex::new(dedup::Index::open(&directory.join("state"),
+            config::WatchDeduplication::None, config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
         resuming: false, baseline_roots: HashSet::new(),
         candidate_diagnostics: CandidateDiagnostics::default(), admission_checkpoint: None,
         root_scope_records: HashMap::new(),
-        cwd: base.into(), root_file: base.join(ROOTS_FILE),
-        roots: BTreeMap::from([(root.clone(), (Root { enabled: true, path: watched, output: Some(base.join("output")),
-            recursive: true, deep: false, scanned: true }, scope))]),
-        available_roots: HashSet::from([root]),
-        settings: Arc::new(settings), engine: Arc::new(Engine::new(worker)),
+        cwd: base.into(), root_file: directory.join(ROOTS_FILE),
+        available_roots: roots.keys().cloned().collect(), roots,
+        settings: Arc::new(Config::default()), engine: Arc::new(Engine::new(worker)),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
         options: Some(NativeDirectoryScanOptions::default()),
         deep_options: NativeDirectoryScanOptions::default(),
-        passwords: BuiltinStore::fixture(base), hub: Arc::new(Hub::new()),
+        passwords, hub: Arc::new(Hub::new()),
         root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
         parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-        pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
+        pending: HashMap::new(), unpublished: HashSet::new(), due: AdmissionDeadlines::new(),
         active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
         tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
         external: Arc::default(), broker_lease: None,
@@ -173,7 +186,7 @@ fn startup_catalog_rebuild_observes_replacements_before_skipping_blockers() {
     scheduler.catalog.set_cursor(&scope, output_identity(&scope.root).unwrap(), "retired-volume".into(), 0, 0);
     fs::rename(&directory, base.join("retired")).unwrap();
     fs::rename(&incoming, &directory).unwrap();
-    scheduler.checkpoint_blocking(&HashMap::new(), true, true, &HashMap::new()).unwrap();
+    scheduler.checkpoint_blocking(None, true).unwrap();
     assert_eq!(scheduler.pending.len(), replaced.len());
     assert!(!scheduler.pending.contains_key(&key(&unchanged)));
     for (before, current_id) in replaced {
@@ -225,7 +238,9 @@ fn watch_replays_a_generated_file_change_after_output_promotion() {
     crate::postprocess::remove_owned_tree(&slot).unwrap();
     drop(promotion);
     let mut resumed = std::mem::take(&mut scheduler.hub.signals.lock().unwrap().changes);
-    assert_eq!(resumed.changed_roots.get(scope.key()), Some(&HashSet::from([member.clone()])));
+    let paths = &resumed.changed_roots[scope.key()];
+    assert_eq!(paths.len(), 1);
+    assert!(paths.contains_key(&member));
     // A coalesced overflow still needs a root scan after the generated path
     // has been routed outside the ordinary input scope.
     let arrival = base.join("input/arrival.zip");
@@ -269,7 +284,7 @@ fn admission_rejects_capture_during_readiness_without_losing_deadline() {
     let deadline = tracker.deadline().unwrap();
     assert!(deadline > Instant::now());
     assert_eq!(scheduler.pending[&id].due, deadline);
-    assert!(scheduler.due.contains_key(&(deadline, id.clone())));
+    assert!(scheduler.due.contains(&(deadline, tracker.key())));
     // Expire the logical quiet deadline without a sleep. The current candidate
     // is admitted once, proving rejection did not strand the next generation.
     let ready = scheduler.prepare_ready_blocking(deadline, 1).unwrap();
@@ -306,6 +321,23 @@ fn sharing_backoff_recalculates_each_delay_and_limits_close_acceleration() {
     assert_eq!(retry.until, Some(at(107)));
 }
 
+struct Denied<'a>(&'a Path);
+
+impl<'a> Denied<'a> {
+    fn new(path: &'a Path, permission: &str) -> Self {
+        assert!(Command::new("icacls").arg(path).args(["/deny", permission])
+            .output().unwrap().status.success());
+        Self(path)
+    }
+}
+
+impl Drop for Denied<'_> {
+    fn drop(&mut self) {
+        assert!(Command::new("icacls").arg(self.0).args(["/remove:d", "*S-1-1-0"])
+            .output().unwrap().status.success());
+    }
+}
+
 #[test]
 fn sharing_backoff_survives_writes_and_admits_after_release() {
     const CHILD: &str = "SUNPACK_WATCH_SHARING_RETRY_TEST";
@@ -334,12 +366,16 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     let retry = scheduler.pending[&id].busy_retry.until.unwrap();
     let first_delay = scheduler.pending[&id].busy_retry.delay_ms;
     assert!(first_delay > 0);
+    let registered = scheduler.pending[&id].quiet.key();
+    assert!(Arc::ptr_eq(&registered, &scheduler.due.first().unwrap().1));
+    assert!(Arc::ptr_eq(&registered, scheduler.unpublished.get(id.as_str()).unwrap()));
 
     // A normal same-object write can requeue the input but cannot force
     // a strict open before the busy floor.
     writer.write_all(b" more data").unwrap();
     scheduler.enqueue(&root, name, CandidateAdmission::Retry).unwrap();
     assert_eq!(scheduler.pending[&id].busy_retry.until, Some(retry));
+    assert!(scheduler.due.first().unwrap().0 >= retry);
     assert!(scheduler.prepare_ready_blocking(retry - Duration::from_millis(1), 1).unwrap().is_empty());
     assert_eq!(scheduler.pending[&id].busy_retry.delay_ms, first_delay);
 
@@ -383,6 +419,22 @@ fn sharing_backoff_survives_writes_and_admits_after_release() {
     assert!(ready[0].1.busy_retry.until.is_none());
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.candidate_diagnostics.deadline().is_none());
+
+    // A fresh input may allow metadata reads but deny the strict data open.
+    // It must remain recoverable without immediately re-entering admission.
+    let denied_path = base.join("input/restricted.zip");
+    fs::write(&denied_path, b"visible metadata").unwrap();
+    let denied = Denied::new(&denied_path, "*S-1-1-0:(RD)");
+    let id = key(&denied_path);
+    scheduler.enqueue(&root, denied_path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+    assert!(scheduler.prepare_ready_blocking(scheduler.pending[&id].due, 1).unwrap().is_empty());
+    let retry = scheduler.pending[&id].due;
+    assert!(scheduler.pending[&id].busy_retry.until.is_some_and(|until| retry >= until),
+        "read denial left no retry backoff");
+    drop(denied);
+    scheduler.enqueue(&root, denied_path.to_string_lossy().into_owned(), CandidateAdmission::Observe).unwrap();
+    let due = retry.max(scheduler.pending[&id].due);
+    assert_eq!(scheduler.prepare_ready_blocking(due, 1).unwrap().len(), 1);
 }
 
 #[test]
@@ -432,7 +484,7 @@ fn retiring_last_pending_candidate_arms_idle_cleanup() {
     let saved = scheduler.journal.state().pending_by_key(&ordinary).unwrap();
     let forced = key(&paths[1]);
     scheduler.pending.get_mut(&forced).unwrap().candidate.baseline.change_usn += 1;
-    scheduler.unpublished.extend([ordinary.clone(), forced.clone()]);
+    scheduler.unpublished.extend([ordinary.as_str(), forced.as_str()].map(Arc::from));
     let cursor = (1, 33);
     scheduler.persist_candidates(BTreeMap::from([("volume".to_owned(), cursor)]), true).unwrap();
     let state = scheduler.journal.state();
@@ -490,16 +542,7 @@ fn output_create_failure_recovers_durable_input_after_restart() {
     let original = fs::metadata(&source).unwrap().modified().unwrap();
     let output = base.join("output");
     fs::create_dir(&output).unwrap();
-    struct DenyCreate(PathBuf);
-    impl Drop for DenyCreate {
-        fn drop(&mut self) {
-            assert!(Command::new("icacls").arg(&self.0).args(["/remove:d", "*S-1-1-0"])
-                .output().unwrap().status.success());
-        }
-    }
-    assert!(Command::new("icacls").arg(&output).args(["/deny", "*S-1-1-0:(AD)"])
-        .output().unwrap().status.success());
-    let denied = DenyCreate(output.clone());
+    let denied = Denied::new(&output, "*S-1-1-0:(AD)");
     assert_eq!(fs::create_dir(output.join("probe")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     let root = key(&base.join("input"));
     scheduler.enqueue(&root, source.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
@@ -575,32 +618,7 @@ fn checkpoint_submits_the_first_ready_generation() {
             fs::write(&source, b"initial archive bytes").unwrap();
             let id = key(source.to_str().unwrap());
             let root_id = key(&watched);
-            let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-            let settings = Arc::new(Config::default());
-            let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
-            let mut scheduler = Scheduler {
-                dedup_rebuild: None, dedup_job_id: 0,
-                dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-                resuming: false, baseline_roots: HashSet::new(),
-                candidate_diagnostics: CandidateDiagnostics::default(),
-                root_scope_records: HashMap::new(),
-                admission_checkpoint: None,
-                cwd: base.clone(), root_file: directory.join(ROOTS_FILE),
-                roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
-                    recursive: true, deep: false, scanned: true }, scope))]),
-                available_roots: HashSet::from([root_id.clone()]),
-                settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-                catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::default()),
-                deep_options: NativeDirectoryScanOptions::default(),
-                passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-                root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-                parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-                pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-                active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-                external: Arc::default(), broker_lease: None,
-            };
+            let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
             let source_text = source.to_str().unwrap();
             if case == "stable" {
                 let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
@@ -639,7 +657,7 @@ fn checkpoint_submits_the_first_ready_generation() {
                 if matches!(case, "owned" | "owned_content") {
                     let output = check_source.parent().unwrap().to_string_lossy().into_owned();
                     let identity = output_identity(&output).unwrap();
-                    scheduler.journal.state().register_output_paths(&[output], &[&identity]);
+                    scheduler.journal.state().register_output_paths(&[output], &[identity]);
                 }
                 if case == "stop" { scheduler.hub.stopped.store(true, Ordering::Release); }
                 // Every case now conflicts with a second readiness probe. main
@@ -662,7 +680,7 @@ fn checkpoint_submits_the_first_ready_generation() {
                 assert!(scheduler.journal.state().pending(source_text).is_none());
                 if case == "owned_content" {
                     assert!(scheduler.pending[&id].candidate.baseline.size > admitted.baseline.size);
-                    assert!(scheduler.unpublished.contains(&id), "retiring old admission cleared new generation's persistence");
+                    assert!(scheduler.unpublished.contains(id.as_str()), "retiring old admission cleared new generation's persistence");
                 }
             } else if case == "claim" {
                 assert!(scheduler.active.is_empty());
@@ -694,19 +712,16 @@ fn checkpoint_submits_the_first_ready_generation() {
 fn run_isolated(name: &str, child: &str) {
     // Isolate writable-data lookup and the existing empty BrokerLease drop,
     // like the Watch process-boundary tests.
-    let marker = crate::test_support::temp_file("watch_admission", b"");
-    let base = marker.with_extension("work");
-    fs::create_dir_all(&base).unwrap();
+    let fixture = crate::test_support::Directory::new("watch_admission");
+    let base = &fixture.0;
     let module = module_path!().split_once("::").unwrap().1;
     let test = format!("{module}::{name}");
     let exe = base.join("sunpack-watch-test.exe");
     fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     let output = Command::new(exe).args(["--exact", &test, "--nocapture"])
-        .env(child, &base).output().unwrap();
+        .env(child, base).output().unwrap();
     assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-    fs::remove_dir_all(base).unwrap();
-    fs::remove_file(marker).unwrap();
 }
 
 #[test]
@@ -726,7 +741,7 @@ fn usn_before_native_rename_keeps_the_blocker_on_the_new_path() {
     let old = watched.join("locked.zip");
     let new = watched.join("renamed.zip");
     fs::write(&old, b"awaiting password").unwrap();
-    scheduler.checkpoint(&HashMap::new(), true, true).unwrap();
+    scheduler.checkpoint(None, true).unwrap();
     let before = watch_candidate_for_path(&old, None).unwrap().unwrap();
     scheduler.catalog.remember_observation(&before.path, before.baseline, true);
     scheduler.journal.commit(false, |_| {
@@ -736,7 +751,7 @@ fn usn_before_native_rename_keeps_the_blocker_on_the_new_path() {
     }).unwrap();
 
     fs::rename(&old, &new).unwrap();
-    scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
+    scheduler.checkpoint(None, false).unwrap();
     assert!(scheduler.pending.is_empty());
     let mut signals = Signals::default();
     signals.changes.root_changed(&key(&watched), [
@@ -750,6 +765,44 @@ fn usn_before_native_rename_keeps_the_blocker_on_the_new_path() {
     let moved = state.entry_by_key(&key(&new)).unwrap();
     assert_eq!(moved.status, EntryStatus::FailedPassword);
     assert_eq!(moved.baseline.file_id, before.baseline.file_id);
+
+    // Both destination names were occupied before this USN interval.
+    // Updating one key at a time would overwrite the second file's blocker.
+    let peer = watched.join("peer.zip");
+    fs::write(&peer, b"interrupted").unwrap();
+    let interrupted = watch_candidate_for_path(&peer, None).unwrap().unwrap();
+    scheduler.catalog.remember_observation(&interrupted.path, interrupted.baseline, true);
+    scheduler.journal.commit(false, |_| {
+        let mut ops = crate::watch_store::NativeWatchOperations::empty();
+        ops.put_entry(Arc::new(observed_entry(&interrupted, EntryStatus::Interrupted)));
+        Ok(ops)
+    }).unwrap();
+    scheduler.checkpoint(None, false).unwrap();
+    let swap = watched.join("swap");
+    fs::rename(&new, &swap).unwrap();
+    fs::rename(&peer, &new).unwrap();
+    fs::rename(&swap, &peer).unwrap();
+    scheduler.checkpoint(None, false).unwrap();
+    assert!(scheduler.pending.is_empty());
+    let state = scheduler.journal.state();
+    let locked = state.entry_by_key(&key(&peer)).unwrap();
+    let other = state.entry_by_key(&key(&new)).unwrap();
+    assert_eq!((locked.status, locked.baseline.file_id), (EntryStatus::FailedPassword, before.baseline.file_id));
+    assert_eq!((other.status, other.baseline.file_id), (EntryStatus::Interrupted, interrupted.baseline.file_id));
+
+    // Reverse the swap, this time with the coalesced native burst first.
+    // The temporary name no longer exists when the scheduler takes the batch.
+    fs::rename(&peer, &swap).unwrap();
+    fs::rename(&new, &peer).unwrap();
+    fs::rename(&swap, &new).unwrap();
+    let mut changes = RootChanges::default();
+    changes.root_changed(&key(&watched), [(&peer, &swap), (&new, &peer), (&swap, &new)]
+        .map(|(from, to)| (to.clone(), PathChange { event: Some(CandidateEvent::Moved(from.clone())), ..PathChange::default() })));
+    scheduler.observe_root_changes(&mut changes).unwrap();
+    assert!(scheduler.pending.is_empty());
+    let state = scheduler.journal.state();
+    assert_eq!(state.entry_by_key(&key(&new)).unwrap().status, EntryStatus::FailedPassword);
+    assert_eq!(state.entry_by_key(&key(&peer)).unwrap().status, EntryStatus::Interrupted);
 }
 
 #[test]
@@ -865,33 +918,7 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
             fs::create_dir_all(&watched).unwrap();
             let source = watched.join("owner.zip");
             fs::write(&source, b"outer archive").unwrap();
-            let root_id = key(&watched);
-            let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-            let settings = Arc::new(Config::default());
-            let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
-            let mut scheduler = Scheduler {
-                dedup_rebuild: None, dedup_job_id: 0,
-                dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-                resuming: false, baseline_roots: HashSet::new(),
-                admission_checkpoint: None,
-                candidate_diagnostics: CandidateDiagnostics::default(),
-                root_scope_records: HashMap::new(),
-                cwd: base.clone(), root_file: directory.join(ROOTS_FILE),
-                roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
-                    recursive: true, deep: false, scanned: true }, scope))]),
-                available_roots: HashSet::from([root_id.clone()]),
-                settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-                catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::default()),
-                deep_options: NativeDirectoryScanOptions::default(),
-                passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-                root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-                parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-                pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-                active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-                external: Arc::default(), broker_lease: None,
-            };
+            let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
             let owner = source.to_str().unwrap();
             let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
             scheduler.journal.commit(true, |_| {
@@ -961,43 +988,18 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         fs::create_dir_all(&watched).unwrap();
         let source = watched.join("owner.zip");
         fs::write(&source, b"outer archive").unwrap();
-            let root_id = key(&watched);
-            let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-            let settings = config::load_snapshot(&base).unwrap().config;
-            let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
-            let lease = BrokerLease::acquire().unwrap();
-            let mut scheduler = Scheduler {
-                dedup_rebuild: None, dedup_job_id: 0,
-                dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-                resuming: false, baseline_roots: HashSet::new(),
-                admission_checkpoint: None,
-                candidate_diagnostics: CandidateDiagnostics::default(),
-                root_scope_records: HashMap::new(),
-                cwd: base.clone(), root_file: directory.join(ROOTS_FILE),
-                roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
-                    recursive: true, deep: false, scanned: true }, scope))]),
-                available_roots: HashSet::from([root_id.clone()]),
-                settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-                catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-                options: Some(NativeDirectoryScanOptions::default()),
-                deep_options: NativeDirectoryScanOptions::default(),
-                passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-                root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-                parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-                pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-                active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-                tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-                external: Arc::default(), broker_lease: Some(lease),
-            };
-            let owner = source.to_str().unwrap();
-            let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
-            scheduler.journal.commit(true, |_| {
-                Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
-                    [(owner.into(), candidate.baseline,
-                        watched.to_string_lossy().into_owned(), None)],
-                    false, watched.to_str().unwrap(), false,
-                ))
-            }).unwrap();
+        let root_id = key(&watched);
+        let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
+        scheduler.settings = config::load_snapshot(&base).unwrap().config;
+        scheduler.broker_lease = Some(BrokerLease::acquire().unwrap());
+        let owner = source.to_str().unwrap();
+        let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
+        scheduler.journal.commit(true, |_| {
+            Ok(crate::watch_store::NativeWatchOperations::pending_fixture(
+                [(owner.into(), candidate.baseline, watched.to_string_lossy().into_owned(), None)],
+                false, watched.to_str().unwrap(), false,
+            ))
+        }).unwrap();
 
         write_roots(&scheduler.root_file, &[scheduler.roots[&root_id].0.clone()]).unwrap();
         let output = watched.join("interrupted-output");
@@ -1007,6 +1009,13 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         let member = output.join("locked.txt");
         fs::write(&member, b"unfinished extraction").unwrap();
         let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&member).unwrap();
+        // Cancellation after a failed rollback must leave the directory
+        // receipt for recovery even when the pipeline returned an outcome.
+        scheduler.apply_completion(CompletionContext {
+            batch: &tests::watch_batch("cancelled", &watched),
+            inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(), groups: HashMap::new(),
+        }, Completed { cancelled: true, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
+        assert!(scheduler.journal.state().pending(owner).unwrap().has_output_work());
         scheduler.recover_pending(None).unwrap();
         assert!(scheduler.pending.is_empty());
         assert!(scheduler.journal.state().pending(owner).is_some());
@@ -1091,32 +1100,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         fs::write(&source, b"old archive").unwrap();
         let id = key(source.to_str().unwrap());
         let root_id = key(&watched);
-        let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-        let settings = Arc::new(Config::default());
-        let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
-        let mut scheduler = Scheduler {
-            dedup_rebuild: None, dedup_job_id: 0,
-            dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-            resuming: false, baseline_roots: HashSet::new(),
-            candidate_diagnostics: CandidateDiagnostics::default(),
-            root_scope_records: HashMap::new(),
-            admission_checkpoint: None,
-            cwd: base.clone(), root_file: directory.join(ROOTS_FILE),
-            roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
-                recursive: true, deep: false, scanned: true }, scope))]),
-            available_roots: HashSet::from([root_id.clone()]),
-            settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-            catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-            options: Some(NativeDirectoryScanOptions::default()),
-            deep_options: NativeDirectoryScanOptions::default(),
-            passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-            root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-            parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-            pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-            active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-            tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-            external: Arc::default(), broker_lease: None,
-        };
+        let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
         let path = source.to_str().unwrap();
         let failed = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let password_failure = |row: &WatchCandidateRow| {
@@ -1131,10 +1115,10 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         fs::write(&source, b"archive still being downloaded").unwrap();
         scheduler.enqueue(&root_id, path.into(), CandidateAdmission::Observe).unwrap();
         let pending = scheduler.pending.get_mut(&id).unwrap();
-        scheduler.due.remove(&(pending.due, id.clone()));
+        scheduler.due.remove(&pending.deadline());
         pending.quiet.set_seconds(10.0);
         pending.due = Instant::now() + Duration::from_secs(10);
-        scheduler.due.insert((pending.due, id.clone()), ());
+        scheduler.due.insert(pending.deadline());
         let before = Instant::now();
         scheduler.retry_password_failures(&scheduler.passwords.snapshot(), None, "password_retry").unwrap();
         assert!(scheduler.pending[&id].due >= before + Duration::from_secs(9));
@@ -1142,17 +1126,17 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         // A new pending also must not use the old password failure shortcut
         // when only its latest catalog observation matches the input.
         let pending = scheduler.pending.remove(&id).unwrap();
-        scheduler.due.remove(&(pending.due, id.clone()));
+        scheduler.due.remove(&pending.deadline());
         let before = Instant::now();
-        scheduler.observe_candidate_with_quiet(&root_id, path.into(),
-            CandidateAdmission::PasswordRetry, None, None, Some(pending.quiet)).unwrap();
+        scheduler.enqueue(&root_id, path.into(), CandidateAdmission::PasswordRetry).unwrap();
+        drop(pending);
         assert!(scheduler.pending[&id].due >= before + Duration::from_secs(9));
 
         // A stable, matching password failure with no pending remains immediate.
         let candidate = scheduler.pending[&id].candidate.clone();
         scheduler.journal.commit(true, |_| password_failure(&candidate)).unwrap();
         let pending = scheduler.pending.remove(&id).unwrap();
-        scheduler.due.remove(&(pending.due, id.clone()));
+        scheduler.due.remove(&pending.deadline());
         scheduler.retry_password_failures(&scheduler.passwords.snapshot(), None, "password_retry").unwrap();
         drop(pending);
         assert!(scheduler.pending[&id].due <= Instant::now());
@@ -1160,7 +1144,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         // A newly arrived volume retries its stable head. This must keep the
         // learned wait without recording a new content event for the head.
         let pending = scheduler.pending.remove(&id).unwrap();
-        scheduler.due.remove(&(pending.due, id.clone()));
+        scheduler.due.remove(&pending.deadline());
         drop(pending);
         let (_, scope) = &scheduler.roots[&root_id];
         scheduler.scan_options(false).unwrap()
@@ -1180,21 +1164,18 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         let tail = watched.join("input.7z.002");
         fs::write(&tail, b"new split volume").unwrap();
         let before = Instant::now();
-        scheduler.observe_file_changes_blocking(
-            &HashMap::from([(root_id.clone(), HashSet::from([tail.clone()]))]),
-            &mut HashMap::from([(tail, PathChange { event: Some(CandidateEvent::Created), ..PathChange::default() })]),
-            &HashSet::new(),
-        ).unwrap();
+        let changes = PathChanges::from([(tail, PathChange { event: Some(CandidateEvent::Created), ..PathChange::default() })]);
+        scheduler.observe_file_changes_blocking(&mut ChangedRoots::from([(root_id.clone(), changes)])).unwrap();
         assert!(!scheduler.pending.contains_key(&id), "an unrelated invalid tail must not execute the blocker");
         scheduler.observe_candidate_with_event(&root_id, path.into(), CandidateAdmission::Retry,
-            None, None, None, Some(&CandidateEvent::Business("volume_changed")), None).unwrap();
+            None, None, Some(&CandidateEvent::Business("volume_changed")), None).unwrap();
         assert!(scheduler.pending[&id].due >= before + Duration::from_secs(9),
             "quiet summary after volume arrival: {:?}", scheduler.pending[&id].quiet.summary());
         assert_eq!(scheduler.pending[&id].quiet.summary(), summary);
         let pending = scheduler.pending.remove(&id).unwrap();
-        scheduler.due.remove(&(pending.due, id.clone()));
-        scheduler.observe_candidate_with_quiet(&root_id, path.into(),
-            CandidateAdmission::CrashRecovery, None, None, Some(pending.quiet)).unwrap();
+        scheduler.due.remove(&pending.deadline());
+        scheduler.enqueue(&root_id, path.into(), CandidateAdmission::CrashRecovery).unwrap();
+        drop(pending);
         assert!(scheduler.pending[&id].due <= Instant::now());
         return;
     }
@@ -1225,7 +1206,7 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
         // write, if any, belongs to another delivery.
         let queued = snapshot(&tail, b"partial");
         scheduler.pending.insert(key(&tail), Pending {
-            candidate: queued, root: key(&dir), quiet: quiet::Activity::default(),
+            candidate: queued, root: key(&dir), quiet: scheduler.hub.activities.bind(&key(&tail), || None),
             due: Instant::now(), busy_retry: BusyRetry::default(), force: false, recovery: None,
         });
         let final_tail = snapshot(&tail, b"partial plus end");
@@ -1421,32 +1402,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
         let watched = directory.join("watched");
         fs::create_dir_all(&watched).unwrap();
         let root_id = key(&watched);
-        let scope = NativeDiscoveryScope::new(watched.to_string_lossy().into_owned(), None, Vec::new());
-        let settings = Arc::new(Config::default());
-        let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
-        let mut scheduler = Scheduler {
-            dedup_rebuild: None, dedup_job_id: 0,
-            dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-            resuming: false, baseline_roots: HashSet::new(),
-            candidate_diagnostics: CandidateDiagnostics::default(),
-            root_scope_records: HashMap::new(),
-            admission_checkpoint: None,
-            cwd: base.clone(), root_file: directory.join(ROOTS_FILE),
-            roots: BTreeMap::from([(root_id.clone(), (Root { enabled: true, path: watched.clone(), output: None,
-                recursive: true, deep: false, scanned: true }, scope))]),
-            available_roots: HashSet::from([root_id.clone()]),
-            settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-            catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-            options: Some(NativeDirectoryScanOptions::default()),
-            deep_options: NativeDirectoryScanOptions::default(),
-            passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-            root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-            parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-            pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-            active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-            tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-            external: Arc::default(), broker_lease: None,
-        };
+        let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
 
         let fail_identity = |_: &Path| {
             Err(io::Error::new(io::ErrorKind::PermissionDenied, "injected identity observation failure"))
@@ -1458,10 +1414,10 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             let kind = event.kind();
             let mut signals = Signals::default();
             let id = key(&path);
-            let activity = scheduler.hub.activities.bind(&id, quiet::Activity::default);
+            let activity = scheduler.hub.activities.bind(&id, || None);
             let observation = activity.capture(&path, &scheduler.hub.claims, &id).unwrap().unwrap();
             signals.changes.root_changed(&root_id, [(path.clone(), PathChange {
-                modified_only: kind == "modified", event: Some(event),
+                state: if kind == "modified" { PathState::ModifiedOnly } else { PathState::Named }, event: Some(event),
                 observation: Some(Box::new((activity, observation))),
             })]);
             // A second identity lookup would fail. The event already has the
@@ -1506,7 +1462,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
         scheduler.observe_root_changes(&mut signals.changes).unwrap();
         assert!(!scheduler.pending.contains_key(&key(departed)));
         assert!(!scheduler.pending.contains_key(&key(&recovery)));
-        scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
+        scheduler.checkpoint(None, false).unwrap();
         expected.push((recovery.clone(), "candidate_active", "usn_recovery", String::new()));
         scheduler.journal.flush().unwrap();
         let records = display_events::read(&directory.join("state/events.json")).unwrap();
@@ -1530,7 +1486,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
         assert!(filesystem::watch_volume_device(&watched)
             .and_then(|volume| filesystem::watch_volume_cursor(&volume))
             .is_err());
-        scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
+        scheduler.checkpoint(None, false).unwrap();
         assert!(read_roots(&scheduler.root_file).unwrap()[0].scanned);
         assert!(scheduler.journal.state().pending(recovery.to_str().unwrap()).is_some());
         scheduler.journal.flush().unwrap();
@@ -1711,7 +1667,7 @@ fn monitor_disable_preserves_accepted_intent_without_accepting_offline_files() {
     assert!(scheduler.journal.state().pending(source.to_str().unwrap()).is_some());
     let offline = base.join("input/offline.zip");
     fs::write(&offline, b"arrived while explicitly disabled").unwrap();
-    scheduler.checkpoint(&HashMap::new(), true, false).unwrap();
+    scheduler.checkpoint(None, false).unwrap();
     assert!(scheduler.pending.is_empty());
     assert!(scheduler.journal.state().pending(offline.to_str().unwrap()).is_none());
     scheduler.set_enabled(false).unwrap();
@@ -1860,6 +1816,17 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     let due = scheduler.pending[&key(&peer)].due;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
     assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&peer), key(&head)]);
+    assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
+    drop(ready);
+    // A separate notification can admit the head earlier in the same round.
+    // The peer must not schedule a second extraction after pending lost it.
+    for path in [&head, &peer] {
+        scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
+    }
+    scheduler.pending[&key(&peer)].quiet.retry_head(&key(&peer), &head);
+    let due = scheduler.due.last().unwrap().0;
+    let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
+    assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&head), key(&peer)]);
     assert!(scheduler.pending.is_empty() && scheduler.due.is_empty());
     drop(scheduler);
     fs::remove_dir_all(base).unwrap();

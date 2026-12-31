@@ -1,4 +1,4 @@
-use super::{FileId, WatchFileObservation};
+use super::{FileId, ObjectId, WatchFileObservation};
 use crate::io::resource_lifecycle::TrackedFile;
 use sunpack_usn_core::ChangeReasons;
 use std::ffi::{c_void, OsStr};
@@ -282,15 +282,15 @@ pub(crate) fn open_identity(path: &Path) -> io::Result<File> {
     open_watch_path(path, FILE_READ_ATTRIBUTES, SHARE_ALL, true)
 }
 
-pub(crate) fn directory_identity(path: impl AsRef<Path>) -> io::Result<String> {
+pub(crate) fn directory_identity(path: impl AsRef<Path>) -> io::Result<ObjectId> {
     directory_identity_from(&open_identity(path.as_ref())?)
 }
 
-fn directory_identity_from(file: &File) -> io::Result<String> {
+fn directory_identity_from(file: &File) -> io::Result<ObjectId> {
     if !file.metadata()?.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotADirectory, "checkpoint output is not a directory"));
     }
-    crate::io::reader::windows_file_id(file).map(super::format_object_id)
+    crate::io::reader::windows_file_id(file)
 }
 
 pub(super) fn directory_file_id(path: &Path, volume: &str) -> io::Result<[u8; 16]> {
@@ -309,7 +309,7 @@ pub(crate) fn watch_volume_device(path: &Path) -> io::Result<String> {
     }
 }
 
-pub(crate) fn watch_root_checkpoint(path: &Path) -> (Option<String>, io::Result<String>) {
+pub(crate) fn watch_root_checkpoint(path: &Path) -> (Option<ObjectId>, io::Result<String>) {
     match open_identity(path) {
         Ok(file) => (directory_identity_from(&file).ok(), volume_for_handle(&file, path)),
         // A volume lookup can still succeed when the directory denies read attributes.

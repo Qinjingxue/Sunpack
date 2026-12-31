@@ -91,6 +91,14 @@ impl Host {
     }
 
     pub(super) fn clear_idle_caches(&self) {
+        // Keep the current configuration hot. Older CLI working directories
+        // need no native subscriptions once the request burst has ended.
+        let retired = {
+            let mut sources = self.sources.lock().unwrap();
+            (sources.len() > 1).then(|| sources.split_off(1))
+        };
+        // The last subscription joins its observer outside the registry lock.
+        drop(retired);
         if let Some(store) = self.passwords.lock().unwrap().as_ref() {
             store.release_missing_snapshot();
         }

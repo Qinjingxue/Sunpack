@@ -2,8 +2,21 @@ use crate::scan::directory::CatalogUpdate;
 use crate::io::archive_state::archive_input_slices;
 use super::*;
 use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, mpsc};
+
+#[derive(Default)]
+struct CountWake(std::sync::atomic::AtomicUsize);
+
+impl std::task::Wake for CountWake {
+    fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
+}
 
 impl<'run, O: Observer> Run<'run, O> {
+    fn select_checkpoints(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<&InputCheckpoint>> {
+        self.checkpoint_positions(carrier, inputs).into_iter()
+            .map(|position| position.map(|p| &self.request.checkpoints[p])).collect()
+    }
+
     fn run_task(
         self: &Arc<Self>, task: Task, id: TaskId, depth: usize, requested: Option<WatchTaskGenerations>,
         spawner: Spawner<'run>,
@@ -109,14 +122,7 @@ fn request_read_pins_share_sources_but_mutation_and_other_requests_wait() {
 #[test]
 fn lease_notifications_follow_blockers_and_unregister_cancelled_waiters() {
     use std::future::Future;
-    use std::sync::atomic::AtomicUsize;
-    use std::task::{Context, Wake};
-
-    #[derive(Default)]
-    struct CountWake(AtomicUsize);
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
-    }
+    use std::task::Context;
     let leases = Arc::new(Leases::default());
     let cancel = Cancellation::new();
     let keys = |paths: &[&str]| paths.iter().copied().map(Arc::from).collect();
@@ -166,14 +172,7 @@ fn lease_notifications_follow_blockers_and_unregister_cancelled_waiters() {
 #[test]
 fn request_notifications_are_separate_from_physical_family_leases() {
     use std::future::Future;
-    use std::sync::atomic::AtomicUsize;
-    use std::task::{Context, Wake};
-
-    #[derive(Default)]
-    struct CountWake(AtomicUsize);
-    impl Wake for CountWake {
-        fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
-    }
+    use std::task::Context;
     let leases = Arc::new(Leases::default());
     let cancel = Cancellation::new();
     let first_path = [PathBuf::from("claim-family.7z.001")];
@@ -412,6 +411,7 @@ fn cancelled_startup_is_shared_until_cleanup_then_live_borrowers_retry() {
         let task = thread::spawn(move || {
             scheduler.run(id, Origin::Watch, &cancel, |_| {
                 Box::pin(async {
+                    Stage::Work.enter(&cancel).await?;
                     let config = WorkerConfig { space_poll_interval_ms: Some(1000), space_status_report_interval_ms: Some(1000) };
                     let mut worker = Box::pin(engine.worker(&config, &cancel));
                     let mut pending = Some(pending);
@@ -430,8 +430,7 @@ fn cancelled_startup_is_shared_until_cleanup_then_live_borrowers_retry() {
         (task, parked)
     }
     let timeout = Duration::from_secs(10);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let scheduler = pool.install(Scheduler::new);
+    let scheduler = Scheduler::single_slot();
     let worker_path = std::env::temp_dir().join(format!(
         "sunpack_missing_startup_worker_{}_{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
@@ -461,7 +460,10 @@ fn cancelled_startup_is_shared_until_cleanup_then_live_borrowers_retry() {
     let independent_scheduler = Arc::clone(&scheduler);
     let independent = thread::spawn(move || {
         independent_scheduler.run(3, Origin::Foreground, &Cancellation::new(), |_| {
-            Box::pin(async move { done.send(()).unwrap(); })
+            Box::pin(async move {
+                Stage::Work.enter(&Cancellation::default()).await.unwrap();
+                done.send(()).unwrap();
+            })
         });
     });
     let responsive = finished.recv_timeout(timeout);
@@ -539,6 +541,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
         let task = thread::spawn(move || {
             scheduler.run(id, Origin::Foreground, &Cancellation::new(), |_| {
                 Box::pin(async move {
+                    Stage::Work.enter(&Cancellation::default()).await.unwrap();
                     let process = engine
                         .worker(&WorkerConfig {
                             space_poll_interval_ms: Some(1000),
@@ -564,11 +567,7 @@ fn process_mode_waits_do_not_block_worker_borrows_and_survive_replacement() {
     }
 
     let timeout = Duration::from_secs(10);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let scheduler = pool.install(Scheduler::new);
+    let scheduler = Scheduler::single_slot();
     let engine = Arc::new(Engine::new(PathBuf::from("unused-worker")));
     let (initial, writing, release) = process();
     engine.worker.lock().unwrap().process = Some(Arc::clone(&initial));
@@ -678,12 +677,10 @@ fn verified_scan_finishes_without_starting_worker() {
     use crate::io::archive_state::{InputExtent, InputPart, VolumeAttemptPlan, VolumeDomain, VolumeLayout, VolumeSlot};
     let source = crate::test_support::temp_file("verified_scan", &encrypted_rar_fixture());
     let engine = Engine::new(source.with_extension("missing-worker.exe"));
-    let request = Request::new(vec![source.clone()], Mode::Scan);
+    let mut request = Request::new(vec![source.clone()], Mode::Scan);
+    request.passwords = Arc::from([Arc::from("secret")]);
     let observer = |_: Event| {};
-    let mut run = test_run(&engine, &request, &observer);
-    Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-        Arc::from([Arc::from("secret")]), None, None,
-    );
+    let run = test_run(&engine, &request, &observer);
     for projected in [false, true] {
         let path = source.to_string_lossy().into_owned();
         let mut input = ArchiveInput::file(path.clone(), "rar".into(), "encrypted".into());
@@ -743,11 +740,9 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let mut request = Request::new(Vec::new(), Mode::Extract);
         let output = source.with_extension("output");
         request.output_root = Some(output.clone());
+        request.passwords = Arc::from([Arc::from("secret")]);
         let observer = |_: Event| {};
-        let mut run = test_run(&engine, &request, &observer);
-        Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, None,
-        );
+        let run = test_run(&engine, &request, &observer);
         let (sent, received) = mpsc::channel();
         let process = Process::with_test_input(Input(sent));
         engine.worker.lock().unwrap().process = Some(Arc::clone(&process));
@@ -801,8 +796,7 @@ fn recovery_selection_uses_unique_physical_anchors_without_io() {
     let observer = |_: Event| {};
     let mut request = Request::new(Vec::new(), Mode::Extract);
     request.checkpoints.push(checkpoint);
-    let mut run = test_run(&engine, &request, &observer);
-    Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&source.to_string_lossy()))).or_default().insert(request.checkpoints[0].key(), 0);
+    let run = test_run(&engine, &request, &observer);
     let exact = run.select_checkpoints(&source, &[logical(old.clone())]);
     assert_eq!(exact[0].unwrap().report_position(), Some(4));
     assert!(run.checkpoint_anchors.get().is_none(), "exact identity must not build an anchor index");
@@ -825,8 +819,7 @@ fn recovery_selection_uses_unique_physical_anchors_without_io() {
         Some(&request.checkpoints[0]), 1, 1));
     let mut remapped_request = Request::new(Vec::new(), Mode::Extract);
     remapped_request.checkpoints.push(remapped);
-    let mut remapped_run = test_run(&engine, &remapped_request, &observer);
-    Arc::get_mut(&mut remapped_run).unwrap().checkpoints.entry(Arc::from(path_key(&source.to_string_lossy()))).or_default().insert(remapped_request.checkpoints[0].key(), 0);
+    let remapped_run = test_run(&engine, &remapped_request, &observer);
     assert_eq!(remapped_run.select_checkpoints(&source, &[logical(old.clone())])[0].unwrap().report_position(), Some(4));
     assert!(remapped_run.checkpoint_anchors.get().is_none());
     let changed_carrier = source.with_extension("arrived-carrier");
@@ -839,15 +832,10 @@ fn recovery_selection_uses_unique_physical_anchors_without_io() {
     other_group.install_report(InputCheckpoint::report_state(&old, &other_result, None, None, 9, 9));
     let mut grouped_request = request.clone();
     grouped_request.checkpoints.push(other_group);
-    let mut grouped = test_run(&engine, &grouped_request, &observer);
-    for (index, checkpoint) in grouped_request.checkpoints.iter().enumerate() {
-        Arc::get_mut(&mut grouped).unwrap().checkpoints
-            .entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy())))
-            .or_default().insert(checkpoint.key(), index);
-    }
+    let grouped = test_run(&engine, &grouped_request, &observer);
     assert_eq!(grouped.select_checkpoints(&source, &[logical(arrived.clone())])[0].unwrap().report_position(), Some(4));
     assert_eq!(grouped.select_checkpoints(&other_carrier, &[logical(arrived.clone())])[0].unwrap().report_position(), Some(9));
-    assert!(grouped.select_checkpoints(&changed_carrier, &[logical(arrived.clone())])[0].is_none(),
+    assert!(grouped.select_checkpoints(&changed_carrier, &[logical(arrived.clone())]).is_empty(),
         "ambiguous prior carrier must not be guessed");
     // Two distinct old logical identities sharing this anchor are ambiguous.
     let mut other = arrived.clone(); other.entry_path.push_str("-other");
@@ -855,10 +843,7 @@ fn recovery_selection_uses_unique_physical_anchors_without_io() {
     other_result.source_paths = vec![source.clone()];
     let other = InputCheckpoint::create(&source, Arc::new(other.clone()), &other_result, &generations, None).unwrap();
     request.checkpoints.push(other);
-    let mut ambiguous = test_run(&engine, &request, &observer);
-    for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-        Arc::get_mut(&mut ambiguous).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-    }
+    let ambiguous = test_run(&engine, &request, &observer);
     assert!(ambiguous.select_checkpoints(&source, &[logical(arrived)])[0].is_none());
     fs::remove_file(source).unwrap();
 }
@@ -936,28 +921,7 @@ fn test_run<'a, O: Observer>(
     request: &'a Request,
     observer: &'a O,
 ) -> Arc<Run<'a, O>> {
-    Arc::new(Run {
-        engine: engine.clone(),
-        request: Arc::new(request.clone()),
-        resolve_aliases: false,
-        candidates: CandidateSet::new(Arc::from([]), None, None),
-        options: OnceLock::new(),
-        deep_options: None,
-        observer: ObserverRef::Borrowed(observer),
-        recursion: RecursivePrompts::default(),
-        output_names: OutputReservationGuard { registry: Arc::clone(&engine.output_names), owner: 1 },
-        created_outputs: Mutex::default(),
-        checkpoints: HashMap::new(),
-        checkpoint_anchors: OnceLock::new(),
-        watch_input_positions: OnceLock::new(),
-        generated_sources: HashMap::new(),
-        cleanup_boundaries: cleanup_boundaries(request),
-        scan_errors: Mutex::new(DirectoryReadErrors::report()),
-        cleanup_tasks: Mutex::default(),
-        cleanup_refs: Arc::default(),
-        initial_owners: OnceLock::new(),
-        completed_passwords: Mutex::default(),
-    })
+    engine.prepare(request.clone(), ObserverRef::Borrowed(observer), 1).unwrap()
 }
 
 #[test]
@@ -1041,7 +1005,7 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     };
     let with_password = engine.prepare(Request {
         passwords: Arc::from([Arc::<str>::from("another candidate")]), ..request.clone()
-    }, Arc::new(notify), 6).unwrap();
+    }, ObserverRef::Borrowed(&notify), 6).unwrap();
     let WatchFamily::Owner(password_owner) = leases.claim_watch(6, &members, &layouts, &with_password.request) else {
         panic!("an explicit password can change extraction even with the same builtin snapshot");
     };
@@ -1202,14 +1166,15 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     let uncached = Reuse { events: Mutex::default(), queries: 0.into(), layout: Default::default() };
     let uncached = test_run(&engine, &request, &uncached);
     let (physical, missing, _) = uncached.capture_generations(&alternative_task, true);
-    let TaskAdmission::Execute(Some((cache_key, _))) = uncached.task_admission(
+    let TaskAdmission::Execute(Some(family)) = uncached.task_admission(
         &alternative_task, &physical, &missing, true, |_| None, None,
     ) else { panic!("uncached speculative family should execute"); };
+    let cache_key = family.members(&physical);
     let candidate_paths = [&head, &tail, &alternative].map(|path| path_key(&path.to_string_lossy()));
     assert_eq!(cache_key.len(), candidate_paths.len());
     assert!(candidate_paths.iter().all(|path| cache_key.contains_key(path)));
     let mut wire = alternative_task.entry().clone();
-    bind_worker_versions(&mut wire, Some(&cache_key));
+    bind_worker_versions(&mut wire, Some(cache_key));
     assert!(wire.source_extents().all(|extent| extent.view.as_ref().is_some_and(|view|
         view.generation.as_deref() == cache_key.get(&path_key(&extent.path)))));
     bind_worker_versions(&mut wire, None);
@@ -1456,14 +1421,16 @@ fn retry_panel_uses_checkpoint_positions_without_creating_execution_work() {
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let mut request = Request::new(vec![source.clone()], Mode::Extract);
     request.checkpoints.push(checkpoint);
+    request.delivered.insert(input.entry_path.clone(), 0..1);
     let events = Mutex::new(Vec::new());
     let observer = |event: Event| { events.lock().unwrap().push(event); };
     let run = test_run(&engine, &request, &observer);
-    let task = Task {
+    let mut task = Task {
         primary: None, owned_paths: vec![input.entry_path.clone()],
         inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
         source: DiscoverySource::Embedded, context: None,
     };
+    assert_eq!(run.checkpoint_positions(&source, &task.inputs), [Some(0), None]);
     let ids = run.queue_inputs(&task, 1000, &[SegmentRecovery::Retained(0), SegmentRecovery::None]);
     assert_eq!(ids.len(), 2);
     let events = events.lock().unwrap();
@@ -1474,8 +1441,11 @@ fn retry_panel_uses_checkpoint_positions_without_creating_execution_work() {
     }
     assert!(matches!(&events[0], Event::Queued { id, .. } if *id == ids[1]));
     assert!(matches!(&events[1], Event::Queued { id, .. } if *id == ids[0]));
-    // Both retained and retry candidates have display rows; queue_inputs
-    // emits no Started/Finished and never creates worker/scheduler tasks.
+    // An open sibling needs anchor lookup. It cannot make a changed closed
+    // range borrow the original position solely because the start matches.
+    task.inputs[0].input.parts[0].extent.end = Some(9);
+    task.inputs[1].input.parts[0].extent.end = None;
+    assert_eq!(run.checkpoint_positions(&source, &task.inputs), [None, None]);
     fs::remove_file(source).unwrap();
 }
 
@@ -1542,7 +1512,7 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
                 _ => {}
             }
         }
-        fn allow_recursive(&self, _: usize, _: usize) -> bool {
+        async fn allow_recursive_async(&self, _: usize, _: usize) -> bool {
             panic!("retained outputs must not request another recursive scan");
         }
     }
@@ -1586,10 +1556,7 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
             started: Mutex::new(Vec::new()),
             finished: Mutex::new(Vec::new()),
         };
-        let mut run = test_run(&engine, &request, &observer);
-        for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-            Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-        }
+        let run = test_run(&engine, &request, &observer);
         let task = Task {
             primary: None,
             owned_paths: inputs.iter().map(|input| input.entry_path.clone()).collect(),
@@ -1598,12 +1565,9 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
             context: None,
         };
         let scheduler = Scheduler::new();
-        let outcome = run.recursion.serve(&request.cancel,
-            |depth, pending| observer.allow_recursive(depth, pending),
-            || scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
-                run.run_task(task, 1000, 1, None, spawner)
-            }),
-        ).unwrap();
+        let outcome = scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
+            run.run_task(task, 1000, 1, None, spawner)
+        }).unwrap();
         assert_eq!(observer.started.lock().unwrap().len(), if count == 1 { 1 } else { count + 1 });
         assert_eq!(observer.finished.lock().unwrap().last(), Some(&1000));
         assert_eq!(outcome.archives.len(), count);
@@ -1661,10 +1625,7 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
             }
             let engine = Engine::new(PathBuf::from("unused-worker"));
             let observer = |_: Event| {};
-            let mut run = test_run(&engine, &request, &observer);
-            for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-                Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-            }
+            let run = test_run(&engine, &request, &observer);
             let kept = &run.request.checkpoints[0];
             assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.candidates, None));
             assert_eq!(kept.retained_container(), Some(container.as_path()));
@@ -1727,16 +1688,12 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
             finished.store(true, Ordering::Release);
         }
     };
-    let mut run = test_run(&engine, &request, &observer);
-    for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-        Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-    }
+    let run = test_run(&engine, &request, &observer);
     let task = Task {
         primary: None, inputs: vec![LogicalInput { input, password: None, failure: None }],
         owned_paths: vec![source.to_string_lossy().into_owned()], source: DiscoverySource::Embedded, context: None,
     };
-    let scheduler = Scheduler::new();
-    scheduler.configure_capacity(1);
+    let scheduler = Scheduler::single_slot();
     let source_key = Arc::from(resolved_key(&source));
     let leases = Arc::clone(&engine.leases);
     let outcome = scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| Box::pin(async move {
@@ -1825,6 +1782,19 @@ fn encrypted_rar_fixture() -> Vec<u8> {
         .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap()).collect()
 }
 
+struct RecursiveAnswer {
+    answer: bool,
+    prompts: Mutex<Vec<(usize, usize)>>,
+}
+
+impl Observer for RecursiveAnswer {
+    fn notify(&self, _: Event) {}
+    async fn allow_recursive_async(&self, depth: usize, pending: usize) -> bool {
+        self.prompts.lock().unwrap().push((depth, pending));
+        self.answer
+    }
+}
+
 #[test]
 fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
     let source = crate::test_support::temp_file("recursive_many", b"source");
@@ -1839,23 +1809,21 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
         config.recursive_extract = Recursion::Prompt;
         config.recursive_authorization.enabled = false;
         config.filesystem.scan_filters_enabled = false;
-        let observer = |_: Event| {};
-        let mut run = test_run(&engine, &request, &observer);
-        Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, None);
+        config.embedded_scan.enabled = true;
+        config.embedded_scan.recursive_candidate_ratio = 0.0;
+        request.passwords = Arc::from([Arc::from("secret")]);
+        let observer = RecursiveAnswer { answer, prompts: Mutex::default() };
+        let run = test_run(&engine, &request, &observer);
         let mut inventories = Vec::new();
         for index in [3, 7, 15] {
             let output = root.join(index.to_string()); fs::create_dir_all(&output).unwrap();
             fs::write(output.join("encrypted.bin"), &rar).unwrap();
-            let manifest = output_manifest(&[("encrypted.bin", &rar)]);
+            // The worker saw a carrier that disappeared before discovery.
+            let manifest = output_manifest(&[("encrypted.bin", &rar), ("carrier.bin", &[0; 1024])]);
             inventories.push((index, manifest.into_output_stats(&output.to_string_lossy(), true).unwrap().inventory.unwrap()));
         }
         let scheduler = Scheduler::new();
-        let recursion = Arc::clone(&run);
-        let results = recursion.recursion.serve(&request.cancel, |depth, _| {
-            assert_eq!(depth, 2);
-            answer
-        }, || scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
+        let results = scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
             spawner.bounded_map(inventories.into_iter(), move |(index, inventory)| {
                 let run = Arc::clone(&run);
                 Box::pin(async move {
@@ -1863,13 +1831,16 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
                     (index, nested, scanned)
                 })
             })
-        }));
+        });
+        assert_eq!(*observer.prompts.lock().unwrap(), [(2, 1)]);
         assert_eq!(results.len(), 3);
         for (expected, (index, nested, scanned)) in [3, 7, 15].into_iter().zip(results) {
             assert_eq!(index, expected);
             assert_eq!(scanned, answer);
-            if answer { assert!(!nested.tasks.is_empty()); }
-            else { assert!(nested.tasks.is_empty()); }
+            assert_eq!(nested.is_some(), answer);
+            let nested = nested.unwrap_or_default();
+            assert_eq!(!nested.tasks.is_empty(), answer);
+            assert!(nested.scan_errors.is_empty(), "departed carrier reported as unreadable");
             for task in &nested.tasks {
                 assert!(Path::new(&task.entry().entry_path).starts_with(root.join(index.to_string())));
             }
@@ -1877,58 +1848,6 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
     }
     release_reader_resources_under_roots(vec![root.to_string_lossy().into_owned()]).unwrap();
     fs::remove_dir_all(root).unwrap(); fs::remove_file(source).unwrap();
-}
-
-#[test]
-fn recursive_discovery_waits_for_consent_and_retires_departed_carriers() {
-    // A real RAR5 -hp fixture proves that consent admits the encrypted archive
-    // and that declining leaves the output tree undiscovered.
-    let rar = encrypted_rar_fixture();
-    let source = crate::test_support::temp_file("recursive_consent", b"source");
-    let root = source.with_extension("output");
-    fs::create_dir(&root).unwrap();
-    fs::write(root.join("encrypted.bin"), &rar).unwrap();
-    // A carrier can disappear after its worker manifest was produced.
-    // A missing input is a retired proposal, even after consent.
-    let carrier = [0; 1024];
-    for answer in [false, true] {
-        let engine = Engine::new(PathBuf::from("unused-worker"));
-        let mut request = Request::new(Vec::new(), Mode::Extract);
-        request.max_depth = usize::MAX;
-        let config = Arc::make_mut(&mut request.config);
-        config.recursive_extract = Recursion::Prompt;
-        config.recursive_authorization.enabled = false;
-        config.filesystem.scan_filters_enabled = false;
-        config.embedded_scan.enabled = true;
-        config.embedded_scan.recursive_candidate_ratio = 0.0;
-        let observer = |_: Event| {};
-        let mut run = test_run(&engine, &request, &observer);
-        Arc::get_mut(&mut run).unwrap().candidates = CandidateSet::new(
-            Arc::from([Arc::from("secret")]), None, None,
-        );
-        let manifest = output_manifest(&[("encrypted.bin", &rar), ("carrier.bin", &carrier)]);
-        let inventory = manifest.into_output_stats(&root.to_string_lossy(), true).unwrap().inventory.unwrap();
-        let prompted = Mutex::new(Vec::new());
-        let scheduler = Scheduler::new();
-        let (nested, scanned) = run.recursion.serve(&request.cancel, |depth, pending| {
-            prompted.lock().unwrap().push((depth, pending));
-            answer
-        }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
-            Box::pin(run.discover_children(inventory, 1, &run.candidates))
-        })).unwrap();
-        assert_eq!(*prompted.lock().unwrap(), [(2, 1)]);
-        assert_eq!(scanned, answer);
-        if answer {
-            assert!(!nested.tasks.is_empty(), "approved archive was not discovered");
-            assert!(nested.scan_errors.is_empty(), "departed carrier reported as unreadable");
-        } else {
-            assert!(nested.tasks.is_empty());
-            assert!(nested.scan_errors.is_empty(), "decline still scanned the carrier");
-        }
-    }
-    release_reader_resources_under_roots(vec![root.to_string_lossy().into_owned()]).unwrap();
-    fs::remove_dir_all(root).unwrap();
-    fs::remove_file(source).unwrap();
 }
 
 #[test]
@@ -1990,18 +1909,15 @@ fn recursive_prompt_uses_filtered_outputs_before_candidate_authorization() {
         if case == "cancelled" {
             request.cancel.cancel();
         }
-        let observer = |_: Event| {};
+        let observer = RecursiveAnswer { answer: true, prompts: Mutex::default() };
         let run = test_run(&engine, &request, &observer);
-        let prompted = Mutex::new(Vec::new());
         let scheduler = Scheduler::new();
-        let (nested, scanned) = run.recursion.serve(&request.cancel, |depth, pending| {
-            prompted.lock().unwrap().push((depth, pending));
-            true
-        }, || scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
+        let (nested, scanned) = scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.discover_children(inventory, 1, &run.candidates))
-        })).unwrap();
-        assert_eq!(!prompted.lock().unwrap().is_empty(), expected_prompt, "{case}");
+        }).unwrap();
+        assert_eq!(!observer.prompts.lock().unwrap().is_empty(), expected_prompt, "{case}");
         assert_eq!(scanned, expected_scan, "{case}");
+        let nested = nested.unwrap_or_default();
         assert_eq!(nested.tasks.len(), expected_tasks, "{case}");
         assert_eq!(!nested.scan_errors.is_empty(), case == "unreadable", "{case}");
     }
@@ -2014,64 +1930,57 @@ fn recursive_prompt_uses_filtered_outputs_before_candidate_authorization() {
 fn recursive_prompt_parks_siblings_and_shares_each_depth_decision() {
     use std::time::Duration;
 
-    struct Prompt {
-        entered: mpsc::Sender<usize>,
-        answer: Mutex<mpsc::Receiver<bool>>,
-    }
+    struct Prompt(mpsc::Sender<(usize, Arc<RequestDecision>)>);
     impl Observer for Prompt {
         fn notify(&self, _: Event) {}
-        fn allow_recursive(&self, depth: usize, _: usize) -> bool {
-            self.entered.send(depth).unwrap();
-            self.answer.lock().unwrap().recv().unwrap()
+        async fn allow_recursive_async(&self, depth: usize, _: usize) -> bool {
+            Stage::Work.enter(&Cancellation::default()).await.unwrap();
+            let response = Arc::new(RequestDecision::default());
+            self.0.send((depth, Arc::clone(&response))).unwrap();
+            response.wait(&Cancellation::default()).await
         }
     }
-    // The generic parked-task test does not exercise the blocking Observer
-    // callback or same-depth prompt sharing. Withhold input until unrelated
-    // work actually runs on the only host slot, for both yes and no answers.
     for answer in [true, false] {
         let engine = Engine::new(PathBuf::from("unused-worker"));
         let mut request = Request::new(Vec::new(), Mode::Extract);
         Arc::make_mut(&mut request.config).recursive_extract = Recursion::Prompt;
         let (entered, prompts) = mpsc::channel();
-        let (respond, responses) = mpsc::channel();
-        let observer = Prompt { entered, answer: Mutex::new(responses) };
+        let observer = Prompt(entered);
         let run = test_run(&engine, &request, &observer);
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-        let scheduler = pool.install(Scheduler::new);
+        let scheduler = Scheduler::single_slot();
         std::thread::scope(|scope| {
             let prompted = scope.spawn(|| {
-                run.recursion.serve(
-                    &request.cancel,
-                    |depth, pending| observer.allow_recursive(depth, pending),
-                    || scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
-                        let run = &run;
-                        Box::pin(async move {
-                            let results = spawner.bounded_map([(); 8].into_iter(), move |_| {
-                                Box::pin(run.allow_recursive(2, 1))
-                            }).await;
-                            assert_eq!(run.allow_recursive(2, 1).await, answer);
-                            let next_depth = run.allow_recursive(3, 1).await;
-                            (results, next_depth)
-                        })
-                    }),
-                )
+                scheduler.run(1, Origin::Foreground, &request.cancel, |spawner| {
+                    let run = &run;
+                    Box::pin(async move {
+                        let results = spawner.bounded_map([(); 8].into_iter(), move |_| {
+                            Box::pin(run.allow_recursive(2, 1))
+                        }).await;
+                        assert_eq!(run.allow_recursive(2, 1).await, answer);
+                        let next_depth = run.allow_recursive(3, 1).await;
+                        (results, next_depth)
+                    })
+                })
             });
-            assert_eq!(prompts.recv_timeout(Duration::from_secs(10)).unwrap(), 2);
+            let (depth, respond) = prompts.recv_timeout(Duration::from_secs(10)).unwrap();
             let (finished, completed) = mpsc::channel();
             let independent = scope.spawn(|| {
                 scheduler.run(2, Origin::Watch, &Cancellation::new(), |_| {
-                    Box::pin(async move { finished.send(()).unwrap() })
+                    Box::pin(async move {
+                        Stage::Work.enter(&Cancellation::default()).await.unwrap();
+                        finished.send(()).unwrap()
+                    })
                 });
             });
             let admitted = completed.recv_timeout(Duration::from_secs(10));
-            // Release the prompt even on a scheduling regression so both
-            // requests can join before the assertion reports the failure.
-            respond.send(answer).unwrap();
-            assert_eq!(prompts.recv_timeout(Duration::from_secs(10)).unwrap(), 3);
-            respond.send(!answer).unwrap();
+            // Release both prompts before asserting so every request can join.
+            respond.complete(answer);
+            let (next, respond) = prompts.recv_timeout(Duration::from_secs(10)).unwrap();
+            respond.complete(!answer);
             let (results, next_depth) = prompted.join().unwrap();
             independent.join().unwrap();
             admitted.expect("recursive prompt held the shared host slot");
+            assert_eq!([depth, next], [2, 3]);
             assert_eq!(results, vec![answer; 8]);
             assert_eq!(next_depth, !answer);
             assert!(prompts.try_recv().is_err(), "same depth asked more than once");
@@ -2080,63 +1989,53 @@ fn recursive_prompt_parks_siblings_and_shares_each_depth_decision() {
 }
 
 #[test]
-fn cancelled_or_panicking_prompt_wakes_siblings_and_joins_its_callback() {
-    use std::time::Duration;
+fn cancelled_or_panicking_prompt_wakes_siblings_before_late_answers() {
+    use std::future::Future;
+    use std::task::Context;
 
-    // Verify cancellation wakes every archive independently of a still
-    // returning input callback, and a callback panic cannot strand gates.
-    for panic in [false, true] {
-        let cancel = Cancellation::new();
-        let prompts = RecursivePrompts::default();
-        let scheduler = Scheduler::new();
-        let (entered, entering) = mpsc::channel();
-        let (respond, response) = mpsc::channel();
-        let response = Mutex::new(response);
-        let (finished, completed) = mpsc::channel();
-        std::thread::scope(|scope| {
-            let request = scope.spawn(|| {
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    prompts.serve(&cancel, |_, _| {
-                        entered.send(()).unwrap();
-                        assert!(!panic, "observer prompt panic");
-                        response.lock().unwrap().recv().unwrap()
-                    }, || scheduler.run(1, Origin::Foreground, &cancel, |spawner| {
-                        let prompts = &prompts;
-                        let cancel = &cancel;
-                        let finished = &finished;
-                        Box::pin(async move {
-                            let results = spawner.bounded_map([(); 8].into_iter(), move |_| {
-                                Box::pin(prompts.allow(2, 1, cancel, None::<fn(usize, usize) -> std::future::Ready<bool>>))
-                            }).await;
-                            finished.send(()).unwrap();
-                            results
-                        })
-                    }))
-                }))
-            });
-            entering.recv_timeout(Duration::from_secs(10)).unwrap();
-            if !panic {
-                cancel.cancel();
-            }
-            let woke = completed.recv_timeout(Duration::from_secs(10));
-            if !panic {
-                // A late yes must not replace the cancellation decision.
-                respond.send(true).unwrap();
-            }
-            let result = request.join().unwrap();
-            woke.expect("cancellation left recursive siblings parked");
-            assert!(cancel.cancelled());
-            if panic {
-                assert!(result.is_err());
-            } else {
-                let results = result.unwrap();
-                assert!(!results.is_empty() && results.len() <= 8);
-                assert!(results.iter().all(|allowed| !allowed));
-            }
-            for decision in prompts.decisions.lock().unwrap().values() {
-                assert!(decision.0.lock().unwrap().waiters.is_empty());
-            }
-        });
+    struct Prompt {
+        response: RequestDecision,
+        fail: bool,
+    }
+    impl Observer for Prompt {
+        fn notify(&self, _: Event) {}
+        async fn allow_recursive_async(&self, _: usize, _: usize) -> bool {
+            let answer = self.response.wait(&Cancellation::default()).await;
+            assert!(!self.fail, "observer prompt panic");
+            answer
+        }
+    }
+
+    for fail in [false, true] {
+        let engine = Engine::new(PathBuf::from("unused-worker"));
+        let mut request = Request::new(Vec::new(), Mode::Extract);
+        Arc::make_mut(&mut request.config).recursive_extract = Recursion::Prompt;
+        request.cancel = Cancellation::new();
+        let observer = Prompt { response: RequestDecision::default(), fail };
+        let run = test_run(&engine, &request, &observer);
+        let mut owner = Box::pin(run.allow_recursive(2, 1));
+        let mut sibling = Box::pin(run.allow_recursive(2, 1));
+        let mut cx = Context::from_waker(Waker::noop());
+        let wakes = Arc::new(CountWake::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut sibling_cx = Context::from_waker(&waker);
+        assert!(owner.as_mut().poll(&mut cx).is_pending());
+        assert!(sibling.as_mut().poll(&mut cx).is_pending());
+        assert!(sibling.as_mut().poll(&mut sibling_cx).is_pending());
+        if fail {
+            observer.response.complete(true);
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                owner.as_mut().poll(&mut cx)
+            })).is_err());
+        } else {
+            request.cancel.cancel();
+        }
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert_eq!(sibling.as_mut().poll(&mut sibling_cx), Poll::Ready(false));
+        if !fail {
+            observer.response.complete(true);
+            assert_eq!(owner.as_mut().poll(&mut cx), Poll::Ready(false));
+        }
     }
 }
 
@@ -2356,14 +2255,16 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let before = run.watch_generations(&planned).unwrap().0;
     let admit = || {
         let (current, missing, _) = run.capture_generations(proposal, true);
-        run.task_admission(proposal, &current, &missing, true, |path| before.get(path), None)
+        (run.task_admission(proposal, &current, &missing, true, |path| before.get(path), None), current)
     };
-    let TaskAdmission::Execute(Some((bound, _))) = admit() else { panic!("expected a bound volume group"); };
+    let (TaskAdmission::Execute(Some(family)), current) = admit() else { panic!("expected a bound volume group"); };
+    let bound = family.members(&current);
+    assert!(std::ptr::eq(bound, &current));
     drop(writer);
     let previous = root.join("previous");
     fs::rename(&last, &previous).unwrap();
     fs::copy(&previous, &last).unwrap();
-    let TaskAdmission::Changed(changed) = admit() else { panic!("same-sized peer was replaced"); };
+    let (TaskAdmission::Changed(changed), _) = admit() else { panic!("same-sized peer was replaced"); };
     assert_eq!(changed, [last.clone()]);
     let mut outcome = Outcome::default();
     let selected = Request {
@@ -2381,12 +2282,12 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
         let mut failure = Failure::new(FailureKind::Unknown, "input stream");
         failure.evidence = worker_evidence(serde_json::from_value(json!({"failure_kind": "input_stream", "hresult": code})).unwrap(), None);
         archive.failure = Some(failure);
-        changed_worker_input(&[archive], &proposal.owned_paths, &bound)
+        changed_worker_input(&[archive], &proposal.owned_paths, bound)
     };
     assert!(worker_failure(-2147467259).is_none(), "ordinary E_FAIL is not a version signal");
     assert_eq!(worker_failure(-2147023890).as_ref(), Some(preflight.as_ref()));
     let mut wire = proposal.entry().clone();
-    bind_worker_versions(&mut wire, Some(&bound));
+    bind_worker_versions(&mut wire, Some(bound));
     let (after, _, _) = run.capture_generations(proposal, true);
     assert_eq!(changed_view_source(&wire, &after), last.to_str());
     bind_worker_versions(&mut wire, None);
@@ -2468,6 +2369,11 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
         dedup_resolved_plans(&mut tasks);
         assert_eq!(tasks.len(), 1, "candidate={candidate}, blocked={blocked}");
     }
+    let mut tasks = vec![make(&path, true, true), make(&alias, true, false), make(&path, true, false)];
+    dedup_resolved_plans(&mut tasks);
+    let [winner] = tasks.as_slice() else { panic!("one executable alias") };
+    assert!(winner.inputs[0].failure.is_none());
+    assert_eq!(winner.entry().entry_path, alias.to_string_lossy());
     let mut first = make(&path, false, true);
     first.inputs[0].input.mode = OpenMode::FileRange;
     first.inputs[0].input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
@@ -2500,14 +2406,12 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
 fn ancestor_rebases_share_number_history_and_reuse_released_slots() {
     let source = crate::test_support::temp_file("ancestor_history", b"input");
     let base = source.with_extension("output");
-    let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "a".into());
-    let result = receipt(&input, DiscoverySource::Embedded, 1);
     let names = Mutex::new(OutputNames::default());
-    assert_eq!(OutputNames::plan(&names, base.clone(), &result.path, 1, None).unwrap().unwrap(), base);
+    assert_eq!(OutputNames::plan(&names, base.clone(), 1, None).unwrap().unwrap(), base);
     let count = 384;
     for index in 1..=count {
         let wanted = base.join(format!("child-{index}"));
-        assert_eq!(OutputNames::plan(&names, wanted, &result.path, index as u64 + 1, None).unwrap().unwrap(),
+        assert_eq!(OutputNames::plan(&names, wanted, index as u64 + 1, None).unwrap().unwrap(),
             numbered(&base, index).join(format!("child-{index}")));
     }
     let family = output_key(&base);
@@ -2517,7 +2421,7 @@ fn ancestor_rebases_share_number_history_and_reuse_released_slots() {
     assert_eq!(history.observed.len(), count);
     drop(guard);
     names.lock().unwrap().release(2);
-    assert_eq!(OutputNames::plan(&names, base.join("replacement"), &result.path, count as u64 + 2, None).unwrap().unwrap(),
+    assert_eq!(OutputNames::plan(&names, base.join("replacement"), count as u64 + 2, None).unwrap().unwrap(),
         numbered(&base, 1).join("replacement"));
     let mut names = names.lock().unwrap();
     assert_eq!(names.indices.peek(family.as_str()).unwrap().next, count + 1);
@@ -2544,25 +2448,25 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     let names = Mutex::new(OutputNames::default());
     let base = root.join("archive");
     let aliased = alias.join("archive");
-    assert_eq!(OutputNames::plan(&names, base.clone(), &source, 1, None).unwrap().unwrap(), base);
+    assert_eq!(OutputNames::plan(&names, base.clone(), 1, None).unwrap().unwrap(), base);
     fs::create_dir(numbered(&base, 1)).unwrap();
     let mut probes = 0;
     let (output, key) = OutputNames::plan_checked(
-        &names, &aliased.join("child"), &source, 2, None, |path| {
+        &names, &aliased.join("child"), 2, None, |path| {
             drop(names.try_lock().expect("path query held the global naming gate"));
             probes += 1;
             assert_eq!(path, numbered(&aliased, [1, 2, 4][probes - 1]));
             if probes == 1 {
                 let inside = numbered(&base, 1).join("inside");
-                assert_eq!(OutputNames::plan(&names, inside.clone(), &source, 10, None)?.unwrap(), inside,
+                assert_eq!(OutputNames::plan(&names, inside.clone(), 10, None)?.unwrap(), inside,
                     "an unverified candidate must not displace children of an existing directory");
             }
             if probes == 2 {
-                let peer = OutputNames::plan(&names, base.join("peer"), &source, 3, None)?.unwrap();
+                let peer = OutputNames::plan(&names, base.join("peer"), 3, None)?.unwrap();
                 assert_eq!(peer, numbered(&base, 3).join("peer"));
                 let independent = root.join("independent");
-                assert_eq!(OutputNames::plan(&names, independent.clone(), &source, 4, None)?.unwrap(), independent);
-                let child = OutputNames::plan(&names, path.join("nested"), &source, 2, Some(path))?.unwrap();
+                assert_eq!(OutputNames::plan(&names, independent.clone(), 4, None)?.unwrap(), independent);
+                let child = OutputNames::plan(&names, path.join("nested"), 2, Some(path))?.unwrap();
                 assert_eq!(child, path.join("nested"));
             }
             path.try_exists()
@@ -2574,13 +2478,13 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     names.lock().unwrap().release(2);
     // A failed query must return its numbered ancestor slot, even though
     // the previous probe transferred that slot to a descendant claim.
-    let failure = OutputNames::plan_checked(&names, &base.join("failed"), &source, 5, None, |path| {
+    let failure = OutputNames::plan_checked(&names, &base.join("failed"), 5, None, |path| {
         assert_eq!(path, numbered(&base, 2));
         Err(io::ErrorKind::PermissionDenied.into())
     }).unwrap().unwrap_err();
     assert_eq!(failure.kind, FailureKind::FilesystemError);
     assert!(!names.lock().unwrap().owners.contains_key(&5));
-    assert_eq!(OutputNames::plan(&names, base.join("retry"), &source, 5, None).unwrap().unwrap(),
+    assert_eq!(OutputNames::plan(&names, base.join("retry"), 5, None).unwrap().unwrap(),
         numbered(&base, 2).join("retry"));
     let mut names = names.lock().unwrap();
     for owner in [1, 3, 4, 5, 10] { names.release(owner); }
@@ -2591,13 +2495,13 @@ fn output_path_queries_release_the_gate_and_keep_alias_ancestor_slots() {
     let names = Mutex::new(OutputNames::default());
     assert!(OutputNames::retain(&names, &root, 6, &source, None));
     let (moved, key) = OutputNames::plan_checked(&names, &alias.join("branch/leaf"),
-        &source, 7, None, Path::try_exists).unwrap().unwrap();
+        7, None, Path::try_exists).unwrap().unwrap();
     assert_eq!(moved, numbered(&alias, 1).join("branch/leaf"));
     assert_eq!(key, output_key(&moved));
     names.lock().unwrap().release(7);
     assert!(OutputNames::retain(&names, alias.parent().unwrap(), 8, &source, None));
     let (moved, key) = OutputNames::plan_checked(&names, &alias.join("branch/leaf"),
-        &source, 9, None, Path::try_exists).unwrap().unwrap();
+        9, None, Path::try_exists).unwrap().unwrap();
     assert_eq!(moved, numbered(alias.parent().unwrap(), 1).join("shortcut/branch/leaf"));
     assert_eq!(key, output_key(&moved));
     fs::remove_dir(&alias).unwrap();
@@ -2611,10 +2515,10 @@ fn output_registration_does_not_hold_naming_gate_and_failure_releases_only_its_c
     struct Register<'a>(&'a Mutex<OutputNames>);
     impl Observer for Register<'_> {
         fn notify(&self, _: Event) {}
-        async fn register_output(&self, result: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
+        async fn register_output(&self, _: &ArchiveResult, path: &Path, _: bool) -> io::Result<()> {
             drop(self.0.try_lock().expect("registration held the global naming gate"));
             // Simulate a peer selecting the same tree during publication.
-            let peer = OutputNames::plan(self.0, path.to_owned(), &result.path, 2, None)?.unwrap();
+            let peer = OutputNames::plan(self.0, path.to_owned(), 2, None)?.unwrap();
             assert_ne!(peer, path);
             Err(super::super::OutputCreateError::wrap(io::ErrorKind::PermissionDenied.into()))
         }
@@ -2630,7 +2534,7 @@ fn output_registration_does_not_hold_naming_gate_and_failure_releases_only_its_c
         Some(super::super::FailureContext::OutputCreate { path: Some(path), .. }) if path == &preferred));
     assert!(!names.lock().unwrap().owners.contains_key(&1));
     assert_eq!(names.lock().unwrap().claimed.len(), 1);
-    assert_eq!(OutputNames::plan(&names, preferred.clone(), &result.path, 3, None).unwrap().unwrap(), preferred);
+    assert_eq!(OutputNames::plan(&names, preferred.clone(), 3, None).unwrap().unwrap(), preferred);
     names.lock().unwrap().release(2);
     names.lock().unwrap().release(3);
     assert!(names.lock().unwrap().claimed.is_empty());
@@ -2763,18 +2667,25 @@ fn failed_segment_plans_name_without_creating_recoverable_output() {
     let root = source.with_extension("output");
     fs::create_dir(&root).unwrap();
     let preferred = root.join("segment");
-    let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "segment".into());
-    let result = receipt(&input, DiscoverySource::Embedded, 1);
     let names = Mutex::new(OutputNames::default());
-    let failed = OutputNames::plan(&names, preferred.clone(), &result.path, 1, None).unwrap().unwrap();
-    let sibling = OutputNames::plan(&names, preferred.clone(), &result.path, 1, None).unwrap().unwrap();
+    let failed = OutputNames::plan(&names, preferred.clone(), 1, None).unwrap().unwrap();
+    let sibling = OutputNames::plan(&names, preferred.clone(), 1, None).unwrap().unwrap();
     assert_eq!(failed, preferred);
     assert_eq!(sibling, numbered(&preferred, 1));
     assert!(!failed.exists() && !sibling.exists());
+    assert!(!OutputNames::retain(&names, &failed, 1, &source, Some(&root)),
+        "recovery must not acquire a freshly reserved sibling");
     names.lock().unwrap().release(1);
     assert!(OutputNames::retain(&names, &failed, 2, &source, Some(&root)));
+    assert!(OutputNames::retain(&names, &failed, 2, &source, Some(&root)));
+    assert!(!OutputNames::retain(&names, &failed, 3, &source, Some(&root)));
+    let alias = root.join("source.link");
+    fs::hard_link(&source, &alias).unwrap();
+    assert!(!OutputNames::retain(&names, &failed, 2, &alias, Some(&root)),
+        "hard links are independently named archive sources");
+    fs::remove_file(alias).unwrap();
     assert!(OutputNames::retain(&names, &sibling, 2, &source, Some(&root)));
-    assert_eq!(OutputNames::plan(&names, preferred.clone(), &result.path, 2, None).unwrap().unwrap(), numbered(&preferred, 2));
+    assert_eq!(OutputNames::plan(&names, preferred.clone(), 2, None).unwrap().unwrap(), numbered(&preferred, 2));
     fs::remove_dir(root).unwrap();
     fs::remove_file(source).unwrap();
 }
@@ -2905,10 +2816,7 @@ fn complete_carrier_discards_only_failed_segments() {
             request.checkpoints.push(InputCheckpoint::create(&source, Arc::new((input).clone()), &result, &generations, Some(&container)).unwrap());
         }
         let observer = |_: Event| {};
-        let mut run = test_run(&engine, &request, &observer);
-        for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-            Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-        }
+        let run = test_run(&engine, &request, &observer);
         let task = Task {
             primary: None,
             inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
@@ -2991,15 +2899,12 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                                 *self.0.lock().unwrap() = result.output;
                             }
                         }
-                        fn allow_recursive(&self, _: usize, _: usize) -> bool {
+                        async fn allow_recursive_async(&self, _: usize, _: usize) -> bool {
                             panic!("retained output must not be scanned or prompt again");
                         }
                     }
                     let observer = RetainedOnly(Mutex::new(None));
-                    let mut run = test_run(&engine, &request, &observer);
-                    for (index, checkpoint) in request.checkpoints.iter().enumerate() {
-                        Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy()))).or_default().insert(checkpoint.key(), index);
-                    }
+                    let run = test_run(&engine, &request, &observer);
                     let task = Task {
                         primary: None,
                         inputs: inputs.iter().cloned().map(|input| LogicalInput {
@@ -3008,12 +2913,9 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                         owned_paths: vec![source.to_string_lossy().into_owned()],
                         source: DiscoverySource::Embedded, context: None,
                     };
-                    let outcome = run.recursion.serve(&request.cancel,
-                        |depth, pending| observer.allow_recursive(depth, pending),
-                        || Scheduler::new().run(1, request.origin, &request.cancel, |spawner| {
-                            run.run_task(task, 1, 1, None, spawner)
-                        }),
-                    ).unwrap();
+                    let outcome = Scheduler::new().run(1, request.origin, &request.cancel, |spawner| {
+                        run.run_task(task, 1, 1, None, spawner)
+                    }).unwrap();
                     assert_eq!(observer.0.lock().unwrap().as_deref(), Some(container.as_path()),
                         "one surviving segment must still report its physical carrier root");
                     outcome
@@ -3498,6 +3400,11 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
     }
     impl Observer for Boundary {
         fn notify(&self, _: Event) {}
+        async fn allow_recursive_async(&self, depth: usize, _: usize) -> bool {
+            assert_eq!(depth, 2);
+            if self.origin == Origin::Watch { let _ = self.ready.send(()); }
+            true
+        }
         async fn register_output(&self, archive: &ArchiveResult, output: &Path, exclusive: bool) -> io::Result<()> {
             if archive.depth == 1 && archive.offset == 0
                 && output.strip_prefix(&self.base).is_ok_and(|path| path.components().count() == 2)
@@ -3554,12 +3461,8 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
         let engine = Engine::new(worker.clone());
         let run = test_run(&engine, &request, &observer);
         let result = std::thread::scope(|scope| {
-            let job = scope.spawn(|| run.recursion.serve(&request.cancel, |depth, _| {
-                assert_eq!(depth, 2);
-                if origin == Origin::Watch { let _ = observer.ready.send(()); }
-                true
-            }, || Scheduler::new().run(1, origin, &request.cancel, |spawner|
-                run.run_task(task, 1000, 1, None, spawner))));
+            let job = scope.spawn(|| Scheduler::new().run(1, origin, &request.cancel, |spawner|
+                run.run_task(task, 1000, 1, None, spawner)));
             let reached = signal.recv_timeout(std::time::Duration::from_secs(10));
             observer.gate.complete(true);
             let result = job.join().unwrap();
@@ -3645,6 +3548,9 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                     assert!(before.archives[0].output.as_ref().unwrap().join("good.txt").is_file());
                     run.finish(result).await
                 })}).unwrap();
+                // The completed request releases its exclusive output claims
+                // before a new request can continue those same directories.
+                drop(run);
                 assert!(source.is_file());
                 for archive in &outcome.archives {
                     assert_eq!(archive.output.is_some(), !cancel_after || !damaged,
@@ -3653,15 +3559,11 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                 if damaged && !cancel_after {
                     // An existing continuation is not newly owned by the
                     // cancelled request and must never be rolled back.
-                    let mut continued = request.clone();
+                    let mut continued = request;
                     continued.cancel = Cancellation::new();
                     continued.checkpoints = outcome.checkpoints.into_vec();
                     let observer = CancelAfterTask { cancel: continued.cancel.clone(), enabled: true };
-                    let mut run = test_run(&engine, &continued, &observer);
-                    for (index, checkpoint) in continued.checkpoints.iter().enumerate() {
-                        Arc::get_mut(&mut run).unwrap().checkpoints.entry(Arc::from(path_key(&checkpoint.carrier().to_string_lossy())))
-                            .or_default().insert(checkpoint.key(), index);
-                    }
+                    let run = test_run(&engine, &continued, &observer);
                     let task = Task { primary: None, inputs: inputs.into_iter().map(|input|
                         LogicalInput { input, password: None, failure: None }).collect(),
                         owned_paths: vec![source.to_string_lossy().into_owned()],
@@ -3672,10 +3574,10 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                         let result = run.run_task(task, 1000, 1, None, spawner).await;
                         run.finish(result).await
                     })}).unwrap();
+                    assert_eq!(retained.archives.len(), outcome.archives.len());
                     assert!(retained.archives.iter().all(|archive| archive.retained
                         && archive.output.as_ref().unwrap().join("good.txt").is_file()));
                 }
-                drop(run);
                 drop(engine);
                 release_reader_resources_under_roots(vec![output.to_string_lossy().into_owned(), source.to_string_lossy().into_owned()]).unwrap();
                 fs::remove_dir_all(output).unwrap();
@@ -3826,7 +3728,7 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     archive.output = Some(output.clone());
     let preferred = output.with_file_name(".__sunpack_flatten_work__1");
     let names = OutputReservationGuard { registry: Arc::default(), owner: 1 };
-    let reserved = OutputNames::plan(&names.registry, preferred.clone(), &archive.path, 2, None).unwrap().unwrap();
+    let reserved = OutputNames::plan(&names.registry, preferred.clone(), 2, None).unwrap().unwrap();
     assert_eq!(reserved, preferred);
     assert!(!reserved.exists()); // Peer has claimed but not created its output.
     let observer = Work(Mutex::default());
@@ -3834,7 +3736,7 @@ fn flatten_work_avoids_unmaterialized_output_claim_and_releases_its_slot() {
     let reader = fs::OpenOptions::new().access_mode(1).share_mode(7)
         .custom_flags(0x0200_0000).open(output.join("wrapper")).unwrap();
     let mut outcome = Outcome::default();
-    crate::pipeline::block_on(flatten_result(&observer, 1, &archive.path, &mut archive.output, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None)).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive.output, &mut outcome, None, &names, crate::core::config::FlattenDirectoryName::Outer, None)).unwrap();
     drop(reader);
     let staging = observer.0.lock().unwrap().clone().unwrap();
     assert_ne!(staging, reserved);
@@ -3885,7 +3787,7 @@ fn flatten_inner_reserves_unique_name_and_rebases_rollback_receipts() {
     let reader = fs::OpenOptions::new().access_mode(1).share_mode(7)
         .custom_flags(0x0200_0000).open(&leaf).unwrap();
     let names = OutputReservationGuard { registry: Arc::default(), owner: 1 };
-    crate::pipeline::block_on(flatten_result(&observer, 1, &archive.path, &mut archive.output, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
+    crate::pipeline::block_on(flatten_result(&observer, 1, &mut archive.output, &mut children, Some(&created), &names, crate::core::config::FlattenDirectoryName::Inner, None)).unwrap();
     drop(reader);
     let destination = numbered(&occupied, 1);
     assert_eq!(archive.output.as_ref(), Some(&destination));
@@ -3929,7 +3831,7 @@ fn flatten_failure_keeps_extraction_successful_and_reports_output() {
     // failure, distinct from ordinary source-cleanup warnings.
     let held = fs::OpenOptions::new().access_mode(0x1).share_mode(3)
         .custom_flags(0x0200_0000).open(&output).unwrap();
-    let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &archive.path, &mut archive.output, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
+    let result = crate::pipeline::block_on(flatten_result(&|_: Event| {}, 1, &mut archive.output, &mut outcome, None, &OutputReservationGuard { registry: Arc::default(), owner: 1 }, crate::core::config::FlattenDirectoryName::Outer, None));
     let payload = fs::read(wrapper.join("payload.txt"));
     drop(held);
 
@@ -4232,7 +4134,7 @@ fn streaming_discovery_retry_waits_for_all_initial_cleanup_owners() {
         let task = discovery.tasks.pop().unwrap();
         assert_eq!(task.inputs[0].failure.as_ref().unwrap().kind, FailureKind::MissingVolume);
         let signal = run.initial_owners.get_or_init(Arc::default);
-        let mut registration = Some(InitialOwners(signal));
+        let mut registration = Some(PendingDecision::new(signal, &request.cancel));
         Scheduler::new().run(1, Origin::Foreground, &request.cancel, |spawner| {
             let mut execute = run.run_task(task, 1, request.start_depth, None, spawner);
             let ready = &ready;
@@ -4241,8 +4143,7 @@ fn streaming_discovery_retry_waits_for_all_initial_cleanup_owners() {
                 if registration.is_some() && !signal.0.lock().unwrap().waiters.is_empty() {
                     assert!(result.is_pending());
                     ready.store(true, Ordering::Relaxed);
-                    if success { signal.complete(true); }
-                    drop(registration.take());
+                    registration.take().unwrap().resolve(success);
                 }
                 result
             }))

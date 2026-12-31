@@ -6,7 +6,7 @@ use crate::{
         reader::{capture_file_generation, physical_file_generation, PhysicalFileGeneration},
         resource_lifecycle::TrackedFile,
     },
-    path_keys::path_key,
+    path_keys::absolute_path_key,
 };
 use serde::{
     de::{self, value::MapAccessDeserializer, DeserializeSeed, MapAccess, SeqAccess, Visitor},
@@ -48,11 +48,53 @@ impl History {
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
 pub(crate) struct Bucket {
-    pub(crate) values: Arc<[Arc<str>]>,
-    disabled: Option<Arc<[Arc<str>]>>,
-    digest: [u8; 32],
+    values: RuleList,
+    disabled: RuleList,
+    digest: [u8; 16],
+}
+
+// Build in the published map. A single rule needs no list allocation, and
+// only a second distinct value needs a vector.
+#[derive(Default)]
+enum RuleList {
+    #[default]
+    Empty,
+    One(Arc<str>),
+    Many(Vec<Arc<str>>),
+}
+
+impl RuleList {
+    fn push(&mut self, value: &Arc<str>) {
+        match self {
+            Self::Empty => *self = Self::One(value.clone()),
+            Self::One(first) if !Arc::ptr_eq(first, value) => {
+                *self = Self::Many(vec![first.clone(), value.clone()]);
+            }
+            Self::One(_) => (),
+            Self::Many(entries) => entries.push(value.clone()),
+        }
+    }
+
+    fn dedupe(&mut self) {
+        if let Self::Many(entries) = self {
+            // The first two values are distinct by construction.
+            if entries.len() > 2 {
+                let mut seen = HashSet::with_capacity(entries.len());
+                entries.retain(|value| seen.insert(Arc::as_ptr(value)));
+                entries.shrink_to_fit();
+            }
+        }
+    }
+
+    fn as_slice(&self) -> &[Arc<str>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(entries) => entries,
+        }
+    }
 }
 
 type ScopedBuckets = HashMap<Box<str>, Bucket>;
@@ -105,21 +147,29 @@ pub(crate) fn hash_passwords<'a>(
 }
 
 impl Bucket {
-    fn new(values: Vec<Arc<str>>, disabled: Vec<Arc<str>>) -> Self {
-        let mut hash = Hash128::new();
-        hash_passwords(&mut hash, values.len(), &values);
-        if !disabled.is_empty() {
-            hash_passwords(&mut hash, disabled.len(), &disabled);
-        }
-        Self {
-            values: values.into(),
-            disabled: (!disabled.is_empty()).then(|| Arc::from(disabled)),
-            digest: hash.hex_digest(),
-        }
+    pub(crate) fn values(&self) -> &[Arc<str>] {
+        self.values.as_slice()
     }
 
     pub(crate) fn disabled(&self) -> &[Arc<str>] {
-        self.disabled.as_deref().unwrap_or_default()
+        self.disabled.as_slice()
+    }
+
+    fn finish(&mut self, previous: Option<&Self>) -> bool {
+        self.values.dedupe();
+        self.disabled.dedupe();
+        let (values, disabled) = (self.values(), self.disabled());
+        if let Some(old) = previous.filter(|old| old.values() == values && old.disabled() == disabled) {
+            self.digest = old.digest;
+            return false;
+        }
+        let mut hash = Hash128::new();
+        hash_passwords(&mut hash, values.len(), values);
+        if !disabled.is_empty() {
+            hash_passwords(&mut hash, disabled.len(), disabled);
+        }
+        self.digest = hash.digest();
+        true
     }
 }
 
@@ -152,7 +202,7 @@ fn scoped_digest(scoped: &ScopedBuckets) -> [u8; 32] {
     for (scope, bucket) in entries {
         hash.update(&(scope.len() as u64).to_le_bytes());
         hash.update(scope.as_bytes());
-        hash.update(&bucket.digest);
+        hash.update(&Hash128::hex(bucket.digest));
     }
     hash.hex_digest()
 }
@@ -259,7 +309,7 @@ impl PasswordSnapshot {
         let mut hash = Hash128::new();
         hash.update(&self.global_digest);
         for bucket in self.scoped_buckets(path) {
-            hash.update(&bucket.digest);
+            hash.update(&Hash128::hex(bucket.digest));
         }
         hash
     }
@@ -275,7 +325,7 @@ impl PasswordSnapshot {
     pub(crate) fn scoped_buckets(&self, path: &Path) -> impl Iterator<Item = &Bucket> + '_ {
         // Take one normalized path key per candidate scope. Ancestors are
         // borrowed from that key and share it through the rest of this lookup.
-        let key = (!self.scoped.is_empty()).then(|| scope_key(path));
+        let key = (!self.scoped.is_empty()).then(|| absolute_path_key(path));
         let mut ancestors = key.as_deref().map(str::len);
         std::iter::from_fn(move || {
             let key = key.as_deref()?;
@@ -293,11 +343,6 @@ impl PasswordSnapshot {
             None
         })
     }
-}
-
-fn scope_key(path: &Path) -> String {
-    let absolute = std::path::absolute(path);
-    path_key(&absolute.as_deref().unwrap_or(path).to_string_lossy())
 }
 
 // Borrow plain JSON strings until the document is dropped. Only escaped entries need a copy.
@@ -365,57 +410,42 @@ fn valid_text(value: &str) -> Result<(), &'static str> {
 }
 
 #[derive(Default)]
-struct ScopeEntries {
-    values: Vec<Arc<str>>,
-    disabled: Vec<Arc<str>>,
-}
-
-#[derive(Default)]
 struct IndexBuilder {
-    values: HashSet<Arc<str>>,
+    // A scoped occurrence can precede the first global occurrence.
+    values: HashMap<Arc<str>, bool>,
     global: Vec<Arc<str>>,
-    scoped: HashMap<Box<str>, ScopeEntries>,
-}
-
-fn dedupe_interned(entries: &mut Vec<Arc<str>>) {
-    if entries.len() > 1 {
-        let mut seen = HashSet::with_capacity(entries.len());
-        entries.retain(|value| seen.insert(Arc::as_ptr(value)));
-    }
+    scoped: ScopedBuckets,
 }
 
 impl IndexBuilder {
-    fn intern(&mut self, value: &str) -> Arc<str> {
-        if let Some(value) = self.values.get(value) {
-            return value.clone();
+    fn intern(&mut self, value: &str, global: bool) -> Option<Arc<str>> {
+        let value = match self.values.get_key_value(value) {
+            Some((old, _)) if !global => return Some(old.clone()),
+            Some((_, true)) => return None,
+            Some((old, false)) => old.clone(),
+            None => Arc::from(value),
+        };
+        self.values.insert(value.clone(), global);
+        if global {
+            self.global.push(value);
+            None
+        } else {
+            Some(value)
         }
-        let value: Arc<str> = Arc::from(value);
-        self.values.insert(value.clone());
-        value
     }
 
     fn finish(mut self, previous: &Arc<ScopedBuckets>) -> (Vec<Arc<str>>, Arc<ScopedBuckets>) {
-        dedupe_interned(&mut self.global);
+        drop(self.values);
         let mut changed = self.scoped.len() != previous.len();
-        let scoped = self.scoped.into_iter().map(|(scope, ScopeEntries { mut values, mut disabled })| {
-            dedupe_interned(&mut values);
-            dedupe_interned(&mut disabled);
-            let bucket = if let Some(old) = previous.get(scope.as_ref()).filter(|old|
-                old.values.as_ref() == values && old.disabled() == disabled)
-            {
-                old.clone()
-            } else {
-                changed = true;
-                Bucket::new(values, disabled)
-            };
-            (scope, bucket)
-        }).collect();
-        (self.global, if changed { Arc::new(scoped) } else { Arc::clone(previous) })
+        for (scope, bucket) in &mut self.scoped {
+            changed |= bucket.finish(previous.get(scope.as_ref()));
+        }
+        (self.global, if changed { Arc::new(self.scoped) } else { Arc::clone(previous) })
     }
 }
 
 fn directory_scope_key(path: &Path) -> String {
-    let mut key = scope_key(path);
+    let mut key = absolute_path_key(path);
     key.truncate(key.trim_end_matches(['\\', '/']).len());
     key
 }
@@ -460,7 +490,7 @@ impl<'de> Visitor<'de> for Passwords<'_, '_> {
             let password = self
                 .index
                 .as_deref_mut()
-                .map(|index| index.intern(&record.value));
+                .and_then(|index| index.intern(&record.value, record.scopes.is_none()));
             if let Some(scopes) = record.scopes {
                 if scopes.is_empty() {
                     return Err(de::Error::custom(
@@ -475,20 +505,15 @@ impl<'de> Visitor<'de> for Passwords<'_, '_> {
                         ));
                     }
                     if let (Some(index), Some(password)) = (self.index.as_deref_mut(), &password) {
-                        let entries = index
-                            .scoped
-                            .entry(directory_scope_key(path).into_boxed_str())
-                            .or_default();
-                        let target = if record.enabled { &mut entries.values } else { &mut entries.disabled };
-                        target.push(password.clone());
+                        let bucket = index.scoped.entry(directory_scope_key(path).into_boxed_str()).or_default();
+                        let list = if record.enabled { &mut bucket.values } else { &mut bucket.disabled };
+                        list.push(password);
                     } else if let Some(addition) = addition.as_deref_mut().filter(|addition| !addition.pending_scopes.is_empty()) {
                         if let Some(index) = addition.pending_scopes.remove(&directory_scope_key(path)) {
                             addition.scopes[index] = None;
                         }
                     }
                 }
-            } else if let (Some(index), Some(password)) = (self.index.as_deref_mut(), password) {
-                index.global.push(password);
             }
         }
         Ok(())
@@ -696,11 +721,12 @@ impl BuiltinStore {
         if !dirty && mode == ReadMode::CheckStamp && generation.is_some() && generation == state.generation {
             return Ok(state.snapshot.clone());
         }
-        let mut text = Vec::new();
-        if let Err(error) = file.read_to_end(&mut text) {
-            self.invalidate();
-            return Err(error);
-        }
+        // The stamp already has the byte length. Keep reading through EOF in
+        // case the file grows while open.
+        let mut text = crate::io::resource_error::bytes_with_capacity(
+            generation.as_ref().map_or(0, |stamp| stamp.len as usize)
+        ).inspect_err(|_| self.invalidate())?;
+        file.read_to_end(&mut text).inspect_err(|_| self.invalidate())?;
         drop(file);
         state.generation = generation;
         let observed = xxh3_128(&text).to_ne_bytes();

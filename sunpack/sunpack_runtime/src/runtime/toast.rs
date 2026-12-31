@@ -392,7 +392,7 @@ struct ActiveTask {
 struct RootProgress {
     path: Option<PathBuf>,
     descendants: Vec<TaskId>,
-    started: Option<SmallOrderedSet<PathBuf>>,
+    started: SmallOrderedSet<PathBuf>,
     visible: bool,
     settlement: RootSettlement,
     done_bytes: u128,
@@ -586,10 +586,7 @@ impl Group {
             let root = request.task_roots.get(&id).copied().unwrap_or(id);
             let root_progress = request.roots.get_mut(&root).unwrap();
             if let Some(path) = task.path.take() {
-                match &mut root_progress.started {
-                    Some(started) => started.insert(path),
-                    started @ None => *started = Some(SmallOrderedSet::One(path)),
-                }
+                root_progress.started.insert(path);
             }
             if !root_progress.visible {
                 root_progress.visible = true;
@@ -1185,7 +1182,7 @@ impl Activity {
             // out for ownership projection without copying nested trees.
             let started = request.roots.values_mut().filter_map(|root| {
                 if cancelled { root.path.take().map(SmallOrderedSet::One) }
-                else { root.started.take() }
+                else { (!root.started.is_empty()).then(|| std::mem::take(&mut root.started)) }
             }).collect::<Vec<_>>();
             (request.visible, started, std::mem::take(&mut request.settled))
         };

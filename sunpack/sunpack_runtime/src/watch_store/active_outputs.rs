@@ -1,6 +1,6 @@
 //! Process-local output visibility. Recovery receipts live in the task journal;
 //! these reservations end when the final directory inventory is published.
-use super::{watch_path_key, NativeWatchState};
+use super::{watch_path_key, NativeWatchState, ObjectId};
 use crate::path_keys::{path_ancestors, resolved_path_key};
 use crate::scan::scope::NativeDiscoveryScope;
 use std::borrow::Cow;
@@ -74,7 +74,7 @@ impl OutputRoots {
 #[derive(Debug)]
 pub(crate) struct OutputReservation {
     aliases: Box<[OutputAlias]>,
-    identities: Box<[String]>,
+    identities: Box<[ObjectId]>,
 }
 
 #[derive(Debug)]
@@ -160,7 +160,7 @@ pub(crate) enum Registration {
 pub(crate) fn register<'a>(
     outputs: &OutputReservations,
     paths: impl IntoIterator<Item = &'a String>,
-    identities: &[&str],
+    identities: &[ObjectId],
     mode: Registration,
 ) -> bool {
     let aliases: Box<[_]> = paths.into_iter().map(|path| {
@@ -174,7 +174,7 @@ pub(crate) fn register<'a>(
     }
     let record = Arc::new(OutputReservation {
         aliases,
-        identities: identities.iter().map(|value| (*value).to_owned()).collect(),
+        identities: identities.into(),
     });
     for alias in &record.aliases { data.records.insert(Arc::clone(&alias.key), Arc::clone(&record)); }
     true
@@ -185,15 +185,15 @@ impl NativeWatchState {
     pub(crate) fn active_output_keys(&self) -> Vec<String> { self.outputs.lock().unwrap().records.keys().map(ToString::to_string).collect() }
 
     #[cfg(test)]
-    pub(crate) fn register_output_paths(&self, paths: &[String], identities: &[&str]) {
+    pub(crate) fn register_output_paths(&self, paths: &[String], identities: &[ObjectId]) {
         register(&self.outputs, paths, identities, Registration::Relocate);
     }
 
-    pub(crate) fn remove_active_output<'a>(&self, paths: impl Iterator<Item = &'a str>, identity: &str) {
+    pub(crate) fn remove_active_output<'a>(&self, paths: impl Iterator<Item = &'a str>, identity: ObjectId) {
         let mut data = self.outputs.lock().unwrap();
         for path in paths {
             let key = watch_path_key(path);
-            if data.records.get(key.as_str()).is_some_and(|record| record.identities.iter().any(|id| id == identity)) {
+            if data.records.get(key.as_str()).is_some_and(|record| record.identities.contains(&identity)) {
                 data.records.remove(key.as_str());
             }
         }

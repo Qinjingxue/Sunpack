@@ -255,7 +255,7 @@ fn probe_reads_keep_ranges_and_generation_without_retaining_shared_blocks() {
         .unwrap();
     let error = probe.read_at(2, 4).unwrap_err();
     let fault = error.get_ref().unwrap().downcast_ref::<ReadFault>().unwrap();
-    assert_eq!(fault.code, "io_error");
+    assert!(fault.is_io_error());
     assert_eq!(fault.operation, "read_at");
     assert_eq!(fault.offset, 2);
     assert_eq!(fault.requested, 4);

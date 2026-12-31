@@ -48,7 +48,7 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     ));
     let started = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Start { exclusive: true, unpublished: &mut None }).unwrap().unwrap();
     state.apply(&started);
-    let registered = state.pending(&owner).unwrap().outputs().output_identities[&path].clone();
+    let registered = state.pending(&owner).unwrap().outputs().paths[watch_path_key(&path).as_str()].identity;
 
     // Keep the first object alive so even immediate NTFS ID reuse cannot
     // disguise a second attempt that materializes the same output name.
@@ -58,9 +58,9 @@ fn finish_binds_the_directory_that_survives_an_earlier_attempt() {
     assert_ne!(registered, current);
     let completed = state.output_operation(&owner, owner.clone(), path.clone(), OutputAction::Finish(true))
         .unwrap().unwrap();
-    assert_eq!(completed.finished_output_identity(), Some(current.as_str()));
+    assert_eq!(completed.finished_output_identity(), Some(current));
     state.apply(&completed);
-    assert_eq!(state.pending(&owner).unwrap().outputs().output_identities[&path], current);
+    assert_eq!(state.pending(&owner).unwrap().outputs().paths[watch_path_key(&path).as_str()].identity, current);
 
     fs::remove_dir(&output).unwrap();
     fs::remove_dir(&old).unwrap();
@@ -91,10 +91,10 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     operations.0.push(Operation::Output(watch_path_key(&owner), OutputChange::Start {
         task: task.clone(),
         output: container.clone(),
-        identity: "container-id".into(),
+        identity: (1, [1; 16]),
     }));
     state.apply(&operations);
-    assert!(state.pending(&owner).unwrap().outputs().active_outputs.contains(&task, &container));
+    assert!(state.pending(&owner).unwrap().outputs().paths[watch_path_key(&container).as_str()].tasks.contains(task.as_str()));
     fs::write(&journal, wal::file_header(Kind::TaskWal)).unwrap();
     let outputs = |changes: Vec<OutputChange>| NativeWatchOperations(changes.into_iter()
         .map(|change| Operation::Output(watch_path_key(&owner), change)).collect());
@@ -121,8 +121,8 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
         false, "", false,
     );
     let mut operations = outputs(vec![
-        OutputChange::Start { task: task.clone(), output: first.clone(), identity: "first-id".into() },
-        OutputChange::Start { task: task.clone(), output: second.clone(), identity: "second-id".into() },
+        OutputChange::Start { task: task.clone(), output: first.clone(), identity: (1, [2; 16]) },
+        OutputChange::Start { task: task.clone(), output: second.clone(), identity: (1, [3; 16]) },
     ]);
     operations.extend(refresh);
     append(2, operations);
@@ -132,12 +132,12 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
         state.pending(&peer).unwrap().discovery_scope.as_ref().unwrap(),
     );
     assert!(shared_scope(&state));
-    assert_eq!(state.pending(&owner).unwrap().outputs().active_outputs.values().count(), 3);
+    assert_eq!(state.pending(&owner).unwrap().outputs().uncommitted().count(), 3);
     state.capture(2).write(&snapshot).unwrap();
     let resumed = NativeWatchState::new();
     assert_eq!(resumed.load_snapshot(&snapshot).unwrap(), 2);
     assert!(shared_scope(&resumed));
-    assert_eq!(resumed.pending(&owner).unwrap().outputs().active_outputs.values().count(), 3);
+    assert_eq!(resumed.pending(&owner).unwrap().outputs().uncommitted().count(), 3);
     assert_eq!(resumed.pending(&owner).unwrap().baseline.change_usn, 7);
     append(3, outputs(vec![OutputChange::Finish {
         task: task.clone(), output: first.clone(), keep: true, identity: None,
@@ -145,51 +145,70 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     resumed.replay_segment(&journal, 2, 3).unwrap();
     let record = resumed.pending(&owner).unwrap();
     let pending = record.outputs();
-    assert!(pending.active_outputs.contains(&task, &container));
-    assert!(pending.active_outputs.contains(&task, &second));
-    assert!(!pending.active_outputs.contains(&task, &first));
-    assert!(pending.committed_roots.contains(&container));
+    assert!(pending.paths[watch_path_key(&container).as_str()].tasks.contains(task.as_str()));
+    assert!(pending.paths[watch_path_key(&second).as_str()].tasks.contains(task.as_str()));
+    assert!(!pending.paths.contains_key(watch_path_key(&first).as_str()));
+    assert!(pending.paths[watch_path_key(&container).as_str()].committed);
     assert!(!pending.completed_sources.contains(&task));
-    assert_eq!(pending.output_identities[&container], "container-id");
+    assert_eq!(pending.paths[watch_path_key(&container).as_str()].identity, (1, [1; 16]));
     // Recovery preserves the carrier holding the committed first segment,
     // but the unfinished sibling remains an independently disposable root.
-    assert_eq!(pending.active_outputs.values()
-        .filter(|output| !pending.committed_roots.contains(output)).collect::<Vec<_>>(), vec![&second]);
+    assert_eq!(pending.uncommitted().map(|(key, row)| row.path(key)).collect::<Vec<_>>(), [second.as_str()]);
     // Rollback may still discard the committed child after its active
     // reservation is retired. It must preserve the enclosing carrier.
     let rollback = resumed.output_operation(&owner, task.clone(), first.clone(), OutputAction::Finish(false))
         .unwrap().unwrap();
     resumed.apply(&rollback);
-    assert!(resumed.pending(&owner).unwrap().outputs().committed_roots.contains(&container));
+    assert!(resumed.pending(&owner).unwrap().outputs().paths[watch_path_key(&container).as_str()].committed);
     append(4, outputs(vec![OutputChange::Finish {
         task: task.clone(), output: second.clone(), keep: false, identity: None,
     }, OutputChange::Relocate {
-        source: container.clone(), leaf: container.clone(), destination: moved.clone(), identity: "moved-id".into(),
+        source: container.to_ascii_uppercase(), leaf: container.clone(), destination: moved.clone(), identity: (1, [4; 16]),
     }]));
     resumed.replay_segment(&journal, 3, 4).unwrap();
     let record = resumed.pending(&owner).unwrap();
     let pending = record.outputs();
-    assert_eq!(pending.active_outputs.iter().collect::<Vec<_>>(), vec![(&task, &moved)]);
-    assert!(pending.committed_roots.contains(&moved));
-    assert_eq!(pending.output_identities[&moved], "moved-id");
-    assert!(!pending.output_identities.contains_key(&second));
+    assert_eq!(pending.paths.len(), 1);
+    let container = &pending.paths[watch_path_key(&moved).as_str()];
+    assert!(container.committed && container.tasks.contains(task.as_str()));
+    assert_eq!(container.identity, (1, [4; 16]));
     drop(record);
     // Recovery can replay both the original and work-directory spelling.
     // Once they converge, neither task's active output may disappear.
     let work = base.join("work").to_string_lossy().into_owned();
     append(5, outputs(vec![
-        OutputChange::Start { task: moved.clone(), output: first.clone(), identity: "one".into() },
-        OutputChange::Start { task: work.clone(), output: second.clone(), identity: "two".into() },
+        OutputChange::Start { task: moved.clone(), output: first.clone(), identity: (1, [5; 16]) },
+        OutputChange::Start { task: work.clone(), output: second.clone(), identity: (1, [6; 16]) },
+        OutputChange::Start { task: work.clone(), output: first.clone(), identity: (1, [5; 16]) },
+        OutputChange::Start { task: peer.clone(), output: first.to_ascii_uppercase(), identity: (1, [5; 16]) },
         OutputChange::Relocate {
-            source: work.clone(), leaf: work, destination: moved.clone(), identity: "moved-id".into(),
+            source: work.clone(), leaf: work, destination: moved.clone(), identity: (1, [4; 16]),
         },
     ]));
     resumed.replay_segment(&journal, 4, 5).unwrap();
     let record = resumed.pending(&owner).unwrap();
     let pending = record.outputs();
-    assert!(pending.active_outputs.contains(&moved, &first));
-    assert!(pending.active_outputs.contains(&moved, &second));
+    assert_eq!(pending.active[moved.as_str()], 2);
+    assert!(pending.paths[watch_path_key(&first).as_str()].tasks.contains(moved.as_str()));
+    assert!(pending.paths[watch_path_key(&second).as_str()].tasks.contains(moved.as_str()));
     drop(record);
+    // One alias drops its claim. The other still owns the same directory,
+    // including after a second snapshot. The last finish releases it.
+    resumed.capture(5).write(&snapshot).unwrap();
+    let resumed = NativeWatchState::new();
+    resumed.load_snapshot(&snapshot).unwrap();
+    let finish = |task: &str, output: &str| OutputChange::Finish {
+        task: task.to_owned(), output: output.to_owned(), keep: false, identity: None,
+    };
+    resumed.apply(&outputs(vec![finish(&moved, &first), finish(&moved, &second)]));
+    let record = resumed.pending(&owner).unwrap();
+    let pending = record.outputs();
+    assert!(!pending.active.contains_key(moved.as_str()));
+    assert_eq!(pending.uncommitted().count(), 1);
+    assert!(pending.paths[watch_path_key(&first).as_str()].tasks.contains(peer.as_str()));
+    drop(record);
+    resumed.apply(&outputs(vec![finish(&peer, &first)]));
+    assert_eq!(resumed.pending(&owner).unwrap().outputs().uncommitted().count(), 0);
     let mut operations = NativeWatchOperations::empty();
     operations.finish_pending(&owner, None);
     operations.finish_pending(&peer, None);

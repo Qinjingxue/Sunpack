@@ -149,15 +149,13 @@ impl Scheduler {
             for directory in directories {
                 let Directory { path, identity } = directory.as_ref();
                 let current = identity_if_present(&path.to_string_lossy())?;
-                if current.as_deref() != Some(identity) {
+                if current != Some(*identity) {
                     continuation.relocate(path, None);
                     continue;
                 }
                 let event = continuation.event.as_ref().unwrap();
-                let source = Path::new(&event.path);
                 let (output, cleanup) = self.engine.finalize_directory(
                     &publication,
-                    source,
                     path.clone(),
                     self.settings.post_extract.flatten_directory_name,
                 )?;

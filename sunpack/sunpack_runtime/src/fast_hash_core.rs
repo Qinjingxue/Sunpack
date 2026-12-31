@@ -58,10 +58,21 @@ impl Hash128 {
         }
     }
 
+    pub(crate) fn digest(&self) -> [u8; 16] {
+        let mut bytes = [0; 16];
+        for (chunk, state) in bytes.chunks_exact_mut(8).zip(&self.0) {
+            chunk.copy_from_slice(&state.digest().to_be_bytes());
+        }
+        bytes
+    }
+
     pub(crate) fn hex_digest(&self) -> [u8; 32] {
+        Self::hex(self.digest())
+    }
+
+    pub(crate) fn hex(bytes: [u8; 16]) -> [u8; 32] {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut output = [0; 32];
-        let bytes = self.0.iter().flat_map(|state| state.digest().to_be_bytes());
         for (pair, byte) in output.chunks_exact_mut(2).zip(bytes) {
             pair[0] = HEX[(byte >> 4) as usize];
             pair[1] = HEX[(byte & 15) as usize];

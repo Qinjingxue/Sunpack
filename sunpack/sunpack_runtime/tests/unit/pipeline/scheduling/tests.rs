@@ -1,8 +1,10 @@
 use super::*;
 use std::time::Duration;
 
-fn single_slot() -> Arc<Scheduler> {
-    Scheduler::with_capacity(1)
+impl Scheduler {
+    pub(in crate::pipeline) fn single_slot() -> Arc<Self> {
+        Self::with_capacity(1)
+    }
 }
 
 #[test]
@@ -121,7 +123,7 @@ fn lightweight_root_does_not_initialize_stage_pool() {
 
 #[test]
 fn owned_requests_park_without_holding_host_slots() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let gate = Arc::new(Mutex::new((false, Vec::<Waker>::new())));
     let (parked, arrivals) = mpsc::channel();
     let mut joins = Vec::new();
@@ -162,7 +164,7 @@ fn owned_requests_park_without_holding_host_slots() {
 
 #[test]
 fn owned_control_wake_progresses_while_only_stage_slot_is_blocked() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let (blocked, blocked_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
     let (waiting, waiting_rx) = mpsc::channel();
@@ -206,7 +208,7 @@ fn owned_control_wake_progresses_while_only_stage_slot_is_blocked() {
 
 #[test]
 fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let (entered, entered_rx) = mpsc::channel();
     let (release, release_rx) = mpsc::channel();
     let active = scheduler.submit(1, Origin::Watch, &Cancellation::default(), |_| Box::pin(async move {
@@ -237,7 +239,7 @@ fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
 
 #[test]
 fn stage_switches_reuse_the_poll_slot_and_restore_cancellation_after_parking() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let request = Cancellation::new();
     scheduler.run(1, Origin::Watch, &request, |_| Box::pin(async {
         Stage::Preflight.enter(&request).await.unwrap();
@@ -270,7 +272,7 @@ fn stage_switches_reuse_the_poll_slot_and_restore_cancellation_after_parking() {
 
 #[test]
 fn owned_panic_cancels_and_joins_other_request_writers() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let cancel = Cancellation::new();
     let observed = Arc::new(AtomicBool::new(false));
     let finished = Arc::clone(&observed);
@@ -307,7 +309,7 @@ fn owned_panic_cancels_and_joins_other_request_writers() {
 fn parked_watch_releases_the_only_host_slot_until_its_event_arrives() {
     // No elapsed-time assumption: an external event is withheld until the
     // foreground poll has completed on the only host slot.
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let (parked, parked_rx) = mpsc::sync_channel(1);
     let event = Arc::new(Mutex::new((false, None::<Waker>)));
     let signal = Arc::clone(&event);
@@ -357,7 +359,7 @@ fn parked_watch_releases_the_only_host_slot_until_its_event_arrives() {
 fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
     // Two consumers, more items than permits: item zero cannot finish
     // until a later item runs. Nested work must not await another permit.
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let results = scheduler.run(1, Origin::Foreground, &Cancellation::default(), |spawner| {
         Box::pin(async move {
             spawner.consumers.store(2, Ordering::Release);
@@ -408,7 +410,7 @@ fn bounded_consumers_drain_past_slow_items_and_recurse_inline() {
 #[test]
 fn cancelled_batches_stop_the_tail_and_join_started_consumers() {
     for capacity in [0, 1, 2] {
-        let scheduler = single_slot();
+        let scheduler = Scheduler::single_slot();
         let cancel = Cancellation::new();
         let token = cancel.clone();
         let results = scheduler.run(1, Origin::Foreground, &cancel, |spawner| {
@@ -445,7 +447,7 @@ fn cancelled_batches_stop_the_tail_and_join_started_consumers() {
 
 #[test]
 fn control_self_wakes_do_not_starve_new_requests() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let released = Arc::new(AtomicBool::new(false));
     let gate = Arc::clone(&released);
     let (started, started_rx) = mpsc::channel();
@@ -505,7 +507,7 @@ fn stage_pool_respects_available_cores_and_allows_nested_rayon_progress() {
 
 #[test]
 fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
     let first = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
@@ -560,7 +562,7 @@ fn cleanup_precedes_background_work_after_capacity_reduction() {
 
 #[test]
 fn ready_batches_drain_in_order_after_foreground_work() {
-    let scheduler = single_slot();
+    let scheduler = Scheduler::single_slot();
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
     let first = scheduler.acquire_or_queue(0, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();

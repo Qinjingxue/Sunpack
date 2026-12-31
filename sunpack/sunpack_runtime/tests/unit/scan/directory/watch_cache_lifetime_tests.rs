@@ -169,7 +169,7 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     catalog.commit(false);
     let mut policy = scope.clone();
     policy.exclude_roots(["ignored", "cache"].map(|name| root.join(name).to_string_lossy().into_owned()).into_iter());
-    catalog.set_cursor(&policy, "root-id".into(), "volume".into(), 42, 99);
+    catalog.set_cursor(&policy, (1, [1; 16]), "volume".into(), 42, 99);
     let file_path = file.to_str().unwrap();
     let observation = catalog.observation(file_path).unwrap();
     catalog.remember_observation(file_path, observation.baseline, true);
@@ -180,8 +180,8 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     let reopened = NativeWatchCatalog::new(&state, Some(cache_path.to_owned()));
     let mut reordered = scope.clone();
     reordered.exclude_roots(["CACHE", "ignored"].map(|name| root.join(name).to_string_lossy().into_owned()).into_iter());
-    assert_eq!(reopened.cursor(&reordered, "root-id"), Some(("volume".into(), 42, 99)));
-    assert_eq!(reopened.cursor(&scope, "root-id"), None);
+    assert_eq!(reopened.cursor(&reordered, (1, [1; 16])), Some(("volume".into(), 42, 99)));
+    assert_eq!(reopened.cursor(&scope, (1, [1; 16])), None);
     let output_key = crate::path_keys::path_key(&path.to_ascii_uppercase());
     assert!(reopened.generated_under_key(&scope, &output_key));
     assert!(reopened.generated_under_key(&scope, &crate::path_keys::path_key(file_path)));
@@ -318,9 +318,9 @@ fn recursive_manifest_projects_relative_files_and_filters_lossy_collisions() {
     let (inventory, excluded) = NativeWorkerManifest::from_parts(files.into(), false, 91)
         .partial_inventory(r"\\?\C:\output\", true, true);
     assert_eq!(excluded, [r"\\?\C:\output\dir\failed"]);
-    let (filtered, raw) = inventory.unwrap().build_directory_snapshots(&NativeDirectoryScanOptions {
+    let (OutputSnapshot { filtered, raw, .. }, _) = inventory.unwrap().into_snapshot(&NativeDirectoryScanOptions {
         probe_plain: false, size_range: Some(NumericBounds { min: 10, max: 10 }), ..Default::default()
-    }).unwrap();
+    });
     assert_eq!(raw.rows().len(), 6);
     assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5]);
     assert_eq!(filtered.table.paths[4], r"\\?\C:\output\dir\kept�");
@@ -364,12 +364,12 @@ fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
     let total = files.iter().map(|file| file.size).sum();
     let inventory = NativeWorkerManifest::from_parts(files.into(), true, total)
         .into_output_stats(r"C:\out", true).unwrap().inventory.unwrap();
-    let (filtered, raw) = inventory.build_directory_snapshots(&NativeDirectoryScanOptions {
+    let (OutputSnapshot { filtered, raw, .. }, _) = inventory.into_snapshot(&NativeDirectoryScanOptions {
         probe_plain: false,
         size_range: Some(NumericBounds { min: 100, max: 100 }),
         mtime_range: Some(NumericBounds { min: 2, max: 2 }),
         ..Default::default()
-    }).unwrap();
+    });
     // Keep the directory, all three ZIP numbering schemes and the short
     // 7z part. A RAR part with the same stem has no matching anchor.
     assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5, 6, 7, 9, 10]);

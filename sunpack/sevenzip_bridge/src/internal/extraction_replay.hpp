@@ -144,7 +144,8 @@ struct ExtractionReplay : VolumeReadUncertainty {
     std::vector<std::size_t> screened_candidates;
     bool password_probe_done = false;
     bool volume_output_started = false;
-    bool candidates_started = false, candidate_output_owned = false, candidate_discard_pending = false;
+    std::optional<bool> candidate_output_owned;
+    bool candidate_discard_pending = false;
     bool candidate_decoder_uncertain = false;
     void clear_output() noexcept {
         files.clear(); directories.reset(); handler.fill(0);

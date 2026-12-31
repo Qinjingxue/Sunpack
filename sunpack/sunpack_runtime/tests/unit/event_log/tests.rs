@@ -308,6 +308,18 @@ fn completed_families_leave_no_resident_history_or_aliases() {
     projection.release("next", None);
     assert!(projection.aliases.is_empty() && projection.retiring.is_empty() && projection.owner_tasks.is_empty());
 
+    // A waiting peer can temporarily use a live head as a middle volume.
+    // Reclaiming the original head must retire aliases no longer in its group.
+    projection.apply(TaskEvent::claim("retry", first, &[first, sibling]));
+    let other = "C:/other.zip";
+    let mut waiting = TaskEvent::claim("", other, &[other, first]);
+    waiting.event = TaskKind::SuspendedMissingVolume;
+    projection.apply(waiting);
+    projection.apply(TaskEvent::claim("retry", first, &[first]));
+    projection.release("retry", None);
+    projection.clear_blocker(other);
+    assert!(projection.tasks.is_empty() && projection.aliases.is_empty() && projection.owner_tasks.is_empty());
+
     // A discovery failure before claim never creates an outstanding route.
     assert!(projection.apply(TaskEvent::fixture(TaskKind::FailedTerminal, "failed-discovery", "C:/unclaimed.zip")).is_some());
     assert!(projection.aliases.is_empty() && projection.retiring.is_empty() && projection.owner_tasks.is_empty());

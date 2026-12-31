@@ -612,11 +612,9 @@ impl NativeEmbeddedBatch {
                     }
                     let views = by_table.get_or_insert_with(|| {
                         use crate::collections::SmallOrderedSet;
-                        let mut views = HashMap::new();
+                        let mut views = HashMap::<_, SmallOrderedSet<_>>::new();
                         for (source, snapshot) in sources.iter().enumerate() {
-                            views.entry(Arc::as_ptr(&snapshot.table))
-                                .and_modify(|ids: &mut SmallOrderedSet<_>| ids.insert(source))
-                                .or_insert(SmallOrderedSet::One(source));
+                            views.entry(Arc::as_ptr(&snapshot.table)).or_default().insert(source);
                         }
                         views
                     });

@@ -673,7 +673,7 @@ impl PhysicalFileGeneration {
             u64::from_le_bytes(id[8..].try_into().unwrap()), self.write_time as u64]
     }
 
-    pub(crate) fn object_id(&self) -> (u64, [u8; 16]) {
+    pub(crate) fn object_id(&self) -> crate::filesystem::ObjectId {
         (self.volume, self.file_id)
     }
 
@@ -1095,10 +1095,7 @@ impl CacheShard {
         debug_assert!(!self.entries.contains_key(&key));
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.by_source
-            .entry(key.source_id)
-            .and_modify(|indices| indices.insert(key.index))
-            .or_insert(SmallOrderedSet::One(key.index));
+        self.by_source.entry(key.source_id).or_default().insert(key.index);
         self.entries.insert(
             key,
             CacheEntry {
@@ -1130,7 +1127,7 @@ impl CacheShard {
 
         if !source_removed {
             let indices = self.by_source.get_mut(&key.source_id).expect("tracked cache source");
-            if indices.remove(&key.index) {
+            if indices.remove_last(&key.index) {
                 self.by_source.remove(&key.source_id);
             }
         }
@@ -1458,7 +1455,7 @@ pub(crate) fn physical_file_generation_from_metadata(
     })
 }
 
-pub(crate) fn windows_file_id(file: &File) -> io::Result<(u64, [u8; 16])> {
+pub(crate) fn windows_file_id(file: &File) -> io::Result<crate::filesystem::ObjectId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandleEx, FileIdInfo, FILE_ID_INFO};
     let mut id = FILE_ID_INFO::default();

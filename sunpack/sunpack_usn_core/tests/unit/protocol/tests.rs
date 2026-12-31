@@ -2,20 +2,18 @@ use super::*;
 
 #[test]
 fn fixed_request_roundtrip_preserves_journal_query_fields() {
-    let file_id = 0x1234u128.to_le_bytes();
-    let request = Request {
-        opcode: Opcode::ReadChangeReasons,
-        request_id: 42,
-        previous_usn: 100,
-        current_usn: 101,
-        file_id,
-        file_id_len: 8,
-        volume_guid: r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
-    };
-    assert_eq!(
-        Request::decode(&request.encode().unwrap()).unwrap(),
-        request
-    );
+    let file_id = ((7u128 << 64) | 0x1234).to_le_bytes();
+    for file_id in [&file_id[..8], &file_id[..]] {
+        let request = Request {
+            opcode: Opcode::ReadChangeReasons,
+            request_id: 42,
+            previous_usn: 100,
+            current_usn: 101,
+            file_id,
+            volume_guid: r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+        };
+        assert_eq!(Request::decode(&request.encode().unwrap()).unwrap(), request);
+    }
 }
 
 #[test]

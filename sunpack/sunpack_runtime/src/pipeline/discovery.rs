@@ -12,7 +12,7 @@ use crate::password::rar::resolve_embedded_rar_boundaries;
 use crate::path_keys::{component_root, path_ancestors, path_components, path_key, path_key_into};
 use crate::scan::directory::{
     classify_scan_targets, filesystem_logical_name, walk_reachable_keys, NativeDirectoryScanOptions,
-    NativeDirectorySnapshot, NativeOutputInventory, NativeWatchCatalog,
+    NativeDirectorySnapshot, NativeWatchCatalog, OutputSnapshot,
 };
 use crate::scan::discovery::{
     Candidate, EmbeddedAdmission, EmbeddedPageRow, EmbeddedVolumeOutcome, FileTargets, NativeCandidateTable,
@@ -662,36 +662,7 @@ fn suppress_prepared_continuations(prepared: &[Task], tasks: &mut Vec<Task>) {
     });
 }
 
-/// The filtered/raw output snapshot is cheap preparation, not archive discovery.
-/// Own it across the prompt so the worker manifest can be dropped before waiting.
-pub(super) struct OutputDiscovery {
-    root: String,
-    filtered: NativeDirectorySnapshot,
-    raw: NativeDirectorySnapshot,
-}
-
-impl OutputDiscovery {
-    pub(super) fn prepare(
-        inventory: NativeOutputInventory,
-        options: &NativeDirectoryScanOptions,
-    ) -> io::Result<Self> {
-        let root = inventory.root().to_owned();
-        let (filtered, raw) = inventory.build_directory_snapshots(options)?;
-        Ok(Self {
-            root,
-            filtered,
-            raw,
-        })
-    }
-
-    pub(super) fn has_files(&self) -> bool {
-        self.filtered.records().any(|(_, is_dir, _, _)| !is_dir)
-    }
-
-    pub(super) fn scan_errors(&self) -> Vec<DirectoryReadError> {
-        self.filtered.scan_errors()
-    }
-
+impl OutputSnapshot {
     fn authorize(root: String, raw: NativeDirectorySnapshot, request: &Request, result: &mut Discovered) {
         let policy = request.config.recursive_authorization;
         if policy.enabled && !result.tasks.is_empty() {

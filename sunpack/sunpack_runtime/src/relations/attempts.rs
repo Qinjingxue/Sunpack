@@ -76,21 +76,14 @@ impl Layouts {
             number.hash(&mut hash);
             Arc::as_ptr(domain).hash(&mut hash);
         }
-        let index = self.rows.len();
-        match self.by_hash.entry(hash.finish()) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(SmallOrderedSet::One(index));
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                if entry.get().iter().any(|&index| {
-                    let row = &self.rows[index];
-                    row.minimum_slots == minimum_slots && row.slots == slots
-                }) {
-                    return;
-                }
-                entry.get_mut().insert(index);
-            }
+        let indices = self.by_hash.entry(hash.finish()).or_default();
+        if indices.iter().any(|&index| {
+            let row = &self.rows[index];
+            row.minimum_slots == minimum_slots && row.slots == slots
+        }) {
+            return;
         }
+        indices.insert(self.rows.len());
         self.rows.push(AttemptLayout { slots, minimum_slots });
     }
 }

@@ -13,7 +13,7 @@ flate2 = "1.0"
 crc32fast = "1.4"
 encoding_rs = "0.8"
 hmac = "0.12"
-lzma-rust2 = "0.16"
+lzma-rust2 = { version = "0.19", default-features = false, features = ["std", "optimization"] }
 memchr = "2.7"
 regex = "1.11"
 regex-automata = "0.4"
@@ -21,7 +21,7 @@ regex-syntax = "0.8"
 rayon = "1.10"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
-sevenz-rust2 = { version = "0.21", default-features = false, features = ["aes256", "compress"] }
+sevenz-rust2 = { version = "0.21", default-features = false, features = ["aes256"] }
 sha1 = { version = "0.10", features = ["compress"] }
 sha2 = { version = "0.10", features = ["compress"] }
 sha2_11 = { package = "sha2", version = "0.11" }
@@ -45,6 +45,7 @@ windows-sys = { version = "0.61.2", features = [
 
 [dev-dependencies]
 pbkdf2 = "0.12"
+sevenz-rust2 = { version = "0.21", default-features = false, features = ["compress"] }
 
 [build-dependencies]
 cc = "1"

@@ -10,7 +10,7 @@ use crate::io::cancellation::{cancelled_io, Cancellation};
 use crate::scan::worker_event::{NativeWorkerManifestChunks, WorkerEvent, WorkerFrame, WorkerResult};
 use crate::scan::worker_wire::{encode_worker_frame, small_request, write_request, NativeWorkerFrameDecoder};
 use serde::{Serialize, Serializer};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::poll_fn;
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -92,7 +92,7 @@ struct State {
     pid: u32,
     owner: Option<JoinHandle<()>>,
     jobs: HashMap<String, Job>,
-    parked: VecDeque<(String, Arc<Mailbox>)>,
+    parked: BTreeMap<u64, (String, Arc<Mailbox>)>,
     ready: bool,
     thread_capacity: usize,
     startup_mode: Option<ProcessMode>,
@@ -341,7 +341,8 @@ struct Updates {
     progress: Option<Progress>,
     resources: Option<ResourceWait>,
     result: Option<io::Result<Box<WorkerResult>>>,
-    retry_granted: bool,
+    // A rejected job can retry as soon as it leaves the parked queue.
+    parked: Option<u64>,
     cancel_requested: bool,
     waker: Option<Waker>,
 }
@@ -582,7 +583,10 @@ impl Process {
                 };
                 if let Err(error) = sent {
                     let mut state = self.shared.state.lock().unwrap();
-                    if state.take_job(job_id).is_some() && retry {
+                    // A cancelled chunked write can be the last outstanding
+                    // submission even on its first attempt. No native completion
+                    // will arrive to wake a rejected sibling in that case.
+                    if state.take_job(job_id).is_some() && (retry || state.jobs.is_empty()) {
                         state.grant_retry();
                     }
                     return Err(error);
@@ -859,24 +863,22 @@ impl Shared {
     ) -> Poll<io::Result<()>> {
         let mut updates = mailbox.updates.lock().unwrap();
         if let Err(error) = cancellation.check_io() {
+            let parked = updates.parked;
             drop(updates);
             let mut state = self.state.lock().unwrap();
             if state.take_job(job_id).is_some() {
                 // No bytes have been sent for the reserved attempt. Pass its
                 // slot to the next waiter without waiting for native completion.
                 state.grant_retry();
-            } else {
-                state.parked.retain(|(id, _)| id != job_id);
-                if state.parked.capacity() > 256 {
-                    crate::collections::trim_deque(&mut state.parked);
-                }
+            } else if let Some(ticket) = parked {
+                state.parked.remove(&ticket);
             }
             return Poll::Ready(Err(error));
         }
         if let Some(result) = updates.result.take() {
             return Poll::Ready(result.map(|_| ()));
         }
-        if std::mem::take(&mut updates.retry_granted) {
+        if updates.parked.is_none() {
             Poll::Ready(Ok(()))
         } else {
             updates.waker = Some(cx.waker().clone());
@@ -955,7 +957,12 @@ impl Shared {
                     ))
                 });
                 if result.as_ref().is_ok_and(|frame| rejected(frame)) {
-                    state.parked.push_back((job_id, Arc::clone(&job.mailbox)));
+                    // A cancellation storm must not rescan every other parked
+                    // request while holding the worker's dispatch lock.
+                    let ticket = state.next_waiter;
+                    state.next_waiter += 1;
+                    job.mailbox.updates.lock().unwrap().parked = Some(ticket);
+                    state.parked.insert(ticket, (job_id, Arc::clone(&job.mailbox)));
                     // A completion may have arrived between submission and
                     // rejection. Claim it once, including if other jobs are
                     // paused and cannot produce a second completion.
@@ -1043,7 +1050,7 @@ impl Shared {
             for job in jobs.values() {
                 job.mailbox.update(|updates| updates.result = Some(Err(exit.error())));
             }
-            for (_, mailbox) in &parked {
+            for (_, mailbox) in parked.values() {
                 mailbox.update(|updates| updates.result = Some(Err(exit.error())));
             }
             for write in &writes {
@@ -1115,13 +1122,10 @@ impl State {
     }
 
     fn grant_retry(&mut self) -> bool {
-        if let Some((id, mailbox)) = self.parked.pop_front() {
-            if self.parked.capacity() > 256 {
-                crate::collections::trim_deque(&mut self.parked);
-            }
+        if let Some((_, (id, mailbox))) = self.parked.pop_first() {
             let job = Job::new(Arc::clone(&mailbox), self.completion_epoch);
             self.jobs.insert(id, job);
-            mailbox.update(|updates| updates.retry_granted = true);
+            mailbox.update(|updates| updates.parked = None);
             true
         } else {
             false
@@ -1268,15 +1272,7 @@ impl Process {
     // pipe writes, without needing the separately built native worker binary.
     pub(super) fn with_test_input(input: impl Write + Send + 'static) -> Arc<Self> {
         let shared = Arc::new(Shared::default());
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .arg("--list")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        child.wait().unwrap();
-        let child = Arc::new(Mutex::new(ChildState::Running(child)));
+        let child = Arc::new(Mutex::new(ChildState::Exited(None)));
         let owner = Arc::clone(&shared);
         let owner_child = Arc::clone(&child);
         let writer = thread::spawn(move || {

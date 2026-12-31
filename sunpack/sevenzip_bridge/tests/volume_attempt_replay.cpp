@@ -118,8 +118,6 @@ void check_chunked_request(const std::filesystem::path& archive) {
         wire::key("entry_path") + wire::text(path) +
         wire::key("open_mode") + wire::text("named_volumes") +
         wire::key("format_hint") + wire::text("zip") +
-        wire::key("parts") + wire::array() + part(1, "one") + wire::end() +
-        part(2, "two") + wire::key("start") + wire::number(40) + wire::end() + wire::end() +
         wire::key("volume_attempts") + wire::object() +
         wire::key("sources") + wire::array() + extent(0, 40) + extent(40, std::filesystem::file_size(archive)) + wire::end() +
         wire::key("layouts") + wire::array() + wire::object() +
@@ -146,6 +144,12 @@ void check_chunked_request(const std::filesystem::path& archive) {
     for (std::size_t offset = 0; offset < payload.size(); offset += 3) {
         fragment(payload.substr(offset, 3), offset + 3 < payload.size());
     }
+    fragment(wire::object() + wire::key("archive_input") + wire::object() +
+        wire::key("entry_path") + wire::text(path) +
+        wire::key("open_mode") + wire::text("named_volumes") +
+        wire::key("parts") + wire::array() + part(1, "one") + wire::end() +
+        part(2, "two") + wire::key("start") + wire::number(40) + wire::end() +
+        part(4, "four") + wire::end() + wire::end() + wire::end() + wire::end(), false);
     fragment(wire::object() + wire::key("worker_command") + wire::text("shutdown") + wire::end(), false);
 
     std::istringstream input(std::move(frames));
@@ -167,11 +171,13 @@ void check_chunked_request(const std::filesystem::path& archive) {
             request.verified_password && request.verified_password->empty() &&
             request.password_candidates == std::vector<std::wstring>{L"\u8def"},
             "chunk boundary corrupted the request");
-    const auto& archive_input = request.archive_input;
-    require(archive_input.part_paths.empty() && archive_input.ranges.size() == 2 &&
+    require(reader.start(), "missing fixed-volume request");
+    const auto archive_input = read_message(reader).request.archive_input;
+    require(archive_input.validation_error.empty() && archive_input.missing_volume_number == 3 &&
+            archive_input.part_paths.empty() && archive_input.ranges.size() == 2 &&
             archive_input.ranges[0].path == archive.wstring() && archive_input.ranges[0].start == 0 &&
             archive_input.ranges[1].start == 40 && archive_input.canonical_names == std::vector<std::wstring>{L"one", L"two"},
-            "the first sliced volume displaced an earlier whole-file part");
+            "fixed-volume input did not retain exactly the contiguous whole-file and sliced prefix");
     require(reader.start() && read_message(reader).command == "shutdown" && !reader.start(),
         "chunked request consumed the following control frame");
 }
@@ -361,7 +367,7 @@ void last_password_extracts_into_existing_destination(const std::filesystem::pat
     request.archive_input.format_hint = L"zip";
     const auto outcome = run_fixture_request(request);
     require(outcome.code == 0 && replay.screened_candidates == std::vector<std::size_t>{1} &&
-        replay.candidate_index == 1 && !replay.candidates_started,
+        replay.candidate_index == 1 && !replay.candidate_output_owned.has_value(),
         "the last password repeated read-only confirmation before extraction");
     require(outcome.response.find(wire::key("verified_manifest")) == std::string::npos,
         "existing output returned a manifest that excludes preexisting files");
@@ -565,6 +571,13 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
     bytes.replace(bytes.size() - 6, 4, encoded);
     { std::ofstream file(carrier, std::ios::binary); file.write(bytes.data(), bytes.size()); }
     const auto middle = directory + padding;
+
+    // No hint lets the same handler appear in both Open passes. Once it
+    // produces output, an unsupported codec must not duplicate that output.
+    const auto extraction = extract_archive(carrier.wstring(), {}, {}, L"", L"",
+        (carrier.parent_path() / L"unsupported").wstring(), L"", std::make_shared<AsyncFileWriter>());
+    require(extraction.unsupported_method && extraction.output_trace.items.size() == 1,
+        "signature fallback extracted an unsupported member a second time");
 
     WorkerRequest request;
     request.password_candidates = {L"candidate one", L"candidate two"};

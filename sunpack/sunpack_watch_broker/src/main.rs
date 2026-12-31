@@ -342,25 +342,25 @@ fn request_shape_is_valid(request: &Request<'_>) -> bool {
     match request.opcode {
         Opcode::Hello => {
             request.volume_guid.is_empty()
-                && request.file_id_len == 0
+                && request.file_id.is_empty()
                 && request.previous_usn == 0
                 && request.current_usn == 0
         }
         Opcode::ProbeVolume => {
             !request.volume_guid.is_empty()
-                && request.file_id_len == 0
+                && request.file_id.is_empty()
                 && request.previous_usn == 0
                 && request.current_usn == 0
         }
         Opcode::ReadChangeReasons => {
             !request.volume_guid.is_empty()
-                && matches!(request.file_id_len, 8 | 16)
+                && matches!(request.file_id.len(), 8 | FILE_ID_BYTES)
                 && request.previous_usn > 0
                 && request.current_usn > request.previous_usn
         }
         Opcode::ReadDirectoriesChanges => {
             !request.volume_guid.is_empty()
-                && request.file_id_len == 0
+                && request.file_id.is_empty()
                 && request.previous_usn >= 0
                 && request.current_usn > request.previous_usn
         }
@@ -578,8 +578,7 @@ fn handle_request(
             }
             Opcode::ReadChangeReasons => {
                 let (journal_id, reasons) = reader.read_change_reasons(
-                    &request.file_id,
-                    request.file_id_len,
+                    request.file_id,
                     request.previous_usn,
                     request.current_usn,
                 )?;
@@ -617,7 +616,7 @@ fn handle_request(
         } else if error.raw_os_error().is_some() {
             Status::JournalUnavailable
         } else if error.kind() == io::ErrorKind::Unsupported {
-            Status::ScanLimit
+            Status::Unsupported
         } else {
             Status::InternalError
         };

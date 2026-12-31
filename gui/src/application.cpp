@@ -63,8 +63,20 @@ constexpr unsigned Runtime = 64;
 using Clock=std::chrono::steady_clock;
 using motion::VisualBatch;
 struct ReadRetry {
-    unsigned attempts=0;
-    Clock::time_point due=Clock::time_point::max();
+    unsigned delay_ms=0;
+    Clock::time_point due;
+
+    static bool conflict(DWORD code) {
+        return code==ERROR_SHARING_VIOLATION || code==ERROR_LOCK_VIOLATION;
+    }
+    // Unlocking a file need not generate another change notification.
+    // Only an observed conflict arms a timer. Keep longer conflicts visible
+    // and recoverable without holding back the first frame indefinitely.
+    void schedule() {
+        delay_ms=delay_ms?std::min(delay_ms*4,1000u):5;
+        due=Clock::now()+std::chrono::milliseconds(delay_ms);
+    }
+    bool settling() const { return delay_ms<=80; }
 };
 UiThemeMode system_theme() {
     DWORD light=1, size=sizeof(light);
@@ -1224,16 +1236,6 @@ void Application::work() {
         uint64_t task_revision=0;
         std::map<unsigned,ReadRetry> retries;
         bool initial_load_complete=false;
-        auto retry_io=[&](unsigned bit,const WinError& error) {
-            if(error.code!=ERROR_SHARING_VIOLATION && error.code!=ERROR_LOCK_VIOLATION && error.code!=ERROR_FILE_NOT_FOUND && error.code!=ERROR_PATH_NOT_FOUND) return false;
-            auto& retry=retries[bit];
-            // A rename notification can precede the writer releasing its sharing lock.
-            // Bounded one-shot deadlines exist only after an observed I/O failure.
-            constexpr unsigned delays[]={5,20,80};
-            if(retry.attempts>=std::size(delays)) return false;
-            retry.due=Clock::now()+std::chrono::milliseconds(delays[retry.attempts++]);
-            return true;
-        };
         for(;;) {
             unsigned flags; std::deque<Command> commands; uint64_t query_generation; bool tasks_visible;
             {
@@ -1247,10 +1249,7 @@ void Application::work() {
                 flags=dirty_; dirty_=0; commands.swap(commands_); query_generation=task_query_generation_.load();
                 tasks_visible=tasks_visible_.load(std::memory_order_relaxed);
             }
-            for(auto& retry:retries) {
-                if(flags&retry.first) { retry.second=ReadRetry{}; }
-                else if(retry.second.due<=Clock::now()) { flags|=retry.first; retry.second.due=Clock::time_point::max(); }
-            }
+            for(const auto& [bit,retry]:retries) if(retry.due<=Clock::now()) flags|=bit;
             bool tasks_changed=false,passwords_changed=false,roots_changed=false;
             bool language_changed=first_update;
             bool task_page_requested=false;
@@ -1385,11 +1384,13 @@ void Application::work() {
                     errors.erase(file);
                     retries.erase(bit);
                 } catch(const WinError& e) {
-                    // Retain the displayed snapshot while a replacement can still settle.
-                    if(retry_io(bit,e)) return;
-                    retries.erase(bit);
+                    if(ReadRetry::conflict(e.code)) {
+                        auto& retry=retries[bit];
+                        retry.schedule();
+                        if(retry.settling()) return;
+                    } else retries.erase(bit);
                     if(bit==Roots && (e.code==ERROR_FILE_NOT_FOUND || e.code==ERROR_PATH_NOT_FOUND)) {
-                        apply(std::string()); previous.clear(); loaded=true; errors.erase(file);
+                        apply(std::string()); std::string().swap(previous); loaded=true; errors.erase(file);
                     } else errors[file]=Diagnostic::from(e);
                 }
                 catch(const std::exception& e) { retries.erase(bit); errors[file]=Diagnostic::from(e); }
@@ -1432,18 +1433,19 @@ void Application::work() {
                 log.set_path(log_dir/"events.json"); flags|=Log; tasks_changed=true;
                 task_window={""}; task_cursor.clear(); task_window_reset=true;
             }
-            bool rebuild_log=false, log_unavailable=false;
+            bool rebuild_log=false, log_unavailable=tasks_visible && !(flags&Log) && retries.count(Log);
             auto log_error=[&](const std::exception& error) {
                 log_unavailable=true;
                 const auto* io=dynamic_cast<const WinError*>(&error);
-                if(io && (io->code==ERROR_SHARING_VIOLATION || io->code==ERROR_LOCK_VIOLATION ||
-                    io->code==ERROR_FILE_NOT_FOUND || io->code==ERROR_PATH_NOT_FOUND)) {
-                    // Rename notifications may precede release of the writer's
-                    // sharing lock. No further notification is guaranteed then.
-                    // Retry that observed conflict, without a failure limit;
-                    // unpublished/missing files still wait for file events.
-                    if(io->code==ERROR_SHARING_VIOLATION || io->code==ERROR_LOCK_VIOLATION)
-                        retries[Log].due=Clock::now()+std::chrono::milliseconds(20);
+                if(io && ReadRetry::conflict(io->code)) {
+                    auto& retry=retries[Log];
+                    retry.schedule();
+                    task_query_pending=true;
+                    if(!retry.settling()) errors["events.json"]=Diagnostic::from(error);
+                    return;
+                }
+                retries.erase(Log);
+                if(io && (io->code==ERROR_FILE_NOT_FOUND || io->code==ERROR_PATH_NOT_FOUND)) {
                     task_query_pending=true;
                     errors.erase("events.json");
                     return;
@@ -1454,10 +1456,9 @@ void Application::work() {
             // the directory observer. A publication conflict still forces refresh.
             // The watcher keeps the subscription while tasks are hidden.
             // Returning to the tab refreshes the latest manifest once.
-            if(tasks_visible && ((flags&Log) || task_query_pending)) {
+            if(tasks_visible && !log_unavailable && ((flags&Log) || task_query_pending)) {
                 try {
                     bool refreshed=log.refresh();
-                    retries.erase(Log);
                     if(refreshed) ++task_revision;
                     task_window_dirty|=refreshed;
                     tasks_changed|=refreshed || task_query_pending;
@@ -1501,6 +1502,7 @@ void Application::work() {
                 } catch(const std::exception& e) { log_error(e); }
                 log.cancelled={};
             }
+            if(!log_unavailable) retries.erase(Log);
             if(rebuild_log) {
                 task_query_pending=true;
                 task_cursor.clear();
@@ -1546,7 +1548,7 @@ void Application::work() {
             }
             // Reveal the first snapshot once observed transient reads settle.
             if(!initial_load_complete) {
-                initial_load_complete=std::none_of(retries.begin(),retries.end(),[](const auto& retry){return retry.second.due!=Clock::time_point::max();});
+                initial_load_complete=std::none_of(retries.begin(),retries.end(),[](const auto& retry){return retry.second.settling();});
                 if(first_update || initial_load_complete) patch["ready"]=initial_load_complete;
             }
             first_update=false;

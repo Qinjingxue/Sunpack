@@ -1,4 +1,4 @@
-use super::super::{scheduling::Scheduler, Origin};
+use super::super::{scheduling::{Scheduler, Stage}, Origin};
 use super::*;
 use crate::scan::worker_wire::decode_request;
 use serde_json::{json, Value};
@@ -136,6 +136,7 @@ fn foreground(
     let task = thread::spawn(move || {
         scheduler.run(request, Origin::Foreground, &Cancellation::new(), |_| {
             Box::pin(async move {
+                Stage::Work.enter(&Cancellation::default()).await.unwrap();
                 done.send(()).unwrap();
             })
         });
@@ -156,6 +157,7 @@ fn readiness(
     let task = thread::spawn(move || {
         scheduler.run(id, Origin::Watch, &cancel, |_| {
             Box::pin(async {
+                Stage::Work.enter(&cancel).await?;
                 let mut ready = Box::pin(process.ready(&cancel));
                 let mut pending = Some(pending);
                 poll_fn(|cx| {
@@ -179,8 +181,7 @@ fn slow_ready_shares_waiters_cancellation_and_startup_mode_without_host_slots() 
     // readiness wake fan-out and cancellation losing sibling wakes.
     // One gated handshake also covers desired-mode reconciliation/refusal.
     let timeout = Duration::from_secs(10);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let scheduler = pool.install(Scheduler::new);
+    let scheduler = Scheduler::single_slot();
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let (entered, writing) = mpsc::sync_channel(1);
     let (release, released) = mpsc::channel();
@@ -303,7 +304,7 @@ fn last_startup_cancellation_releases_a_waiting_mode_setter() {
     // A mode setter is not a worker borrower. Counting it as one keeps a
     // never-ready worker alive after every actual request has cancelled.
     let timeout = Duration::from_secs(10);
-    let scheduler = Scheduler::new();
+    let scheduler = Scheduler::single_slot();
     let process = Process::with_test_input(Vec::new());
     {
         let mut state = process.shared.state.lock().unwrap();
@@ -342,8 +343,7 @@ fn slow_spawn_failure_wakes_all_and_abandoned_owner_reaps_after_drop() {
     // A fake ready event cannot detect blocking Command::spawn, a consumed
     // startup error, or teardown missing a child that did not exist yet.
     let timeout = Duration::from_secs(10);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let scheduler = pool.install(Scheduler::new);
+    let scheduler = Scheduler::single_slot();
     let (entered, spawning) = mpsc::channel();
     let (release, released) = mpsc::channel();
     let (published, process_rx) = mpsc::channel();
@@ -351,6 +351,7 @@ fn slow_spawn_failure_wakes_all_and_abandoned_owner_reaps_after_drop() {
     let starter = thread::spawn(move || {
         starter_scheduler.run(1, Origin::Watch, &Cancellation::new(), |_| {
             Box::pin(async move {
+                Stage::Work.enter(&Cancellation::default()).await?;
                 let process = Process::with_test_start(move || {
                     entered.send(()).unwrap();
                     released.recv().unwrap();
@@ -437,9 +438,13 @@ fn stdin_first_worker_death_keeps_worker_lost() {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> { Err(io::ErrorKind::BrokenPipe.into()) }
         fn flush(&mut self) -> io::Result<()> { Ok(()) }
     }
-    // This fixture owns a real, already-reaped child and only an stdin
-    // dispatcher, so stdout cannot win publication and hide the regression.
+    // A real process handle is needed only here. Keep stdout out of the
+    // race to verify that stdin publishes the reaped exit status.
     let process = Process::with_test_input(ClosedPipe);
+    let mut child = Command::new(std::env::current_exe().unwrap()).arg("--list")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    child.wait().unwrap();
+    *process.child.lock().unwrap() = ChildState::Running(child);
     let mailbox = register(&process.shared, "admitted");
     let write = process.shared.send(Arc::new(vec![1]));
     let error = write.wait_blocking().unwrap_err();
@@ -508,11 +513,7 @@ fn blocked_submit_and_cancel_release_the_only_host_slot_and_drain_in_order() {
     // Unlike a mailbox-only test, exercise Process::submit and its cancel
     // path on a real one-slot Scheduler. Neither pipe write is released
     // until an independent foreground request has had a chance to run.
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let scheduler = pool.install(Scheduler::new);
+    let scheduler = Scheduler::single_slot();
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let (entered, writing) = mpsc::sync_channel(2);
     let (release, released) = mpsc::channel();
@@ -538,9 +539,12 @@ fn blocked_submit_and_cancel_release_the_only_host_slot_and_drain_in_order() {
     let (completed, completion) = mpsc::channel();
     let watch = thread::spawn(move || {
         let result = watch_scheduler.run(1, Origin::Watch, &watch_cancel, |_| {
-            Box::pin(watch_process.submit_payload(
-                "slow", payload, &watch_cancel, WorkerUpdates::None, |_| {},
-            ))
+            Box::pin(async {
+                Stage::Work.enter(&watch_cancel).await?;
+                watch_process.submit_payload(
+                    "slow", payload, &watch_cancel, WorkerUpdates::None, |_| {},
+                ).await
+            })
         });
         completed.send(result.is_ok()).unwrap();
         result
@@ -740,29 +744,34 @@ fn each_completion_grants_one_retry_and_cancellation_passes_its_slot() {
     let shared = Shared::default();
     register(&shared, "active");
     let first = register(&shared, "first");
+    let withdrawn = register(&shared, "withdrawn");
     let second = register(&shared, "second");
     let third = register(&shared, "third");
-    for (id, mailbox) in [("first", &first), ("second", &second), ("third", &third)] {
+    for (id, mailbox) in [("first", &first), ("withdrawn", &withdrawn), ("second", &second), ("third", &third)] {
         finish(&shared, id, true);
         take_rejection(mailbox);
-        assert!(!mailbox.updates.lock().unwrap().retry_granted);
+        assert!(mailbox.updates.lock().unwrap().parked.is_some());
     }
-
-    finish(&shared, "active", false);
-    assert!(first.updates.lock().unwrap().retry_granted);
-    assert!(!second.updates.lock().unwrap().retry_granted);
-    assert!(!third.updates.lock().unwrap().retry_granted);
 
     let cancelled = Cancellation::new();
     cancelled.cancel();
+    let lifetime = Arc::downgrade(&withdrawn);
+    assert!(take_retry(&shared, "withdrawn", &withdrawn, &cancelled).is_err());
+    drop(withdrawn);
+    assert!(lifetime.upgrade().is_none());
+    finish(&shared, "active", false);
+    assert!(first.updates.lock().unwrap().parked.is_none());
+    assert!(second.updates.lock().unwrap().parked.is_some());
+    assert!(third.updates.lock().unwrap().parked.is_some());
+
     assert_eq!(
         take_retry(&shared, "first", &first, &cancelled)
             .unwrap_err()
             .kind(),
         io::ErrorKind::Other,
     );
-    assert!(second.updates.lock().unwrap().retry_granted);
-    assert!(!third.updates.lock().unwrap().retry_granted);
+    assert!(second.updates.lock().unwrap().parked.is_none());
+    assert!(third.updates.lock().unwrap().parked.is_some());
 
     shared.fail("worker exited".into(), io::ErrorKind::BrokenPipe);
     for (id, mailbox) in [("second", &second), ("third", &third)] {
@@ -784,7 +793,6 @@ fn rejection_retries_immediately_when_no_other_job_can_finish() {
     mailbox.updates.lock().unwrap().retry_payload = Some(InputPayload::Frame(bytes));
     finish(&shared, "retry", true);
     take_rejection(&mailbox);
-    assert!(mailbox.updates.lock().unwrap().retry_granted);
     take_retry(&shared, "retry", &mailbox, &Cancellation::new()).unwrap();
     assert!(payload_lifetime.upgrade().is_some());
 
@@ -803,6 +811,26 @@ fn rejection_retries_immediately_when_no_other_job_can_finish() {
         .take()
         .unwrap()
         .is_ok());
+
+    // A chunked write was registered before rejection but cancelled
+    // before admission. Its failed write is the last possible wake.
+    let process = Process { child: Arc::default(), shared: Arc::default() };
+    let cancelled = Cancellation::new();
+    let mut send = Box::pin(process.submit_payload(
+        "unsent", InputPayload::Frame(Arc::default()), &cancelled, WorkerUpdates::None, |_| {},
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(send.as_mut().poll(&mut cx).is_pending());
+    let queued = register(&process.shared, "queued");
+    finish(&process.shared, "queued", true);
+    take_rejection(&queued);
+    let live = Cancellation::new();
+    assert!(process.shared.poll_retry("queued", &queued, &live, &mut cx).is_pending());
+    cancelled.cancel();
+    let write = process.shared.state.lock().unwrap().writes.pop_front().unwrap();
+    write.completion.finish(Err(cancelled_io()));
+    assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+    take_retry(&process.shared, "queued", &queued, &live).unwrap();
 }
 
 #[test]
@@ -817,8 +845,8 @@ fn completion_before_rejection_can_be_claimed_once() {
     finish(&shared, "second", true);
     take_rejection(&first);
     take_rejection(&second);
-    assert!(first.updates.lock().unwrap().retry_granted);
-    assert!(!second.updates.lock().unwrap().retry_granted);
+    assert!(first.updates.lock().unwrap().parked.is_none());
+    assert!(second.updates.lock().unwrap().parked.is_some());
 }
 
 // Feed real binary frame decoding and mailbox coalescing to CLI tests.

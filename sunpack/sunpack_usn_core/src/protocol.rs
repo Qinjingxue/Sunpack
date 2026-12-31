@@ -11,6 +11,12 @@ pub const MAX_DIRECTORY_QUERY_BYTES: usize = 1024 * 1024;
 pub const MAX_DIRECTORY_RESPONSE_BYTES: usize = 64 * 1024;
 const _: () = assert!(REQUEST_BYTES <= 4096);
 
+// A zero-extended NTFS identifier denotes the same file in V2, V3 and
+// FILE_ID_INFO. Never discard a nonzero high half from a ReFS identifier.
+pub fn short_file_id(id: &[u8; FILE_ID_BYTES]) -> Option<&[u8; 8]> {
+    (id[8..] == [0; 8]).then(|| id[..8].try_into().unwrap())
+}
+
 pub struct DirectoryQueryHeader {
     pub id_bytes: usize,
     pub journal: u64,
@@ -71,7 +77,7 @@ pub enum Status {
     InvalidRequest = 1,
     JournalUnavailable = 2,
     NotFound = 3,
-    ScanLimit = 4,
+    Unsupported = 4,
     InternalError = 5,
     JournalReset = 6,
 }
@@ -85,7 +91,7 @@ impl TryFrom<u16> for Status {
             1 => Ok(Self::InvalidRequest),
             2 => Ok(Self::JournalUnavailable),
             3 => Ok(Self::NotFound),
-            4 => Ok(Self::ScanLimit),
+            4 => Ok(Self::Unsupported),
             5 => Ok(Self::InternalError),
             6 => Ok(Self::JournalReset),
             _ => Err(io::Error::new(
@@ -102,8 +108,7 @@ pub struct Request<'a> {
     pub request_id: u64,
     pub previous_usn: i64,
     pub current_usn: i64,
-    pub file_id: [u8; FILE_ID_BYTES],
-    pub file_id_len: u8,
+    pub file_id: &'a [u8],
     pub volume_guid: &'a str,
 }
 
@@ -114,8 +119,7 @@ impl<'a> Request<'a> {
             request_id,
             previous_usn: 0,
             current_usn: 0,
-            file_id: [0; FILE_ID_BYTES],
-            file_id_len: 0,
+            file_id: &[],
             volume_guid: "",
         }
     }
@@ -128,7 +132,7 @@ impl<'a> Request<'a> {
                 "volume GUID is too long",
             ));
         }
-        if !matches!(self.file_id_len, 0 | 8 | 16) {
+        if !matches!(self.file_id.len(), 0 | 8 | FILE_ID_BYTES) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid file ID width",
@@ -140,10 +144,9 @@ impl<'a> Request<'a> {
         bytes[6..14].copy_from_slice(&self.request_id.to_le_bytes());
         bytes[14..22].copy_from_slice(&self.previous_usn.to_le_bytes());
         bytes[22..30].copy_from_slice(&self.current_usn.to_le_bytes());
-        bytes[30] = self.file_id_len;
+        bytes[30] = self.file_id.len() as u8;
         bytes[31] = volume.len() as u8;
-        let file_id_len = usize::from(self.file_id_len);
-        bytes[32..32 + file_id_len].copy_from_slice(&self.file_id[..file_id_len]);
+        bytes[32..32 + self.file_id.len()].copy_from_slice(self.file_id);
         bytes[48..48 + volume.len()].copy_from_slice(volume);
         Ok(bytes)
     }
@@ -162,17 +165,14 @@ impl<'a> Request<'a> {
             ));
         }
         let opcode = Opcode::try_from(u16::from_le_bytes(bytes[4..6].try_into().unwrap()))?;
-        let file_id_len = bytes[30];
+        let file_id_len = usize::from(bytes[30]);
         let volume_len = bytes[31] as usize;
-        if !matches!(file_id_len, 0 | 8 | 16) || volume_len > MAX_VOLUME_GUID_BYTES {
+        if !matches!(file_id_len, 0 | 8 | FILE_ID_BYTES) || volume_len > MAX_VOLUME_GUID_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid broker request fields",
             ));
         }
-        let mut file_id = [0u8; FILE_ID_BYTES];
-        let file_id_width = usize::from(file_id_len);
-        file_id[..file_id_width].copy_from_slice(&bytes[32..32 + file_id_width]);
         let volume_guid = std::str::from_utf8(&bytes[48..48 + volume_len])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "volume GUID is not UTF-8"))?;
         Ok(Self {
@@ -180,8 +180,7 @@ impl<'a> Request<'a> {
             request_id: u64::from_le_bytes(bytes[6..14].try_into().unwrap()),
             previous_usn: i64::from_le_bytes(bytes[14..22].try_into().unwrap()),
             current_usn: i64::from_le_bytes(bytes[22..30].try_into().unwrap()),
-            file_id,
-            file_id_len,
+            file_id: &bytes[32..32 + file_id_len],
             volume_guid,
         })
     }

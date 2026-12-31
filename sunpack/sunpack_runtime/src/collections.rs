@@ -32,15 +32,35 @@ pub(crate) fn trim_vec<T>(values: &mut Vec<T>) {
 
 // Reverse-index keys usually belong to one entry. Allocate an ordered set
 // only when the key is shared.
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(bound(deserialize = "T: Ord + serde::Deserialize<'de>"))]
 pub(crate) enum SmallOrderedSet<T> {
+    Empty,
     One(T),
     Many(Box<BTreeSet<T>>),
 }
 
+impl<T> Default for SmallOrderedSet<T> {
+    fn default() -> Self { Self::Empty }
+}
+
 impl<T: Ord + Clone> SmallOrderedSet<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    pub(crate) fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
+    where T: Borrow<Q> {
+        match self {
+            Self::Empty => false,
+            Self::One(first) => first.borrow() == value,
+            Self::Many(values) => values.contains(value),
+        }
+    }
+
     pub(crate) fn insert(&mut self, value: T) {
         match self {
+            Self::Empty => *self = Self::One(value),
             Self::One(first) if *first != value => {
                 *self = Self::Many(Box::new(BTreeSet::from([first.clone(), value])));
             }
@@ -51,23 +71,34 @@ impl<T: Ord + Clone> SmallOrderedSet<T> {
         }
     }
 
-    /// Returns true when the enclosing map entry can be removed.
     pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, value: &Q) -> bool
     where T: Borrow<Q> {
         match self {
-            Self::One(first) => Borrow::<Q>::borrow(&*first) == value,
+            Self::Empty => false,
+            Self::One(first) if Borrow::<Q>::borrow(&*first) == value => {
+                *self = Self::Empty;
+                true
+            }
+            Self::One(_) => false,
             Self::Many(values) => {
-                values.remove(value);
+                let removed = values.remove(value);
                 if values.len() == 1 {
                     *self = Self::One(values.pop_first().unwrap());
                 }
-                false
+                removed
             }
         }
     }
 
+    /// Remove the value and report whether to drop its enclosing map entry.
+    pub(crate) fn remove_last<Q: Ord + ?Sized>(&mut self, value: &Q) -> bool
+    where T: Borrow<Q> {
+        self.remove(value) && self.is_empty()
+    }
+
     pub(crate) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         let (one, many) = match self {
+            Self::Empty => (None, None),
             Self::One(value) => (Some(value), None),
             Self::Many(values) => (None, Some(values.iter())),
         };

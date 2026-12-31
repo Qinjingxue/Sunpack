@@ -1600,11 +1600,24 @@ int wmain(int argc,wchar_t** argv) {
         options.allow_cli=true;
         options.cli={executable_path(),dir,{L"--fake-cli"}};
         if(checkInterface) options.cli.app_root=dir/"package";
+        // Releasing a read-only handle does not publish a directory change.
+        // The panel must become usable during the conflict and recover on its own.
+        std::optional<Handle> config_lock;
+        if(checkConfiguration) {
+            config_lock.emplace(CreateFileW((dir/"sunpack_config.json").c_str(),GENERIC_READ,0,
+                nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));
+            assert(config_lock->value!=INVALID_HANDLE_VALUE);
+        }
         Application app(options);
         app.open();
         auto hwnd=window(app).Handle();
         assert(!IsWindowVisible(hwnd));
         pump([&]{return state(app.page(),"ready")==true;},"Load management panel");
+        if(config_lock) {
+            assert(!state(app.page(),"errors").empty());
+            config_lock.reset();
+            pump([&]{return state(app.page(),"errors").empty();},"Recover after configuration unlock");
+        }
         assert(IsWindowVisible(hwnd) && state(app.page(),"errors").empty());
         if(mode==L"--history") {
             task_history(app,dir);

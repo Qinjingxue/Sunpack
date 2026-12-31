@@ -1013,7 +1013,7 @@ fn prepare_zip_local_chain(
         let mut bytes = match read(offset, 30, ZIP_LOCAL_FIXED_FIELD) {
             Ok(bytes) => bytes,
             Err(error) => {
-                if matches!(&error, PreparedStatus::ReadFault(fault) if fault.code == "io_error") { return Err(error); }
+                if error.transient() { return Err(error); }
                 return Err(unavailable.unwrap_or(error));
             }
         };

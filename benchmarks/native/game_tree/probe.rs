@@ -1,5 +1,5 @@
 //! Run the production recursive output scan and report benchmark measurements.
-use super::{scan_options, CandidateSet, OutputDiscovery, Request};
+use super::{scan_options, CandidateSet, Request};
 use crate::benchmark_process_memory::process_memory;
 use crate::core::config;
 use crate::pipeline::Mode;
@@ -33,13 +33,13 @@ fn scan() -> Result<(), Box<dyn std::error::Error>> {
     let mut outputs = Vec::new();
     let prepared = request.inputs.par_iter().map(|path| {
         let stats = scan_output_stats(&path.to_string_lossy(), true);
-        let output = OutputDiscovery::prepare(stats.inventory.unwrap(), &options)?;
-        Ok((stats.file_count, stats.total_size, output))
-    }).collect::<io::Result<Vec<_>>>()?;
-    for (count, bytes, output) in prepared {
+        let snapshot = stats.inventory.unwrap().into_snapshot(&options);
+        (stats.file_count, stats.total_size, snapshot)
+    }).collect::<Vec<_>>();
+    for (count, bytes, (output, errors)) in prepared {
         file_count += count;
         file_bytes += bytes;
-        directory_errors.extend(output.scan_errors());
+        directory_errors.extend(errors);
         if output.has_files() { outputs.push(output); }
     }
     let active_roots = outputs.len();

@@ -244,11 +244,8 @@ namespace sunpack::sevenzip
 
         bool any_format_created = false;
 
-        bool any_opened = false;
-
         HRESULT last_hr = E_FAIL;
 
-        Int32 last_op_res = kOpOk;
         bool last_encryption_evidence = false;
 
         const std::filesystem::path output_root(win32_extended_path(output_dir));
@@ -392,7 +389,7 @@ namespace sunpack::sevenzip
                 PipelinePrepareScope scope(pipeline_timing.get(), PipelinePreparePhase::CallbackSetup);
 #endif
                 return new OpenCallback(
-                    password, handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
+                    password.c_str(), handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
                     part_paths, canonical_names, prefetch_config, cancel_token, input_ranges);
             }();
             CMyComPtr<IArchiveOpenCallback> open_callback(raw_open_callback);
@@ -450,8 +447,6 @@ namespace sunpack::sevenzip
                 continue;
             }
 
-            any_opened = true;
-
             UInt32 num_items = 0;
             bool item_count_read;
             {
@@ -507,7 +502,7 @@ namespace sunpack::sevenzip
 #endif
                 raw_extract_callback = new ExtractToDiskCallback(
                     archive.Interface(),
-                    password,
+                    password.c_str(),
                     output_root,
                     progress,
                     result.output_trace,
@@ -558,10 +553,7 @@ namespace sunpack::sevenzip
 #endif
                 raw_extract_callback->finalize_output(current_native_cpu_job_context());
             }
-            last_hr = hr;
-
-            last_op_res = raw_extract_callback->operation_result();
-
+            const auto last_op_res = raw_extract_callback->operation_result();
             result.operation_result = last_op_res;
 
             result.files_written = raw_extract_callback->files_written();
@@ -590,7 +582,6 @@ namespace sunpack::sevenzip
             if (!read_failed && hr == S_OK && last_op_res == kOpOk)
             {
                 result.status = PasswordTestStatus::Ok;
-                result.message = "archive extracted";
                 return result;
             }
 
@@ -661,8 +652,10 @@ namespace sunpack::sevenzip
             set_failure(result, "item_extract", result.unsupported_method ? "unsupported_method" : "unknown", hr);
 
             result.message = result.unsupported_method ? "archive uses an unsupported method" : "archive could not be extracted";
-            // Reopening the same handler with signature search cannot add a missing decoder.
-            if (result.unsupported_method && formats.count == 1) return result;
+            // Handler fallback is for Open failures. Once Extract has run,
+            // another handler or signature search could write the same members
+            // again and mix the two attempts' partial inventories.
+            return result;
         }
 
         if (!any_format_created)
@@ -674,42 +667,22 @@ namespace sunpack::sevenzip
 
             result.message = "the embedded 7-Zip backend did not create a supported archive handler";
         }
-        else if (!any_opened)
+        else if (looks_wrong_password(last_hr, kOpOk, last_encryption_evidence))
         {
-
-            if (password.empty() && damaged_without_password(last_op_res))
-            {
-                set_damage_failure(result, "archive_open", kind_for_operation_result(last_op_res), last_hr);
-                return result;
-            }
-
-            const bool wrong_password = looks_wrong_password(last_hr, last_op_res, last_encryption_evidence);
-            if (wrong_password)
-            {
-                result.status = PasswordTestStatus::WrongPassword;
-                result.wrong_password = true;
-                result.password_rejected = last_op_res == kOpWrongPassword;
-                result.encrypted = true;
-                set_failure(result, "archive_open", "encrypted_or_wrong_password", last_hr);
-                result.message = "archive is encrypted or password is wrong";
-            }
-            else if (!format_hint.empty())
-            {
-                // Extraction receives an already analyzed format identity from
-                // the discovery pipeline. If that exact handler was created but
-                // cannot open the supplied input, the format is not unsupported:
-                // the confirmed archive structure is incomplete or damaged.
-                result.status = PasswordTestStatus::Damaged;
-                result.damaged = true;
-                set_failure(result, "archive_open", "structure_recognition", last_hr);
-                result.message = "confirmed archive structure could not be opened";
-            }
-            else
-            {
-                result.status = PasswordTestStatus::Unsupported;
-                set_failure(result, "archive_open", "structure_recognition", last_hr);
-                result.message = "archive could not be opened by supported handlers";
-            }
+            result.status = PasswordTestStatus::WrongPassword;
+            result.wrong_password = result.encrypted = true;
+            set_failure(result, "archive_open", "encrypted_or_wrong_password", last_hr);
+            result.message = "archive is encrypted or password is wrong";
+        }
+        else
+        {
+            // A format already identified by Rust has a damaged structure if
+            // no handler can open it. An unidentified input may be unsupported.
+            result.damaged = !format_hint.empty();
+            result.status = result.damaged ? PasswordTestStatus::Damaged : PasswordTestStatus::Unsupported;
+            set_failure(result, "archive_open", "structure_recognition", last_hr);
+            result.message = result.damaged ? "confirmed archive structure could not be opened"
+                                            : "archive could not be opened by supported handlers";
         }
 
         return result;

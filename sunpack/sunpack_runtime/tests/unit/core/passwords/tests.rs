@@ -157,7 +157,7 @@ fn history_reload_shares_records_until_the_configured_passwords_change() {
     fs::write(&path, text.replace("\"scoped\"", "\"edited\"")).unwrap();
     let edited = store.reload().unwrap();
     let scope = edited.scoped_buckets(Path::new(r"C:\Downloads")).next().unwrap();
-    assert_eq!(scope.values[0].as_ref(), "edited");
+    assert_eq!(scope.values()[0].as_ref(), "edited");
     assert_ne!(updated.signature(), edited.signature());
     fs::remove_file(path).unwrap();
 }
@@ -258,6 +258,23 @@ fn password_signatures_follow_the_effective_directory_rules() {
         "recent_success_history": []
     }"##;
     let snapshot = PasswordSnapshot::from_test_document(text);
+    // A scoped use can precede the global rule. Duplicates in a scope are
+    // independent of the global list and of the opposite enabled state.
+    let mixed = PasswordSnapshot::from_test_document(r#"{
+        "passwords":[
+            {"enabled":false,"value":"first","scopes":["C:\\A"]},
+            {"enabled":true,"value":"first"},
+            {"enabled":true,"value":"second","scopes":["C:\\A","c:\\a"]},
+            {"enabled":true,"value":"second"},
+            {"enabled":true,"value":"first","scopes":["C:\\A"]},
+            {"enabled":true,"value":"first"},
+            {"enabled":false,"value":"first","scopes":["c:\\a"]}
+        ],"recent_success_history":[]
+    }"#);
+    assert!(mixed.global().iter().map(AsRef::as_ref).eq(["first", "second"]));
+    let rules = mixed.scoped_buckets(Path::new(r"C:\A")).next().unwrap();
+    assert!(rules.values().iter().map(AsRef::as_ref).eq(["second", "first"]));
+    assert!(rules.disabled().iter().map(AsRef::as_ref).eq(["first"]));
     // Scope insertion order has no effect on either source or entry fingerprints.
     let mut reordered = serde_json::from_str::<serde_json::Value>(text).unwrap();
     reordered["passwords"].as_array_mut().unwrap().swap(3, 4);

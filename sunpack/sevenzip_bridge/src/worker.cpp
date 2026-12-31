@@ -338,6 +338,9 @@ void read_input_parts(wire::RequestReader& reader, WorkerArchiveInput& input) {
             if (!input.missing_volume_number && number != previous + 1)
                 input.missing_volume_number = static_cast<int>(previous + 1);
             previous = number;
+            // A scan can only use the contiguous prefix. Freeze it before
+            // JobExecution borrows these paths for memory withdrawal/replay.
+            if (input.missing_volume_number) return;
             if (input.ranges.empty() && range.start == 0 && !range.has_end && !range.view && !range.unconfirmed_volume) {
                 input.part_paths.push_back(std::move(range.path));
             } else {
@@ -380,7 +383,7 @@ WorkerArchiveInput read_archive_input(wire::RequestReader& reader) {
         if (input.mode == ArchiveOpenMode::FileRange && input.ranges.empty())
             input.validation_error = "file_range descriptor requires canonical parts with extents";
         else if ((input.mode == ArchiveOpenMode::NativeVolumes || sunpack::sevenzip::uses_named_volume_streams(input.mode))
-            && input.canonical_names.empty())
+            && input.canonical_names.empty() && !input.missing_volume_number)
             input.validation_error = "structured volume descriptor has no parts";
     }
     return input;
@@ -1033,24 +1036,15 @@ public:
     }
 };
 
-sunpack::sevenzip::PasswordTestResult probe_input(const WorkerRequest& request, WorkerArchiveInput& input,
+sunpack::sevenzip::PasswordTestResult probe_input(const WorkerRequest& request, const WorkerArchiveInput& input,
     const std::vector<std::size_t>* domain = nullptr, bool final_volume_choice = false) {
     using namespace sunpack::sevenzip;
     const auto gap = input.missing_volume_number;
-    if (gap) {
-        // A later disk cannot be concatenated across a hole. Complete members
-        // in the contiguous prefix still carry their original checksums.
-        if (gap == 1 || !request.scan_only) {
-            PasswordTestResult missing;
-            missing.status = PasswordTestStatus::NeedsVolumeOrTailDamaged;
-            missing.missing_volume = true;
-            return missing;
-        }
-        const auto prefix = static_cast<std::size_t>(gap - 1);
-        auto truncate = [prefix](auto& parts) { if (parts.size() > prefix) parts.resize(prefix); };
-        truncate(input.ranges);
-        truncate(input.part_paths);
-        truncate(input.canonical_names);
+    if (gap && (gap == 1 || !request.scan_only)) {
+        PasswordTestResult missing;
+        missing.status = PasswordTestStatus::NeedsVolumeOrTailDamaged;
+        missing.missing_volume = true;
+        return missing;
     }
     const auto& candidates = request.password_candidates;
     const std::wstring empty_password;
@@ -1329,7 +1323,7 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                 fields += wire::key("volume_candidates_exhausted") + wire::boolean(true);
             }
         } else {
-            probe = probe_input(request, request.archive_input);
+            probe = probe_input(request, input);
             tested = true;
         }
         {
@@ -1486,10 +1480,14 @@ RequestExecution execute_request(
     const bool volume_trials = !request.archive_input.volume_attempts.layouts.empty();
     const bool named_volumes = uses_named_volume_streams(request.archive_input.mode);
     auto progress = [&job_id, last_progress_emit = std::chrono::steady_clock::time_point{},
-                     reported_bytes = false, volume_trials](const ExtractProgressEvent& event) mutable {
+                     last_completed = 0ULL, last_total = std::optional<unsigned long long>{},
+                     volume_trials](const ExtractProgressEvent& event) mutable {
             if (volume_trials && event.event == "item_failed") return;
+            // Total, item start and completion often report identical byte
+            // counts. The receiver sees only these two values.
+            if (last_completed == event.completed_bytes && last_total == event.total_bytes) return;
             const auto now = std::chrono::steady_clock::now();
-            const bool first_bytes = !reported_bytes && event.completed_bytes > 0;
+            const bool first_bytes = !last_completed && event.completed_bytes > 0;
             const bool boundary = event.event == "total" || event.event == "item_failed" ||
                 (event.event == "item_start" && event.item_index == 0) ||
                 (event.event == "item_done" && event.item_index % 128 == 0);
@@ -1498,7 +1496,8 @@ RequestExecution execute_request(
                 (wire::object() + wire::key("type") + wire::text("progress") + wire::key("job_id")) + wire::text(job_id) +
                 wire::key("completed_bytes") + wire::number(event.completed_bytes) +
                 wire::key("total_bytes") + wire::number(event.total_bytes) + wire::end());
-            reported_bytes |= first_bytes;
+            last_completed = event.completed_bytes;
+            last_total = event.total_bytes;
             last_progress_emit = now;
     };
 
@@ -1510,10 +1509,11 @@ RequestExecution execute_request(
             wire::text(request.archive_input.validation_error) + wire::end()};
     }
     if (request.scan_only) return scan_request(request, cancel_token.get());
-    auto* volume_replay = current_extraction_replay;
+    // Every extraction owns a replay cursor for its entire worker job.
+    auto& replay = *current_extraction_replay;
     WorkerArchiveInput selected_input;
     if (volume_trials) {
-        auto& cursor = volume_replay->volumes;
+        auto& cursor = replay.volumes;
         if (!cursor.started) {
             const auto root = std::filesystem::path(win32_extended_path(output_dir));
             const bool output_owned = directory_is_empty_or_missing(root);
@@ -1532,7 +1532,7 @@ RequestExecution execute_request(
             cursor.reserve(plan);
             cursor.started = true;
         }
-        if (named_volumes) volume_replay->named_variation = &request.archive_input.volume_attempts.variation;
+        if (named_volumes) replay.named_variation = &request.archive_input.volume_attempts.variation;
     }
     const auto& archive_input = volume_trials ? selected_input : request.archive_input;
     std::vector<PreparedAttempt> prepared_attempts;
@@ -1552,18 +1552,14 @@ RequestExecution execute_request(
 #ifdef SUP7Z_DEBUG
         if (measure_resolution) ++extract_calls;
 #endif
-        if (volume_trials) volume_replay->volume_output_started = true;
-        if (volume_replay) {
-            volume_replay->failed_member_read_unconfirmed.reset();
-            volume_replay->failed_member_passed_verifier = false;
-            volume_replay->member_read_unconfirmed.store(false, std::memory_order_relaxed);
-        }
-        // The callback is synchronous and its emit() serializes calls. Each
-        // password/composition keeps its own progress counters on this stack.
-        auto attempt_progress = progress;
+        if (volume_trials) replay.volume_output_started = true;
+        replay.failed_member_read_unconfirmed.reset();
+        replay.failed_member_passed_verifier = false;
+        replay.member_read_unconfirmed.store(false, std::memory_order_relaxed);
+        // Extraction is synchronous and emit() serializes the callbacks.
         return extract_archive(archive_input.archive_path, archive_input.part_paths, archive_input.ranges,
             format_hint, selected_password, output_dir, codepage, shared_writer,
-            request.report_progress ? ExtractProgressCallback{std::ref(attempt_progress)} : ExtractProgressCallback{},
+            request.report_progress ? ExtractProgressCallback{std::ref(progress)} : ExtractProgressCallback{},
             archive_input.canonical_names, request.archive_input.mode, cancel_token,
             request.output_inventory);
     };
@@ -1572,7 +1568,7 @@ RequestExecution execute_request(
     bool membership_failure = false;
     for (;;) {
         if (volume_trials) {
-            auto& cursor = volume_replay->volumes;
+            auto& cursor = replay.volumes;
             if (cursor.needs_next) {
                 if (prepared_attempts.empty() && !(unique_volume_choice &&
                     request.password_count(request.passwords_for_layout(0)) <= 1)) {
@@ -1582,7 +1578,7 @@ RequestExecution execute_request(
                     // Consume in relation order while releasing each result.
                     std::reverse(prepared_attempts.begin(), prepared_attempts.end());
 #ifdef SUP7Z_DEBUG
-                    volume_replay->scheduled_volume_probes += proof_cache->scheduled_probes;
+                    replay.scheduled_volume_probes += proof_cache->scheduled_probes;
                     proof_cache->scheduled_probes = 0;
 #endif
                 }
@@ -1590,7 +1586,7 @@ RequestExecution execute_request(
                 if (!found) {
                     if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
                     result.status = PasswordTestStatus::Damaged;
-                    const bool ambiguous = volume_replay->volume_password_ambiguous;
+                    const bool ambiguous = replay.volume_password_ambiguous;
                     result.missing_volume = !ambiguous;
                     result.damaged = true;
                     result.wrong_password = result.password_rejected = result.password_candidates_all_rejected = false;
@@ -1612,7 +1608,7 @@ RequestExecution execute_request(
                 } else prepared_attempts.clear();
             }
             if (cursor.discard_pending) {
-                const auto error = volume_replay->volume_output_started ? discard_candidate_output(output_dir) : std::error_code{};
+                const auto error = replay.volume_output_started ? discard_candidate_output(output_dir) : std::error_code{};
                 if (error) {
                     result.status = PasswordTestStatus::Error;
                     result.failure_stage = "candidate_cleanup";
@@ -1620,21 +1616,22 @@ RequestExecution execute_request(
                     result.message = error.message();
                     break;
                 }
-                volume_replay->clear_output();
-                volume_replay->volume_output_started = false;
-                volume_replay->uncertain_read.store(false, std::memory_order_relaxed);
-                volume_replay->candidate_index = 0;
-                volume_replay->confirmed_candidate_index = -1;
-                volume_replay->screened_candidates.clear();
-                volume_replay->password_probe_done = false;
-                volume_replay->volume_password_uncertain = false;
-                volume_replay->candidates_started = volume_replay->candidate_output_owned = volume_replay->candidate_discard_pending = false;
-                volume_replay->candidate_decoder_uncertain = false;
+                replay.clear_output();
+                replay.volume_output_started = false;
+                replay.uncertain_read.store(false, std::memory_order_relaxed);
+                replay.candidate_index = 0;
+                replay.confirmed_candidate_index = -1;
+                replay.screened_candidates.clear();
+                replay.password_probe_done = false;
+                replay.volume_password_uncertain = false;
+                replay.candidate_output_owned.reset();
+                replay.candidate_discard_pending = false;
+                replay.candidate_decoder_uncertain = false;
                 cursor.discard_pending = false;
             }
         }
         if (!volume_trials && !archive_input.missing_volume_number && password_candidates.size() > 1 &&
-            (!volume_replay || !volume_replay->password_probe_done)) {
+            !replay.password_probe_done) {
             if (request.report_progress) progress({"total", 0, 0, 0});
             selected_probe = test_password_batch(archive_input.archive_path, archive_input.part_paths,
                 archive_input.ranges, format_hint, password_candidates.data(), password_candidates.size(), archive_input.canonical_names,
@@ -1651,11 +1648,11 @@ RequestExecution execute_request(
         if (selected_probe && rejects_volume_attempt(*selected_probe)) {
             if (volume_trials) {
 #ifdef SUP7Z_DEBUG
-                ++volume_replay->rejected_compositions;
+                ++replay.rejected_compositions;
 #endif
-                volume_replay->volume_password_ambiguous |=
+                replay.volume_password_ambiguous |=
                     !request.verified_password && selected_probe->status == PasswordTestStatus::WrongPassword;
-                auto& cursor = volume_replay->volumes;
+                auto& cursor = replay.volumes;
                 const auto& plan = request.archive_input.volume_attempts;
                 const auto prefix = observed_prefix_size(*selected_probe, cursor.selected.size());
                 if ((selected_probe->rejects_fixed_geometry || prefix) && proof_cache->can_skip_suffix(plan, cursor.layout)) {
@@ -1670,7 +1667,7 @@ RequestExecution execute_request(
                         cursor.skip_suffix(plan, prefix - 1);
                     }
                 }
-                volume_replay->volumes.needs_next = true;
+                replay.volumes.needs_next = true;
                 continue;
             }
             result = password_candidate_failure(*selected_probe);
@@ -1689,25 +1686,25 @@ RequestExecution execute_request(
 #endif
         // Publish completed screening before the extraction-side allocations
         // so a retry keeps the same confirmed or narrowed candidate domain.
-        if (volume_replay && volume_replay->confirmed_candidate_index < 0 && selected_probe &&
+        if (replay.confirmed_candidate_index < 0 && selected_probe &&
             selected_probe->status == PasswordTestStatus::Ok && selected_probe->encrypted && !selected_probe->weak_match) {
-            volume_replay->confirmed_candidate_index = selected_probe->matched_index;
+            replay.confirmed_candidate_index = selected_probe->matched_index;
         }
-        if (volume_replay && selected_probe && !volume_replay->password_probe_done) {
-            volume_replay->screened_candidates = std::move(selected_probe->possible_candidates);
-            volume_replay->password_probe_done = true;
+        if (selected_probe && !replay.password_probe_done) {
+            replay.screened_candidates = std::move(selected_probe->possible_candidates);
+            replay.password_probe_done = true;
         }
         if (volume_trials) {
-            const auto& cursor = volume_replay->volumes;
+            const auto& cursor = replay.volumes;
             const auto& plan = request.archive_input.volume_attempts;
             // Keep the scratch cursor while rejecting a wave. The extraction
             // itself has no use for a second copy of the search state.
             lookahead = VolumeAttemptCursor{};
 #ifdef SUP7Z_DEBUG
-            ++volume_replay->prepared_compositions;
+            ++replay.prepared_compositions;
 #endif
             select_volume_attempt(request.archive_input, cursor.layout, cursor.selected, selected_input);
-            auto& uncertainty = volume_replay->uncertain_ranges;
+            auto& uncertainty = replay.uncertain_ranges;
             uncertainty.clear();
             const auto logical_count = named_volumes
                 ? (std::min)(std::size_t{1}, selected_input.ranges.size()) : selected_input.ranges.size();
@@ -1726,15 +1723,15 @@ RequestExecution execute_request(
                 offset += length;
             }
         }
-        if (volume_replay) {
+        {
             // PKZIP disk membership belongs to this selection, and is the
             // same for every password tried against it.
             const auto& parts = archive_input.ranges;
-            volume_replay->has_unconfirmed_volumes = !archive_input.missing_volume_number &&
+            replay.has_unconfirmed_volumes = !archive_input.missing_volume_number &&
                 format_hint == L"zip" && named_volumes && parts.size() > 1 &&
                 std::any_of(parts.begin() + 1, parts.end(), [](const auto& part) { return part.unconfirmed_volume; });
         }
-        const auto* domain = volume_trials ? request.passwords_for_layout(volume_replay->volumes.layout) : nullptr;
+        const auto* domain = volume_trials ? request.passwords_for_layout(replay.volumes.layout) : nullptr;
         if (archive_input.missing_volume_number > 0) {
             result.status = PasswordTestStatus::Damaged;
             result.damaged = true;
@@ -1745,24 +1742,20 @@ RequestExecution execute_request(
             result.message = "structured volume " + std::to_string(archive_input.missing_volume_number) + " is missing";
         } else if (password_candidates.empty()) {
             result = extract_with_password(password);
-        } else if (volume_replay && volume_replay->confirmed_candidate_index >= 0) {
-            const auto index = volume_replay->confirmed_candidate_index;
+        } else if (replay.confirmed_candidate_index >= 0) {
+            const auto index = replay.confirmed_candidate_index;
             result = extract_with_password(password_candidates[index]);
             result.matched_index = index;
         } else {
-            auto *replay = current_extraction_replay;
             // Existing outputs belong to a continuation/user. Keep the read-only
             // diagnostic fallback there; fresh outputs can confirm by extracting.
-            const auto* remaining = replay && !replay->screened_candidates.empty() ? &replay->screened_candidates :
-                selected_probe && !selected_probe->possible_candidates.empty() ? &selected_probe->possible_candidates : domain;
+            const auto* remaining = replay.screened_candidates.empty() ? domain : &replay.screened_candidates;
             const auto count = request.password_count(remaining);
-            if (count > 1 && replay && !replay->candidates_started) {
+            if (count > 1 && !replay.candidate_output_owned.has_value()) {
                 const auto root = std::filesystem::path(win32_extended_path(output_dir));
-                replay->candidate_output_owned = directory_is_empty_or_missing(root);
-                replay->candidates_started = true;
+                replay.candidate_output_owned = directory_is_empty_or_missing(root);
             }
-            const bool direct_candidates = count == 1 ||
-                (replay && replay->candidate_output_owned);
+            const bool direct_candidates = count == 1 || replay.candidate_output_owned.value_or(false);
             if (!direct_candidates) {
                 const auto probe = selected_probe && (selected_probe->status == PasswordTestStatus::Ok ||
                     (selected_probe->password_independent_failure && selected_probe->status == PasswordTestStatus::Error)) ?
@@ -1780,9 +1773,9 @@ RequestExecution execute_request(
                         probe_index = probe.matched_index;
                     }
 #endif
-                    if (replay && probe.encrypted && !(current_native_memory_job() &&
+                    if (probe.encrypted && !(current_native_memory_job() &&
                         current_native_memory_job()->revoked.load(std::memory_order_acquire)))
-                        replay->confirmed_candidate_index = probe.matched_index;
+                        replay.confirmed_candidate_index = probe.matched_index;
                     result = extract_with_password(password_candidates[probe.matched_index]);
                     result.matched_index = probe.matched_index;
                 }
@@ -1797,10 +1790,10 @@ RequestExecution execute_request(
                     }
                     return candidate == end ? password_candidates.size() : *candidate;
                 };
-                std::size_t index = replay ? replay->candidate_index : 0;
-                if (!replay || !replay->candidate_discard_pending) index = next_candidate(index);
-                while (index < password_candidates.size() || (replay && replay->candidate_discard_pending)) {
-                    if (replay && replay->candidate_discard_pending) {
+                std::size_t index = replay.candidate_index;
+                if (!replay.candidate_discard_pending) index = next_candidate(index);
+                while (index < password_candidates.size() || replay.candidate_discard_pending) {
+                    if (replay.candidate_discard_pending) {
                         const auto error = discard_candidate_output(output_dir);
                         if (error) {
                             result = ExtractArchiveResult{};
@@ -1810,9 +1803,9 @@ RequestExecution execute_request(
                             result.message = error.message();
                             break;
                         }
-                        replay->clear_output();
-                        replay->candidate_discard_pending = false;
-                        replay->candidate_index = index = next_candidate(index + 1);
+                        replay.clear_output();
+                        replay.candidate_discard_pending = false;
+                        replay.candidate_index = index = next_candidate(index + 1);
                         continue;
                     }
                     if (cancel_token && cancel_token->load(std::memory_order_acquire)) break;
@@ -1822,11 +1815,11 @@ RequestExecution execute_request(
                         index = static_cast<std::size_t>(selected_probe->matched_index);
                     }
                     // Confirmation uses the real extraction and its CRC receipts.
-                    if (replay) replay->candidate_index = index;
+                    replay.candidate_index = index;
                     result = extract_with_password(password_candidates[index]);
                     const bool direct_ok = result.status == PasswordTestStatus::Ok;
-                    const bool uncertain_password = volume_trials && uncertain_volume_password(result, *volume_replay);
-                    if (uncertain_password) volume_replay->volume_password_uncertain = true;
+                    const bool uncertain_password = volume_trials && uncertain_volume_password(result, replay);
+                    if (uncertain_password) replay.volume_password_uncertain = true;
                     // ENC authenticates the password during Open; later MAC/CRC failures are data damage.
                     if (!direct_ok && !uncertain_password && result.encrypted && result.archive_type != L"enc" &&
                         result.password_crc_proven_items == 0 &&
@@ -1848,28 +1841,28 @@ RequestExecution execute_request(
                         }
                     }
                     result.matched_index = direct_ok || result.password_crc_proven_items != 0 ? static_cast<int>(index) : -1;
-                    if (result.password_crc_proven_items && replay && replay->confirmed_candidate_index < 0) {
-                        replay->confirmed_candidate_index = static_cast<int>(index);
+                    if (result.password_crc_proven_items && replay.confirmed_candidate_index < 0) {
+                        replay.confirmed_candidate_index = static_cast<int>(index);
                     }
                     result.password_candidates_all_rejected =
                         result.password_candidates_all_rejected || result.wrong_password || result.password_rejected;
                     const bool decoder_uncertain = count > 1 && !request.verified_password && !result.missing_volume &&
                         result.status == PasswordTestStatus::Unsupported &&
                         result.operation_result == kSunpackEncryptedDecoderUnsupported;
-                    if (direct_ok || (replay && replay->confirmed_candidate_index >= 0) ||
+                    if (direct_ok || replay.confirmed_candidate_index >= 0 ||
                         (!result.password_candidates_all_rejected && !uncertain_password && !decoder_uncertain) || count == 1 ||
                         (cancel_token && cancel_token->load(std::memory_order_acquire))) break;
                     // A candidate-dependent decoder result leaves the batch
                     // inconclusive if every other key is rejected.
-                    replay->candidate_decoder_uncertain |= decoder_uncertain;
+                    replay.candidate_decoder_uncertain |= decoder_uncertain;
                     // The current attempt has no consumers after this point.
                     // Drop its item inventory before cleanup and the next decoder.
                     result = ExtractArchiveResult{};
-                    replay->candidate_discard_pending = true;
+                    replay.candidate_discard_pending = true;
                 }
                 if (index == password_candidates.size()) {
                     PasswordTestResult rejected;
-                    if (replay && replay->candidate_decoder_uncertain) {
+                    if (replay.candidate_decoder_uncertain) {
                         rejected.status = PasswordTestStatus::Unsupported;
                         rejected.archive_type = L"zip";
                         rejected.operation_result = kSunpackEncryptedDecoderUnsupported;
@@ -1883,7 +1876,7 @@ RequestExecution execute_request(
             }
         }
 
-        if (volume_replay && volume_replay->receipt_allocation_failed)
+        if (replay.receipt_allocation_failed)
             return RequestExecution{std::move(result)};
         if (auto *memory = current_native_memory_job()) {
             if ((result.failure_kind == "resource_unavailable" ||
@@ -1897,11 +1890,11 @@ RequestExecution execute_request(
 
         if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
 
-        const bool password_verified = request.verified_password || (volume_replay && volume_replay->confirmed_candidate_index >= 0);
-        membership_failure = volume_replay && unconfirmed_volume_failure(result, *volume_replay, password_verified);
-        if (volume_trials && (uncertain_volume_password(result, *volume_replay) ||
-            (volume_replay->volume_password_uncertain && result.password_candidates_all_rejected))) {
-            if (!password_verified) volume_replay->volume_password_ambiguous = true;
+        const bool password_verified = request.verified_password || replay.confirmed_candidate_index >= 0;
+        membership_failure = unconfirmed_volume_failure(result, replay, password_verified);
+        if (volume_trials && (uncertain_volume_password(result, replay) ||
+            (replay.volume_password_uncertain && result.password_candidates_all_rejected))) {
+            if (!password_verified) replay.volume_password_ambiguous = true;
             result.status = PasswordTestStatus::Damaged;
             result.wrong_password = result.password_rejected = result.password_candidates_all_rejected = false;
             result.failure_stage = "item_extract";
@@ -1912,7 +1905,7 @@ RequestExecution execute_request(
         if (result.status == PasswordTestStatus::Ok && result.matched_index == probe_index)
             result.resolution_probe_qpc = probe_qpc;
 #endif
-        if (!volume_trials || !volume_composition_failure(result, *volume_replay, password_verified, membership_failure)) break;
+        if (!volume_trials || !volume_composition_failure(result, replay, password_verified, membership_failure)) break;
         if (archive_input.missing_volume_number > 0 &&
             std::none_of(request.archive_input.volume_attempts.layouts.begin(), request.archive_input.volume_attempts.layouts.end(),
                 [&](const auto& layout) {
@@ -1921,7 +1914,7 @@ RequestExecution execute_request(
                         [](const VolumeAttemptSlot& slot, unsigned int number) { return slot.number < number; });
                     return slot != layout.end() && slot->number == number;
                 })) break;
-        auto& cursor = volume_replay->volumes;
+        auto& cursor = replay.volumes;
         // Every composition of a sparse layout is missing the same slot.
         // The wave holds just one witness for that layout. Slot 1 instead
         // denotes a candidate-dependent carrier trim failure.
@@ -1932,8 +1925,8 @@ RequestExecution execute_request(
 #ifdef SUP7Z_DEBUG
     result.resolution_extract_calls = extract_calls;
     if (volume_trials) {
-        result.resolution_volume_compositions = volume_replay->prepared_compositions;
-        result.resolution_volume_probes = volume_replay->scheduled_volume_probes;
+        result.resolution_volume_compositions = replay.prepared_compositions;
+        result.resolution_volume_probes = replay.scheduled_volume_probes;
     }
 #endif
     if (!archive_input.analyzed_missing_volume_evidence.empty()) {
@@ -2007,7 +2000,21 @@ RequestOutcome run_request(
     if (!ok && !partial_inventory) {
         complete_files = std::count_if(result.output_trace.items.begin(), result.output_trace.items.end(), verified_file);
     }
+    // WorkerResult defaults absent failure fields. Avoid building, sending
+    // and parsing a full set of empty failure details on every success.
     const std::string failure_fields = ok ? "" :
+        wire::key("damaged") + wire::boolean(result.damaged) +
+        wire::key("checksum_error") + wire::boolean(result.checksum_error) +
+        wire::key("missing_volume") + wire::boolean(result.missing_volume) +
+        wire::key("missing_volume_evidence") + wire::text(result.missing_volume_evidence) +
+        wire::key("missing_volume_name") + wire::text(wide_to_utf8(result.missing_volume_name)) +
+        wire::key("wrong_password") + wire::boolean(result.wrong_password) +
+        wire::key("password_rejected") + wire::boolean(result.password_rejected) +
+        wire::key("password_crc_proven_items") + wire::number(result.password_crc_proven_items) +
+        wire::key("password_candidates_all_rejected") + wire::boolean(result.password_candidates_all_rejected) +
+        wire::key("unsupported_method") + wire::boolean(result.unsupported_method) +
+        wire::key("recovered_complete_files") + wire::number(complete_files) +
+        wire::key("message") + wire::text(result.message) +
         wire::key("failure_stage") + wire::text(result.failure_stage) +
         wire::key("failure_kind") + wire::text(result.failure_kind) +
         wire::key("hresult") + wire::number(result.hresult) +
@@ -2030,22 +2037,10 @@ RequestOutcome run_request(
         wire::key("status") + wire::text(ok ? "ok" : "failed") +
         wire::key("native_status") + wire::text(status_name(result.status)) +
         wire::key("encrypted") + wire::boolean(result.encrypted) +
-        wire::key("damaged") + wire::boolean(result.damaged) +
-        wire::key("checksum_error") + wire::boolean(result.checksum_error) +
-        wire::key("missing_volume") + wire::boolean(result.missing_volume) +
-        wire::key("missing_volume_evidence") + wire::text(result.missing_volume_evidence) +
-        wire::key("missing_volume_name") + wire::text(wide_to_utf8(result.missing_volume_name)) +
-        wire::key("wrong_password") + wire::boolean(result.wrong_password) +
-        wire::key("password_rejected") + wire::boolean(result.password_rejected) +
-        wire::key("password_crc_proven_items") + wire::number(result.password_crc_proven_items) +
-        wire::key("password_candidates_all_rejected") + wire::boolean(result.password_candidates_all_rejected) +
-        wire::key("matched_index") + wire::number(result.matched_index) +
-        wire::key("unsupported_method") + wire::boolean(result.unsupported_method) +
-        wire::key("recovered_complete_files") + wire::number(complete_files) +
+        (result.matched_index >= 0 ? wire::key("matched_index") + wire::number(result.matched_index) : "") +
         volume_selection +
         wire::key("archive_type") + wire::text(wide_to_utf8(result.archive_type)) +
         manifest_field +
-        wire::key("message") + wire::text(result.message) +
         failure_fields
 #ifdef SUP7Z_DEBUG
         + input_trace_field + pipeline_timing_field + resolution_field

@@ -81,8 +81,10 @@ fn file_usn_observation_preserves_identity_without_a_journal_record() {
             let encoded = rmp_serde::to_vec(&observation.file_id).unwrap();
             let saved: FileId = rmp_serde::from_slice(&encoded).unwrap();
             assert_eq!(saved, observation.file_id);
-            assert_eq!(&saved.bytes[..width], &record[8..8 + width]);
-            assert_eq!(usize::from(saved.len), width);
+            assert_eq!(saved.encoded(), &record[8..8 + width]);
+            if version == 2 {
+                assert_eq!(saved, FileId::from_bytes(&0x1234u128.to_le_bytes()));
+            }
             assert_eq!(observation.change_usn, usn);
         }
         record[..4].copy_from_slice(&(usn_offset as u32).to_le_bytes());

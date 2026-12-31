@@ -136,35 +136,11 @@ impl NativeDirectorySnapshot {
         errors: DirectoryReadErrors,
         mut cells: Vec<Option<CheapAnchorCell>>,
     ) -> (Self, Self) {
-        let mut table = Self::build_table(raw);
-        debug_assert!(cells.is_empty() || cells.len() == table.paths.len());
-        if cells.is_empty() {
-            for (i, anchor) in table.relation_anchors.iter().enumerate() {
-                if anchor.as_ref().and_then(CheapAnchor::anchor)
-                    .is_some_and(|anchor| !anchor.standalone && anchor.has_any(ZIP_LOCAL_HEADER))
-                {
-                    // Foreground slots start empty and only memoize exhaustive
-                    // negative ZIP tail searches used by missing-volume retry.
-                    if cells.is_empty() {
-                        cells.resize_with(table.paths.len(), || None);
-                    }
-                    cells[i] = Some(CheapAnchorCell::default());
-                }
-            }
-        }
-        table.relation_anchor_cells = cells;
-        table.scan_errors = errors.into_messages();
-        let raw = Self { table: Arc::new(table), watch_peers: None, selected_rows: None };
-        (raw.view(filtered_rows), raw)
-    }
-
-    pub(crate) fn build_table(
-        records: impl IntoIterator<Item = DirectoryEntryRecord>,
-    ) -> DirectorySnapshotTable {
-        let records = records.into_iter();
+        let records = raw.into_iter();
+        let foreground = cells.is_empty();
         let capacity = records.size_hint().0;
         let mut table = DirectorySnapshotTable {
-            scan_errors: Vec::new(),
+            scan_errors: errors.into_messages(),
             paths: Vec::with_capacity(capacity),
             sizes: Vec::with_capacity(capacity),
             mtimes_ns: Vec::with_capacity(capacity),
@@ -173,26 +149,38 @@ impl NativeDirectorySnapshot {
             row_flags: Vec::with_capacity(capacity),
         };
         for record in records {
-            let route = filesystem_file_route(record.is_dir, record.relation_anchor.as_ref());
+            let fact = record.relation_anchor.as_ref();
+            let route = if record.is_dir { DIRECTORY_ROUTE } else { super::root::RootRoute::directory_stage(fact) };
+            // Watch supplies shared cells. Foreground retries need a slot only
+            // for a ZIP head whose negative tail search may be reused.
+            if foreground && fact.and_then(CheapAnchor::anchor)
+                .is_some_and(|anchor| !anchor.standalone && anchor.has_any(ZIP_LOCAL_HEADER))
+            {
+                let row = table.paths.len();
+                cells.resize_with(row + 1, || None);
+                cells[row] = Some(CheapAnchorCell::default());
+            }
             table.paths.push(record.path);
             table.sizes.push(record.size.unwrap_or_default());
             table.mtimes_ns.push(record.mtime_ns.unwrap_or_default());
             table.relation_anchors.push(record.relation_anchor);
             table.row_flags.push(route
-                | u8::from(record.relation_member_eligible) * RELATION_ELIGIBLE
-                | u8::from(record.size.is_some()) * HAS_SIZE
-                | u8::from(record.mtime_ns.is_some()) * HAS_MTIME);
+                | (u8::from(record.relation_member_eligible) * RELATION_ELIGIBLE)
+                | (u8::from(record.size.is_some()) * HAS_SIZE)
+                | (u8::from(record.mtime_ns.is_some()) * HAS_MTIME));
         }
-        table
+        debug_assert!(foreground || cells.len() == table.paths.len());
+        table.relation_anchor_cells = cells;
+        let raw = Self { table: Arc::new(table), watch_peers: None, selected_rows: None };
+        (raw.view(filtered_rows), raw)
     }
 
-    pub(crate) fn records(&self) -> impl Iterator<Item = (&str, bool, Option<u64>, Option<u64>)> {
+    pub(crate) fn records(&self) -> impl Iterator<Item = (&str, bool, Option<u64>)> {
         self.rows().map(|row| {
             (
                 self.table.paths[row].as_str(),
                 self.table.is_dir(row),
                 self.table.size(row),
-                self.table.mtime_ns(row),
             )
         })
     }
@@ -211,13 +199,6 @@ impl NativeDirectorySnapshot {
                 .collect(),
         )
     }
-}
-
-fn filesystem_file_route(is_dir: bool, fact: Option<&CheapAnchor>) -> u8 {
-    if is_dir {
-        return DIRECTORY_ROUTE;
-    }
-    super::root::RootRoute::directory_stage(fact)
 }
 
 pub(crate) fn filesystem_logical_name(path: &str) -> String {
@@ -350,14 +331,25 @@ enum OutputInventoryFiles {
     Manifest(Vec<OutputFileRecord>),
 }
 
-impl NativeOutputInventory {
-    pub(crate) fn root(&self) -> &str {
-        &self.root
+/// Prepared before prompting, so the manifest and its prefix bytes can retire.
+pub(crate) struct OutputSnapshot {
+    pub(crate) root: String,
+    pub(crate) filtered: NativeDirectorySnapshot,
+    pub(crate) raw: NativeDirectorySnapshot,
+}
+
+impl OutputSnapshot {
+    pub(crate) fn has_files(&self) -> bool {
+        // Inventory construction puts every directory before every file.
+        self.filtered.rows().next_back().is_some_and(|row| !self.filtered.table.is_dir(row))
     }
-    pub(crate) fn build_directory_snapshots(
+}
+
+impl NativeOutputInventory {
+    pub(crate) fn into_snapshot(
         self,
         options: &NativeDirectoryScanOptions,
-    ) -> std::io::Result<(NativeDirectorySnapshot, NativeDirectorySnapshot)> {
+    ) -> (OutputSnapshot, Vec<DirectoryReadError>) {
         let root = lexical_normalize_path(Path::new(&self.root));
         let (mut files, directory_ends, manifest_prefixes, lossy_paths, errors) = match self.files {
             OutputInventoryFiles::Disk(inventory) => {
@@ -392,14 +384,15 @@ impl NativeOutputInventory {
         if let Some(probes) = options.probes(true, None) {
             probes.populate(&mut files, &mut [], &self.root);
         }
-        Ok(NativeDirectorySnapshot::from_views(
+        let (filtered, raw) = NativeDirectorySnapshot::from_views(
             filtered,
             // Directory rows precede files in both views. Consume the two
             // buffers directly instead of copying every file into one Vec.
             directories.into_iter().chain(files),
-            errors,
+            DirectoryReadErrors::default(),
             Vec::new(),
-        ))
+        );
+        (OutputSnapshot { root: self.root, filtered, raw }, errors.into_messages())
     }
 }
 
@@ -1698,8 +1691,8 @@ impl NativeWatchCatalog {
         })
     }
 
-    pub(crate) fn generated_baselines(
-        &self, scope: &NativeDiscoveryScope, paths: Option<&HashSet<PathBuf>>,
+    pub(crate) fn generated_baselines<'a>(
+        &self, scope: &NativeDiscoveryScope, paths: Option<impl Iterator<Item = &'a Path>>,
     ) -> Vec<GeneratedBaseline> {
         let tables = self.catalogs.lock().unwrap();
         let Some(table) = tables.scopes.get(scope.key()) else { return Vec::new(); };
@@ -1934,7 +1927,7 @@ impl NativeWatchCatalog {
     pub(crate) fn cursor(
         &self,
         scope: &crate::scan::scope::NativeDiscoveryScope,
-        identity: &str,
+        identity: crate::filesystem::ObjectId,
     ) -> Option<(String, u64, i64)> {
         let store = self.store.lock().unwrap();
         let saved = store.as_ref()?.stamps.get(scope.key())?;
@@ -2028,7 +2021,7 @@ impl NativeWatchCatalog {
     pub(crate) fn set_cursor(
         &self,
         scope: &crate::scan::scope::NativeDiscoveryScope,
-        identity: String,
+        identity: crate::filesystem::ObjectId,
         volume: String,
         journal: u64,
         next_usn: i64,

@@ -44,6 +44,16 @@
 
 namespace sunpack::sevenzip
 {
+    // The request owns the candidate strings through Open, Extract and the
+    // per-lane handler cache. Only the SDK's BSTR needs a separate allocation.
+    inline HRESULT supply_password(BSTR *out, const wchar_t *value, bool &requested, bool cancelled) noexcept
+    {
+        if (!out) return E_POINTER;
+        requested = true;
+        if (cancelled) return E_ABORT;
+        *out = SysAllocString(value);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
 
     class OpenCallback final : public CMyUnknownImp, public IArchiveOpenCallback, public IArchiveOpenVolumeCallback, public ICryptoGetTextPassword
     {
@@ -52,7 +62,7 @@ namespace sunpack::sevenzip
 
     public:
         explicit OpenCallback(
-            std::wstring password,
+            const wchar_t *password,
             const std::wstring *archive_path = nullptr,
             const std::vector<std::wstring> &part_paths = {},
             const std::vector<std::wstring> &canonical_names = {},
@@ -61,7 +71,7 @@ namespace sunpack::sevenzip
             const std::vector<ExtractInputRange> &part_ranges = {}, VolumeReadUncertainty* probe_reads = nullptr,
             bool bounded_password_probe = false)
 
-            : password_(std::move(password)),
+            : password_(password),
 
               archive_path_(archive_path),
 
@@ -189,18 +199,7 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
-
-            if (!password)
-            {
-
-                return E_POINTER;
-            }
-
-            password_requested_ = true;
-            if (cancelled()) return E_ABORT;
-            *password = SysAllocString(password_.c_str());
-
-            return *password ? S_OK : E_OUTOFMEMORY;
+            return supply_password(password, password_, password_requested_, cancelled());
         }
 
     private:
@@ -239,7 +238,7 @@ namespace sunpack::sevenzip
         }
 
 
-        std::wstring password_;
+        const wchar_t *password_;
 
         // Both production callers own the name and input lists until the
         // handler releases this callback, including the password batch's cache.
@@ -285,8 +284,8 @@ namespace sunpack::sevenzip
         
 
     public:
-        explicit ExtractCallback(std::wstring password, std::optional<UInt32> measure_item = std::nullopt)
-            : password_(std::move(password)), cancel_token_(native_job_cancel_token()), measure_item_(measure_item) {}
+        explicit ExtractCallback(const wchar_t *password, std::optional<UInt32> measure_item = std::nullopt)
+            : password_(password), cancel_token_(native_job_cancel_token()), measure_item_(measure_item) {}
 
         Int32 operation_result() const { return operation_result_; }
         bool password_requested() const { return password_requested_; }
@@ -335,23 +334,12 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
-
-            if (!password)
-            {
-
-                return E_POINTER;
-            }
-
-            password_requested_ = true;
-            if (cancelled()) return E_ABORT;
-            *password = SysAllocString(password_.c_str());
-
-            return *password ? S_OK : E_OUTOFMEMORY;
+            return supply_password(password, password_, password_requested_, cancelled());
         }
 
     private:
         bool cancelled() const noexcept { return cancel_token_ && cancel_token_->load(std::memory_order_acquire); }
-        std::wstring password_;
+        const wchar_t *password_;
         std::shared_ptr<std::atomic<bool>> cancel_token_;
         std::optional<UInt32> measure_item_;
         CMyComPtr<ISequentialOutStream> measurement_;
@@ -677,7 +665,7 @@ namespace sunpack::sevenzip
 
             IInArchive *archive,
 
-            std::wstring password,
+            const wchar_t *password,
 
             std::filesystem::path output_root,
 
@@ -698,7 +686,7 @@ namespace sunpack::sevenzip
 
             ) : archive_(archive),
 
-                password_(std::move(password)),
+                password_(password),
 
                 archive_path_(archive_path),
 
@@ -737,7 +725,11 @@ namespace sunpack::sevenzip
             reserve_output_items(deferred_item_reservation_ ? kSnapshotBatch : estimated_items);
             // Register only after callback setup succeeds. A failed
             // constructor cannot unregister a writer job in its destructor.
-            async_job_ = async_writer_->make_job(0, std::move(cancel_token), output_inventory && output_root_initially_empty_
+            async_job_ = async_writer_->make_job(
+#ifdef SUP7Z_DEBUG
+                0,
+#endif
+                std::move(cancel_token), output_inventory && output_root_initially_empty_
 #ifdef SUP7Z_DEBUG
                 , pipeline_timing
 #endif
@@ -1235,19 +1227,8 @@ namespace sunpack::sevenzip
 
         HRESULT STDMETHODCALLTYPE CryptoGetTextPassword(BSTR *password) noexcept override
         {
-
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
-
-            if (!password)
-            {
-
-                return E_POINTER;
-            }
-
-            encrypted_ = true;
-            *password = SysAllocString(password_.c_str());
-
-            return *password ? S_OK : E_OUTOFMEMORY;
+            return supply_password(password, password_, encrypted_, async_job_->cancelled());
         }
 
     private:
@@ -1724,7 +1705,7 @@ namespace sunpack::sevenzip
             {
                 if (out_error)
                 {
-                    *out_error = std::make_error_code(std::errc::permission_denied);
+                    out_error->assign(ERROR_ACCESS_DENIED, std::system_category());
                 }
                 return nullptr;
             }
@@ -1774,7 +1755,7 @@ namespace sunpack::sevenzip
                     throw std::filesystem::filesystem_error(
                         "output path escapes extraction root",
                         directory,
-                        std::make_error_code(std::errc::permission_denied));
+                        std::error_code(ERROR_ACCESS_DENIED, std::system_category()));
                 }
             }
             auto current = output_root_;
@@ -1787,7 +1768,7 @@ namespace sunpack::sevenzip
                     throw std::filesystem::filesystem_error(
                         "output path traverses a reparse point",
                         current,
-                        std::make_error_code(std::errc::permission_denied));
+                        std::error_code(ERROR_ACCESS_DENIED, std::system_category()));
                 }
             }
         }
@@ -1812,7 +1793,7 @@ namespace sunpack::sevenzip
 
         IInArchive *archive_ = nullptr;
 
-        std::wstring password_;
+        const wchar_t *password_;
 
         // The input path belongs to extract_archive and outlives the callback.
         const std::wstring *archive_path_;

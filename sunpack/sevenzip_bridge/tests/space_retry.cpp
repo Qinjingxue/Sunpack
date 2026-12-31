@@ -646,18 +646,19 @@ void r10_directory_retry_and_memo(const std::filesystem::path &directory) {
         auto *callback = callback_raw;
         check(callback != nullptr, "R-10: callback 必须构造成功");
 
-        const auto memo_path = (directory / L"r10-memo-dir").wstring();
+        const auto parent = directory / L"r10-memo-dir";
+        const auto memo_path = (parent / L"nested" / L"leaf").wstring();
         {
-            std::ofstream blocker(memo_path, std::ios::binary);
+            std::ofstream blocker(parent, std::ios::binary);
             blocker << "blocker";
         }
         int first_code = 0;
         check(!callback->ensure_directory_for_test(memo_path, &first_code),
-              "R-10: 第一次创建必须失败（目标位置被文件占用）");
-        check(first_code != 0, "R-10: 第一次失败必须带出真实错误码");
+              "R-10: 第一次创建必须失败（父目录位置被文件占用）");
+        check(first_code == reference.value(), "R-10: 不能用叶路径缺失掩盖父级的建目录错误");
 
         std::error_code remove_error;
-        std::filesystem::remove(memo_path, remove_error);
+        std::filesystem::remove(parent, remove_error);
 
         int second_code = 0;
         const bool second = callback->ensure_directory_for_test(memo_path, &second_code);
@@ -738,8 +739,8 @@ void output_root_errors(const std::filesystem::path &directory) {
     const bool terminal_ready = create_directories_with_space_gate(
         terminal_dir, *terminal_gate, [] { return true; }, &terminal_error);
     check(!terminal_ready, "R-11c: 谓词为真时必须放弃");
-    check(terminal_error == std::errc::operation_canceled,
-          "R-11c: Terminal 必须映射成 operation_canceled（而不是 0）");
+    check(terminal_error == std::error_code(ERROR_OPERATION_ABORTED, std::system_category()),
+          "R-11c: Terminal 必须返回可直接转换为 HRESULT 的 Win32 取消码");
     check(!std::filesystem::exists(terminal_dir),
           "R-11c: Terminal 时绝不能真的去创建目录");
 }

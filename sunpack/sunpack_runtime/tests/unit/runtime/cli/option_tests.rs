@@ -48,7 +48,11 @@ fn alternating_request_sources_reuse_their_config_subscriptions() {
     let sources = host.sources.lock().unwrap();
     assert_eq!(sources.len(), 2);
     assert!(Arc::ptr_eq(sources.front().unwrap(), &first));
+    let inactive = Arc::downgrade(sources.back().unwrap());
     drop(sources);
+    host.clear_idle_caches();
+    assert!(inactive.upgrade().is_none());
+    assert!(Arc::ptr_eq(host.sources.lock().unwrap().front().unwrap(), &first));
     // The same observer must also deliver subsequent file changes.
     std::fs::write(&path_a, br#"{"cli":{"language":"en"}}"#).unwrap();
     changed.recv_timeout(Duration::from_secs(5)).unwrap();

@@ -154,7 +154,7 @@ fn hard_process_death_replays_checkpoint_and_retirement_boundaries() {
         journal.commit(true, |state| {
             let operations = NativeWatchOperations::password_generation(1, "one".into());
             let identity = crate::filesystem::directory_identity(owned.to_str().unwrap())?;
-            state.register_output_paths(&[owned.to_string_lossy().into_owned()], &[&identity]);
+            state.register_output_paths(&[owned.to_string_lossy().into_owned()], &[identity]);
             Ok(operations)
         }).unwrap();
         let input = base.join("input");
@@ -546,9 +546,9 @@ fn observer_filter_waits_for_output_publication_without_advancing_the_journal() 
         entered.recv().unwrap();
         assert_eq!(filtered.recv_timeout(Duration::from_millis(100)),
             Err(mpsc::RecvTimeoutError::Timeout));
-        let identity = crate::filesystem::format_object_id(crate::io::reader::windows_file_id(&file)?);
+        let identity = crate::io::reader::windows_file_id(&file)?;
         let aliases = crate::path_keys::output_path_aliases_from(&output, Some(&file))?;
-        journal.state().register_output_paths(&aliases, &[&identity]);
+        journal.state().register_output_paths(&aliases, &[identity]);
         Ok(NativeWatchOperations::empty())
     }).unwrap();
     assert_eq!(filtered.recv_timeout(Duration::from_secs(5)).unwrap(), vec![directory.clone()]);

@@ -12,12 +12,11 @@ namespace sunpack::sevenzip
     bool directory_is_empty_or_missing(const std::filesystem::path &path)
     {
         std::error_code error;
-        if (!std::filesystem::exists(path, error))
-        {
-            return !error;
-        }
-        const bool empty = std::filesystem::is_empty(path, error);
-        return !error && empty;
+        const auto status = std::filesystem::status(path, error);
+        if (error) return error == std::errc::no_such_file_or_directory;
+        if (!std::filesystem::is_directory(status)) return false;
+        const std::filesystem::directory_iterator it(path, error);
+        return !error && it == std::filesystem::directory_iterator{};
     }
 
     std::wstring lower_text(std::wstring value)

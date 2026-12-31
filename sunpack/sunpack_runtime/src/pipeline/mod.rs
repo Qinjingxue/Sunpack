@@ -293,7 +293,7 @@ pub struct ArchiveReadFault {
     pub code: Cow<'static, str>,
     pub operation: Cow<'static, str>,
     pub field: Cow<'static, str>,
-    pub location: Cow<'static, str>,
+    pub location: crate::io::read_fault::FieldLocation,
     pub offset: u64,
     pub requested: usize,
     pub actual: usize,
@@ -301,7 +301,7 @@ pub struct ArchiveReadFault {
     pub volume_number: Option<u32>,
     pub possible_missing_volume: bool,
     pub missing_volume_hint: bool,
-    pub io_kind: String,
+    pub io_kind: Cow<'static, str>,
     pub os_error: Option<i32>,
     pub detail: Cow<'static, str>,
 }
@@ -309,13 +309,18 @@ pub struct ArchiveReadFault {
 impl From<&crate::io::read_fault::ReadFault> for ArchiveReadFault {
     fn from(fault: &crate::io::read_fault::ReadFault) -> Self {
         Self {
-            code: fault.code.into(), operation: fault.operation.into(),
-            field: fault.field.into(), location: fault.location.as_str().into(),
+            code: fault.code().into(), operation: fault.operation.into(),
+            field: fault.field.into(), location: fault.location,
             offset: fault.offset, requested: fault.requested, actual: fault.actual,
             source_len: fault.source_len, volume_number: fault.volume_number,
             possible_missing_volume: fault.possible_missing_volume(),
             missing_volume_hint: fault.missing_volume_hint,
-            io_kind: format!("{:?}", fault.io_kind), os_error: fault.os_error,
+            io_kind: match fault.io_kind() {
+                io::ErrorKind::UnexpectedEof => "UnexpectedEof".into(),
+                io::ErrorKind::InvalidData => "InvalidData".into(),
+                kind => format!("{kind:?}").into(),
+            },
+            os_error: fault.os_error,
             detail: fault.detail.clone(),
         }
     }
@@ -823,11 +828,6 @@ pub(crate) trait Observer: Send + Sync {
     fn allow_recursive_async(&self, _depth: usize, _pending: usize)
         -> impl std::future::Future<Output = bool> + Send {
         async { true }
-    }
-
-    #[cfg(test)]
-    fn allow_recursive(&self, _depth: usize, _pending: usize) -> bool {
-        true
     }
 }
 

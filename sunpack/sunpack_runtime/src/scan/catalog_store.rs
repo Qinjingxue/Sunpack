@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Stamp {
-    pub identity: String,
+    pub identity: crate::filesystem::ObjectId,
     pub depth: Option<usize>,
     pub excluded: super::scope::ExcludedSubtrees,
     pub cursor: (String, u64, i64),

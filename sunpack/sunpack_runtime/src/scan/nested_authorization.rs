@@ -73,7 +73,7 @@ pub(crate) fn authorize_nested_candidates<'a, Members: Iterator<Item = &'a str>>
 
     // Scan the unfiltered inventory once. The root's candidate branches
     // are already indexed by locals, including any that lack directory rows.
-    for (path, is_dir, size, _) in snapshot.records() {
+    for (path, is_dir, size) in snapshot.records() {
         let Some(relative) = relative_key(path, &root, &mut key) else { continue };
         let member = if is_dir { None } else { members.get(relative) };
         let bytes = if is_dir { None } else { Some(size.unwrap_or(0)) };

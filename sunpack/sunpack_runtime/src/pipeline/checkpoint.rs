@@ -2,6 +2,7 @@
 //! archive file tables, analysis caches, password lists, or native reader handles.
 
 use super::{ArchiveResult, DiscoverySource, Failure, FailureKind};
+use crate::filesystem::ObjectId;
 use crate::io::archive_state::{AnalysisOrigin, ArchiveInput, OpenMode, VolumeCompleteness};
 use crate::io::reader::PhysicalFileGeneration;
 use crate::io::view::ReadView;
@@ -23,7 +24,7 @@ pub struct InputCheckpoint {
     sources: Arc<[SourceGeneration]>,
     output: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    output_id: Option<Arc<str>>,
+    output_id: Option<ObjectId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     planned_output: Option<PathBuf>,
     container: Option<PathBuf>,
@@ -109,7 +110,7 @@ struct StoredRange {
     zip_eocd: Option<u64>,
     password_required: bool,
     output: Box<Path>,
-    output_id: Arc<str>,
+    output_id: ObjectId,
     files: u64,
     bytes: u64,
     encrypted: Option<bool>,
@@ -185,7 +186,7 @@ impl StoredCheckpoints {
                     format: c.input.format_hint.as_str().into(), zip_eocd: c.input.analysis.zip_eocd_offset,
                     password_required: c.input.analysis.password_required,
                     output: c.container().and_then(|root| c.output.strip_prefix(root).ok()).unwrap_or(&c.output).into(),
-                    output_id: c.output_id.clone().unwrap(), files: c.files, bytes: c.bytes, encrypted: c.encrypted,
+                    output_id: c.output_id.unwrap(), files: c.files, bytes: c.bytes, encrypted: c.encrypted,
                 }
             }).collect();
             return Self::Ranges(Arc::new(StoredCarrier {
@@ -240,7 +241,7 @@ impl StoredCheckpoints {
             let container = container.as_ref().filter(|_| r.output.is_relative());
             Some(InputCheckpoint {
                 carrier: owner.into(), input: Arc::new(input), sources: Arc::clone(&sources),
-                report: None, planned_output: None, failure: None, output_id: Some(r.output_id.clone()),
+                report: None, planned_output: None, failure: None, output_id: Some(r.output_id),
                 output: container.map_or_else(|| r.output.to_path_buf(), |root| root.join(&r.output)),
                 container: container.cloned(),
                 files: r.files, bytes: r.bytes, encrypted: r.encrypted, discovery_source: DiscoverySource::Embedded,
@@ -589,7 +590,7 @@ impl InputCheckpoint {
 
     /// Use the identity of the committed directory. A retained receipt already
     /// owns its original identity and must never be rebound to a replacement.
-    pub(crate) fn bind_segment_output(&mut self, identity: Option<&str>) {
+    pub(crate) fn bind_segment_output(&mut self, identity: Option<ObjectId>) {
         if self.output_id.is_some() || self.failure.is_some() || !self.has_output()
             || !Self::can_append(&self.input) { return; }
         let Some(source) = self.sources.iter().find(|s| s.path == self.carrier) else { return; };
@@ -602,8 +603,7 @@ impl InputCheckpoint {
             closed = true;
         }
         if closed {
-            self.output_id = identity.map(Arc::from).or_else(||
-                crate::filesystem::directory_identity(&self.output).ok().map(Into::into));
+            self.output_id = identity.or_else(|| crate::filesystem::directory_identity(&self.output).ok());
         }
     }
 
@@ -612,7 +612,7 @@ impl InputCheckpoint {
     }
 
     pub(crate) fn output_unchanged(&self) -> bool {
-        self.output_id.as_deref().is_some_and(|id|
+        self.output_id.is_some_and(|id|
             crate::filesystem::directory_identity(&self.output).is_ok_and(|now| now == id))
     }
 

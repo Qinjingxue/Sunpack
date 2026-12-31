@@ -8,7 +8,7 @@ pub(crate) fn is_memory_error(error: &io::Error) -> bool {
             source
                 .downcast_ref::<crate::io::read_fault::ReadFault>()
                 .is_some_and(|fault| {
-                    fault.io_kind == io::ErrorKind::OutOfMemory
+                    fault.io_kind() == io::ErrorKind::OutOfMemory
                         || matches!(fault.os_error, Some(8 | 14 | 1455))
                 })
                 || matches!(

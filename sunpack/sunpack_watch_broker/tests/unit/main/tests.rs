@@ -243,14 +243,14 @@ fn only_minimal_shapes_are_accepted_for_non_journal_operations() {
 fn journal_read_requires_a_bounded_usn_interval_and_file_identity() {
     let mut request = Request::simple(Opcode::ReadChangeReasons, 1);
     request.volume_guid = r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}";
-    request.file_id_len = 8;
+    request.file_id = &[0; 8];
     request.previous_usn = 100;
     request.current_usn = 101;
     assert!(request_shape_is_valid(&request));
     request.current_usn = 100;
     assert!(!request_shape_is_valid(&request));
     request.opcode = Opcode::ReadDirectoriesChanges;
-    request.file_id_len = 0;
+    request.file_id = &[];
     request.previous_usn = 0;
     assert!(request_shape_is_valid(&request));
     request.previous_usn = -1;

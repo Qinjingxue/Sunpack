@@ -2,6 +2,7 @@
 //! Decode directly into that type, including when replaying a deletion.
 use super::{CONTINUATION_OUTPUT_PREFIX, CONTINUATION_PREFIX, SOURCE_DELETE_PREFIX};
 use crate::event_log::TaskEvent;
+use crate::filesystem::ObjectId;
 use crate::pipeline::cleanup::CleanupSource;
 use serde::{de, Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -24,8 +25,8 @@ pub(crate) struct FlattenRecord {
     pub root: String,
     pub leaf: String,
     pub destination: String,
-    pub old_identity: String,
-    pub new_identity: String,
+    pub old_identity: ObjectId,
+    pub new_identity: ObjectId,
     pub work_paths: Vec<String>,
     pub continuation: Option<String>,
     pub cleanup_batch: Option<String>,
@@ -35,8 +36,8 @@ pub(crate) struct FlattenRecord {
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct SourceCleanupPublication {
     pub owner: String,
-    pub output: (String, String),
-    pub alternate: Option<(String, String)>,
+    pub output: (String, ObjectId),
+    pub alternate: Option<(String, ObjectId)>,
     pub sources: Vec<CleanupSource>,
 }
 
@@ -53,7 +54,7 @@ pub(crate) struct Continuation {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Directory {
     pub path: PathBuf,
-    pub identity: String,
+    pub identity: ObjectId,
 }
 
 pub(super) struct RuntimeKey<'a>(pub &'a str);

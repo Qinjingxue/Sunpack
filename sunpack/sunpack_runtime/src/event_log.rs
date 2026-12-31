@@ -64,7 +64,7 @@ struct Task {
     blocked: bool,
     // The active submitter and the set of outstanding claims differ after a transfer.
     owner: Option<Arc<str>>,
-    owners: HashSet<Arc<str>>,
+    owners: SmallOrderedSet<Arc<str>>,
 }
 
 fn group_members(group: &TaskGroup) -> HashSet<Arc<str>> {
@@ -94,14 +94,14 @@ impl Task {
 }
 struct Retiring {
     members: Box<[Arc<str>]>,
-    owners: HashSet<Arc<str>>,
+    owners: SmallOrderedSet<Arc<str>>,
 }
 #[derive(Default)]
 struct Alias {
     current: Option<Arc<str>>,
     // A newly claimed group can replace the current alias while an older
     // owner still has a completion in flight for the same physical path.
-    retiring: Option<SmallOrderedSet<Arc<str>>>,
+    retiring: SmallOrderedSet<Arc<str>>,
 }
 #[derive(Default)]
 struct Projection {
@@ -136,11 +136,6 @@ impl Projection {
     fn changed(&self) -> bool {
         self.full_dirty || !self.dirty.is_empty()
     }
-    fn unbind(&mut self, id: &str, owners: &HashSet<Arc<str>>) {
-        for owner in owners {
-            self.unbind_owner(id, owner);
-        }
-    }
     fn unbind_owner(&mut self, id: &str, owner: &str) {
         if self.retiring.get(id).is_some_and(|task| task.owners.contains(owner)) {
             return;
@@ -172,8 +167,6 @@ impl Projection {
                     }
                 } else if !task.blocked && task.owner_name() == owner {
                     self.remove(id);
-                } else {
-                    crate::collections::trim_set(&mut task.owners);
                 }
             }
         }
@@ -197,13 +190,11 @@ impl Projection {
     fn unbind_alias(aliases: &mut HashMap<Arc<str>, Alias>, path: &str, id: &Arc<str>, retiring: bool) {
         if let Some(alias) = aliases.get_mut(path) {
             if retiring {
-                if alias.retiring.as_mut().is_some_and(|ids| ids.remove(id)) {
-                    alias.retiring = None;
-                }
+                alias.retiring.remove(id);
             } else if alias.current.as_ref() == Some(id) {
                 alias.current = None;
             }
-            if alias.current.is_none() && alias.retiring.is_none() {
+            if alias.current.is_none() && alias.retiring.is_empty() {
                 aliases.remove(path);
             }
         }
@@ -274,22 +265,33 @@ impl Projection {
         }
         self.trim();
     }
-    fn remove(&mut self, id: &str) -> Option<Task> {
-        let (owned_id, task) = self.tasks.remove_entry(id)?;
+    fn take(&mut self, id: &str) -> Option<(Arc<str>, Task)> {
+        let (id, task) = self.tasks.remove_entry(id)?;
         if !matches!(task.status, TaskStatus::Expired(_)) {
-            self.mark(&owned_id);
+            self.mark(&id);
         }
-        self.unbind(id, &task.owners);
+        Some((id, task))
+    }
+
+    fn detach(&mut self, id: &Arc<str>, task: &Task) {
+        for owner in task.owners.iter() {
+            self.unbind_owner(id, owner);
+        }
         for member in &task.members {
-            Self::unbind_alias(&mut self.aliases, member, &owned_id, false);
+            Self::unbind_alias(&mut self.aliases, member, id, false);
         }
         if let Some(primary) = task.additional_group_path() {
-            Self::unbind_alias(&mut self.aliases, &primary, &owned_id, false);
+            Self::unbind_alias(&mut self.aliases, &primary, id, false);
         }
+    }
+
+    fn remove(&mut self, id: &str) -> Option<Task> {
+        let (id, task) = self.take(id)?;
+        self.detach(&id, &task);
         Some(task)
     }
-    fn bind_owners(&mut self, id: &Arc<str>, owners: &HashSet<Arc<str>>) {
-        for owner in owners {
+    fn bind_owners(&mut self, id: &Arc<str>, owners: &SmallOrderedSet<Arc<str>>) {
+        for owner in owners.iter() {
             self.owner_tasks
                 .entry(owner.clone())
                 .or_default()
@@ -335,7 +337,7 @@ impl Projection {
         let physical = key(path);
         if let Some(alias) = self.aliases.get(physical.as_str()) {
             let current = alias.current.clone();
-            let retired: Vec<_> = alias.retiring.iter().flat_map(|ids| ids.iter())
+            let retired: Vec<_> = alias.retiring.iter()
                 .filter(|id| current.as_ref() != Some(*id)).cloned().collect();
             for id in current.into_iter().chain(retired) {
                 self.release_task_owner(&id, owner, Some(&physical));
@@ -374,7 +376,7 @@ impl Projection {
         let members = group_members(group);
         if group.path.is_empty() || members.is_empty() { return; }
         let owner = event.owner.clone();
-        let mut owners = HashSet::new();
+        let mut owners = SmallOrderedSet::default();
         let mut previous = None;
         // A shared middle volume does not transfer ownership between two heads.
         for member in &members {
@@ -383,21 +385,33 @@ impl Projection {
                 .cloned() else { continue; };
             let task = self.remove(&id).unwrap();
             let candidate = (task.group().is_none(), id);
-            owners.extend(task.owners);
+            for previous_owner in task.owners.iter() { owners.insert(previous_owner.clone()); }
             previous = Some(match previous { Some(old) => std::cmp::min(old, candidate), None => candidate });
         }
-        let id = previous.map(|(_, id)| id)
-            .unwrap_or_else(|| self.instance_id(owner.as_deref().unwrap_or_default(), &key(&group.path)));
-        owners.extend(owner.iter().cloned());
+        let id = if let Some((_, id)) = previous {
+            id
+        } else {
+            let id = self.instance_id(owner.as_deref().unwrap_or_default(), &key(&group.path));
+            // A blocked peer can temporarily own this head as a middle volume.
+            // Reclaiming the same ID must also unlink its old, now hidden aliases.
+            if let Some(old) = self.remove(&id) { owners = old.owners; }
+            id
+        };
+        if let Some(owner) = &owner { owners.insert(owner.clone()); }
         self.insert(id, Task {
             members, owner, owners, blocked: false, status: TaskStatus::Published(Arc::new(event)),
         });
     }
 
     fn retire(&mut self, id: &Arc<str>, mut task: Task, path: &str) {
-        if task.owners.is_empty() { return; }
+        if task.owners.is_empty() {
+            self.detach(id, &task);
+            return;
+        }
         if let Some(previous) = self.retiring.remove(id) {
-            self.unbind(id, &previous.owners);
+            for owner in previous.owners.iter().filter(|owner| !task.owners.contains(*owner)) {
+                self.unbind_owner(id, owner);
+            }
             for path in previous.members.iter() {
                 Self::unbind_alias(&mut self.aliases, path, id, true);
             }
@@ -406,14 +420,13 @@ impl Projection {
         let primary = task.members.take(primary.as_str()).unwrap_or_else(|| primary.into());
         // Store the canonical route first for a scoped release.
         let members: Box<[_]> = std::iter::once(primary).chain(task.members).collect();
+        // Keep owner bindings and convert live aliases in place. A peer may
+        // already have replaced the current route for a shared member.
         for member in members.iter() {
             let alias = self.aliases.entry(member.clone()).or_default();
-            match &mut alias.retiring {
-                Some(ids) => ids.insert(id.clone()),
-                None => alias.retiring = Some(SmallOrderedSet::One(id.clone())),
-            }
+            if alias.current.as_ref() == Some(id) { alias.current = None; }
+            alias.retiring.insert(id.clone());
         }
-        self.bind_owners(id, &task.owners);
         self.retiring.insert(id.clone(), Retiring { members, owners: task.owners });
     }
 
@@ -440,8 +453,8 @@ impl Projection {
         if !terminal && !event.event.blocked() {
             return Some((self.instance_id(owner, &physical), event));
         }
-        if terminal && self.aliases.get(physical.as_str()).and_then(|alias| alias.retiring.as_ref())
-            .is_some_and(|ids| ids.iter().any(|id| self.retiring[id].owners.contains(owner)))
+        if terminal && self.aliases.get(physical.as_str())
+            .is_some_and(|alias| alias.retiring.iter().any(|id| self.retiring[id].owners.contains(owner)))
         {
             // The real owner may finish before a transferred request.
             return None;
@@ -487,9 +500,8 @@ impl Projection {
                 }
             }
         }
-        let task = self.remove(&id);
         if terminal {
-            if let Some(task) = task {
+            if let Some((_, task)) = self.take(&id) {
                 if event.event == TaskKind::WatchDeduplicated {
                     if let TaskStatus::Published(processing) = &task.status {
                         if processing.event == TaskKind::ProcessingStarted && processing.segments.is_some() {
@@ -502,9 +514,9 @@ impl Projection {
             }
             return Some((id, event));
         }
-        let (mut members, owner, owners) = match task {
+        let (mut members, owner, owners) = match self.remove(&id) {
             Some(task) => (task.members, task.owner, task.owners),
-            None => (HashSet::new(), None, HashSet::new()),
+            None => (HashSet::new(), None, SmallOrderedSet::default()),
         };
         if let Some(group) = &event.group {
             members = group_members(group);

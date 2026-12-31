@@ -389,7 +389,9 @@ fn recursive_outputs_keep_their_retry_scope_and_empty_output() {
     let results = request.inputs.iter().map(|path| {
         let inventory = crate::scan::directory::scan_output_stats(&path.to_string_lossy(), true)
             .inventory.unwrap();
-        OutputDiscovery::prepare(inventory, &options).unwrap().discover(&candidates, &request).unwrap()
+        let (output, errors) = inventory.into_snapshot(&options);
+        assert!(errors.is_empty());
+        output.discover(&candidates, &request).unwrap()
     }).collect::<Vec<_>>();
     assert_eq!(results.len(), request.inputs.len());
     for (result, scope) in results.into_iter().zip(request.inputs.iter()) {
@@ -525,8 +527,8 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     let (_, refreshed) = options.refresh_relation_bucket(
         &scopes[1].scope, &head.to_string_lossy(), scopes[1].snapshot.as_ref(), None, false,
     ).unwrap();
-    assert!(refreshed.records().any(|(path, _, _, _)| path == head.to_string_lossy()));
-    assert!(refreshed.records().all(|(path, _, _, _)| inner.contains(path)));
+    assert!(refreshed.records().any(|(path, _, _)| path == head.to_string_lossy()));
+    assert!(refreshed.records().all(|(path, _, _)| inner.contains(path)));
     let head = head.to_string_lossy().into_owned();
     let mut tasks = vec![Task::single(
         ArchiveInput::file(head.clone(), "7z".into(), "split".into()),

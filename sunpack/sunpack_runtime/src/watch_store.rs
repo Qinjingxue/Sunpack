@@ -3,11 +3,13 @@
 //! Typed record maps, operation application, and the snapshot and journal codecs
 //! share one durable representation with the Watch scheduler.
 
-use crate::collections::trim_map;
+use crate::collections::{trim_map, SmallOrderedSet};
 use crate::event_log::TaskEvent;
+use crate::filesystem::ObjectId;
 use crate::postprocess::FileBaseline;
 use crate::io::resource_lifecycle::TrackedFile;
-use crate::path_keys::descendant_key_range;
+use crate::path_keys::{descendant_key_range, path_ancestors};
+pub(crate) use crate::path_keys::absolute_path_key as watch_path_key;
 use crate::pipeline::{FailureKind, GeneratedSource};
 use crate::wal::{self, Kind};
 use serde::{Deserialize, Serialize};
@@ -33,7 +35,7 @@ pub(crate) fn recorded_file_is_absent(path: &str) -> bool {
 // Serialize the original spelling and store it only when it differs from the key.
 // Ancestor lookup and subtree retirement do not scan unrelated sibling outputs.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct PathSet(BTreeMap<String, Option<String>>);
+pub(crate) struct PathSet(BTreeMap<Box<str>, Option<Box<str>>>);
 impl Serialize for PathSet {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(self.iter())
@@ -54,108 +56,32 @@ impl<'de> serde::de::Visitor<'de> for PathSet {
         Ok(self)
     }
 }
+fn stored_path(path: String) -> (Box<str>, Option<Box<str>>) {
+    let key = watch_path_key(&path);
+    let spelling = (path != key).then(|| path.into_boxed_str());
+    (key.into_boxed_str(), spelling)
+}
+
+fn stored_descendants(key: &str) -> std::ops::Range<Box<str>> {
+    let range = descendant_key_range(key);
+    range.start.into()..range.end.into()
+}
+
 impl PathSet {
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().map(|(key, spelling)| spelling.as_ref().unwrap_or(key))
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(key, spelling)| spelling.as_deref().unwrap_or(key))
     }
     pub(crate) fn contains(&self, path: &str) -> bool {
-        self.0.contains_key(&watch_path_key(path))
+        self.0.contains_key(watch_path_key(path).as_str())
     }
-    fn covers_key(&self, key: &str) -> bool {
-        std::iter::successors(Some(key), |ancestor| ancestor.rsplit_once('\\').map(|(parent, _)| parent))
-            .any(|ancestor| self.0.contains_key(ancestor))
-    }
-    fn drain_under(&mut self, key: &str) -> impl Iterator<Item = String> + '_ {
+    fn drain_under(&mut self, key: &str) -> impl Iterator<Item = Box<str>> + '_ {
         let root = self.0.remove_entry(key);
-        self.0.extract_if(descendant_key_range(key), |_, _| true)
-            .chain(root)
+        self.0.extract_if(stored_descendants(key), |_, _| true).chain(root)
             .map(|(key, spelling)| spelling.unwrap_or(key))
     }
     fn insert(&mut self, path: String) {
-        let key = watch_path_key(&path);
-        let spelling = (path != key).then_some(path);
+        let (key, spelling) = stored_path(path);
         self.0.insert(key, spelling);
-    }
-    fn retain_root(&mut self, path: &str, key: String) -> Vec<String> {
-        if self.covers_key(&key) {
-            return Vec::new();
-        }
-        let removed = self.drain_under(&key).collect();
-        let spelling = (path != key).then(|| path.to_owned());
-        self.0.insert(key, spelling);
-        removed
-    }
-}
-
-// A carrier and its logical segments can have the same physical source.
-// Keep their output ownership independent without inventing synthetic paths.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct ActiveOutputs(BTreeMap<String, Vec<String>>);
-
-impl ActiveOutputs {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    fn keys(&self) -> impl Iterator<Item = &String> {
-        self.0.keys()
-    }
-
-    pub(crate) fn values(&self) -> impl Iterator<Item = &String> {
-        self.0.values().flatten()
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &String)> {
-        self.0.iter().flat_map(|(task, outputs)| outputs.iter().map(move |output| (task, output)))
-    }
-
-    fn contains(&self, task: &str, output: &str) -> bool {
-        self.0.get(task).is_some_and(|outputs| outputs.iter().any(|value| value == output))
-    }
-
-    fn insert(&mut self, task: String, output: String) {
-        let outputs = self.0.entry(task).or_default();
-        if !outputs.contains(&output) {
-            outputs.push(output);
-        }
-    }
-
-    fn remove(&mut self, task: &str, output: &str) {
-        if let Some(outputs) = self.0.get_mut(task) {
-            outputs.retain(|value| value != output);
-            if outputs.is_empty() {
-                self.0.remove(task);
-            }
-        }
-    }
-
-    fn relocate(&mut self, relocate: impl Fn(&str) -> Option<String>) {
-        // A wrapper and its promoted leaf can map to the same task. Move
-        // affected keys after traversal so neither reservation is overwritten.
-        let mut moved = Vec::new();
-        self.0.retain(|task, outputs| {
-            for output in outputs.iter_mut() {
-                if let Some(path) = relocate(output) {
-                    *output = path;
-                }
-            }
-            let Some(target) = relocate(task) else { return true; };
-            moved.push((target, std::mem::take(outputs)));
-            false
-        });
-        for (task, outputs) in moved {
-            use std::collections::btree_map::Entry;
-            match self.0.entry(task) {
-                Entry::Vacant(slot) => { slot.insert(outputs); }
-                Entry::Occupied(mut slot) => {
-                    let target = slot.get_mut();
-                    target.extend(outputs);
-                    target.sort_unstable();
-                    target.dedup();
-                }
-            }
-        }
     }
 }
 
@@ -164,120 +90,193 @@ enum OutputChange {
     Start {
         task: String,
         output: String,
-        identity: String,
+        identity: ObjectId,
     },
     Finish {
         task: String,
         output: String,
         keep: bool,
-        identity: Option<String>,
+        identity: Option<ObjectId>,
     },
     Relocate {
         source: String,
         leaf: String,
         destination: String,
-        identity: String,
+        identity: ObjectId,
     },
     Protect { source: String },
     ExcludeRecovery { paths: Vec<String> },
 }
 
-// Queued input files have no outputs yet. Allocate these four maps together
-// only while there are reservations or receipts to recover.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+// One receipt per Windows output key. A promoted directory can be shared
+// by several tasks, but it has exactly one on-disk identity.
+#[derive(Debug, Clone)]
+pub(crate) struct OutputReceipt {
+    spelling: Option<Box<str>>,
+    pub(crate) identity: ObjectId,
+    pub(crate) tasks: SmallOrderedSet<Arc<str>>,
+    committed: bool,
+}
+
+impl OutputReceipt {
+    pub(crate) fn path<'a>(&'a self, key: &'a str) -> &'a str {
+        self.spelling.as_deref().unwrap_or(key)
+    }
+
+    fn attach(&mut self, active: &mut BTreeMap<Arc<str>, usize>, task: &str) {
+        if self.tasks.contains(task) { return; }
+        let owner = active.get_key_value(task)
+            .map_or_else(|| Arc::from(task), |(name, _)| Arc::clone(name));
+        self.tasks.insert(Arc::clone(&owner));
+        *active.entry(owner).or_default() += 1;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct PendingOutputs {
-    pub(crate) active_outputs: ActiveOutputs,
-    pub(crate) committed_roots: PathSet,
+    pub(crate) paths: BTreeMap<Box<str>, OutputReceipt>,
+    active: BTreeMap<Arc<str>, usize>,
     pub(crate) completed_sources: PathSet,
-    pub(crate) output_identities: BTreeMap<String, String>,
+}
+
+// Name each directory once. Rebuild the lookup keys and intern shared task
+// names as the snapshot streams in, without keeping a second copy of the tree.
+impl Serialize for PendingOutputs {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut rows = serializer.serialize_seq(Some(self.paths.len() + 1))?;
+        rows.serialize_element(&self.completed_sources)?;
+        for (key, row) in &self.paths {
+            rows.serialize_element(&(row.path(key), row.identity, &row.tasks, row.committed))?;
+        }
+        rows.end()
+    }
+}
+impl<'de> Deserialize<'de> for PendingOutputs {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Self::default())
+    }
+}
+impl<'de> serde::de::Visitor<'de> for PendingOutputs {
+    type Value = Self;
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("completed sources and output directories")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut rows: A) -> Result<Self, A::Error> {
+        self.completed_sources = rows.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        while let Some((path, identity, tasks, committed)) =
+            rows.next_element::<(String, _, SmallOrderedSet<String>, _)>()?
+        {
+            let (key, spelling) = stored_path(path);
+            let mut row = OutputReceipt { spelling, identity, tasks: Default::default(), committed };
+            for task in tasks.iter() { row.attach(&mut self.active, task); }
+            if self.paths.insert(key, row).is_some() {
+                return Err(serde::de::Error::custom("duplicate output directory"));
+            }
+        }
+        Ok(self)
+    }
 }
 
 impl PendingOutputs {
     fn is_empty(&self) -> bool {
-        self.active_outputs.is_empty() && self.committed_roots.0.is_empty()
-            && self.completed_sources.0.is_empty() && self.output_identities.is_empty()
+        self.paths.is_empty() && self.completed_sources.0.is_empty()
+    }
+
+    pub(crate) fn has_active(&self) -> bool {
+        !self.active.is_empty()
+    }
+
+    pub(crate) fn uncommitted(&self) -> impl Iterator<Item = (&str, &OutputReceipt)> {
+        self.paths.iter().filter(|(_, row)| !row.committed).map(|(key, row)| (key.as_ref(), row))
+    }
+
+    pub(crate) fn committed(&self) -> impl Iterator<Item = (&str, &OutputReceipt)> {
+        self.paths.iter().filter(|(_, row)| row.committed).map(|(key, row)| (key.as_ref(), row))
+    }
+
+    fn covers(&self, key: &str) -> bool {
+        path_ancestors(key).any(|path| self.paths.get(path).is_some_and(|row| row.committed))
+    }
+
+    fn outermost<'a>(&self, key: &'a str, task: Option<&str>) -> Option<&'a str> {
+        path_ancestors(key).filter(|path| self.paths.get(*path).is_some_and(|row| {
+            task.map_or_else(|| !row.tasks.is_empty(), |task| row.tasks.contains(task))
+        })).last()
+    }
+
+    fn demote_children(&mut self, key: &str) {
+        self.paths.extract_if(stored_descendants(key), |_, row| {
+            row.committed = false;
+            row.tasks.is_empty()
+        }).for_each(drop);
+    }
+
+    fn commit(&mut self, key: &str) {
+        if self.covers(key) { return; }
+        if let Some(row) = self.paths.get_mut(key) {
+            row.committed = true;
+            self.demote_children(key);
+        }
     }
 
     fn change_output(&mut self, owner: &str, change: &OutputChange) {
         match change {
-            OutputChange::Start {
-                task,
-                output,
-                identity,
-            } => {
-                self.active_outputs.insert(task.clone(), output.clone());
-                self.output_identities
-                    .insert(output.clone(), identity.clone());
+            OutputChange::Start { task, output, identity } => {
+                let key = watch_path_key(output).into_boxed_str();
+                let entry = self.paths.entry(key);
+                let canonical = entry.key().as_ref() == output;
+                entry.and_modify(|row| row.identity = *identity).or_insert_with(|| OutputReceipt {
+                    spelling: (!canonical).then(|| output.as_str().into()),
+                    identity: *identity, tasks: Default::default(), committed: false,
+                }).attach(&mut self.active, task);
             }
-            OutputChange::Finish {
-                task,
-                output,
-                keep,
-                identity,
-            } => {
-                self.active_outputs.remove(task, output);
-                let output_key = watch_path_key(output);
-                let removed = if *keep {
-                    let remaining = self.active_outputs.0.get(task);
-                    if remaining.is_none() && task != owner
-                        && watch_path_key(task) != watch_path_key(owner)
-                    {
-                        self.completed_sources.insert(task.clone());
+            OutputChange::Finish { task, output, keep, identity } => {
+                let key = watch_path_key(output).into_boxed_str();
+                if let Some(row) = self.paths.get_mut(&key) {
+                    if row.tasks.remove(task.as_str()) {
+                        let count = self.active.get_mut(task.as_str()).unwrap();
+                        *count -= 1;
+                        if *count == 0 { self.active.remove(task.as_str()); }
                     }
-                    let mut removed = Vec::new();
-                    // Once a segment commits, its enclosing active carrier is
-                    // no longer disposable. Unfinished siblings remain active
-                    // and can still be removed individually on recovery.
-                    for parent in remaining.into_iter().flatten() {
-                        let parent_key = watch_path_key(parent);
-                        if is_path_under(&output_key, &parent_key) {
-                            removed.extend(self.committed_roots.retain_root(parent, parent_key));
+                    if !keep { row.committed = false; }
+                }
+                if *keep {
+                    // A committed segment protects its outermost active carrier.
+                    let root = if self.active.contains_key(task.as_str()) {
+                        self.outermost(&key, Some(task)).unwrap_or(&key)
+                    } else {
+                        if task != owner && watch_path_key(task) != watch_path_key(owner) {
+                            self.completed_sources.insert(task.clone());
                         }
-                    }
-                    removed.extend(self.committed_roots.retain_root(output, output_key));
-                    removed
+                        &key
+                    };
+                    self.commit(root);
                 } else {
-                    self.completed_sources.drain_under(&output_key).for_each(drop);
-                    self.committed_roots.drain_under(&output_key).collect()
-                };
-                let retained = |path: &str| self.committed_roots.contains(path)
-                    || self.active_outputs.values().any(|value| value == path);
-                for path in removed.iter().filter(|path| path.as_str() != output && !retained(path)) {
-                    self.output_identities.remove(path);
+                    self.completed_sources.drain_under(&key).for_each(drop);
+                    self.demote_children(&key);
                 }
-                if !retained(output) {
-                    self.output_identities.remove(output);
-                } else if let Some(identity) = identity {
-                    self.output_identities.insert(output.clone(), identity.clone());
+                if let Some(row) = self.paths.get_mut(&key) {
+                    if !row.committed && row.tasks.is_empty() {
+                        self.paths.remove(&key);
+                    } else if let Some(identity) = identity {
+                        row.identity = *identity;
+                    }
                 }
             }
-            OutputChange::Relocate {
-                source,
-                leaf,
-                destination,
-                identity,
-            } => self.apply_output_relocation(source, leaf, destination, identity),
+            OutputChange::Relocate { source, leaf, destination, identity } =>
+                self.apply_output_relocation(source, leaf, destination, *identity),
             OutputChange::ExcludeRecovery { paths } => {
                 for path in paths { self.completed_sources.insert(path.clone()); }
             }
             OutputChange::Protect { source } => {
-                let source = watch_path_key(source);
-                for output in self.active_outputs.values() {
-                    let root = watch_path_key(output);
-                    if source == root || is_path_under(&source, &root) {
-                        for path in self.committed_roots.retain_root(output, root) {
-                            if !self.active_outputs.values().any(|p| p == &path) {
-                                self.output_identities.remove(&path);
-                            }
-                        }
-                    }
-                }
+                let key = watch_path_key(source);
+                if let Some(root) = self.outermost(&key, None) { self.commit(root); }
             }
         }
     }
 
-    fn apply_output_relocation(&mut self, source: &str, leaf: &str, destination: &str, identity: &str) {
+    fn apply_output_relocation(&mut self, source: &str, leaf: &str, destination: &str, identity: ObjectId) {
         let source_key = watch_path_key(source);
         let leaf_key = watch_path_key(leaf);
         let leaf_depth = Path::new(leaf).components().count();
@@ -295,31 +294,51 @@ impl PendingOutputs {
                 None
             }
         };
-        self.active_outputs.relocate(&relocate);
-        let committed: Vec<_> = self.committed_roots.drain_under(&source_key).collect();
-        for path in committed {
-            let relocated = relocate(&path).unwrap_or(path);
-            self.committed_roots.retain_root(&relocated, watch_path_key(&relocated));
-        }
         let completed: Vec<_> = self.completed_sources.drain_under(&source_key).collect();
         for path in completed {
-            self.completed_sources.insert(relocate(&path).unwrap_or(path));
+            self.completed_sources.insert(relocate(&path).unwrap_or_else(|| path.into()));
         }
-        // Remove the source receipts before inserting any rebased path, since
-        // a promoted child can reuse the spelling of one of the old wrappers.
-        let mut moved: Vec<_> = self.output_identities
-            .extract_if(descendant_key_range(source), |_, _| true)
-            .collect();
-        if let Some(id) = self.output_identities.remove(source) {
-            moved.push((source.to_owned(), id));
+        // Remove the entire source range before rebasing. A promoted child
+        // can reuse the old wrapper's name or another task's output.
+        let root = self.paths.remove_entry(source_key.as_str());
+        let moved: Vec<_> = self.paths.extract_if(stored_descendants(&source_key), |_, _| true)
+            .chain(root).collect();
+        let mut commits = Vec::new();
+        let mut merged = false;
+        for (key, mut row) in moved {
+            let (key, spelling) = match relocate(row.path(&key)) {
+                Some(path) => stored_path(path),
+                None => (key, row.spelling.take()),
+            };
+            row.spelling = spelling;
+            if std::mem::take(&mut row.committed) { commits.push(key.clone()); }
+            if let Some(existing) = self.paths.get_mut(&key) {
+                merged = true;
+                existing.identity = row.identity;
+                for owner in row.tasks.iter() { existing.tasks.insert(owner.clone()); }
+            } else {
+                self.paths.insert(key, row);
+            }
         }
-        for (path, id) in moved {
-            self.output_identities.insert(relocate(&path).unwrap_or(path), id);
+        for key in commits {
+            self.commit(&key);
+            if self.paths.get(&key).is_some_and(|row| !row.committed && row.tasks.is_empty()) {
+                self.paths.remove(&key);
+            }
         }
-        if self.committed_roots.contains(destination)
-            || self.active_outputs.values().any(|p| p == destination)
-        {
-            self.output_identities.insert(destination.to_owned(), identity.to_owned());
+        if let Some(row) = self.paths.get_mut(watch_path_key(destination).as_str()) {
+            row.identity = identity;
+        }
+        if merged || self.active.keys().any(|task| relocate(task).is_some()) {
+            // Promotion can merge tasks. Count each owner only once per directory.
+            let mut active = BTreeMap::<Arc<str>, usize>::new();
+            for row in self.paths.values_mut().filter(|row| !row.tasks.is_empty()) {
+                let tasks = std::mem::take(&mut row.tasks);
+                for old in tasks.iter() {
+                    row.attach(&mut active, relocate(old).as_deref().unwrap_or(old));
+                }
+            }
+            self.active = active;
         }
     }
 }
@@ -373,10 +392,9 @@ impl PendingRecord {
 
     pub(crate) fn outputs(&self) -> &PendingOutputs {
         static EMPTY: PendingOutputs = PendingOutputs {
-            active_outputs: ActiveOutputs(BTreeMap::new()),
-            committed_roots: PathSet(BTreeMap::new()),
+            paths: BTreeMap::new(),
+            active: BTreeMap::new(),
             completed_sources: PathSet(BTreeMap::new()),
-            output_identities: BTreeMap::new(),
         };
         self.outputs.as_deref().unwrap_or(&EMPTY)
     }
@@ -400,8 +418,7 @@ impl PendingRecord {
     }
 
     pub(crate) fn has_output_work(&self) -> bool {
-        self.outputs.as_ref().is_some_and(|outputs|
-            !outputs.active_outputs.is_empty() || !outputs.committed_roots.0.is_empty())
+        self.outputs.as_ref().is_some_and(|outputs| !outputs.paths.is_empty())
     }
 }
 
@@ -705,13 +722,12 @@ impl<T: Ord + ?Sized> MemberIndex<Arc<T>> {
     pub(crate) fn is_empty(&self) -> bool { self.0.is_empty() }
 
     pub(crate) fn insert(&mut self, path: Arc<str>, owner: &Arc<T>) {
-        self.0.entry(path).and_modify(|keys| keys.insert(owner.clone()))
-            .or_insert_with(|| crate::collections::SmallOrderedSet::One(owner.clone()));
+        self.0.entry(path).or_default().insert(owner.clone());
     }
 
     pub(crate) fn remove<Q: Ord + ?Sized>(&mut self, path: &str, owner: &Q)
     where Arc<T>: std::borrow::Borrow<Q> {
-        if self.0.get_mut(path).is_some_and(|keys| keys.remove(owner)) { self.0.remove(path); }
+        if self.0.get_mut(path).is_some_and(|keys| keys.remove_last(owner)) { self.0.remove(path); }
     }
 
     pub(crate) fn owners(&self, path: &str) -> impl Iterator<Item = &Arc<T>> {
@@ -962,9 +978,9 @@ impl NativeWatchOperations {
         Self(vec![Operation::Output(watch_path_key(owner), OutputChange::ExcludeRecovery { paths })])
     }
 
-    pub(crate) fn finished_output_identity(&self) -> Option<&str> {
+    pub(crate) fn finished_output_identity(&self) -> Option<ObjectId> {
         match self.0.last()? {
-            Operation::Output(_, OutputChange::Finish { identity, keep: true, .. }) => identity.as_deref(),
+            Operation::Output(_, OutputChange::Finish { identity, keep: true, .. }) => *identity,
             _ => None,
         }
     }
@@ -975,7 +991,7 @@ impl NativeWatchOperations {
         source: String,
         leaf: String,
         destination: String,
-        identity: String,
+        identity: ObjectId,
     ) {
         self.0.push(Operation::Output(
             watch_path_key(owner),
@@ -1363,7 +1379,7 @@ impl NativeWatchState {
         source: String,
     ) -> Option<NativeWatchOperations> {
         let key = watch_path_key(owner);
-        let active = !self.lock().pending.get(&key)?.outputs().active_outputs.is_empty();
+        let active = self.lock().pending.get(&key)?.outputs().has_active();
         Some(if active {
             NativeWatchOperations(vec![Operation::Output(key, OutputChange::Protect { source })])
         } else { NativeWatchOperations::empty() })
@@ -1385,18 +1401,18 @@ impl NativeWatchState {
             };
             if let OutputAction::Finish(keep) = action {
                 let Some(record) = record.outputs.as_deref() else { return Ok(None); };
-                let active = record.active_outputs.contains(&task, &output);
-                if !active {
-                    let output_key = watch_path_key(&output);
+                let output_key = watch_path_key(&output);
+                let receipt = record.paths.get(output_key.as_str());
+                if !receipt.is_some_and(|row| row.tasks.contains(task.as_str())) {
                     if !keep {
                         // Rollback can remove a previously committed output.
                         // Finish must revoke its retained recovery output
                         // even after the active reservation has been cleared.
-                        if !record.committed_roots.covers_key(&output_key) {
+                        if !record.covers(&output_key) {
                             return Ok(None);
                         }
-                    } else if !record.committed_roots.0.contains_key(&output_key) {
-                        return Ok(record.committed_roots.covers_key(&output_key).then(NativeWatchOperations::empty));
+                    } else if !receipt.is_some_and(|row| row.committed) {
+                        return Ok(record.covers(&output_key).then(NativeWatchOperations::empty));
                     }
                 }
             }
@@ -1419,7 +1435,7 @@ impl NativeWatchState {
                 // The create handle already proves this object is a directory.
                 // Bind its identity and resolved name to that same object.
                 let identity = match &created {
-                    Some(file) => crate::io::reader::windows_file_id(file).map(crate::filesystem::format_object_id),
+                    Some(file) => crate::io::reader::windows_file_id(file),
                     None => crate::filesystem::directory_identity(&output),
                 };
                 let (identity, paths) = identity.and_then(|id| {
@@ -1431,10 +1447,10 @@ impl NativeWatchState {
                     }
                 })?;
                 *unpublished = created;
-                if !active_outputs::register(&self.outputs, &paths, &[&identity], active_outputs::Registration::Create)
+                if !active_outputs::register(&self.outputs, &paths, &[identity], active_outputs::Registration::Create)
                     && self.lock().pending.get(&key).and_then(|record| record.outputs.as_deref()).is_some_and(|record| {
-                        record.active_outputs.contains(&task, &output)
-                            && record.output_identities.get(&output) == Some(&identity)
+                        record.paths.get(watch_path_key(&output).as_str()).is_some_and(|row|
+                            row.tasks.contains(task.as_str()) && row.identity == identity)
                     })
                 {
                     return Ok(Some(NativeWatchOperations::empty()));
@@ -1627,12 +1643,8 @@ impl NativeWatchState {
                 .values()
                 .filter_map(|record| record.outputs.as_deref())
                 .flat_map(|record| {
-                    record
-                        .active_outputs
-                        .keys()
-                        .chain(record.active_outputs.values())
-                        .chain(record.committed_roots.iter())
-                        .map(|path| watch_path_key(path))
+                    record.active.keys().map(|task| watch_path_key(task.as_ref()))
+                        .chain(record.paths.keys().map(ToString::to_string))
                 })
                 .map(|mut key| {
                     key.truncate(key.trim_end_matches('\\').len());
@@ -1775,17 +1787,6 @@ impl NativeWatchState {
     }
 }
 
-/// Absolute Windows filesystem key shared with discovery.
-pub(crate) fn watch_path_key<P: AsRef<Path> + ?Sized>(path: &P) -> String {
-    let path = path.as_ref();
-    let absolute = if path.as_os_str().is_empty() {
-        std::env::current_dir().unwrap_or_default()
-    } else {
-        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
-    };
-    crate::path_keys::path_key(&absolute.to_string_lossy())
-}
-
 pub(crate) fn is_path_under(path: &str, root: &str) -> bool {
     let root = root.trim_end_matches('\\');
     path.len() > root.len() && path.starts_with(root) && path.as_bytes()[root.len()] == b'\\'
@@ -1796,7 +1797,7 @@ fn invalid(message: impl Into<String>) -> std::io::Error {
 }
 
 fn load_snapshot_file(path: &Path) -> std::io::Result<(u64, StateData)> {
-    let file = TrackedFile::open(path)?;
+    let file = TrackedFile::open_reader(path)?;
     let (checkpoint_seq, snapshot): (_, SnapshotInput) =
         wal::read_snapshot(file, Kind::TaskSnapshot)
             .map_err(|error| invalid(format!("corrupt watch state snapshot at {}: {error}", path.display())))?;
@@ -1807,11 +1808,15 @@ fn load_snapshot_file(path: &Path) -> std::io::Result<(u64, StateData)> {
     }
     let password_generation = snapshot.password_generation;
     let mut volume_members = MemberIndex::default();
-    for (key, entry) in &snapshot.entries { volume_members.update(key, entry, true); }
+    let mut missing_volume_count = 0;
+    for (key, entry) in &snapshot.entries {
+        missing_volume_count += usize::from(entry.is_missing_volume());
+        volume_members.update(key, entry, true);
+    }
     let data = StateData {
         runtime: snapshot.runtime,
         pending: snapshot.pending_work,
-        missing_volume_count: snapshot.entries.values().filter(|entry| entry.is_missing_volume()).count(),
+        missing_volume_count,
         volume_members,
         entries: snapshot.entries,
         password_generation,
@@ -1829,7 +1834,7 @@ fn replay_segment_file(
     mut expected_seq: u64,
 ) -> std::io::Result<NativeWatchReplay> {
     let diagnose = |error| invalid(format!("corrupt watch state journal at {}: {error}", path.display()));
-    let file = TrackedFile::open(path)?;
+    let file = TrackedFile::open_reader(path)?;
     let mut reader = wal::Reader::new(file, Kind::TaskWal).map_err(diagnose)?;
     let mut scopes = RestoredScopes::new();
     let mut replay = NativeWatchReplay {

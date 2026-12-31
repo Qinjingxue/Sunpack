@@ -55,12 +55,12 @@ fn scan_failure_preserves_operation_and_message() {
 
 #[test]
 fn read_error_projection_does_not_change_native_evidence() {
-    let fault = crate::pipeline::ArchiveReadFault {
-        code: "unexpected_eof".into(), operation: "read".into(), field: "header".into(),
-        location: "tail".into(), offset: 4, requested: 8, actual: 2, source_len: 6,
-        volume_number: None, possible_missing_volume: true, missing_volume_hint: true,
-        io_kind: "UnexpectedEof".into(), os_error: None, detail: "short".into(),
-    };
+    use crate::io::read_fault::{FieldLocation, ReadFault};
+    let fault = crate::pipeline::ArchiveReadFault::from(
+        &ReadFault::short_read("read", 4, 8, 2, 6)
+            .with_field("header", FieldLocation::Tail)
+            .with_possible_missing_volume(),
+    );
     let report = serde_json::to_value(ReadError(&fault)).unwrap();
     assert_eq!(report["io_kind"], "unexpectedeof");
     assert!(report.get("missing_volume_hint").is_none());

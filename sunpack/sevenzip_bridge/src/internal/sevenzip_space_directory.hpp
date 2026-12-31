@@ -49,7 +49,7 @@ namespace sunpack::sevenzip
     // 可暂停的目录创建，全项目唯一的目录创建入口（archive_extract.cpp 的根输出目录创建、
     // sevenzip_callbacks.hpp 的 ensure_directory 都必须调用它，不允许各自写一份重试逻辑）。
     //
-    // 返回 true 表示目录已可用；返回 false 时 *out_error 已填充。
+    // 返回 false 时保留 Win32 错误码，供调用方直接转成 HRESULT。
     // ensure_no_reparse_ancestors() 仍会抛 filesystem_error，必须由调用方在本 helper 之外
     // 用 try/catch 包住。
     inline bool create_directories_with_space_gate(
@@ -66,7 +66,7 @@ namespace sunpack::sevenzip
         {
             if (out_error)
             {
-                *out_error = std::make_error_code(std::errc::invalid_argument);
+                out_error->assign(ERROR_INVALID_PARAMETER, std::system_category());
             }
             return false;
         }
@@ -75,7 +75,7 @@ namespace sunpack::sevenzip
         {
             if (out_error)
             {
-                *out_error = std::make_error_code(std::errc::operation_canceled);
+                out_error->assign(ERROR_OPERATION_ABORTED, std::system_category());
             }
             return false;
         }
@@ -87,7 +87,12 @@ namespace sunpack::sevenzip
             [&directory]() -> AttemptResult
             {
                 std::error_code ec;
-                std::filesystem::create_directories(directory, ec);
+                // MSVC create_directories tries every path component, even
+                // when the parent already exists. Only a missing parent needs
+                // that walk. Keep all other Win32 failures on the gate path.
+                std::filesystem::create_directory(directory, ec);
+                if (ec.value() == ERROR_PATH_NOT_FOUND || ec.value() == ERROR_FILE_NOT_FOUND)
+                    std::filesystem::create_directories(directory, ec);
                 if (!ec)
                 {
                     return {AttemptResult::Kind::Succeeded, 0};
@@ -104,15 +109,8 @@ namespace sunpack::sevenzip
         }
         if (out_error)
         {
-            if (result.kind == AttemptResult::Kind::Terminal)
-            {
-                *out_error = std::make_error_code(std::errc::operation_canceled);
-            }
-            else
-            {
-                *out_error =
-                    std::error_code(static_cast<int>(result.win32_error), std::system_category());
-            }
+            out_error->assign(result.kind == AttemptResult::Kind::Terminal
+                ? ERROR_OPERATION_ABORTED : static_cast<int>(result.win32_error), std::system_category());
         }
         return false;
     }

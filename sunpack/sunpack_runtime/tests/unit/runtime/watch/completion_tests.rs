@@ -29,30 +29,8 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
     fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
     fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
     let directory = base.join("state");
-    let settings = Arc::new(Config::default());
-    let journal = Arc::new(journal::Journal::open(&directory, 7).unwrap());
-    // Completion does not need a broker or an SCM service. Keep the real
-    // scheduler completion/WAL/log path without installing a system service.
-    let mut scheduler = Scheduler {
-        dedup_rebuild: None, dedup_job_id: 0,
-        dedup: Arc::new(Mutex::new(dedup::Index::open(&base.join("state"), crate::core::config::WatchDeduplication::None, crate::core::config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
-        resuming: false, baseline_roots: HashSet::new(),
-        candidate_diagnostics: CandidateDiagnostics::default(), admission_checkpoint: None,
-        root_scope_records: HashMap::new(),
-        cwd: base.clone(), root_file: base.join(ROOTS_FILE),
-        roots: BTreeMap::new(), available_roots: HashSet::new(),
-        settings, engine: Arc::new(Engine::new(base.join("unused-worker.exe"))),
-        catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
-        options: None,
-        deep_options: NativeDirectoryScanOptions::default(),
-        passwords: BuiltinStore::shared(&base).unwrap(), hub: Arc::new(Hub::new()),
-        root_observers: HashMap::new(), root_progress: RootPolicyProgress::default(),
-        parent_observers: HashMap::new(), dependency_observers: HashMap::new(), config_observers: Vec::new(),
-        pending: HashMap::new(), unpublished: HashSet::new(), due: BTreeMap::new(),
-        active: HashMap::new(), active_paths: HashMap::new(), tray_enabled: false,
-        tray: None, monitor: None, toast: None, flatten_retries: HashMap::new(), cache_deadline: None, password_reload: PasswordReload::default(),
-        external: Arc::default(), broker_lease: None,
-    };
+    let mut scheduler = admission_tests::isolated_scheduler(&base, &base, None);
+    scheduler.options = None;
     let head_path = base.join("outer.001");
     let tail_path = base.join("outer.002");
     let other_path = base.join("other.zip");
