@@ -18,7 +18,7 @@ use crate::pipeline::{
     GeneratedSource, Request, InputFailure, StoredCheckpoints,
 };
 use crate::postprocess::{watch_candidate_for_path, WatchCandidateRow};
-use crate::scan::directory::{CatalogUpdate, GeneratedBaseline, NativeDirectoryScanOptions, NativeWatchCatalog, OutputOrigin};
+use crate::scan::directory::{CatalogUpdate, GeneratedBaseline, NativeDirectoryScanOptions, NativeWatchCatalog, OutputOrigin, PathFilterScratch};
 use crate::scan::scope::NativeDiscoveryScope;
 use crate::watch_store::active_outputs::{self, Registration};
 use crate::postprocess::{Flatten, FlattenPhase};
@@ -4299,19 +4299,32 @@ impl Scheduler {
     // Native rename pairs within one watched scope preserve the source.
     // Transfer only settled observations. Pending downloads still need their
     // first admission under the new name.
-    fn relocate_source(&mut self, old: &Path, new: &Path) -> io::Result<()> {
+    fn relocate_source<'a>(&'a self, old: &Path, new: &Path, filters: &mut Option<PathFilterScratch<'a>>) -> io::Result<()> {
         let from = key(old);
         let to = key(new);
-        if from == to || self.pending.contains_key(&from) || self.active_paths.contains_key(&from)
+        if self.pending.contains_key(&from) || self.active_paths.contains_key(&from)
             || self.hub.claims.lock().unwrap().contains_key(&from) { return Ok(()); }
         let Some((_, (root, scope))) = containing_root(&self.roots, &from) else { return Ok(()); };
         if !scope.contains_key(&to) || self.catalog.is_owned(&to) { return Ok(()); }
         let Some(previous) = self.catalog.observation_by_key(&from) else { return Ok(()); };
+        let options = self.scan_options(root.deep)?;
+        if from == to {
+            // Spelling changes share one catalog row, including during USN replay.
+            if options.has_path_filters() && old != new {
+                options.catalog_update(&self.catalog, scope, Some(&new.to_string_lossy()), CatalogUpdate::Refresh)?;
+            }
+            return Ok(());
+        }
+        // A filtered name also has a settled observation. It cannot suppress
+        // admission under a name with different discovery eligibility.
+        if !options.rename_preserves_filters(filters, Path::new(&scope.root), old, new, previous.baseline.size) {
+            return Ok(());
+        }
         let Ok(Some(current)) = watch_candidate_for_path(new, Some(previous.baseline.change_usn)) else { return Ok(()); };
         if previous.baseline.content_changed(&current) {
             return Ok(());
         }
-        self.scan_options(root.deep)?.catalog_update(&self.catalog, scope, Some(&current.path), CatalogUpdate::Inventory)?;
+        options.catalog_update(&self.catalog, scope, Some(&current.path), CatalogUpdate::Inventory)?;
         self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(&current));
         self.hub.completed_families.rename(&from, &to);
         let state = self.journal.state();
@@ -4383,9 +4396,13 @@ impl Scheduler {
         }
         let engine = Arc::clone(&self.engine);
         engine.run_watch_stage("watch_directory", || {
-            for (path, change) in &changes.paths {
-                if let Some(CandidateEvent::Moved(old)) = &change.event {
-                    self.relocate_source(old, path)?;
+            {
+                // Reuse matcher scratch only for this notification batch.
+                let mut filters = None;
+                for (path, change) in &changes.paths {
+                    if let Some(CandidateEvent::Moved(old)) = &change.event {
+                        self.relocate_source(old, path, &mut filters)?;
+                    }
                 }
             }
             for (id, paths) in &changes.changed_roots {

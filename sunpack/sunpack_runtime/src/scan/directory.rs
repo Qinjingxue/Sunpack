@@ -441,6 +441,25 @@ impl NativeDirectoryScanOptions {
         self.size_range.is_none_or(|range| size.is_some_and(|value| range.contains(value)))
     }
 
+    pub(crate) fn has_path_filters(&self) -> bool {
+        !self.blacklist_rules.is_empty() || !self.whitelist_rules.is_empty()
+    }
+
+    pub(crate) fn rename_preserves_filters<'a>(
+        &'a self, scratch: &mut Option<PathFilterScratch<'a>>, root: &Path, old: &Path, new: &Path, size: u64,
+    ) -> bool {
+        if self.has_path_filters() {
+            let filters = scratch.get_or_insert_with(|| PathFilterScratch::new(self, false));
+            let rejected = filters.rejects_file(old, root);
+            if rejected != filters.rejects_file(new, root) { return false; }
+            if rejected { return true; }
+        }
+        // A short volume can borrow eligibility from an in-range anchor.
+        // Let discovery re-evaluate it only if the possible families changed.
+        self.accepts_size(Some(size)) || crate::relations::size_filter_families(&old.to_string_lossy())
+            .eq(crate::relations::size_filter_families(&new.to_string_lossy()))
+    }
+
     // Index only eligible anchors. Test short parts in table order, without
     // holding their family strings until the end of a directory scan.
     fn size_filter(&self, rows: &[DirectoryEntryRecord]) -> impl Fn(&DirectoryEntryRecord) -> bool + '_ {
@@ -494,7 +513,7 @@ impl NativeDirectoryScanOptions {
             drop(prepared);
             scan()?
         };
-        apply_catalog_scan(state, scope, changed, update, prepared, tables.edit())
+        apply_catalog_scan(state, self, scope, changed, update, prepared, tables.edit())
     }
 
     pub(crate) fn catalog_snapshot(
@@ -535,8 +554,7 @@ impl NativeDirectoryScanOptions {
                                 let path = Path::new(&record.path);
                                 let root = if in_scope { root } else { path.parent().unwrap_or(root) };
                                 record.relation_member_eligible = self.accepts_mtime(record.mtime_ns)
-                                    && !filters.rejects(path, root, false)
-                                    && !filters.parent_rejected(path, root);
+                                    && !filters.rejects_file(path, root);
                                 cells.push(CatalogProbe {
                                     key: Arc::clone(key),
                                     id: row.observation.as_ref().map(|seen| seen.baseline.file_id.bytes),
@@ -784,8 +802,7 @@ fn build_inventory_snapshot_views(
     let mut pre_mtime_accepted = Vec::with_capacity(raw_files.len());
     for record in raw_files.iter_mut() {
         let path = Path::new(&record.path);
-        let eligible = record.relation_member_eligible
-            && !filters.rejects(path, root, false) && !filters.parent_rejected(path, root);
+        let eligible = record.relation_member_eligible && !filters.rejects_file(path, root);
         pre_mtime_accepted.push(eligible);
         record.relation_member_eligible = eligible && options.accepts_mtime(record.mtime_ns);
         if record.relation_member_eligible && record.size == Some(0) {
@@ -1397,7 +1414,7 @@ fn scan_directory_impl(
     })
 }
 
-struct PathFilterScratch<'a> {
+pub(crate) struct PathFilterScratch<'a> {
     rules: Vec<(&'a PathRule, bool, PathRuleScratch)>,
     check_directories: bool,
     directories: HashMap<PathBuf, bool>,
@@ -1432,6 +1449,10 @@ impl<'a> PathFilterScratch<'a> {
         self.rules.iter_mut().any(|(rule, whitelist, scratch)| {
             rule.rejects(&candidate, is_dir, *whitelist, scratch)
         })
+    }
+
+    fn rejects_file(&mut self, path: &Path, root: &Path) -> bool {
+        self.rejects(path, root, false) || self.parent_rejected(path, root)
     }
 
     fn parent_rejected(&mut self, path: &Path, root: &Path) -> bool {
@@ -1589,7 +1610,7 @@ impl NativeWatchCatalog {
                     if !dependency || key.as_ref() != crate::path_keys::resolved_path_key(Path::new(path)) { continue; }
                 }
                 let prepared = scan_catalog(options, self, scope, target, Some(scope.output_inventory(target, dependency)))?;
-                let (errors, _, _) = apply_catalog_scan(self, scope, Some(target), CatalogUpdate::Publish(origin), prepared, catalogs)?;
+                let (errors, _, _) = apply_catalog_scan(self, options, scope, Some(target), CatalogUpdate::Publish(origin), prepared, catalogs)?;
                 if !errors.is_empty() { return Err(std::io::Error::other(format!("output inventory publication failed: {errors:?}"))); }
                 let target_key = target_key.trim_end_matches('\\');
                 covered.insert(if target_key == key.as_ref() { Arc::clone(key) } else { Arc::from(target_key) });
@@ -2212,6 +2233,7 @@ fn scan_catalog<'a>(
 
 fn apply_catalog_scan(
     state: &NativeWatchCatalog,
+    options: &NativeDirectoryScanOptions,
     scope: &crate::scan::scope::NativeDiscoveryScope,
     changed: Option<&str>,
     update: CatalogUpdate<'_>,
@@ -2237,6 +2259,7 @@ fn apply_catalog_scan(
     let mut mutated = false;
     let mut changed_keys = Vec::new();
     let mut normalized = String::new();
+    let mut filters = None;
     for record in raw {
         crate::path_keys::path_key_into(&record.path, &mut normalized);
         let key = normalized.as_str();
@@ -2276,7 +2299,8 @@ fn apply_catalog_scan(
         // Only a successful identity open can protect an observed file
         // from removal. Ordinary scans update same-name rows in place.
         let report = matches!(update, CatalogUpdate::Refresh) && !record.is_dir;
-        if let Some(row) = catalog.rows.get_mut(key).filter(|row| row.same_entry(key, &record)) {
+        let mut existing = catalog.rows.get_mut(key);
+        if let Some(row) = existing.take_if(|row| row.same_entry(key, &record)) {
             let updated = row.refresh(&record, CatalogInput::Scan);
             // Unchanged metadata cannot prove the accepted file still exists
             // under this name. Admission checks its saved identity and USN.
@@ -2288,7 +2312,21 @@ fn apply_catalog_scan(
                 changed_keys.push(Arc::clone(catalog.rows.get_key_value(key).unwrap().0));
             }
         } else {
-            if report { changed_paths.push(record.path.clone()); }
+            if report {
+                changed_paths.push(record.path.clone());
+                // A persistent file at the same key differs only in spelling.
+                // A removal notification may already have admitted this USN.
+                if let Some(row) = existing.filter(|row| row.persistent() && !row.is_dir() && options.has_path_filters()) {
+                    let new = Path::new(&record.path);
+                    let old = row.path(key);
+                    row.observation.take_if(|before| {
+                        !options.rename_preserves_filters(&mut filters, Path::new(&scope.root),
+                            Path::new(&old), new, before.baseline.size)
+                            && !crate::filesystem::watch_file_observation(new).is_ok_and(|now|
+                                now.file_id == before.baseline.file_id && now.change_usn == before.baseline.change_usn)
+                    });
+                }
+            }
             let stored: Arc<str> = Arc::from(key);
             if changed.is_some() { changed_keys.push(Arc::clone(&stored)); }
             catalog.insert_row(stored, record, CatalogInput::Scan);

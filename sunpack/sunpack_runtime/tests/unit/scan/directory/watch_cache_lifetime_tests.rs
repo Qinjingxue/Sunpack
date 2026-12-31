@@ -328,6 +328,29 @@ fn recursive_manifest_projects_relative_files_and_filters_lossy_collisions() {
 }
 
 #[test]
+fn rename_reuse_respects_parent_rules_and_short_volume_families() {
+    use super::*;
+    let config = crate::core::config::Config::parse(&serde_json::json!({
+        "filesystem": {"scan_filters_enabled": true, "scan_filters": [
+            {"name": "blacklist", "enabled": true, "paths": [{"value": "hold", "regex": false}]},
+            {"name": "size_range", "enabled": true, "min_bytes": 100}
+        ]}
+    })).unwrap();
+    let root = Path::new(r"C:\input");
+    for deep in [false, true] {
+        let options = crate::pipeline::scan_options(&config, deep).unwrap();
+        let mut scratch = None;
+        let mut reuse = |old: &str, new: &str, size| options.rename_preserves_filters(
+            &mut scratch, root, &root.join(old), &root.join(new), size);
+        assert_eq!(reuse(r"hold\sub\a.zip", r"sub\a.zip", 100), deep);
+        assert_eq!(reuse(r"sub\a.zip", r"hold\sub\a.zip", 100), deep);
+        assert_eq!(reuse("a.7z.002", "b.7z.002", 10), deep);
+        assert!(reuse("a.7z.002", "a.7z.003", 10));
+        assert!(reuse("a.7z.002", "b.7z.002", 100));
+    }
+}
+
+#[test]
 fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
     use super::*;
     let files = [

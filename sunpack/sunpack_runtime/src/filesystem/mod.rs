@@ -121,7 +121,9 @@ impl DirectoryRecoveryCache {
         let mut retained_bytes = 0;
         let mut live = Vec::with_capacity(directories.len());
         let mut ids = Vec::with_capacity(directories.len());
-        let mut paths = std::collections::BTreeSet::new();
+        // Both halves of a case-only rename address the same Watch key.
+        // Keep the last spelling in journal order for case-sensitive filters.
+        let mut paths = std::collections::BTreeMap::new();
         for directory in directories {
             let key = crate::path_keys::path_key(&directory);
             match fresh
@@ -143,7 +145,7 @@ impl DirectoryRecoveryCache {
                     ids.push(id);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    paths.insert(directory);
+                    paths.insert(key, directory);
                 }
                 Err(error) => return Err(error),
             }
@@ -157,22 +159,22 @@ impl DirectoryRecoveryCache {
                 start_usn,
                 end_usn,
                 |index, name| {
-                    paths.insert(if name.is_empty() {
+                    let path = if name.is_empty() {
                         live[index].clone()
                     } else {
                         Path::new(&live[index])
                             .join(name)
                             .to_string_lossy()
                             .into_owned()
-                    });
+                    };
+                    paths.insert(crate::path_keys::path_key(&path), path);
                     Ok(())
                 },
             )?;
         }
         drop(ids);
         drop(live);
-        let changes = paths.into_iter().map(|path| {
-            let key = crate::path_keys::path_key(&path);
+        let changes = paths.into_iter().map(|(key, path)| {
             retained.remove(&key);
             retained.extract_if(crate::path_keys::descendant_key_range(&key), |_, _| true).for_each(drop);
             (path, key)

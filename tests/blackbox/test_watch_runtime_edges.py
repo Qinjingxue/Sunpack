@@ -15,6 +15,44 @@ from tests.helpers.real_archives import write_zip_member
 pytestmark = pytest.mark.requires_watch_broker
 
 
+def test_watch_rename_rechecks_filtered_downloads(package, tmp_path):
+    watched = tmp_path / "input"
+    output = tmp_path / "output"
+    watched.mkdir()
+    package.configure(filesystem={"scan_filters_enabled": True, "scan_filters": [
+        {"name": "blacklist", "enabled": True, "extensions": [{"value": "stage", "regex": False}],
+         "files": [{"value": "ready-hidden*", "regex": False}]},
+        {"name": "whitelist", "enabled": True, "full_names": [{"value": "^ready", "regex": True}]},
+    ]})
+    moves = {
+        "ready.zip.stage": "ready.zip",
+        "ready-hidden.zip": "ready-name.zip",
+        "waiting.zip": "ready-list.zip",
+        "Ready-case.zip": "ready-case.zip",
+    }
+    for old, new in moves.items():
+        write_zip_member(watched / old, new + ".txt", b"released")
+    package.json("watch", "add", watched, "-o", output)
+    # Drain even ignored requests. Renaming a still-pending input would
+    # exercise a different path that never transfers settled observations.
+    with package.watch_session():
+        package.await_watch_admission()
+    assert not list(output.rglob("*.txt"))
+    with package.watch_session():
+        for old, new in moves.items():
+            (watched / old).rename(watched / new)
+            package.await_watch_event("done", path=new, raw=True)
+        # A new spelling that still passes the same filters keeps its result.
+        (watched / "ready.zip").rename(watched / "ready-renamed.zip")
+        write_zip_member(tmp_path / "barrier.zip", "barrier.txt", b"ready")
+        (tmp_path / "barrier.zip").rename(watched / "ready-barrier.zip")
+        package.await_watch_event("done", path="ready-barrier.zip", raw=True)
+        package.await_watch_admission()
+    assert sorted(p.name for p in output.rglob("*.txt")) == sorted(
+        ["barrier.txt", *(new + ".txt" for new in moves.values())]
+    )
+
+
 def test_rootless_watch_restores_foreground_process_priority(package, tmp_path):
     package.configure(runtime={"process_mode": "normal"})
     package.json("daemon", "start", "-nt")
