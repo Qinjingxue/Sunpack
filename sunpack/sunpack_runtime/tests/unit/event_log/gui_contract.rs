@@ -149,7 +149,8 @@ fn rust_writer_cpp_query_lifecycle() {
         } else {
             source.to_string_lossy().into_owned()
         };
-        let member = root.0.join(format!("密钥_{index}%.002"));
+        let suffix = if index == 42 { "-000000-卷卷卷📦" } else { "" };
+        let member = root.0.join(format!("密钥_{index}%{suffix}.002"));
         let ts = base + f64::from(index / 100) * 86400.0 + f64::from(index) / 1000.0;
         let owner = index.to_string();
         log.shared().submit(TaskEvent {
@@ -163,6 +164,11 @@ fn rust_writer_cpp_query_lifecycle() {
     for query in ["密", "密钥", "100%", ".FAKE"] {
         let selected = rows(&binary, &path, query, "", "");
         assert_eq!(selected.len(), if query == "100%" { 1 } else { 250 });
+    }
+    // Start inside a longer run. The index must not depend on the character
+    // preceding the query, even inside a secondary volume's name.
+    for query in ["00000-卷", "卷卷📦.002"] {
+        assert_eq!(rows(&binary, &path, query, "", "").len(), 1);
     }
     assert!(rows(&binary, &path, "密匙", "", "").is_empty());
     assert_eq!(rows(&binary, &path, "/one/载体-0", "", "").len(), 1);

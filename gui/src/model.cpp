@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "display_history.hpp"
 #include "range_editor.hpp"
 #include "presentation.hpp"
 #include <algorithm>
@@ -28,10 +29,12 @@ std::string task_time(double timestamp) {
     return text;
 }
 std::string task_time_query(const std::wstring& query) {
-    if(query.size()>19 || query.find_first_not_of(L"0123456789- :")!=std::wstring::npos) return {};
-    std::string result; result.reserve(query.size());
-    for(auto ch:query) result.push_back(static_cast<char>(ch));
-    return result;
+    // A numeric filename fragment can only match time if all its digits
+    // and separators align somewhere in the displayed timestamp.
+    constexpr std::wstring_view layout=L"0000-00-00 00:00:00";
+    auto fits=[](wchar_t slot,wchar_t c) {return slot==L'0' ? c>=L'0' && c<=L'9' : c==slot;};
+    return std::search(layout.begin(),layout.end(),query.begin(),query.end(),fits)==layout.end()
+        ? std::string{} : utf8(query);
 }
 namespace {
 std::string_view trim(std::string_view s) {
@@ -756,7 +759,7 @@ void EventLog::set_path(const fs::path& p) {
 }
 bool EventLog::refresh() {
     auto input=read_json(path_);
-    if(!input.is_object() || input.value("format",0)!=1 || !input.at("runs").is_array())
+    if(!input.is_object() || input.value("format",0)!=display::Format || !input.at("runs").is_array())
         throw std::runtime_error("logRecordTooLarge");
     auto take_run=[](Json& run) {
         auto& name=run.at("name").get_ref<std::string&>();

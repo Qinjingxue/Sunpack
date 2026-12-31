@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub(crate) const ENTRY_BYTES: usize = 64;
+const FORMAT: u32 = 2;
 const RECORD_BLOCK_BYTES: usize = 1024 * 1024;
 const REUSABLE_COMPRESS_BYTES: usize = 64 * 1024;
 pub(crate) const DAY_US: i64 = 86_400_000_000;
@@ -250,42 +251,36 @@ fn stamp(bytes: &[u8]) -> i64 {
 fn offset(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes[8..16].try_into().unwrap())
 }
-fn mix(mut value: u32) -> u32 {
-    value ^= value >> 16;
-    value = value.wrapping_mul(0x7feb352d);
-    value ^= value >> 15;
-    value = value.wrapping_mul(0x846ca68b);
-    value ^ (value >> 16)
-}
+// One filter per task. Reset the rolling window at each member boundary.
+// Keep the on-disk layout in sync with gui/src/display_history.hpp.
 fn add_path(bits: &mut [u64; 4], path: &str) {
+    fn hash(key: u64) -> u32 {
+        let h = key.wrapping_mul(0x9e3779b185ebca87);
+        ((h ^ (h >> 32)).wrapping_mul(0xc2b2ae3d27d4eb4f) >> 32) as u32
+    }
     const SLASH: u16 = b'/' as u16;
-    const BACKSLASH: u16 = b'\\' as u16;
-    let mut add = |token| {
-        let hash = mix(token);
-        for bit in [hash & 255, (hash >> 8) & 255] {
-            bits[(bit / 64) as usize] |= 1 << (bit % 64);
-        }
-    };
-    let normalized = |unit| if unit == SLASH { BACKSLASH } else { unit };
-    let mut previous = None;
-    for unit in path.encode_utf16() {
-        let ch = if (0xd800..=0xdfff).contains(&unit) {
-            unit
-        } else {
-            crate::path_keys::case_key_unit(unit)
+    let mut window = 0u64;
+    let mut repeats = 0u64;
+    for (i, unit) in path.encode_utf16().enumerate() {
+        let ch = match unit {
+            SLASH => b'\\' as u16,
+            0xd800..=0xdfff => unit,
+            _ => crate::path_keys::case_key_unit(unit),
         };
-        add(u32::from(ch));
-        if ch == SLASH {
-            add(u32::from(BACKSLASH));
-        }
-        if let Some(prev) = previous {
-            add(0x8000_0000 ^ (u32::from(prev) << 16) ^ u32::from(ch));
-            // Only tokens touching a slash differ in the normalized spelling.
-            if prev == SLASH || ch == SLASH {
-                add(0x8000_0000 ^ (u32::from(normalized(prev)) << 16) ^ u32::from(normalized(ch)));
+        repeats = if i > 0 && window as u16 == ch { repeats + 1 } else { 0 };
+        window = (window << 16) | u64::from(ch);
+        // Keep ASCII letters and digits distinct. Non-ASCII units and runs
+        // contribute one bit per word so short or repetitive queries can prune.
+        bits[0] |= if ch < 128 { 1 << ((ch as u8).to_ascii_uppercase() & 63) } else { 1 };
+        if ch >= 128 || repeats != 0 {
+            let h = hash((repeats << 16) | u64::from(ch));
+            for (lane, word) in bits.iter_mut().enumerate() {
+                *word |= 1 << ((h >> (lane * 8)) & 63);
             }
         }
-        previous = Some(ch);
+        if i >= 1 && repeats == 0 { bits[1] |= 1 << (hash(window & 0xffff_ffff) & 63); }
+        if i >= 2 { bits[2] |= 1 << (hash(window & 0xffff_ffff_ffff) & 63); }
+        if i >= 3 { bits[3] |= 1 << (hash(window) & 63); }
     }
 }
 fn filter(path: &str, group: Option<&TaskGroup>) -> [u64; 4] {
@@ -437,7 +432,7 @@ impl Store {
             Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
                 .map_err(|e| invalid(&e.to_string()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Manifest {
-                format: 1,
+                format: FORMAT,
                 ..Manifest::default()
             },
             Err(e) => return Err(e),
@@ -453,7 +448,7 @@ impl Store {
             live: None,
             expired_live: Vec::new(),
         };
-        if store.manifest.format != 1 {
+        if store.manifest.format != FORMAT {
             return Err(invalid("unsupported display history"));
         }
         // Unpublished files are disposable, not transactions to replay.

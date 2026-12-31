@@ -1,11 +1,36 @@
 #pragma once
 #include "model.hpp"
+#include "display_history.hpp"
 #include "lz4.h"
 #include <fstream>
 #include <array>
 #include <cstring>
 
-// Test-only publisher; the shipping GUI never writes display history.
+// Fixture producer shared by GUI tests and benchmarks. Use the reader's
+// actual index, including every searchable spelling of a multipart task.
+inline void write_event(std::ofstream& data,std::ofstream& index,const spg::Json& row,int64_t time,uint32_t ordinal) {
+    using namespace spg;
+    auto raw=Json::to_msgpack(row);
+    std::vector<char> compressed(size_t(LZ4_compressBound(int(raw.size()))));
+    auto size=LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),compressed.data(),int(raw.size()),int(compressed.size()));
+    const auto& event=row.at("event").get_ref<const std::string&>();
+    uint32_t kind=1;
+    if(event=="done" || event=="watch_deduplicated") kind=4;
+    else if(event=="failed_terminal") kind=5;
+    else if(event=="failed_password") kind=2;
+    else if(event=="suspended_missing_volume") kind=3;
+    display::Entry entry{time,uint64_t(data.tellp()),uint32_t(size),uint32_t(raw.size()),kind,ordinal,{}};
+    auto add=[&](const Json& text){entry.paths.add(fold_path(wide(text.get_ref<const std::string&>())));};
+    auto paths=[&](const Json& object) {
+        if(object.contains("path")) add(object.at("path"));
+        if(object.contains("members")) for(const auto& member:object.at("members")) add(member);
+    };
+    paths(row);
+    if(row.contains("group")) paths(row.at("group"));
+    data.write(compressed.data(),size);
+    index.write(reinterpret_cast<const char*>(&entry),sizeof(entry));
+}
+
 inline void publish_events(const spg::fs::path& path,std::vector<spg::Json> rows,const spg::Json& retained_runs=spg::Json::array(),bool live=false) {
     using namespace spg;
     for(auto& row:rows) if(!row.contains("task_id"))
@@ -19,23 +44,14 @@ inline void publish_events(const spg::fs::path& path,std::vector<spg::Json> rows
     };
     std::sort(rows.begin(),rows.end(),[&](const auto& a,const auto& b){return timestamp(a)<timestamp(b);});
     std::ofstream data(folder/(name+".data"),std::ios::binary), index(folder/(name+".index"),std::ios::binary);
-    if(live) { std::array<char,64> header{}; memcpy(header.data(),&generation,8); index.write(header.data(),header.size()); }
+    if(live) { std::array<char,sizeof(display::Entry)> header{}; memcpy(header.data(),&generation,8); index.write(header.data(),header.size()); }
     for(const auto& row:rows) {
-        auto raw=Json::to_msgpack(row); std::vector<char> compressed(size_t(LZ4_compressBound(int(raw.size()))));
-        auto size=LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),compressed.data(),int(raw.size()),int(compressed.size()));
-        std::array<char,64> entry{}; auto time=int64_t(timestamp(row)*1000000); auto offset=uint64_t(data.tellp());
-        auto length=uint32_t(size), raw_size=uint32_t(raw.size()); uint32_t kind=1;
-        auto event=row["event"].get<std::string>(); if(event=="done" || event=="watch_deduplicated") kind=4; else if(event=="failed_terminal") kind=5;
-        else if(event=="failed_password") kind=2; else if(event=="suspended_missing_volume") kind=3;
-        memcpy(entry.data(),&time,8); memcpy(entry.data()+8,&offset,8); memcpy(entry.data()+16,&length,4);
-        auto ordinal=uint32_t(uint64_t(index.tellp())/64);
-        memcpy(entry.data()+20,&raw_size,4); memcpy(entry.data()+24,&kind,4); memcpy(entry.data()+28,&ordinal,4); memset(entry.data()+32,255,32);
-        data.write(compressed.data(),size); index.write(entry.data(),64);
+        write_event(data,index,row,int64_t(timestamp(row)*1000000),uint32_t(uint64_t(index.tellp())/sizeof(display::Entry)));
     }
     data.close(); index.close();
     auto run=Json{{"name",name},{"head",live?1:0},{"count",rows.size()+(live?1:0)},{"unordered",live},
         {"first",rows.empty()?0:int64_t(timestamp(rows.front())*1000000)},
         {"last",rows.empty()?0:int64_t(timestamp(rows.back())*1000000)}};
     auto runs=retained_runs; if(!live) runs.push_back(run);
-    atomic_write(path,Json{{"format",1},{"task_revision",generation},{"runs",std::move(runs)},{"live",live?run:Json()}}.dump());
+    atomic_write(path,Json{{"format",display::Format},{"task_revision",generation},{"runs",std::move(runs)},{"live",live?run:Json()}}.dump());
 }

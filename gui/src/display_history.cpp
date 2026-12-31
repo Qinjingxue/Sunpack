@@ -1,4 +1,5 @@
 #include "model.hpp"
+#include "display_history.hpp"
 #include "presentation.hpp"
 #include "lz4.h"
 #include <array>
@@ -42,10 +43,8 @@ std::string_view indexed_root(const fs::path& path,const RootIndex& index) {
     }
     return "@other";
 }
-// See io/display_store.rs. Little-endian, 64 bytes per entry; no archive I/O.
-constexpr size_t EntryBytes=64, IndexBlockRows=256, PageRows=100, PageBytes=8*1024*1024;
-struct Entry { int64_t time; uint64_t offset; uint32_t compressed,raw,kind,reserved; uint64_t bits[4]; };
-static_assert(sizeof(Entry)==EntryBytes);
+using display::Entry;
+constexpr size_t EntryBytes=sizeof(Entry), PageRows=100, PageBytes=8*1024*1024;
 // The manifest and the caller's cursor own the run names for the whole query.
 using Cursor=std::tuple<int64_t,std::string_view,uint64_t>;
 std::optional<Cursor> parse_cursor(std::string_view text) {
@@ -65,28 +64,16 @@ std::string encode_cursor(const Cursor& key) {
     text+=':'; text+=name; text+=':'; text+=std::to_string(position);
     return text;
 }
-uint32_t mix(uint32_t value) {
-    value^=value>>16; value*=0x7feb352d; value^=value>>15; value*=0x846ca68b; return value^(value>>16);
-}
-std::array<uint64_t,4> filter(const std::wstring& text) {
-    std::array<uint64_t,4> bits{};
-    for(size_t i=0;i<text.size();++i) {
-        auto add=[&](uint32_t token) { auto hash=mix(token); for(auto bit:{hash&255,(hash>>8)&255}) bits[bit/64]|=uint64_t(1)<<(bit%64); };
-        add(uint16_t(text[i]));
-        if(i) add(0x80000000u^(uint32_t(uint16_t(text[i-1]))<<16)^uint16_t(text[i]));
-    }
-    return bits;
-}
-bool includes(const Entry& entry,const std::array<uint64_t,4>& bits) {
-    for(size_t i=0;i<4;++i) if((entry.bits[i]&bits[i])!=bits[i]) return false; return true;
-}
 void read_at(HANDLE file,uint64_t offset,void* output,size_t bytes) {
-    LARGE_INTEGER position; position.QuadPart=offset;
-    if(!SetFilePointerEx(file,position,nullptr,FILE_BEGIN)) win_error("opReadEventLog");
     auto p=static_cast<char*>(output);
-    while(bytes) { DWORD got=0; auto take=DWORD(std::min<size_t>(bytes,1024*1024));
-        if(!ReadFile(file,p,take,&got,nullptr)) win_error("opReadEventLog");
-        if(!got) throw std::runtime_error("logRecordTooLarge"); p+=got; bytes-=got;
+    while(bytes) {
+        OVERLAPPED at{};
+        at.Offset=DWORD(offset); at.OffsetHigh=DWORD(offset>>32);
+        DWORD got=0;
+        // Synchronous handles accept an explicit offset without a separate seek.
+        if(!ReadFile(file,p,DWORD(std::min<size_t>(bytes,1024*1024)),&got,&at)) win_error("opReadEventLog");
+        if(!got) throw std::runtime_error("logRecordTooLarge");
+        p+=got; offset+=got; bytes-=got;
     }
 }
 Handle open_reader(const fs::path& path) {
@@ -197,8 +184,10 @@ struct RunReader {
     Entry current{};
     std::vector<Entry> cache;
     uint64_t cache_start=0;
-    RunReader(const fs::path& folder,const EventLog::Run& run,const std::optional<Cursor>& before,uint64_t revision,bool read_ahead):
-        run(run),folder(folder),index(open_reader(folder/(run.name+".index"))),revision(revision) {
+    const size_t block_rows;
+    RunReader(const fs::path& folder,const EventLog::Run& run,const std::optional<Cursor>& before,uint64_t revision,bool sequential):
+        run(run),folder(folder),index(open_reader(folder/(run.name+".index"))),revision(revision),
+        block_rows((sequential?64:16)*1024/EntryBytes) {
         validate();
         // The timestamp is an inclusive lower bound, including for unordered
         // live slots. Keep the revision check even on pages older than the run.
@@ -219,7 +208,7 @@ struct RunReader {
         }
         if(end>run.head) {
             position=int64_t(end-1);
-            if(read_ahead) current=at(uint64_t(position));
+            if(sequential) load(PageRows+1);
             else read_at(index,uint64_t(position)*EntryBytes,&current,EntryBytes);
         }
     }
@@ -230,21 +219,27 @@ struct RunReader {
             if(!committed || committed!=revision) throw WinError(ERROR_SHARING_VIOLATION,"opReadEventLog");
         }
     }
-    Entry at(uint64_t pos,size_t entries=IndexBlockRows) {
-        if(cache.empty() || pos<cache_start || pos>=cache_start+cache.size()) {
-            cache_start=pos-std::min<uint64_t>(pos-run.head,entries-1);
-            auto length=pos-cache_start+1;
-            cache.resize(size_t(length)); read_at(index,cache_start*EntryBytes,cache.data(),cache.size()*EntryBytes);
-        }
-        return cache[size_t(pos-cache_start)];
+    void load(size_t entries) {
+        auto pos=uint64_t(position);
+        auto length=std::min<uint64_t>(pos-run.head+1,entries);
+        cache_start=pos+1-length;
+        cache.resize(size_t(length));
+        read_at(index,cache_start*EntryBytes,cache.data(),cache.size()*EntryBytes);
+        current=cache.back();
     }
     Cursor key() const { return {current.time,run.name,run.unordered?current.offset:uint64_t(position)}; }
-    void previous() {
-        if(position<=int64_t(run.head)) position=-1;
-        else {
-            --position;
-            current=at(uint64_t(position),cache.empty()?PageRows:IndexBlockRows);
-        }
+    template<class Match>
+    void previous(const Match& match) {
+        if(position<=int64_t(run.head)) { position=-1; return; }
+        --position;
+        if(cache.empty() || uint64_t(position)<cache_start)
+            load(cache.empty()?PageRows:block_rows);
+        // Skip rejects in-place. Only merge the next candidate or block
+        // boundary, so a colder block stays unopened until its turn.
+        auto i=size_t(uint64_t(position)-cache_start);
+        while(i && !match(cache[i])) --i;
+        position=int64_t(cache_start+i);
+        current=cache[i];
     }
     TaskEvent value(DecodeBuffers& buffers) {
         try { return decode_value(buffers); }
@@ -391,22 +386,34 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
         history.push_back({before?std::min(key,*before):key,&run,{}});
     }
     std::make_heap(history.begin(),history.end(),earlier);
-    const auto query=fold_path(wide(view.query)); const auto bits=filter(query);
-    // UTC microseconds are already indexed, including in old stores. Check
-    // local display time before rejecting the path bloom, decode candidates
-    // only, and reuse formatting across records within the same second.
+    const auto query=fold_path(wide(view.query));
+    display::PathFilter bits,root_bits;
+    bits.add(query);
     const auto time_query=task_time_query(query);
-    int64_t time_second=INT64_MIN; bool time_match=false;
+    int64_t time_second=-1;
+    std::string minute;
+    bool time_match=false;
     auto matches_time=[&](const Entry& row) {
-        if(time_query.empty()) return false;
-        const auto second=row.time/1000000;
-        if(second!=time_second) {
-            time_second=second; time_match=task_time(double(row.time)/1000000).find(time_query)!=std::string::npos;
+        if(time_query.empty() || row.time<0) return false;
+        auto second=row.time/1000000;
+        if(second==time_second) return time_match;
+        // Windows time zones use minute offsets. Recompute the local prefix at
+        // each UTC minute boundary, including across daylight saving changes.
+        const auto start=second-second%60;
+        if(time_second<start || time_second>=start+60) {
+            time_second=-1;
+            minute=task_time(double(start));
+            if(minute.size()!=19 || minute.compare(17,2,"00")!=0)
+                return task_time(double(second)).find(time_query)!=std::string::npos;
         }
+        time_second=second;
+        minute[17]=char('0'+second%60/10);
+        minute[18]=char('0'+second%10);
+        time_match=minute.find(time_query)!=std::string::npos;
         return time_match;
     };
     const bool by_root=!view.root.empty() && view.root!="@other";
-    const auto root_bits=filter(by_root?fold_path(wide(view.root)):std::wstring{});
+    if(by_root) root_bits.add(fold_path(wide(view.root)));
     std::vector<TaskRow> projected;
     projected.reserve(PageRows);
     std::unordered_set<std::string> ids;
@@ -415,13 +422,13 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
     bool needs_sort=false;
     std::optional<Cursor> last;
     DecodeBuffers buffers;
-    size_t bytes=0,scanned=0;
+    size_t bytes=0;
     bool more=false;
     const uint32_t desired=view.status=="taskSucceeded"?4:view.status=="taskFailed"?5:view.status=="taskProcessing"?1:0;
     const bool waiting=view.status=="taskWaiting";
     auto matches_entry=[&](const Entry& row) {
         return row.kind && (!desired || row.kind==desired) && (!waiting || row.kind==2 || row.kind==3) &&
-            (!by_root || includes(row,root_bits)) && (query.empty() || includes(row,bits) || matches_time(row));
+            (!by_root || row.paths.includes(root_bits)) && (query.empty() || row.paths.includes(bits) || matches_time(row));
     };
     auto matches_value=[&](TaskEvent& task) {
         return matches(task,query,time_query) &&
@@ -448,7 +455,7 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
         }
     }
     while(!history.empty() || (live_reader && live_reader->position>=0)) {
-        if((++scanned&63)==0 && cancelled && cancelled()) return Json();
+        if(cancelled && cancelled()) return Json();
         // An unordered run needs a full index scan to select its newest rows.
         // Defer that scan until the run can contribute ahead of history.
         if(live_upper && (history.empty() || history.front().key<=*live_upper)) {
@@ -458,8 +465,8 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
             auto newer=[](const Candidate& a,const Candidate& b) { return a.key()>b.key(); };
             size_t retained=0;
             candidates.reserve(PageRows+1);
-            for(;live.position>=0;live.previous()) {
-                if((++scanned&63)==0 && cancelled && cancelled()) return Json();
+            for(;live.position>=0;live.previous(matches_entry)) {
+                if(cancelled && cancelled()) return Json();
                 if((before && live.key()>=*before) || !matches_entry(live.current)) continue;
                 Candidate next{live.current,{}};
                 const bool full=candidates.size()==PageRows+1;
@@ -493,7 +500,10 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
             std::pop_heap(history.begin(),history.end(),earlier);
             auto& head=history.back();
             if(!head.reader) {
-                head.reader=std::make_unique<RunReader>(folder,*head.run,before,revision,historical.size()==1);
+                // Overlapping runs may all retain a block. Only grow reads
+                // beyond 16 KiB if no other history can interrupt this run.
+                const bool sequential=history.size()==1 || head.run->first>std::get<0>(history.front().key);
+                head.reader=std::make_unique<RunReader>(folder,*head.run,before,revision,sequential);
                 if(head.reader->position<0) history.pop_back();
                 else { head.key=head.reader->key(); std::push_heap(history.begin(),history.end(),earlier); }
                 continue;
@@ -507,7 +517,7 @@ Json EventLog::query(const WatchRoots& roots,const TaskFilter& view,const std::s
                 if(!candidates.empty()) selected->current=candidates.back().row;
                 return;
             }
-            selected->previous();
+            selected->previous(matches_entry);
             if(take_live) return;
             if(selected->position<0) history.pop_back();
             else { history.back().key=selected->key(); std::push_heap(history.begin(),history.end(),earlier); }

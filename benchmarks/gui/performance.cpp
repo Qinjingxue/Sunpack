@@ -1,6 +1,6 @@
 #include "application.hpp"
 #include "presentation.hpp"
-#include "lz4.h"
+#include "../../gui/tests/event_publication.hpp"
 #include <array>
 #include "gui_perf_defaults.h"
 #include <ui/ui_context.h>
@@ -176,7 +176,7 @@ std::wstring row_status_text(Application& app,const std::string& row_id) {
 // Fixture producer only; the shipping GUI exposes no log-writing API.
 void append_log_lines(const fs::path& path,const std::string& text) {
     auto folder=path.parent_path()/(path.filename().wstring()+L".store"); fs::create_directories(folder);
-    Json manifest=fs::exists(path)?read_json(path):Json{{"format",1},{"task_revision",0},{"runs",Json::array()},{"live",nullptr}};
+    Json manifest=fs::exists(path)?read_json(path):Json{{"format",display::Format},{"task_revision",0},{"runs",Json::array()},{"live",nullptr}};
     if(manifest["runs"].empty()) manifest["runs"].push_back({{"name","fixture-1"},{"head",0},{"count",0},{"unordered",false},{"first",0},{"last",0}});
     auto& run=manifest["runs"].back(); auto name=run["name"].get<std::string>();
     std::ofstream data(folder/(name+".data"),std::ios::binary|std::ios::app),index(folder/(name+".index"),std::ios::binary|std::ios::app);
@@ -189,17 +189,9 @@ void append_log_lines(const fs::path& path,const std::string& text) {
         if(end==at) { at=end+1; continue; }
         auto row=Json::parse(text.substr(at,end-at)); at=end+1;
         if(!row.contains("task_id")) row["task_id"]=utf8(path_key(wide(row.value("path",std::string()))));
-        auto raw=Json::to_msgpack(row); std::vector<char> compressed(size_t(LZ4_compressBound(int(raw.size()))));
-        auto size=LZ4_compress_default(reinterpret_cast<const char*>(raw.data()),compressed.data(),int(raw.size()),int(compressed.size()));
-        std::array<char,64> entry{}; auto time=int64_t(row.value("ts",0.0)*1000000); auto offset=uint64_t(data.tellp());
-        uint32_t length=uint32_t(size),raw_size=uint32_t(raw.size()),kind=1;
-        auto event=row.value("event",std::string());
-        if(event=="done") kind=4; else if(event=="failed_terminal") kind=5;
-        else if(event=="failed_password") kind=2; else if(event=="suspended_missing_volume") kind=3;
-        memcpy(entry.data(),&time,8); memcpy(entry.data()+8,&offset,8); memcpy(entry.data()+16,&length,4);
-        memcpy(entry.data()+20,&raw_size,4); memcpy(entry.data()+24,&kind,4); memset(entry.data()+32,255,32);
-        data.write(compressed.data(),size); index.write(entry.data(),64);
+        auto time=int64_t(row.value("ts",0.0)*1000000);
         auto count=run["count"].get<uint64_t>();
+        write_event(data,index,row,time,uint32_t(count));
         if(!count) run["first"]=time;
         run["last"]=time;
         run["count"]=count+1;
