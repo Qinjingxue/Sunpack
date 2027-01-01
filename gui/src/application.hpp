@@ -31,7 +31,7 @@ class Application {
     Handle service_refresh_{CreateEventW(nullptr, FALSE, FALSE, nullptr)};
     std::mutex mutex_;
     std::condition_variable cv_;
-    using SaveJob = std::variant<ConfigEdit,PasswordEdit,PasswordSelection,RootEdits>;
+    using SaveJob = std::variant<ConfigEdit,PasswordEdit,PasswordSelection,RootEdits,BackupJob>;
     using Save = std::shared_ptr<const SaveJob>;
     struct TaskWindow { std::vector<std::string> cursors; uint64_t revision; };
     struct TaskPage { std::vector<std::string> cursors; std::string cursor; };
@@ -39,7 +39,7 @@ class Application {
     using Command = std::variant<Save, TaskFilter, PasswordFilter, TaskWindow, TaskPage, ContextMenuAction, CliArgs>;
     std::deque<Command> commands_;
     struct SaveAck {
-        Json error, original, rebases;
+        Json error, result, rebases;
         std::vector<RootReceipt> roots;
         bool delta=false;
     };

@@ -45,6 +45,7 @@ export default {
     statusNames:['','taskProcessing','taskWaiting','taskSucceeded','taskFailed'],
     rootChecked:{},passwordChecked:{},passwordSelectAllPending:false,collectionPending:false,rootRows:[],rootDrafts:{},rootNew:[],rootCell:'',rootPart:'',rootNext:0,rootQuery:'',cellPointer:null,
     configCategory:'',configQuery:'',drafts:{},rangeUnitDrafts:{},toggleDrafts:{},saveErrors:{},pendingFields:[],
+    backupChecked:{config:true},backupBusy:false,
     passwordHistory:false,passwordHistoryTarget:'',passwordDirectoryDirty:false,passwordQuery:'',passwordDrafts:{},passwordNew:[],passwordCell:'',passwordNext:0,
     tagInputs:{},tagModes:{},tagEdits:{},searchSnapshot:null
   }; },
@@ -90,6 +91,10 @@ export default {
       });
       return groups;
     },
+    backupLabels() {
+      let t=this.texts;
+      return {backupTitle:t.backupTitle,backupConfigLabel:t.backupConfig,backupPasswordsLabel:t.passwordText,backup:t.backup,restore:t.restore};
+    },
     matchingBlocks() {
       let category=this.configCategory,query=this.configQuery.trim().toLowerCase(),rows=[],scan;
       // Match each module separately, then share one card without moving its switch away from its fields.
@@ -106,6 +111,9 @@ export default {
         // A partial config can omit the switch that normally names the module.
         else for(let f of g.fields) scan.fields.push({...f,label:g.label+' · '+f.label});
       }
+      // Keep restore accessible even when the ordinary config is missing.
+      if((!category||category==='cli')&&(!query||this.matchesConfig(Object.values(this.backupLabels).join(' '))))
+        rows.splice(rows.findIndex(g=>g.id==='/cli')+1,0,{id:'@backup',key:'@backup',fields:[]});
       return rows;
     },
     showStartupSetting() { return !this.configCategory&&this.matchesConfig([this.texts.startup,this.startupEnabled?this.texts.startupOff:this.texts.startupOn].join(' ')); },
@@ -142,6 +150,7 @@ export default {
           if(this.showContextMenuSetting) {add(-1,'context-menu-title',this.texts.contextMenu);add(-1,'contextMenuToggle',this.contextMenuAction);}
           let rows=this.matchingBlocks;
           rows.forEach((g,i)=>{
+            if(g.id==='@backup') for(let [id,text] of Object.entries(this.backupLabels)) add(i,id,text);
             if((g.fields.length>1||g.module)&&!g.primary) add(i,'block-title-'+g.id,g.label);
             g.fields.forEach(f=>this.configSearchText(f,(text,id,tag)=>{if(id) add(i,id,text,tag);}));
           });
@@ -249,6 +258,20 @@ export default {
     selectCategory(category) { this.send('scrollTop',{id:'configBlocks',category:category}); },
     searchDirectory(value) { this.directoryQuery=value; this.send('scrollTop',{id:'directoryItems'}); },
     searchConfig(value) { this.configQuery=value; this.send('scrollTop',{id:'configBlocks'}); },
+    restored(files) {
+      if(files.config) {
+        this.drafts={}; this.toggleDrafts={}; this.rangeUnitDrafts={};
+        this.tagInputs={}; this.tagModes={}; this.tagEdits={};
+        this.saveErrors=this.saveErrors['@theme']?{'@theme':this.saveErrors['@theme']}:{};
+        this.configCategory=''; this.configQuery='';
+      }
+      if(files.passwords) {
+        this.passwordDrafts={}; this.passwordNew=[]; this.passwordCell='';
+        this.passwordChecked={}; this.passwordSelectAllPending=false;
+        // An ordinary edit preserves row order. A restore takes the file order.
+        this.passwords={rows:[]};
+      }
+    },
     searchTasks(value) { this.taskQuery=value; this.filterTasks(); },
     applyPasswords(snapshot) {
       if(snapshot.scope!==this.passwordScope) return;
@@ -263,7 +286,7 @@ export default {
         let group=ids.get(p);
         p.id=group&&group.next<group.ids.length?group.ids[group.next++]:'saved-'+(++this.passwordNext);
       }
-      if(!history) {
+      if(!history&&(this.passwordNew.length||this.passwords.rows.length)) {
         // Own save receipts must not move a new row from the top to the end
         // while the same mouse gesture selects another row or directory.
         // Until saved, editor rows live only in the draft state used by shownPasswords.
@@ -1164,10 +1187,21 @@ export default {
           </div>
           <label v-show="actionError" class="error">{{ errorText(actionError) }}</label>
           <VirtualList id="configItems" class="column" estimated-height="140px"><div v-for="g in matchingBlocks" :key="g.key" :id="'block-'+g.id" :class="'setting-card '+appearance">
+            <div v-if="g.id==='@backup'" class="setting-item">
+              <div class="settings-row">
+                <div class="setting-copy">
+                  <label id="backupTitle" class="setting-title">{{ texts.backupTitle }}</label>
+                  <div class="action-row">
+                    <div class="row"><input type="checkbox" id="backupConfig" class="record-check" :checked="!!backupChecked.config" @change="v=>setChecked('backup','config',v)"/><label id="backupConfigLabel" @click="setChecked('backup','config',!backupChecked.config)">{{ texts.backupConfig }}</label></div>
+                    <div class="row"><input type="checkbox" id="backupPasswords" class="record-check" :checked="!!backupChecked.passwords" @change="v=>setChecked('backup','passwords',v)"/><label id="backupPasswordsLabel" @click="setChecked('backup','passwords',!backupChecked.passwords)">{{ texts.passwordText }}</label></div>
+                  </div>
+                </div>
+                <button id="backup" :enabled="!backupBusy &amp;&amp; !!(backupChecked.config||backupChecked.passwords)" @click="send('backup',backupChecked)">{{ texts.backup }}</button>
+                <button id="restore" :enabled="!backupBusy" @click="send('restore')">{{ texts.restore }}</button>
+              </div>
+            </div>
             <label :id="'block-title-'+g.id" v-show="(g.fields.length>1||g.module) &amp;&amp; !g.primary" class="block-heading">{{ g.label }}</label>
-            <!-- This Core UI version binds inner loops through a conditional
-                 scope. Groups are always nonempty; visibility uses v-show. -->
-            <div v-if="true" class="block-fields">
+            <div v-if="g.id!=='@backup'" class="block-fields">
             <div v-for="(f,i) in g.fields" :key="f.key" :id="'field-'+f.id" class="setting-item">
             <div v-show="i>0 &amp;&amp; !(f.editor==='rule_list' &amp;&amp; g.fields[i-1].primary &amp;&amp; g.fields[i-1].block===f.block)" class="setting-divider"/>
             <div class="settings-row" :class="isRuleList(f)?'tag-setting':''">

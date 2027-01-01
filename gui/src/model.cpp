@@ -224,10 +224,17 @@ std::string read_password_file(const fs::path& path) {
     return read_file(path,std::string().max_size());
 }
 
-static Json parse_password_json(std::string_view text) {
+static Json parse_file_json(std::string_view text) {
     const auto nul=text.find('\0');
     if(nul!=std::string::npos) throw InvalidJson(nul+1);
     return parse_json(text);
+}
+
+ConfigSnapshot config_snapshot(const std::string& text) {
+    auto document=parse_file_json(text);
+    if(!document.is_object()) throw std::runtime_error("configObjectRequired");
+    auto language=gui_language(document);
+    return {config_fields(document,text,language),std::move(language)};
 }
 
 static void validate_password_history(const Json& history) {
@@ -284,7 +291,7 @@ void PasswordHistorySpans::select(const std::string& text, const std::string& sc
         else if(!text.empty() && !document.contains(key)) {
             if(!fields_) index(text);
             const auto range=(*fields_)[i];
-            if(range.length) document[key]=parse_password_json(std::string_view(text).substr(range.start,range.length));
+            if(range.length) document[key]=parse_file_json(std::string_view(text).substr(range.start,range.length));
         }
     }
 }
@@ -311,7 +318,7 @@ bool PasswordHistorySpans::refresh(const std::string& previous, const std::strin
         if(history==history_keys[i]) {
             Json value;
             try {
-                value=parse_password_json(replacement);
+                value=parse_file_json(replacement);
                 validate_password_history(value);
             } catch(const std::runtime_error&) {
                 // The matched surroundings can also enclose structural edits.
@@ -326,8 +333,7 @@ bool PasswordHistorySpans::refresh(const std::string& previous, const std::strin
         range.length=new_end-range.start;
         return changed;
     }
-    auto value=parse_password_json(text);
-    validate_passwords(value);
+    auto value=password_document(text);
     const auto old=document.find(visible), next=value.find(visible);
     const bool changed=old==document.end()?next!=value.end():next==value.end() || *old!=*next;
     index(text);
@@ -403,8 +409,8 @@ static bool remove_password_scope(Json& record,const std::wstring& selected) {
     return scopes.empty();
 }
 
-static Json password_document(const std::string& source) {
-    auto document=parse_password_json(source);
+Json password_document(std::string_view source) {
+    auto document=parse_file_json(source);
     validate_passwords(document);
     return document;
 }

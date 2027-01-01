@@ -1,6 +1,7 @@
 #include "platform.hpp"
 #include <shobjidl.h>
 #include <shlobj.h>
+#include <wrl/client.h>
 #include <xxhash.h>
 #include <algorithm>
 #include <array>
@@ -230,28 +231,36 @@ bool startup_enabled() {
     if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) { SetLastError(rc); win_error("opReadStartupValue"); }
     return rc == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ);
 }
-fs::path choose_directory(HWND owner, const fs::path& initial) {
-    IFileOpenDialog* dialog = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog))))
-        throw std::runtime_error("folderPickerFailed");
-    dialog->SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    std::error_code ec;
-    if(!initial.empty() && fs::is_directory(initial,ec)) {
-        IShellItem* folder=nullptr;
-        if(SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(),nullptr,IID_PPV_ARGS(&folder)))) {
-            dialog->SetFolder(folder); folder->Release();
-        }
+fs::path choose_path(HWND owner,PathDialog kind,const fs::path& initial) {
+    using Microsoft::WRL::ComPtr;
+    auto check=[](HRESULT hr) { if(FAILED(hr)) throw std::runtime_error("filePickerFailed"); };
+    const bool save=kind==PathDialog::SaveBackup;
+    ComPtr<IFileDialog> dialog;
+    check(CoCreateInstance(save?CLSID_FileSaveDialog:CLSID_FileOpenDialog,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&dialog)));
+    constexpr auto common=FOS_FORCEFILESYSTEM|FOS_PATHMUSTEXIST|FOS_NOCHANGEDIR;
+    if(kind==PathDialog::Directory) {
+        check(dialog->SetOptions(common|FOS_PICKFOLDERS));
+        std::error_code ec;
+        ComPtr<IShellItem> folder;
+        if(!initial.empty() && fs::is_directory(initial,ec) &&
+           SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(),nullptr,IID_PPV_ARGS(&folder))))
+            dialog->SetFolder(folder.Get());
+    } else {
+        constexpr COMDLG_FILTERSPEC zip{L"SunPack (*.zip)",L"*.zip"};
+        check(dialog->SetOptions(common|FOS_DONTADDTORECENT|(save?FOS_OVERWRITEPROMPT|FOS_STRICTFILETYPES:FOS_FILEMUSTEXIST)));
+        check(dialog->SetFileTypes(1,&zip));
+        check(dialog->SetDefaultExtension(L"zip"));
+        if(save) check(dialog->SetFileName(L"SunPack.zip"));
     }
-    fs::path result;
-    if (SUCCEEDED(dialog->Show(owner))) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(dialog->GetResult(&item))) {
-            PWSTR text = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &text))) { result = text; CoTaskMemFree(text); }
-            item->Release();
-        }
-    }
-    dialog->Release(); return result;
+    const auto result=dialog->Show(owner);
+    if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
+    check(result);
+    ComPtr<IShellItem> item;
+    check(dialog->GetResult(&item));
+    PWSTR text=nullptr;
+    check(item->GetDisplayName(SIGDN_FILESYSPATH,&text));
+    std::unique_ptr<wchar_t,decltype(&CoTaskMemFree)> name(text,CoTaskMemFree);
+    return name.get();
 }
 std::wstring quote_arg(const std::wstring& arg) {
     std::wstring out = L"\""; size_t slash = 0;

@@ -38,6 +38,35 @@ Json menu_commands() {
     return commands;
 }
 
+void backups(Fixture& fixture) {
+    const auto dir=fixture.dir/L"备份 测试",archive=dir/L"配置 和密码.zip";
+    const auto config=dir/"sunpack_config.json",passwords=dir/"builtin_passwords.json";
+    const std::string settings="{ \"cli\": {\"language\": \"ja\"} }\r\n";
+    const std::string records=R"({"passwords":[{"value":" 合集 ","enabled":true}],"clipboard_history":["中文"],"recent_success_history":["abc"]})";
+    for(auto selection:{BackupJob{archive,false,true,true},BackupJob{archive,false,true,false},BackupJob{archive,false,false,true}}) {
+        atomic_write(config,settings);
+        atomic_write(passwords,records);
+        run_backup(dir,selection);
+        atomic_write(config,"{}");
+        atomic_write(passwords,"unchanged");
+        auto restored=run_backup(dir,{archive,true});
+        assert(read_file(config)==(selection.config?settings:"{}"));
+        assert(read_file(passwords)==(selection.passwords?records:"unchanged"));
+        assert(selection.config==!restored.config.fields.is_null() && selection.passwords==!restored.passwords.document.is_null());
+    }
+    atomic_write(passwords,"{}");
+    run_backup(dir,{archive,false,true,true});
+    atomic_write(config,settings);
+    atomic_write(passwords,records);
+    fails([&]{run_backup(dir,{archive,true});});
+    assert(read_file(config)==settings && read_file(passwords)==records);
+    atomic_write(config,R"({"filesystem":{"scan_filters":[{"name":"size_range","enabled":0}]}})");
+    run_backup(dir,{archive,false,true,false});
+    atomic_write(config,settings);
+    fails([&]{run_backup(dir,{archive,true});});
+    assert(read_file(config)==settings);
+}
+
 void native_context_menu_entrypoint(Fixture& fixture) {
     RegistryFixture registry;
     const auto app=fixture.dir/L"SunPack 中文 & (test)";
@@ -709,7 +738,7 @@ int wmain(int argc,wchar_t** argv) {
         std::cout<<menu_commands().dump(-1,' ',true);
         return 0;
     }
-    try { Fixture f; native_context_menu_entrypoint(f); projection(f); editing(f); password_history_refresh(); roots(f); range_editing(f); localization(f); batch_editing(f); std::cout<<"GUI file contracts passed\n"; }
+    try { Fixture f; native_context_menu_entrypoint(f); backups(f); projection(f); editing(f); password_history_refresh(); roots(f); range_editing(f); localization(f); batch_editing(f); std::cout<<"GUI file contracts passed\n"; }
     catch(const std::exception& e) { std::cerr<<e.what()<<"\n"; return 1; }
     CliCommand cli{executable_path(),fs::temp_directory_path(),{L"--echo"}};
     Handle stop(CreateEventW(nullptr,TRUE,FALSE,nullptr));

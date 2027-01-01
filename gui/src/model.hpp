@@ -17,6 +17,9 @@ std::string task_time(double timestamp);
 std::string task_time_query(const std::wstring& query);
 Json parse_json(std::string_view text);
 Json read_json(const fs::path& path);
+struct ConfigSnapshot { Json fields; std::string language; };
+ConfigSnapshot config_snapshot(const std::string& text);
+Json password_document(std::string_view text);
 void validate_passwords(const Json& document);
 std::string read_password_file(const fs::path& path);
 class PasswordHistorySpans {
@@ -68,6 +71,16 @@ struct RecordHash { size_t operator()(const Json* row) const { return std::hash<
 struct RecordEqual { bool operator()(const Json* a,const Json* b) const { return *a==*b; } };
 // Reuse the validated document and exact file contents after a successful write.
 struct PasswordSaveSnapshot { Json document; std::string file_text; Json record, rebases; bool delta_base_matches = false; };
+struct BackupJob {
+    fs::path archive;
+    bool restore, config=false, passwords=false;
+};
+struct RestoreSnapshot {
+    ConfigSnapshot config;
+    std::string config_text;
+    PasswordSaveSnapshot passwords;
+};
+RestoreSnapshot run_backup(const fs::path& directory,const BackupJob& job);
 std::string save_setting(const fs::path& directory,const ConfigEdit& edit);
 PasswordSaveSnapshot save_password(const fs::path& directory,const PasswordEdit& edit,std::string_view baseline = {});
 PasswordSaveSnapshot delete_passwords(const fs::path& directory,const PasswordSelection& selection);

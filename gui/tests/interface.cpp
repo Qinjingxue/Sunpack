@@ -599,6 +599,13 @@ void range_config(Application& app,const fs::path& config_path) {
 void config_edits(Application& app,const fs::path& dir) {
     const auto config_path=dir/"sunpack_config.json";
     navigate(app,"tabConfig","config");
+    auto blocks=state(app.page(),"matchingBlocks");
+    assert(blocks[0]["id"]=="/cli" && blocks[1]["id"]=="@backup");
+    click(app,"backupConfig");
+    assert(!window(app).Root()->FindById("backup")->enabled && window(app).Root()->FindById("restore")->enabled);
+    click(app,"backupPasswordsLabel");
+    assert(window(app).Root()->FindById("backup")->enabled && state(app.page(),"backupChecked")==Json({{"passwords",true}}));
+    screenshot(app.window(),L"backup.png");
     click(app,"category-watch");
     pump([&]{return state(app.page(),"configCategory")=="watch";},"Filter settings by category");
     assert(!state(app.page(),"matchingBlocks").empty());

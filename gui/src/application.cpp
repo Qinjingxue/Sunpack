@@ -371,7 +371,7 @@ void Application::acknowledge_save(SaveAck& ack) {
         return;
     }
     if(const auto* edit=std::get_if<PasswordEdit>(&job)) {
-        const auto& original=ack.original;
+        const auto& original=ack.result;
         const bool removed=ok && original.is_null();
         bool pending=false;
         Json rebases=Json::array(),row_rebases=Json::array();
@@ -420,7 +420,7 @@ void Application::acknowledge_save(SaveAck& ack) {
                 if(password_matches_scope(group.at("record"),scope)) row_rebases.push_back(std::move(group));
         }
         auto reply=Json{{"key",edit->id},{"sent",edit->value},{"ok",ok},{"error",std::move(ack.error)},{"delta",ack.delta},
-            {"original",std::move(ack.original)},{"pending",pending},{"removed",removed},{"rebases",std::move(rebases)},{"rowRebases",std::move(row_rebases)}};
+            {"original",std::move(ack.result)},{"pending",pending},{"removed",removed},{"rebases",std::move(rebases)},{"rowRebases",std::move(row_rebases)}};
         auto encoded=reply.dump();
         if(ui_page_call_json(page_,"passwordSaved",encoded.c_str())!=0) throw std::runtime_error("passwordBindingFailed");
         return;
@@ -431,7 +431,7 @@ void Application::acknowledge_save(SaveAck& ack) {
     if(ok) {
         const char* part=!edit.range.is_null()?"range":edit.type=="boolean"?"boolean":edit.type=="array"?"items":"text";
         const auto& submitted=edit.range.is_null()?edit.value:edit.range;
-        const auto& original=ack.original;
+        const auto& original=ack.result;
         for(auto name:{"drafts","toggleDrafts"}) {
             auto drafts=page_value(page_,name);
             auto current=drafts.find(id);
@@ -474,8 +474,12 @@ void Application::apply_pending() {
             window->Invalidate();
     }
     const bool config_ack=ack && std::holds_alternative<ConfigEdit>(*active_save_);
-    const bool cell_ack=ack && !config_ack;
+    const auto* backup=ack?std::get_if<BackupJob>(active_save_.get()):nullptr;
+    const bool cell_ack=ack && !config_ack && !backup;
     if(cell_ack) acknowledge_save(*ack);
+    if(backup && backup->restore && ack->error.is_null()) {
+        if(ui_page_call_json(page_,"restored",ack->result.dump().c_str())!=0) throw std::runtime_error("uiBindingFailed");
+    }
     auto password_snapshot=take("passwords");
     auto directory_snapshot=take("directories");
     if(patch.contains("fields")) bind_controls(patch["fields"]);
@@ -516,6 +520,12 @@ void Application::apply_pending() {
         }
     }
     if(config_ack) acknowledge_save(*ack);
+    if(backup) {
+        ui_page_set_bool(page_,"backupBusy",false);
+        if(!ack->error.is_null()) action_error(ack->error);
+        else ui::GetContext().GetWindow(window_)->ShowToast(
+            wide(tr(backup->restore?"restoreSucceeded":"backupSucceeded",page_value(page_,"language"))),3000,0,1,0,true);
+    }
     if(cell_ack) ui_page_call_json(page_,"prunePasswordDrafts","{}");
     if(cell_ack || !directory_snapshot.is_null()) ui_page_call_json(page_,"pruneRootDrafts","{}");
     if(patch.contains("fields") || config_ack) { sync_toggles(); sync_tags(); }
@@ -851,6 +861,17 @@ void Application::handle_command(const std::string& op, Json& p) {
         }
         return;
     }
+    if(op=="backup" || op=="restore") {
+        if(page_value(page_,"backupBusy")==true) return;
+        const bool restore=op=="restore";
+        auto path=choose_path(hwnd_,restore?PathDialog::OpenBackup:PathDialog::SaveBackup);
+        if(!path.empty()) {
+            action_error("");
+            queue_save(BackupJob{std::move(path),restore,p.value("config",false),p.value("passwords",false)});
+            ui_page_set_bool(page_,"backupBusy",true);
+        }
+        return;
+    }
     if(op=="browseRoot") {
         auto part=p.at("part").get<std::string>(); if(part!="input" && part!="output" && part!="add") return;
         auto value=p.value("value",std::string());
@@ -858,7 +879,7 @@ void Application::handle_command(const std::string& op, Json& p) {
         if(part=="output" && !p.at("input").get<std::string>().empty()) base=resolve_path(wide(p.at("input").get<std::string>()),base);
         choosing_directory_=true;
         fs::path selected;
-        try { selected=choose_directory(hwnd_,value.empty()?fs::path():resolve_path(wide(value),base)); }
+        try { selected=choose_path(hwnd_,PathDialog::Directory,value.empty()?fs::path():resolve_path(wide(value),base)); }
         catch(...) { choosing_directory_=false; throw; }
         choosing_directory_=false;
         auto picked=Json{{"id",p.value("id",std::string())},{"part",part},{"value",utf8(selected.wstring())}}.dump();
@@ -1256,6 +1277,7 @@ void Application::work() {
             bool refresh_context_menu=false;
             std::optional<SaveAck> ack;
             Json patch;
+            ConfigSnapshot settings;
             if(!data_watcher || !data_watcher->alive() || (!data_watcher->direct() && fs::is_directory(dir))) {
                 try {
                     data_watcher=std::make_unique<DirectoryWatcher>(dir,classify_data,notify_changes);
@@ -1288,7 +1310,7 @@ void Application::work() {
                                     throw std::runtime_error(message.empty()?"validation":message);
                                 }
                             }
-                            receipt.original=save_setting(dir,*config);
+                            receipt.result=save_setting(dir,*config);
                             flags|=Config;
                             refresh_context_menu|=options_.allow_cli && pointer=="/cli/language";
                             continue;
@@ -1297,7 +1319,21 @@ void Application::work() {
                         const auto* edit=std::get_if<PasswordEdit>(&job);
                         if(edit) saved=save_password(dir,*edit,last_passwords);
                         else if(auto selection=std::get_if<PasswordSelection>(&job)) saved=delete_passwords(dir,*selection);
-                        else {
+                        else if(auto backup=std::get_if<BackupJob>(&job)) {
+                            auto restored=run_backup(dir,*backup);
+                            if(!backup->restore) continue;
+                            settings=std::move(restored.config);
+                            saved=std::move(restored.passwords);
+                            receipt.result={{"config",!settings.fields.is_null()},{"passwords",!saved.document.is_null()}};
+                            if(!settings.fields.is_null()) {
+                                last_config=std::move(restored.config_text);
+                                config_read=true;
+                                flags&=~Config;
+                                errors.erase("sunpack_config.json");
+                                retries.erase(Config);
+                                refresh_context_menu=options_.allow_cli && settings.language!=language;
+                            }
+                        } else {
                             auto updated=save_roots(dir,std::get<RootEdits>(job),options_.root_base());
                             if(!roots_read || last_roots!=updated.file_text) {
                                 roots=std::move(updated.roots);
@@ -1318,6 +1354,7 @@ void Application::work() {
                             password_spans.select(last_passwords,password_filter.scope,passwords);
                             passwords_read=true;
                             flags&=~Passwords;
+                            errors.erase("builtin_passwords.json");
                             retries.erase(Passwords);
                             // Only an unfiltered one-row replacement can preserve the displayed list.
                             receipt.delta=edit && !edit->original.is_null() && !edit->remove &&
@@ -1325,7 +1362,7 @@ void Application::work() {
                                 (!edit->batch || edit->value.find_first_of("\r\n")==std::string::npos) &&
                                 password_filter.query.empty() && password_filter.scope=="@all" && !passwords_changed && !first_update;
                             passwords_changed=true;
-                            receipt.original=std::move(saved.record);
+                            if(edit) receipt.result=std::move(saved.record);
                             receipt.rebases=std::move(saved.rebases);
                         }
                         continue;
@@ -1372,6 +1409,7 @@ void Application::work() {
                     if(save) {
                         ack.emplace().error=std::move(message);
                         if(std::holds_alternative<RootEdits>(**save)) flags|=Passwords|Roots;
+                        if(auto backup=std::get_if<BackupJob>(save->get());backup && backup->restore) flags|=Config|Passwords;
                     }
                     else patch["actionError"]=std::move(message);
                 }
@@ -1395,22 +1433,15 @@ void Application::work() {
                 }
                 catch(const std::exception& e) { retries.erase(bit); errors[file]=Diagnostic::from(e); }
             };
-            // The source text detects duplicate notifications. The parsed
-            // settings only need to live until their controls are projected.
-            {
-                Json config;
-                read(Config,"sunpack_config.json",last_config,config_read,[&](const std::string& text){
-                    auto value=parse_json(text); if(!value.is_object()) throw std::runtime_error("configObjectRequired");
-                    config=std::move(value);
-                });
-                if(first_update || !config.is_null()) {
-                    auto next_language=gui_language(config);
-                    language_changed|=language!=next_language;
-                    language=std::move(next_language);
-                    if(language_changed) { patch["language"]=language; patch["texts"]=interface_texts(language); }
-                    patch["fields"]=config_fields(config,last_config,language);
-                }
+            read(Config,"sunpack_config.json",last_config,config_read,[&](const std::string& text){
+                settings=config_snapshot(text);
+            });
+            if(!settings.fields.is_null()) {
+                language_changed|=language!=settings.language;
+                language=std::move(settings.language);
+                patch["fields"]=std::move(settings.fields);
             }
+            if(language_changed) { patch["language"]=language; patch["texts"]=interface_texts(language); }
             read(Passwords,"builtin_passwords.json",last_passwords,passwords_read,[&](const std::string& text){
                 if(password_spans.refresh(last_passwords,text,password_filter.scope,passwords)) {
                     passwords_changed=true;
