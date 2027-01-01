@@ -8,9 +8,9 @@
 
 SunPack 独立编写的源代码采用仓库根目录的 [MIT 许可证](../../LICENSE)，包括 Worker 和 Rust Runtime 的原创应用代码。第三方代码及其修改按 [第三方声明](../../THIRD_PARTY_NOTICES.md) 中列出的适用条款分发。修改过的 7-Zip 文件如果受 LGPL 约束，分发时须遵守 LGPL 及其他适用的上游条款。
 
-## 随附的 7-Zip 26.05 源码
+## 随附的 7-Zip 26.07 源码
 
-SunPack 对 [7-Zip 26.05](https://github.com/ip7z/7zip/releases/tag/26.05) 的部分运行时代码做了裁剪和修改，同时保留了部分早期上游版本的原样文件。源码沿用 `sunpack/sevenzip_bridge/7z2604-src/` 路径。
+SunPack 对 [7-Zip 26.07](https://github.com/ip7z/7zip/releases/tag/26.07) 的部分运行时代码做了裁剪和修改，同时保留了部分早期上游版本的原样文件。源码沿用 `sunpack/sevenzip_bridge/7z2604-src/` 路径。
 
 随附的文件适用上游 7-Zip 许可证。原文位于 [DOC/License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt)，发行用副本位于 [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt)。
 

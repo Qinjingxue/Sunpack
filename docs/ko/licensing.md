@@ -8,9 +8,9 @@
 
 Worker의 애플리케이션 코드를 포함해 SunPack이 독자적으로 작성한 소스 코드는 루트의 [MIT 라이선스](../../LICENSE)를 따릅니다. 함께 포함한 타사 코드와 수정 사항에는 각 업스트림 프로젝트 및 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md)에 명시된 원래 라이선스가 적용됩니다.
 
-## 포함된 7-Zip 26.05 소스
+## 포함된 7-Zip 26.07 소스
 
-필요한 부분을 골라 로컬에서 수정한 7-Zip 26.05 소스는 기존 경로인 `sunpack/sevenzip_bridge/7z2604-src/`에 있습니다. 이 트리에는 업스트림 7-Zip 소스 라이선스가 적용됩니다. 원문은 [소스 트리의 License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt), 배포용 사본은 [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt)에 있습니다.
+필요한 부분을 골라 로컬에서 수정한 7-Zip 26.07 소스는 기존 경로인 `sunpack/sevenzip_bridge/7z2604-src/`에 있습니다. 이 트리에는 업스트림 7-Zip 소스 라이선스가 적용됩니다. 원문은 [소스 트리의 License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt), 배포용 사본은 [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt)에 있습니다.
 
 | 파일 | 적용 조건 |
 | --- | --- |

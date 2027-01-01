@@ -1,5 +1,5 @@
 // Rar3Decoder.h
-// SunPack modifications recorded on 2026-09-19, 2026-09-21.
+// SunPack modifications recorded on 2026-09-19, 2026-09-21, 2027-01-01.
 // According to unRAR license, this code may not be used to develop
 // a program that creates RAR archives
 
@@ -137,6 +137,13 @@ struct CByteIn
 {
   IByteIn IByteIn_obj;
   CBitDecoder BitDecoder;
+  HRESULT hresult;
+
+  void Init()
+  {
+    hresult = S_OK;
+    BitDecoder.Init();
+  }
 };
 
 

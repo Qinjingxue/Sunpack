@@ -67,7 +67,7 @@ Options:
 .\scripts\setup_windows_dev.ps1 -Arch arm64 -SkipAcceptanceTestTools
 ```
 
-Setup prepares 7-Zip for the selected architecture, using 26.04 for a fresh download and keeping `7z.exe`, `7z.dll`, and `7zCon.sfx`. Full acceptance on either architecture also uses WinRAR 6.22, zstd 1.5.7, and [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4), shared under `tools/`. Setup extracts only the two WinRAR writers, RAR SFX module, and license. It keeps the 7-Zip-Zstandard LZ4 writer, its companion DLL, and its license. These tools are for development and testing only.
+Setup prepares 7-Zip for the selected architecture, using 26.07 for a fresh download and keeping `7z.exe`, `7z.dll`, and `7zCon.sfx`. Full acceptance on either architecture also uses WinRAR 6.22, zstd 1.5.7, and [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4), shared under `tools/`. Setup extracts only the two WinRAR writers, RAR SFX module, and license. It keeps the 7-Zip-Zstandard LZ4 writer, its companion DLL, and its license. These tools are for development and testing only.
 
 On Windows 11 ARM64, run `.\run_acceptance_tests.ps1 -Arch arm64 -NoWait`. Windows runs the shared x64 generators under emulation. Use `-SkipAcceptanceTestTools` to skip preparing and checking the shared generators for a build-only run or an ARM64 cross-build on x64.
 

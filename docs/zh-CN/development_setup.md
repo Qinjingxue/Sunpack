@@ -67,7 +67,7 @@ uv sync --locked --extra dev
 .\scripts\setup_windows_dev.ps1 -Arch arm64 -SkipAcceptanceTestTools
 ```
 
-x64 和 ARM64 都会准备对应架构的 7-Zip 测试工具，首次下载使用 26.04，只保留 `7z.exe`、`7z.dll` 和 `7zCon.sfx`。完整验收另外使用 `tools/` 下共享的 WinRAR 6.22、zstd 1.5.7 和 [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4)。WinRAR 只提取两个生成器、RAR SFX 模块和许可证，7-Zip-Zstandard 保留 LZ4 生成器及配套 DLL 和许可证。这些工具都只供开发和测试使用。
+x64 和 ARM64 都会准备对应架构的 7-Zip 测试工具，首次下载使用 26.07，只保留 `7z.exe`、`7z.dll` 和 `7zCon.sfx`。完整验收另外使用 `tools/` 下共享的 WinRAR 6.22、zstd 1.5.7 和 [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4)。WinRAR 只提取两个生成器、RAR SFX 模块和许可证，7-Zip-Zstandard 保留 LZ4 生成器及配套 DLL 和许可证。这些工具都只供开发和测试使用。
 
 在 Windows 11 ARM64 上运行 `.\run_acceptance_tests.ps1 -Arch arm64 -NoWait`。共享的 x64 生成器由 Windows 仿真运行。`-SkipAcceptanceTestTools` 跳过共享生成器的准备和检查，适用于仅构建或在 x64 主机上交叉构建 ARM64。
 

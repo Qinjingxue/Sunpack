@@ -50,7 +50,7 @@ uv sync --locked --extra dev
 .\scripts\setup_windows_dev.ps1 -Arch arm64 -SkipAcceptanceTestTools
 ```
 
-x64 と ARM64 それぞれの 7-Zip テストツールを用意します。初回は 26.04 の `7z.exe`、`7z.dll`、`7zCon.sfx` を取得します。完全な受け入れテストには `tools/` にある共有 WinRAR 6.22、zstd 1.5.7、[7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4) も必要です。WinRAR は生成器二つ、RAR SFX モジュール、ライセンスを、7-Zip-Zstandard は LZ4 生成器、DLL、ライセンスを使用します。これらは開発・テスト専用です。
+x64 と ARM64 それぞれの 7-Zip テストツールを用意します。初回は 26.07 の `7z.exe`、`7z.dll`、`7zCon.sfx` を取得します。完全な受け入れテストには `tools/` にある共有 WinRAR 6.22、zstd 1.5.7、[7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4) も必要です。WinRAR は生成器二つ、RAR SFX モジュール、ライセンスを、7-Zip-Zstandard は LZ4 生成器、DLL、ライセンスを使用します。これらは開発・テスト専用です。
 
 Windows 11 ARM64 では `.\run_acceptance_tests.ps1 -Arch arm64 -NoWait` を使います。共有 x64 ツールは Windows のエミュレーションで動作します。ビルドだけを行う場合や x64 で ARM64 向けにクロスビルドする場合は `-SkipAcceptanceTestTools` で共有ツールの準備と検査を省略できます。
 

@@ -130,7 +130,7 @@ function Ensure-Bundled7ZipAssets {
         Write-Host "Missing 7-Zip license file" -ForegroundColor Yellow
     }
 
-    $releaseUrl = "https://github.com/ip7z/7zip/releases/download/26.04"
+    $releaseUrl = "https://github.com/ip7z/7zip/releases/download/26.07"
     $tempRoot = Join-Path $toolsCacheRoot ("7zip-" + [guid]::NewGuid().ToString("N"))
     $installerPath = Join-Path $tempRoot ("7zip-" + $BuildArch + "-installer.exe")
     $extractorPath = Join-Path $tempRoot "7zr.exe"
@@ -140,7 +140,7 @@ function Ensure-Bundled7ZipAssets {
     try {
         # The standalone x86 extractor can unpack both installers on either host.
         Invoke-FileDownload -Uri "$releaseUrl/7zr.exe" -DestinationPath $extractorPath -Description "7-Zip standalone extractor"
-        Invoke-FileDownload -Uri "$releaseUrl/7z2604-$BuildArch.exe" -DestinationPath $installerPath -Description "7-Zip $BuildArch fixture archive"
+        Invoke-FileDownload -Uri "$releaseUrl/7z2607-$BuildArch.exe" -DestinationPath $installerPath -Description "7-Zip $BuildArch fixture archive"
         Invoke-Native -FilePath $extractorPath -Arguments (@("e", $installerPath, "-o$extractRoot", "-y") + $archiveFiles)
         foreach ($fileName in $archiveFiles) {
             Assert-PathExists -LiteralPath (Join-Path $extractRoot $fileName) -Description "Downloaded 7-Zip component $fileName"

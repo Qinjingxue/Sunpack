@@ -15,13 +15,13 @@ under the applicable terms described in
 [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md). Modified LGPL-covered
 7-Zip files are distributed under the LGPL with any applicable upstream terms.
 
-## Vendored 7-Zip 26.05 source
+## Vendored 7-Zip 26.07 source
 
 The vendored tree is a trimmed, locally modified subset of
-[7-Zip 26.05](https://github.com/ip7z/7zip/releases/tag/26.05). The tree also
+[7-Zip 26.07](https://github.com/ip7z/7zip/releases/tag/26.07). The tree also
 retains unchanged files from earlier upstream releases.
 
-The repository keeps its 7-Zip 26.05 runtime subset at the historical path:
+The repository keeps its 7-Zip 26.07 runtime subset at the historical path:
 
 `sunpack/sevenzip_bridge/7z2604-src/`
 

@@ -50,7 +50,7 @@ uv sync --locked --extra dev
 .\scripts\setup_windows_dev.ps1 -Arch arm64 -SkipAcceptanceTestTools
 ```
 
-x64와 ARM64에 맞는 7-Zip 테스트 도구를 준비합니다. 처음에는 26.04의 `7z.exe`, `7z.dll`, `7zCon.sfx`를 받습니다. 전체 인수 테스트에는 `tools/`의 공용 WinRAR 6.22, zstd 1.5.7 및 [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4)도 필요합니다. WinRAR는 생성기 두 개와 RAR SFX 모듈 및 라이선스를, 7-Zip-Zstandard는 LZ4 생성기와 DLL 및 라이선스를 사용합니다. 이 도구는 개발과 테스트용입니다.
+x64와 ARM64에 맞는 7-Zip 테스트 도구를 준비합니다. 처음에는 26.07의 `7z.exe`, `7z.dll`, `7zCon.sfx`를 받습니다. 전체 인수 테스트에는 `tools/`의 공용 WinRAR 6.22, zstd 1.5.7 및 [7-Zip-Zstandard 25.01 / Zstandard 1.5.7 Release 4](https://github.com/mcmilk/7-Zip-zstd/releases/tag/v25.01-v1.5.7-R4)도 필요합니다. WinRAR는 생성기 두 개와 RAR SFX 모듈 및 라이선스를, 7-Zip-Zstandard는 LZ4 생성기와 DLL 및 라이선스를 사용합니다. 이 도구는 개발과 테스트용입니다.
 
 Windows 11 ARM64에서는 `.\run_acceptance_tests.ps1 -Arch arm64 -NoWait`를 실행합니다. 공용 x64 도구는 Windows 에뮬레이션을 통해 실행합니다. 빌드만 하거나 x64에서 ARM64용으로 교차 빌드할 때는 `-SkipAcceptanceTestTools`로 공용 생성기 준비와 검사를 건너뜁니다.
 

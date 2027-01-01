@@ -38,17 +38,20 @@ with its original translator credits. See
 
 ## 7-Zip source code
 
-SunPack vendors a trimmed and modified 7-Zip 26.05 runtime subset at the
+SunPack vendors a trimmed and modified 7-Zip 26.07 runtime subset at the
 historical directory name:
 
 `sunpack/sevenzip_bridge/7z2604-src/`
 
-The 26.05 update imports the Shrink decoder rewrite, container-handler
-initialization fixes and string-copy cleanup while preserving SunPack's codec,
-memory and CPU-budget patches. Changes outside supported runtime paths are
-omitted. The vendored tree also retains unchanged files from earlier releases.
-Upstream sources are available from the
-[7-Zip 26.05 release](https://github.com/ip7z/7zip/releases/tag/26.05).
+The update selectively imports changes from [7-Zip 26.06](https://github.com/ip7z/7zip/releases/tag/26.06)
+and [7-Zip 26.07](https://github.com/ip7z/7zip/releases/tag/26.07). These include
+input error handling for RAR, Deflate window initialization, ZIP local header
+checks, Zstandard cancellation, 7z decoder property validation, XZ output
+offsets, support for longer WinZip AES passwords, and changes to RAR
+signature search and zlib header checks.
+SunPack retains its own volume handling, codec selection, parallel extraction,
+and memory management. The tree also contains unchanged files from earlier
+upstream versions.
 
 That subtree is not covered by SunPack's MIT License. It remains under the
 upstream 7-Zip source license. The authoritative license file imported with the

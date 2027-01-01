@@ -1,4 +1,5 @@
 // OutBuffer.h
+// SunPack modifications recorded on 2027-01-01.
 
 #ifndef ZIP7_INC_OUT_BUFFER_H
 #define ZIP7_INC_OUT_BUFFER_H
@@ -33,7 +34,7 @@ public:
   HRESULT ErrorCode;
   #endif
 
-  COutBuffer(): _buf(NULL), _pos(0), _stream(NULL), _buf2(NULL) {}
+  COutBuffer(): _buf(NULL), _pos(0), _bufSize(0), _stream(NULL), _buf2(NULL) {}
   ~COutBuffer() { Free(); }
   
   bool Create(UInt32 bufSize) throw();

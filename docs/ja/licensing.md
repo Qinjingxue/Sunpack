@@ -8,9 +8,9 @@
 
 Worker のアプリケーションコードを含め、SunPack が独自に作成したソースコードは、ルートの [MIT ライセンス](../../LICENSE) に従います。同梱するサードパーティーコードとその改変には、各上流プロジェクトと [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) に記載された元のライセンスが適用されます。
 
-## 同梱の 7-Zip 26.05
+## 同梱の 7-Zip 26.07
 
-必要な部分を選んでローカル変更を加えた 7-Zip 26.05 ソースを、従来のパス `sunpack/sevenzip_bridge/7z2604-src/` に置いています。このツリーには上流の 7-Zip ソースライセンスが適用されます。原文は [ソースツリーの License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt)、配布用の複製は [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt) にあります。
+必要な部分を選んでローカル変更を加えた 7-Zip 26.07 ソースを、従来のパス `sunpack/sevenzip_bridge/7z2604-src/` に置いています。このツリーには上流の 7-Zip ソースライセンスが適用されます。原文は [ソースツリーの License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt)、配布用の複製は [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt) にあります。
 
 | ファイル | 適用条件 |
 | --- | --- |

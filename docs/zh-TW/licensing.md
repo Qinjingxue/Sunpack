@@ -8,9 +8,9 @@
 
 SunPack 獨立編寫的原始碼採用專案根目錄中的 [MIT 授權條款](../../LICENSE)。隨附的第三方原始碼及其修改適用上游專案及 [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) 記載的授權條款。
 
-## 隨附的 7-Zip 26.05 原始碼
+## 隨附的 7-Zip 26.07 原始碼
 
-SunPack 選用部分 7-Zip 26.05 原始碼並進行修改，沿用 `sunpack/sevenzip_bridge/7z2604-src/` 路徑。該目錄適用上游 7-Zip 原始碼授權條款。原文位於[來源目錄的 License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt)，供發行使用的副本位於 [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt)。
+SunPack 選用部分 7-Zip 26.07 原始碼並進行修改，沿用 `sunpack/sevenzip_bridge/7z2604-src/` 路徑。該目錄適用上游 7-Zip 原始碼授權條款。原文位於[來源目錄的 License.txt](../../sunpack/sevenzip_bridge/7z2604-src/DOC/License.txt)，供發行使用的副本位於 [licenses/7zip-source-license.txt](../../licenses/7zip-source-license.txt)。
 
 | 檔案 | 適用條款 |
 | --- | --- |

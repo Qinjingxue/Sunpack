@@ -1,4 +1,5 @@
 // DeflateDecoder.cpp
+// SunPack modifications recorded on 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -12,9 +13,11 @@ CCoder::CCoder(bool deflate64Mode):
     _deflateNSIS(false),
     _deflate64Mode(deflate64Mode),
     _keepHistory(false),
+    _outWasInit(false),
     _needFinishInput(false),
     _needInitInStream(true),
     _outSizeDefined(false),
+    _remainLen(kLenIdNeedInit), // optional
     _outStartPos(0)
     {}
 
@@ -169,11 +172,14 @@ HRESULT CCoder::CodeSpec(UInt32 curSize, bool finishInputStream, UInt32 inputPro
   
   if (_remainLen == kLenIdNeedInit)
   {
-    if (!_keepHistory)
+    if (!_outWasInit)
+    {
       if (!m_OutWindowStream.Create(_deflate64Mode ? kHistorySize64: kHistorySize32))
         return E_OUTOFMEMORY;
+    }
+    m_OutWindowStream.Init(_outWasInit & _keepHistory);
+    _outWasInit = true;
     RINOK(InitInStream(_needInitInStream))
-    m_OutWindowStream.Init(_keepHistory);
   
     m_FinalBlock = false;
     _remainLen = 0;
@@ -494,9 +500,12 @@ void CCoder::SetOutStreamSizeResume(const UInt64 *outSize)
   _outSize = 0;
   if (_outSizeDefined)
     _outSize = *outSize;
-  m_OutWindowStream.Init(_keepHistory);
-  _outStartPos = m_OutWindowStream.GetProcessedSize();
   _remainLen = kLenIdNeedInit;
+  /* we need m_OutWindowStream.Init() here because
+      - we must process (_keepHistory == false) case at start of Code()
+      - we need correct (_outStartPos) */
+  m_OutWindowStream.Init(_outWasInit & _keepHistory);
+  _outStartPos = m_OutWindowStream.GetProcessedSize();
 }
 
 

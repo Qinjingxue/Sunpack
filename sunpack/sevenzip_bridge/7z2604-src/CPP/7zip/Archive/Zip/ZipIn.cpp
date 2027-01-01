@@ -1410,7 +1410,8 @@ HRESULT CInArchive::Read_LocalItem_After_CdItem(CItemEx &item, CLocalItemRead &r
       result = CLocalItemRead::Conflict;
       return S_FALSE;
     }
-    ReadLocalItem(localItem);
+    if (!ReadLocalItem(localItem))
+      return S_FALSE;
     if (!AreItemsEqual(localItem, item))
     {
       result = CLocalItemRead::Conflict;
@@ -2099,7 +2100,9 @@ HRESULT CInArchive::ReadLocals(CObjectVector<CItemEx> &items)
     
     try
     {
-      ReadLocalItem(item);
+      if (!ReadLocalItem(item))
+        return S_FALSE;
+
       item.FromLocal = true;
       bool isFinished = false;
 

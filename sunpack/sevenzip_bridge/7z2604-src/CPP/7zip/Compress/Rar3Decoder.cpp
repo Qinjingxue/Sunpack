@@ -1,5 +1,5 @@
 // Rar3Decoder.cpp
-// SunPack modifications recorded on 2026-09-19, 2026-11-19.
+// SunPack modifications recorded on 2026-09-19, 2026-11-19, 2027-01-01.
 // According to unRAR license, this code may not be used to develop
 // a program that creates RAR archives
 
@@ -42,13 +42,27 @@ extern "C" {
 static Byte Wrap_ReadByte(IByteInPtr pp) throw()
 {
   CByteIn *p = Z7_CONTAINER_FROM_VTBL_CLS(pp, CByteIn, IByteIn_obj);
-  return p->BitDecoder.Stream.ReadByte();
+  try
+  {
+    return p->BitDecoder.Stream.ReadByte();
+  }
+  catch(const CInBufferException &e) { p->hresult = e.ErrorCode; }
+  catch(...) {}
+  p->BitDecoder.Stream.NumExtraBytes++;
+  return 0xFF;
 }
 
 static Byte Wrap_ReadBits8(IByteInPtr pp) throw()
 {
   CByteIn *p = Z7_CONTAINER_FROM_VTBL_CLS(pp, CByteIn, IByteIn_obj);
-  return (Byte)p->BitDecoder.ReadByteFromAligned();
+  try
+  {
+    return (Byte)p->BitDecoder.ReadByteFromAligned();
+  }
+  catch(const CInBufferException &e) { p->hresult = e.ErrorCode; }
+  catch(...) {}
+  p->BitDecoder.Stream.NumExtraBytes++;
+  return 0xFF;
 }
 
 }
@@ -417,6 +431,11 @@ HRESULT CDecoder::InitPPM()
   Ppmd7a_RangeDec_Init(&_ppmd.rc.dec);
 
   m_InBitStream.IByteIn_obj.Read = Wrap_ReadByte;
+
+  // A failed header read supplies padding bytes. Do not size a model from them.
+  RINOK(m_InBitStream.hresult)
+  if (InputEofError())
+    return S_FALSE;
 
   if (reset)
   {
@@ -919,7 +938,7 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
 
     
     m_InBitStream.BitDecoder.SetStream(inStream);
-    m_InBitStream.BitDecoder.Init();
+    m_InBitStream.Init();
     _outStream = outStream;
    
     // CCoderReleaser coderReleaser(this);
@@ -929,6 +948,11 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
     {
       _solidAllowed = false;
       return E_OUTOFMEMORY;
+    }
+    if (m_InBitStream.hresult != S_OK)
+    {
+      _solidAllowed = false;
+      return m_InBitStream.hresult;
     }
     return result;
   }

@@ -1,4 +1,5 @@
 // ZstdHandler.cpp
+// SunPack modifications recorded on 2027-01-01.
 
 #include "StdAfx.h"
 
@@ -786,7 +787,7 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     if (!testMode && !realOutStream)
       return S_OK;
       
-    extractCallback->PrepareOperation(askMode);
+    RINOK(extractCallback->PrepareOperation(askMode))
     
     if (_needSeekToStart)
     {
