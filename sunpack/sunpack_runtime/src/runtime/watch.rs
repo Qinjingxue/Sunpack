@@ -2486,25 +2486,34 @@ fn park_claimed_deadlines(
     }
 }
 
-// Claimed siblings cannot be admitted while the owner runs. Transfer their old
-// queued observations into its completion. Events during ownership are only
-// dirty names, re-observed after completion.
+// Claims park admissions. Only a selected volume can settle another file's
+// queued observation. Unselected peers resume on the normal claim release.
 fn consume_claimed_pending<'a>(
     pending: &mut HashMap<String, Pending>,
     due: &mut AdmissionDeadlines,
     unpublished: &mut HashSet<Arc<str>>,
-    paths: impl Iterator<Item = (&'a String, Option<&'a Path>)>,
+    paths: impl Iterator<Item = (&'a String, Option<&'a TaskGroup>)>,
+    selected_head: impl Fn(&str) -> Option<&'a Path>,
     claimed: &Mutex<ClaimedSources>,
     inputs: &mut HashMap<String, AdmittedInput>,
     families: &CompletedFamilies,
     mut verified: impl FnMut(&str, &WatchCandidateRow),
 ) {
     if pending.is_empty() { return; }
-    for (path, selected) in paths {
+    for (path, group) in paths {
         let Some(queued) = pending.get_mut(path) else { continue; };
+        // A readable download may be leased as a possible disk before it
+        // passes its own readiness gate. Failed layouts prove no ownership.
+        let selected = if let Some(group) = group {
+            if group.multipart && selected_head(path).is_none()
+                && !inputs.contains_key(path) && key(&group.path) != *path { continue; }
+            None
+        } else {
+            let Some(head) = selected_head(path) else { continue; };
+            Some(key(head))
+        };
         // A queued observation can precede the claim or race ahead of it.
         // Shared claims need the winner's version even if the last lease agrees.
-        let selected = selected.map(key);
         let disputed = {
             let claims = claimed.lock().unwrap();
             if let (Some(head), Some(owners)) = (selected.as_deref(), claims.revised.get(path)) {
@@ -2540,6 +2549,7 @@ fn consume_claimed_pending<'a>(
                     entry.insert(AdmittedInput { candidate: queued.candidate, quiet: queued.quiet });
                 }
             }
+            if pending.is_empty() { break; }
         }
     }
 }
@@ -6148,6 +6158,13 @@ impl Scheduler {
                         *path == head_id
                     })
                 { continue; }
+                // A blocked head owns its discovery scope and continuation.
+                // Its peer becoming ready must not admit it under the peer's scope.
+                if let Some(entry) = self.journal.state().entry_by_key(&head_id)
+                    .filter(|entry| entry.waits_for_volume()) {
+                    self.check_volume_waiter(&entry, None)?;
+                    continue;
+                }
                 self.observe_candidate_with_event(&pending.root, head.to_string_lossy().into_owned(),
                     CandidateAdmission::VolumeRetry, pending.recovery.clone(), None,
                     Some(&CandidateEvent::Business("volume_changed")), None)?;
@@ -6732,25 +6749,9 @@ impl Scheduler {
         Ok(self.pending.contains_key(id))
     }
 
-    fn consume_pending<'a>(&mut self, batch: &WatchBatch, inputs: &mut HashMap<String, AdmittedInput>,
-        dirty: &mut HashMap<String, DeferredChange>, paths: impl Iterator<Item = (&'a String, Option<&'a Path>)>) {
-        consume_claimed_pending(
-            &mut self.pending, &mut self.due, &mut self.unpublished,
-            paths.filter(|(path, _)| self.active_paths.get(*path).is_none_or(|owner| owner == &batch.id)),
-            &batch.claimed, inputs, &self.hub.completed_families,
-            |id, current| {
-                if dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
-                    dirty.remove(id);
-                }
-                self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(current));
-            },
-        );
-    }
-
     fn apply_completion(&mut self, mut active: CompletionContext<'_>, completed: Completed) -> io::Result<(Outcome, Option<super::toast::Finish>)> {
         // Root and request completion already run on the shared blocking stage.
         let batch = active.batch;
-        self.consume_pending(batch, &mut active.inputs, &mut active.dirty, active.groups.keys().map(|id| (id, None)));
         let mut dirty = std::mem::take(&mut active.dirty);
         let cancelled = completed.cancelled;
         let result = self.apply_completion_blocking(&mut active, completed, &mut dirty)?;
@@ -6783,7 +6784,35 @@ impl Scheduler {
             let scopes = self.roots.values().map(|(_, scope)| scope);
             self.catalog.publish_outputs(&paths, scopes, &self.deep_options, OutputOrigin::Watch(&request.root))?
         };
-        let coalesced_from = completed.result.as_ref().ok().and_then(|outcome| outcome.coalesced_from);
+        let groups = &active.groups;
+        let start_depth = request.recovery.as_deref().map_or(1, Recovery::start_depth);
+        let outcome = completed.result.as_ref().ok();
+        let coalesced_from = outcome.and_then(|outcome| outcome.coalesced_from);
+        let input_failures = outcome.map(Outcome::input_failures).unwrap_or_default();
+        let (by_path, mut success_counts) = outcome.map(|outcome|
+            completion_archives(outcome, &completed.outputs, groups, &input_failures)).unwrap_or_default();
+        let selected_head = |id: &str| {
+            let [archive] = by_path.get(id)?.as_slice() else { return None; };
+            (archive.depth == start_depth && archive.failure.is_none() && !archive.partial
+                && archive.source_paths.len() > 1).then_some(archive.path.as_path())
+        };
+        let final_request = !self.active.contains_key(batch);
+        // Shared candidates have no unique alias until the last owner settles.
+        let shared = final_request && !completed.cancelled && request.recovery.is_none();
+        let paths = groups.iter().map(|(id, group)| (id, Some(group.as_ref())))
+            .chain(shared.then(|| by_path.keys()).into_iter().flatten()
+                .filter(|id| !groups.contains_key(*id)).map(|id| (id, None)));
+        consume_claimed_pending(
+            &mut self.pending, &mut self.due, &mut self.unpublished,
+            paths.filter(|(id, _)| self.active_paths.get(*id).is_none_or(|owner| owner == &request.id)),
+            selected_head, &request.claimed, &mut active.inputs, &self.hub.completed_families,
+            |id, current| {
+                if dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
+                    dirty.remove(id);
+                }
+                self.catalog.remember_observation(&current.path, current.baseline, quiet::is_boundary(current));
+            },
+        );
         let mut unfinished = HashSet::new();
         if completed.cancelled && coalesced_from.is_none() {
             let state = self.journal.state();
@@ -6803,8 +6832,6 @@ impl Scheduler {
                 };
             }
         }
-        let groups = &active.groups;
-        let final_request = !self.active.contains_key(batch);
         let finish = request.toast.as_ref().filter(|_| final_request).and_then(|toast| {
             toast.prepare_finish(
                 &completed.result,
@@ -6880,7 +6907,7 @@ impl Scheduler {
             let mut index = self.hub.completed_families.0.lock().unwrap();
             for path in consumed { CompletedFamilies::take(&mut index, &path, false); }
         }
-        let outcome = match completed.result {
+        let outcome = match &completed.result {
             Ok(outcome) => outcome,
             Err(error) if completed.cancelled => {
                 self.journal.log(history!("pipeline_request_interrupted", owner: batch, error: error.to_string()));
@@ -6900,18 +6927,6 @@ impl Scheduler {
                 return Ok((Outcome::default(), finish));
             }
         };
-        let input_failures = outcome.input_failures();
-        let (by_path, mut success_counts) = completion_archives(&outcome, &completed.outputs, groups, &input_failures);
-        // A shared candidate has no alias until the actual selection is known.
-        // Only the last completion can retire it on behalf of the winning head.
-        if final_request && !completed.cancelled && !self.pending.is_empty() && request.recovery.is_none() {
-            self.consume_pending(request, &mut active.inputs, dirty, by_path.iter().filter_map(|(id, results)| {
-                let [archive] = results.as_slice() else { return None; };
-                (archive.depth == 1 && archive.failure.is_none() && !archive.partial
-                    && archive.source_paths.len() > 1 && !groups.contains_key(id))
-                    .then_some((id, Some(archive.path.as_path())))
-            }));
-        }
         for archive in &outcome.archives {
             if let Some(failure) = archive
                 .failure
@@ -6998,7 +7013,6 @@ impl Scheduler {
         let mut retry = Vec::new();
         let mut regrouped_recoveries = Vec::new();
         let mut published = HashSet::new();
-        let start_depth = request.recovery.as_deref().map_or(1, Recovery::start_depth);
         let parent = request.recovery.as_ref().and_then(|recovery| recovery.parent.as_ref())
             .filter(|_| !active.inputs.is_empty());
         let mut resumed = match parent {
@@ -7124,7 +7138,7 @@ impl Scheduler {
                 } else { CandidateAdmission::Retry }));
             }
         }
-        let output_containers = completion_output_containers(&outcome);
+        let output_containers = completion_output_containers(outcome);
         let completion_event = |mut event: TaskEvent, archives: &[&ArchiveResult], group: Option<&Arc<TaskGroup>>| {
             event.owner = Some(Arc::clone(&request.id));
             event.output = completion_output(archives.iter().filter_map(|item| item.output.as_deref()), &output_containers);
@@ -7149,9 +7163,7 @@ impl Scheduler {
             // arrival retires its own WAL row but only one head publishes done.
             let group = groups.get(id);
             let canonical = group.map(|group| Path::new(&group.path)).or_else(|| {
-                let [archive] = by_path.get(id)?.as_slice() else { return None; };
-                (archive.depth == start_depth && archive.failure.is_none() && archive.source_paths.len() > 1
-                    && !error_paths.contains_key(id)).then_some(archive.path.as_path())
+                selected_head(id).filter(|_| !error_paths.contains_key(id))
             }).map_or(Cow::Borrowed(candidate.path.as_str()), |path| path.to_string_lossy());
             let canonical_key = (canonical.as_ref() != candidate.path).then(|| key(canonical.as_ref()));
             let canonical_id = canonical_key.as_deref().unwrap_or(id);
@@ -7578,7 +7590,7 @@ impl Scheduler {
                 | crate::pipeline::InputErrorKind::WatchInputChanged(_)));
         self.persist_candidates(BTreeMap::new(), discovery_retry)?;
         self.arm_idle_cleanup();
-        Ok((outcome, finish))
+        Ok((completed.result?, finish))
     }
 
     fn arm_idle_cleanup(&mut self) {

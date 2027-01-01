@@ -1822,7 +1822,7 @@ fn stopping_watch_allows_worker_foreground_callbacks() {
 #[test]
 fn physical_completion_consumes_claimed_siblings_before_release_reobservation() {
     let group = Arc::new(TaskGroup { multipart: true, path: "split.001".into(),
-        members: vec!["split.001".into(), "split.002".into(), "split.003".into()] });
+        members: vec!["split.001".into(), "split.002".into(), "split.003".into(), "split.002.alt".into()] });
     let groups: HashMap<_, _> = group.members.iter()
         .map(|path| (key(path), Arc::clone(&group))).collect();
     let now = Instant::now();
@@ -1852,7 +1852,7 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     let claims = groups.keys().map(|path| (path.clone(), SmallOrderedSet::One(Arc::<str>::from("owner")))).collect();
     park_claimed_deadlines(&pending, &mut due, &claims, groups.keys().cloned().collect());
     assert!(due.is_empty());
-    assert_eq!(pending.len(), 2); // observations survive until generation-safe completion
+    assert_eq!(pending.len(), 3); // observations survive until generation-safe completion
     // A probe may publish just before the worker claims its captured
     // generation. Completion must not consume that newer pending value.
     let captured: HashMap<_, _> = pending.iter()
@@ -1861,7 +1861,12 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     pending.get_mut(&changed).unwrap().candidate.baseline.size += 1;
     let mut inputs = HashMap::new();
     let claimed = Mutex::new(ClaimedSources { candidates: captured, ..Default::default() });
-    consume_claimed_pending(&mut pending, &mut due, &mut unpublished, groups.keys().map(|id| (id, None)),
+    // The losing alternative retains its own admission even at the exact
+    // generation captured by the same successful lease.
+    let unused = key("split.002.alt");
+    consume_claimed_pending(&mut pending, &mut due, &mut unpublished,
+        groups.iter().map(|(id, group)| (id, Some(group.as_ref()))),
+        |id| (id != unused).then_some(Path::new(&group.path)),
         &claimed, &mut inputs, &CompletedFamilies::default(),
         |_, _| panic!("a newer or unobservable sibling must remain pending"));
     let mut captured = claimed.into_inner().unwrap().candidates;
@@ -1877,8 +1882,9 @@ fn physical_completion_consumes_claimed_siblings_before_release_reobservation() 
     assert!(tracker.summary().seconds < learned);
     assert!(inputs.is_empty());
     assert_eq!(input.candidate.path, "split.002");
-    assert_eq!(pending.len(), 1);
-    assert_eq!(unpublished, HashSet::from([Arc::from(changed.as_str())]));
+    assert_eq!(pending.len(), 2);
+    assert!(pending.contains_key(&unused));
+    assert_eq!(unpublished, HashSet::from([Arc::from(changed.as_str()), Arc::from(unused.as_str())]));
     assert!(due.is_empty());
     let queued = pending.get(&changed).unwrap();
     // The same sealed observation is also the baseline for dirty siblings

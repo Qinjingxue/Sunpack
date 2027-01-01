@@ -4,6 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
+from tests.helpers.marker_utils import open_shared_file
 from tests.helpers.native_fixture import create_lz4_frames
 from tests.helpers.real_archives import ArchiveFixtureFactory, create_encrypted_rar_archive
 from tests.real.archive_boundary import require_generator
@@ -23,10 +24,13 @@ pytestmark = pytest.mark.requires_watch_broker
     ("7z", "rename", "k", "head-first", False, True),
     ("7z", "rename", "k", "tail-first-restart", False, False),
     ("7z", "direct", "d", "overlap", False, False),
+    ("7z", "direct", "d", "held-peer", False, False),
+    ("7z", "direct", "d", "held-peer", True, True),
     ("7z", "rename", "k", "stale-tail", False, False),
 ], ids=["rar-rename-keep", "rar-direct-keep", "rar-rename-delete", "rar-direct-delete",
         "rar-head-first", "raw-7z-head-first", "raw-7z-tail-first-restart",
         "shallow-raw-head-first", "shallow-raw-tail-restart-external", "shallow-raw-delete-external",
+        "shallow-raw-pending-wrapper", "recursive-raw-pending-wrapper",
         "shallow-raw-tail-identity-expired"])
 def test_plan7_lz4_wrapped_volumes(package, tmp_path, format, mode, cleanup, order, recursive, inside):
     require_generator(format)
@@ -64,7 +68,22 @@ def test_plan7_lz4_wrapped_volumes(package, tmp_path, format, mode, cleanup, ord
         sources.append(wrapper)
 
     watch = watch_setup(package, tmp_path, cleanup=cleanup, flatten=cleanup == "d", recursive=recursive, output_inside=inside)
-    if order != "overlap":
+    if order == "held-peer":
+        # The readable .003 wrapper can be tried as a raw disk before Watch
+        # admits it. Closing without another write must still unpack it once.
+        fourth, third, second, head = sources
+        held = watch.root / third.name
+        with open_shared_file(held, "wb") as writer:
+            writer.write(third.read_bytes())
+            writer.flush()
+            watch.await_event("candidate_busy", path=held.name)
+            arrived = [held]
+            for source in (fourth, second):
+                arrived.append(download(watch, source, mode=mode))
+                watch.await_event("done", path=source.name)
+            arrived.append(download(watch, head, mode=mode))
+            watch.await_event("suspended_missing_volume", path=case.entry_path.name)
+    elif order != "overlap":
         # Wait until this wrapper registers its blocked head or publishes
         # its raw tail before supplying the remaining inputs.
         first = download(watch, sources[0], directory=watch.root / "first" if recursive else watch.root)
