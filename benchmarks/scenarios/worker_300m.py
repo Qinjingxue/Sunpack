@@ -12,6 +12,7 @@ import subprocess
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from statistics import median
 import psutil
 from benchmarks.harness.corpus import _cached_corpus, _run_7z, _run_rar, DEFAULT_CACHE_ROOT, SEVEN_ZIP
 from benchmarks.harness.corpus_300m import FORMATS_300M, RAW_FORMATS, TAR_STREAMS, special_cases
@@ -218,18 +219,20 @@ def stock_seven_zip(item, output, sample_ms, seven_zip=SEVEN_ZIP):
             'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples)}
 
 
-def case_minima(rows):
-    """Take each metric's minimum independently over successful, comparable runs."""
+def case_medians(rows):
+    """Summarize each metric independently over successful, comparable runs."""
     cases = {}
     for row in rows:
         if 'skipped' in row or not row.get('comparable', True):
             continue
-        best = cases.setdefault(row['case'], {})
+        samples = cases.setdefault(row['case'], {})
         for metric in ('seconds', 'peak_rss_mib', 'process_seconds', 'sync_seconds'):
             if metric in row:
-                key = 'min_' + metric
-                best[key] = min(best.get(key, row[metric]), row[metric])
-    return cases
+                samples.setdefault(metric, []).append(row[metric])
+    return {
+        case: {f'median_{metric}': median(values) for metric, values in samples.items()}
+        for case, samples in cases.items()
+    }
 
 
 @contextmanager
@@ -370,7 +373,7 @@ def main(argv=None):
                   'fixture':'deterministic alternating compressible/random 150 MiB files by default; ENC uses its own deterministic fixture and a known password',
                   'worker_format_support': {'zipx':'supported as ZIP', 'lz4':'native LZ4 handler', 'enc':'native ENC handler; known password passed directly'},
                   'sampling_note':'sampled worker peaks are lower bounds; compressed TAR streams extract one TAR layer',
-                  'cases': case_minima(rows), 'stock_7z_cases': case_minima(seven_zip_rows)}
+                  'cases': case_medians(rows), 'stock_7z_cases': case_medians(seven_zip_rows)}
         print('Result:', ws.write_result_json('result.json', report))
     return 0
 
