@@ -403,7 +403,7 @@ fn bzip2_huffman_walk_reaches_stream_end() {
             .unwrap();
     let source = reader(data.clone());
     assert_eq!(
-        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
+        walk_members::<4, BzipTables>(&source, 0..0, source.len(), None, |_| Ok(()), None).unwrap(),
         (data.len() as u64, false)
     );
 }
@@ -448,7 +448,7 @@ fn bzip2_walk_skips_unused_selector_records() {
     assert_eq!(decoded, b"B");
     let source = reader(data);
     assert_eq!(
-        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
+        walk_members::<4, BzipTables>(&source, 0..0, source.len(), None, |_| Ok(()), None).unwrap(),
         (source.len(), false),
     );
 }
@@ -505,7 +505,7 @@ fn long_streams_validate_without_archive_wide_quotas() {
     // lanes are available. The folded CRC spans many full 32-bit rotations.
     let _producer = crate::scan::dispatch::Producer::caller();
     assert_eq!(
-        validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
+        walk_members::<4, BzipTables>(&source, 0..0, source.len(), None, |_| Ok(()), None).unwrap(),
         (source.len(), false)
     );
 

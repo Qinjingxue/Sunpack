@@ -521,7 +521,7 @@ pub(crate) fn build_native_candidate_groups_from_snapshot(
     raw_snapshot: &NativeDirectorySnapshot,
     filtered_snapshot: &NativeDirectorySnapshot,
     cached: Option<&RelationCache>,
-    prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
+    prepared_zip_scans: Option<&mut crate::scan::embedded::PreparedZipScans>,
 ) -> Vec<NativeRelationGroup> {
     let filtered_keys: HashSet<String> = filtered_snapshot
         .rows()
@@ -531,7 +531,7 @@ pub(crate) fn build_native_candidate_groups_from_snapshot(
     if filtered_keys.is_empty() {
         return Vec::new();
     }
-    build_candidate_groups(raw_snapshot, &filtered_keys, cached, None, prepared_zip_scan)
+    build_candidate_groups(raw_snapshot, &filtered_keys, cached, None, prepared_zip_scans)
 }
 
 pub(crate) fn collect_relation_cache<'a>(
@@ -1015,10 +1015,10 @@ fn resolve_candidate_validations(
     rows: &mut Vec<RelationInput>,
     mut index: BucketIndex,
     cached: Option<&RelationCache>,
-    prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
+    prepared_zip_scans: Option<&mut crate::scan::embedded::PreparedZipScans>,
 ) -> Vec<ProposalValidation> {
     let original = rows.len();
-    let interiors = structural::collect(rows, &index, prepared_zip_scan);
+    let interiors = structural::collect(rows, &index, prepared_zip_scans);
     retain_continuations(rows, &mut index);
     let mut validations = assignment::resolve_buckets(rows, &index, cached);
     for validation in &mut validations {
@@ -1036,7 +1036,7 @@ fn build_candidate_groups(
     filtered_keys: &HashSet<String>,
     cached: Option<&RelationCache>,
     excluded: Option<&HashSet<String>>,
-    prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
+    prepared_zip_scans: Option<&mut crate::scan::embedded::PreparedZipScans>,
 ) -> Vec<NativeRelationGroup> {
     let source = RelationSource::Snapshot(snapshot, cached);
     let mut output = Vec::new();
@@ -1044,7 +1044,7 @@ fn build_candidate_groups(
     let mut directory_rows: Vec<_> = related_rows(&source, selected, excluded).collect();
     let mut name_index = BucketIndex::build(&directory_rows);
     name_index.retain_selected(&directory_rows, selected);
-    let mut validations = resolve_candidate_validations(&mut directory_rows, name_index, cached, prepared_zip_scan);
+    let mut validations = resolve_candidate_validations(&mut directory_rows, name_index, cached, prepared_zip_scans);
     validations.retain(|validation| match validation.status {
         ProposalStatus::Valid | ProposalStatus::NeedsPassword => true,
         ProposalStatus::Inconclusive => matches!(

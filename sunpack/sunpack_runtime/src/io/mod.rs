@@ -8,6 +8,7 @@ pub(crate) mod display_wake;
 pub(crate) mod iocp;
 pub(crate) mod read_fault;
 pub(crate) mod reader;
+pub(crate) mod reply;
 pub(crate) mod view;
 pub(crate) mod resource_error;
 pub(crate) mod resource_lifecycle;

@@ -524,11 +524,16 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
         &scopes[0].snapshot.as_ref().unwrap().table,
         &scopes[1].snapshot.as_ref().unwrap().table
     ));
-    let (_, refreshed) = options.refresh_relation_bucket(
+    let sub = child.join("incoming");
+    std::fs::create_dir(&sub).unwrap();
+    let peer = sub.join("split.7z.003");
+    std::fs::write(&peer, b"late").unwrap();
+    let (filtered, refreshed) = options.refresh_relation_bucket(
         &scopes[1].scope, &head.to_string_lossy(), scopes[1].snapshot.as_ref(), None, false,
     ).unwrap();
     assert!(refreshed.records().any(|(path, _, _)| path == head.to_string_lossy()));
-    assert!(refreshed.records().all(|(path, _, _)| inner.contains(path)));
+    assert!(filtered.records().any(|(path, _, _)| path == peer.to_string_lossy()));
+    assert!(refreshed.records().all(|(path, dir, _)| !dir && inner.contains(path)));
     let head = head.to_string_lossy().into_owned();
     let mut tasks = vec![Task::single(
         ArchiveInput::file(head.clone(), "7z".into(), "split".into()),

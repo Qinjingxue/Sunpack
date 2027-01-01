@@ -541,7 +541,7 @@ fn cleanup_precedes_background_work_after_capacity_reduction() {
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
     scheduler.configure_capacity(100);
-    assert_eq!(scheduler.state.lock().unwrap().limit, Some(2));
+    assert_eq!(scheduler.state.lock().unwrap().limit, 2);
     let first = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
     let second = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(1, &signals)).unwrap();
     scheduler.configure_capacity(1);

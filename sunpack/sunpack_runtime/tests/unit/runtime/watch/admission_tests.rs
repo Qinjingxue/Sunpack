@@ -1606,7 +1606,7 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
             Ok(operations)
         }).unwrap();
         scheduler.active_paths.insert(id.clone(), Arc::from("follower"));
-        let release = Arc::new(super::super::cli::reporting::Reply::default());
+        let release = Arc::new(crate::io::reply::Reply::default());
         let wait = Arc::clone(&release);
         let cancel = Cancellation::new();
         let request = scheduler.engine.spawn_control(Origin::Watch, &cancel, async move {

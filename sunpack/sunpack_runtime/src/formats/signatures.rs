@@ -98,7 +98,7 @@ signatures! {
     Rar5        => (RAR5, "rar5", "rar5", Some("rar")) archive(embedded::validate_rar);
     Gzip        => (GZIP, "gzip", "gzip", Some("gzip"))
         stream(Gzip, root::gzip_readiness, Frames(|r, prefix, end, v| stream::validate_gzip_structure(r, prefix, end, v)), "gz", "tgz");
-    Bzip2       => (BZIP2, "bzip2", "bzip2", Some("bzip2")) stream(Bzip2, root::bzip2_readiness, Frames(|r, prefix, end, v| stream::validate_bzip2_structure(r, prefix, end, None, v).map(|(end, _)| end)), "bz2", "tbz", "tbz2");
+    Bzip2       => (BZIP2, "bzip2", "bzip2", Some("bzip2")) stream(Bzip2, root::bzip2_readiness, Frames(|r, prefix, end, v| stream::validate_bzip2_structure(r, prefix, end, v)), "bz2", "tbz", "tbz2");
     Xz          => (XZ, "xz", "xz", Some("xz")) stream(Xz, root::xz_readiness, StreamValidation::Xz, "txz");
     Zstd        => (ZSTD, "zstd", "zstd", Some("zstd"))
         stream(Zstd, stream::zstd_head_extent, Frames(|r, prefix, end, v| stream::validate_zstd_structure(r, prefix, end, v)), "zst");

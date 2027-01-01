@@ -9,7 +9,7 @@ use crate::analysis_native::volume_anchor::{
 use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, zip64, CD_SIG};
 use crate::io::iocp;
 use crate::io::reader::{
-    capture_file_generation, CachedBytes, InputChanged, ManagedReader, PhysicalFileGeneration,
+    capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
 };
 use crate::io::ScanBatch;
 use crate::scan::compression_stream::{
@@ -369,9 +369,9 @@ impl NativeScanResult {
     }
 }
 
-/// Scan one physical byte stream and validate each supported archive signature.
+#[cfg(test)]
 pub(crate) fn scan_embedded_path(path: &str) -> io::Result<NativeScanResult> {
-    scan_embedded_path_with_generation(path, None)
+    scan_embedded_view(&ManagedReader::open(path)?, None, None, None)
 }
 
 pub(crate) struct CompletedRanges {
@@ -390,56 +390,37 @@ fn delivered_end(ranges: &[EmbeddedCandidate], offset: u64) -> u64 {
     covering_end(ranges, offset, |item| (item.offset, item.end_offset.unwrap_or_default()))
 }
 
-/// Pin both skipped ranges and view evidence to the file we actually opened.
-pub(super) fn scan_physical(path: &str, delivered: Option<CompletedRanges>) -> io::Result<NativeScanResult> {
-    let reader = ManagedReader::open(path)?;
-    scan_embedded_view(&reader, reader.physical_generation(), None, delivered)
-}
+/// Scope-local carrier evidence, keyed by the original physical path.
+pub(crate) type PreparedZipScans = HashMap<String, PreparedZipScan>;
 
-/// Scope-local carrier evidence, usable only while this path names the scanned file.
 pub(crate) struct PreparedZipScan {
-    path: String,
     generation: PhysicalFileGeneration,
     scan: Arc<NativeScanResult>,
 }
 
 impl PreparedZipScan {
-    pub(crate) fn scan(path: &str, generation: PhysicalFileGeneration) -> io::Result<Self> {
-        let scan = scan_embedded_path_with_generation(path, Some(&generation))?;
-        if capture_file_generation(Path::new(path))? != generation {
-            return Err(io::Error::other(InputChanged("file changed after embedded scan")));
-        }
-        Ok(Self { path: path.to_owned(), generation, scan: Arc::new(scan) })
+    pub(crate) fn scan(anchor: &VolumeAnchor) -> Option<Self> {
+        let reader = anchor.zip_carrier_scan_reader()?;
+        let generation = reader.physical_generation()?;
+        let scan = scan_embedded_view(&reader, Some(generation), None, None).ok()?;
+        if &capture_file_generation(Path::new(&anchor.path)).ok()? != generation { return None; }
+        Some(Self { generation: generation.clone(), scan: Arc::new(scan) })
     }
 
-    pub(crate) fn zip_eocd_absent(&self) -> bool {
-        self.scan.zip_eocd_absent
+    pub(crate) fn absent_generation(&self) -> Option<&PhysicalFileGeneration> {
+        self.scan.zip_eocd_absent.then_some(&self.generation)
     }
 
-    pub(crate) fn unique_zip_eocd(&self, path: &str) -> Option<(u64, &PhysicalFileGeneration)> {
+    pub(crate) fn unique_zip_eocd(&self) -> Option<(u64, &PhysicalFileGeneration)> {
         self.scan.unique_zip_eocd
             .as_ref()
-            .filter(|_| self.path == path)
             .and_then(|search| search.unique_offset)
             .map(|offset| (offset, &self.generation))
     }
 
-    pub(crate) fn reuse(&self, path: &str) -> Option<Arc<NativeScanResult>> {
-        (path == self.path
-            && capture_file_generation(Path::new(path)).is_ok_and(|current| current == self.generation))
-            .then(|| Arc::clone(&self.scan))
+    pub(crate) fn reuse(&self, reader: &ManagedReader) -> Option<Arc<NativeScanResult>> {
+        (reader.physical_generation() == Some(&self.generation)).then(|| Arc::clone(&self.scan))
     }
-}
-
-fn scan_embedded_path_with_generation(
-    path: &str,
-    generation: Option<&PhysicalFileGeneration>,
-) -> io::Result<NativeScanResult> {
-    let reader = ManagedReader::open(path)?;
-    if generation.is_some() && reader.physical_generation() != generation {
-        return Err(io::Error::other(InputChanged("file changed before embedded scan")));
-    }
-    scan_embedded_view(&reader, generation, None, None)
 }
 
 pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Option<&mut VolumeAnchor>) -> io::Result<NativeScanResult> {
@@ -465,8 +446,7 @@ pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Opti
 pub(crate) fn bounded_candidate(
     reader: &ManagedReader, kind: &str, offset: u64, end: u64,
 ) -> io::Result<Option<EmbeddedCandidate>> {
-    let mut suffix = FailedSuffixEvidence::default();
-    validate_candidate(reader, end, kind, offset, &mut suffix)
+    validate_candidate(reader, end, kind, offset, None)
 }
 
 pub(crate) fn scan_embedded_view(
@@ -808,7 +788,7 @@ fn validate_raw_hits(
     // A V7 TAR can have no byte signature. A complete leading walk owns its
     // members, while hits after its validated end remain independent peers.
     let leading_tar = if leading_legacy_tar && !delivered.first().is_some_and(|c| c.offset == 0 && c.format == "tar") {
-        validate_tar(reader, file_size, 0, &mut suffixes[StreamFormat::Tar as usize])?
+        validate_candidate(reader, file_size, "tar", 0, Some(suffixes))?
     } else {
         None
     };
@@ -1005,7 +985,8 @@ fn validate_raw_hits(
                 hits.seek_ge(from);
                 hits.next().map(|hit| hit.offset())
             };
-            let Some((end, zip_member)) = suffixes[stream as usize].validate(hit.offset(), true, |visit| {
+            let evidence = &mut suffixes[stream as usize];
+            let Some((end, zip_member)) = FailedSuffixEvidence::validate(Some(evidence), hit.offset(), true, |visit| {
                 validate_indexed_members(reader, hit.offset(), file_size, stream, zip_end, visit, &mut hints)
             })?
             else {
@@ -1017,11 +998,7 @@ fn validate_raw_hits(
             }
             Some(EmbeddedCandidate::bounded_archive(kind, hit.offset(), end))
         } else {
-            if let Some(stream) = signature_stream(kind) {
-                validate_stream_candidate(reader, file_size, stream, kind, hit.offset(), &mut suffixes[stream as usize])?
-            } else {
-                validate_archive_candidate(reader, file_size, kind, hit.offset())?
-            }
+            validate_candidate(reader, file_size, kind, hit.offset(), Some(suffixes))?
         };
         let Some(candidate) = resolved else {
             continue;
@@ -1463,20 +1440,6 @@ fn zip_eocd_fixed(header: &[u8]) -> Option<(u64, bool)> {
         .then(|| (22 + u16::from_le_bytes([header[20], header[21]]) as u64, needs_zip64))
 }
 
-fn validate_candidate(
-    file: &ManagedReader,
-    file_size: u64,
-    kind: &str,
-    offset: u64,
-    suffixes: &mut FailedSuffixEvidence,
-) -> std::io::Result<Option<EmbeddedCandidate>> {
-    if let Some(stream) = signature_stream(kind) {
-        validate_stream_candidate(file, file_size, stream, kind, offset, suffixes)
-    } else {
-        validate_archive_candidate(file, file_size, kind, offset)
-    }
-}
-
 fn validate_extended_candidate(
     reader: &ManagedReader, size: u64, offset: u64, signatures: &[crate::formats::signatures::PatternSpec],
     suffixes: &mut [FailedSuffixEvidence; StreamFormat::COUNT],
@@ -1485,11 +1448,7 @@ fn validate_extended_candidate(
     let head = reader.read_cached_at(offset, length)?;
     for &(magic, _, kind) in signatures {
         if head.starts_with(magic) {
-            let candidate = if let Some(stream) = signature_stream(kind) {
-                validate_stream_candidate(reader, size, stream, kind, offset, &mut suffixes[stream as usize])?
-            } else {
-                validate_archive_candidate(reader, size, kind, offset)?
-            };
+            let candidate = validate_candidate(reader, size, kind, offset, Some(suffixes))?;
             if candidate.is_some() { return Ok(candidate); }
         }
     }
@@ -1500,10 +1459,14 @@ fn signature_stream(kind: &str) -> Option<StreamFormat> {
     if kind == "lz4_skippable" { Some(StreamFormat::Lz4) } else { StreamFormat::from_name(kind) }
 }
 
-fn validate_stream_candidate(
-    file: &ManagedReader, file_size: u64, stream: StreamFormat, kind: &str, offset: u64,
-    suffixes: &mut FailedSuffixEvidence,
+fn validate_candidate(
+    file: &ManagedReader, file_size: u64, kind: &str, offset: u64,
+    suffixes: Option<&mut [FailedSuffixEvidence; StreamFormat::COUNT]>,
 ) -> io::Result<Option<EmbeddedCandidate>> {
+    let Some(stream) = signature_stream(kind) else {
+        return validate_archive_candidate(file, file_size, kind, offset);
+    };
+    let evidence = suffixes.map(|rows| &mut rows[stream as usize]);
     if kind == "lz4_skippable" {
         let magic = read_at(file, offset, 4)?;
         if !magic.first_chunk().is_some_and(|&m| crate::formats::lz4::skippable(u32::from_le_bytes(m))) {
@@ -1521,9 +1484,13 @@ fn validate_stream_candidate(
                 // candidate cannot claim other hits; decryption uses EOF.
                 .map(|_| candidate("enc", offset, None, CandidateKind::Archive)))
         }
-        StreamValidation::Frames(walk) => Ok(suffixes.validate(offset, true, |visit| walk(file, offset..offset, file_size, visit))?
-            .map(|end| EmbeddedCandidate::bounded_archive(stream.name(), offset, end))),
-        StreamValidation::Tar => validate_tar(file, file_size, offset, suffixes),
+        StreamValidation::Frames(walk) => Ok(FailedSuffixEvidence::validate(evidence, offset, true, |visit| {
+            walk(file, offset..offset, file_size, visit)
+        })?.map(|end| EmbeddedCandidate::bounded_archive(stream.name(), offset, end))),
+        // PAX metadata can change the interpretation of later member sizes.
+        StreamValidation::Tar => FailedSuffixEvidence::validate(evidence, offset, false, |visit| {
+            walk_tar_candidate(file, file_size, offset, visit)
+        }),
     }
 }
 
@@ -2060,32 +2027,33 @@ impl FailedSuffixEvidence {
     }
 
     fn validate<T>(
-        &mut self,
+        mut evidence: Option<&mut Self>,
         offset: u64,
         join_suffix: bool,
         parse: impl FnOnce(&mut dyn FnMut(u64) -> ValidationResult<()>) -> ValidationResult<T>,
     ) -> io::Result<Option<T>> {
-        while self.failed.first().is_some_and(|&node| node < offset) {
-            self.failed.pop_first();
-        }
-        if self.failed.remove(&offset) {
-            return Ok(None);
-        }
         let mut visited = Vec::new();
-        let result = parse(&mut |node| {
-            if join_suffix && self.failed.contains(&node) {
-                return Err(ValidationError::Invalid("known_failed_suffix"));
+        let result = if let Some(state) = evidence.as_deref_mut() {
+            while state.failed.first().is_some_and(|&node| node < offset) {
+                state.failed.pop_first();
             }
-            if node > offset {
-                visited.push(node);
-            }
-            Ok(())
-        });
+            if state.failed.remove(&offset) { return Ok(None); }
+            parse(&mut |node| {
+                if join_suffix && state.failed.contains(&node) {
+                    return Err(ValidationError::Invalid("known_failed_suffix"));
+                }
+                if node > offset { visited.push(node); }
+                Ok(())
+            })
+        } else {
+            // A bounded standalone walk has no later candidates to inform.
+            parse(&mut |_| Ok(()))
+        };
         match result {
             Ok(value) => Ok(Some(value)),
             Err(ValidationError::Io(error)) => Err(error),
             Err(ValidationError::Invalid(code)) => {
-                self.record(code, visited);
+                if let Some(state) = evidence { state.record(code, visited); }
                 Ok(None)
             }
         }
@@ -2165,18 +2133,6 @@ fn validate_xz(
     }
 }
 
-
-fn validate_tar(
-    file: &ManagedReader,
-    size: u64,
-    offset: u64,
-    suffixes: &mut FailedSuffixEvidence,
-) -> std::io::Result<Option<EmbeddedCandidate>> {
-    // PAX metadata can change the interpretation of later member sizes.
-    suffixes.validate(offset, false, |visit| {
-        walk_tar_candidate(file, size, offset, visit)
-    })
-}
 
 fn walk_tar_candidate(
     file: &ManagedReader,

@@ -955,18 +955,22 @@ fn walk_members<const N: usize, T: Member<N>>(
     let mut decoded = 0;
     let mut tables = T::default();
     let mut previous = 0;
-    let mut ready = Vec::new().into_iter().flatten();
+    let mut ready = Vec::new().into_iter().flatten().peekable();
     while cursor.next_member(prefix.start, T::accepts)? {
         let at = cursor.pos;
         visit(at)?;
         // Errors and suffix visits are observable only in physical order.
-        let size = if let Some((_, result)) = ready.find(|(start, _)| *start == at) {
+        // A spurious cut may have left a gap. Keep later completed members
+        // while the main cursor fills it, discarding only covered proposals.
+        while ready.next_if(|(start, _)| *start < at).is_some() {}
+        let size = if let Some((_, result)) = ready.next_if(|(start, _)| *start == at) {
             let (window, size) = result?;
             cursor.resume(window);
             size
         } else {
             let ranges = match hints.as_deref_mut() {
-                Some(find) if previous >= BUFFER_SIZE as u64 => member_ranges(prefix.start, at, limit, find),
+                Some(find) if ready.peek().is_none() && previous >= BUFFER_SIZE as u64 =>
+                        member_ranges(prefix.start, at, limit, find),
                 _ => Vec::new(),
             };
             if let Some(lease) = Lease::for_stream(ranges.len()) {
@@ -989,7 +993,7 @@ fn walk_members<const N: usize, T: Member<N>>(
                         Some((range.start, result.map(|size| (part.into_window(), size))))
                     },
                 )?;
-                ready = pieces.into_iter().flatten();
+                ready = pieces.into_iter().flatten().peekable();
                 size
             } else {
                 let mut next = |from| expected_first_end.filter(|&end| end >= from)
@@ -1067,16 +1071,14 @@ fn read_bzip2_prefix(prefix: &[u8; 10]) -> ValidationResult<(usize, bool)> {
 
 // Stream header, marker and CRC (14 bytes), then at most 315 bits through
 // the selector count. Detection already has these bytes in its file head.
-
-/// Validate a bounded leading header. The result indicates an empty first stream.
-pub(crate) fn validate_bzip2_identity(prefix: &[u8], file_size: u64) -> ValidationResult<bool> {
+pub(crate) fn validate_bzip2_identity(prefix: &[u8], file_size: u64) -> ValidationResult<()> {
     let Some(fixed) = prefix.first_chunk::<14>() else {
         return invalid("bzip2_header_invalid");
     };
     let (block_limit, is_end) = read_bzip2_prefix(fixed[..10].try_into().unwrap())?;
     if is_end {
         return if fixed[10..14] == [0; 4] {
-            Ok(true)
+            Ok(())
         } else {
             invalid("bzip2_combined_crc_mismatch")
         };
@@ -1097,7 +1099,7 @@ pub(crate) fn validate_bzip2_identity(prefix: &[u8], file_size: u64) -> Validati
     if file_size < minimum_bits.div_ceil(8) as u64 {
         return invalid("unexpected_end_of_stream");
     }
-    Ok(false)
+    Ok(())
 }
 
 fn read_bzip2_block_header(
@@ -1410,10 +1412,9 @@ pub(crate) fn validate_bzip2_structure(
     reader: &ManagedReader,
     prefix: std::ops::Range<u64>,
     limit: u64,
-    expected_first_end: Option<u64>,
     visit: impl FnMut(u64) -> ValidationResult<()>,
-) -> ValidationResult<(u64, bool)> {
-    walk_members::<4, BzipTables>(reader, prefix, limit, expected_first_end, visit, None)
+) -> ValidationResult<u64> {
+    walk_members::<4, BzipTables>(reader, prefix, limit, None, visit, None).map(|(end, _)| end)
 }
 
 

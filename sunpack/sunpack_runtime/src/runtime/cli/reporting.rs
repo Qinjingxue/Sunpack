@@ -1,6 +1,7 @@
 //! Coalesced live progress served by a shared scheduler task.
 //! Lossless final scope reports stay in their archive request.
 
+use crate::io::reply::Reply;
 use crate::pipeline::{Event, TaskId};
 use std::collections::HashMap;
 use std::future::poll_fn;
@@ -23,54 +24,6 @@ struct State {
     events: HashMap<(TaskId, u8), (u64, Event)>,
     // Relocations compose and cannot be coalesced like progress updates.
     relocations: Vec<(u64, Event)>,
-}
-
-#[derive(Default)]
-pub(crate) struct Reply<T>(Mutex<ReplyState<T>>);
-
-enum ReplyState<T> {
-    Pending(Option<Waker>),
-    Ready(io::Result<T>),
-    Consumed,
-}
-
-impl<T> Default for ReplyState<T> {
-    fn default() -> Self {
-        Self::Pending(None)
-    }
-}
-
-impl<T> Reply<T> {
-    pub(crate) fn complete(&self, value: io::Result<T>) {
-        let mut state = self.0.lock().unwrap();
-        // Cancellation and input can publish concurrently. A consumed reply
-        // stays terminal so a late publisher cannot store a second payload.
-        let ReplyState::Pending(waker) = &mut *state else { return };
-        let waker = waker.take();
-        *state = ReplyState::Ready(value);
-        drop(state);
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-    pub(crate) async fn wait(&self) -> io::Result<T> {
-        poll_fn(|cx| {
-            let mut state = self.0.lock().unwrap();
-            match &mut *state {
-                ReplyState::Pending(waker) => {
-                    *waker = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-                ReplyState::Ready(_) => {
-                    let ReplyState::Ready(value) = std::mem::replace(&mut *state, ReplyState::Consumed)
-                        else { unreachable!() };
-                    Poll::Ready(value)
-                }
-                ReplyState::Consumed => Poll::Ready(Err(io::Error::other("reply already consumed"))),
-            }
-        }).await
-    }
-
 }
 
 fn unavailable() -> io::Error {

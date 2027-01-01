@@ -3,7 +3,7 @@ use super::windows::{self, Event};
 use super::{hex, Session, Stream};
 use crate::core::{config, resources};
 use crate::pipeline::{block_on, in_control_poll, Cancellation, Origin};
-use super::cli::reporting::Reply;
+use crate::io::reply::Reply;
 use std::pin::Pin;
 use std::future::Future;
 mod transport;
@@ -35,6 +35,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
+const PIPE_BUFFER: usize = 8192;
 const MAX_FIELD: usize = 16 * 1024 * 1024;
 const SHUTDOWN: u32 = 1;
 const TERMINAL_SIZE_FIELD: u32 = 32;
@@ -164,8 +165,8 @@ impl Accept {
                 flags,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
-                8192,
-                8192,
+                PIPE_BUFFER as u32,
+                PIPE_BUFFER as u32,
                 0,
                 security,
             )
@@ -263,7 +264,7 @@ impl PipeReader {
     async fn take(&mut self, peer: &transport::Peer, limit: usize) -> io::Result<&[u8]> {
         if self.unread.is_empty() {
             if self.buffer.is_empty() {
-                self.buffer.resize(8192, 0);
+                self.buffer.resize(PIPE_BUFFER, 0);
             }
             let (buffer, bytes) = peer.read_some(std::mem::take(&mut self.buffer)).await?;
             self.buffer = buffer;
@@ -472,12 +473,9 @@ fn frame_chunk_len(kind: u8, bytes: &[u8]) -> usize {
     }
 }
 
-fn output_frame(kind: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(5 + bytes.len());
-    frame.push(kind);
-    frame.extend((bytes.len() as u32).to_be_bytes());
-    frame.extend_from_slice(bytes);
-    frame
+fn frame_header(kind: u8, len: usize) -> [u8; 5] {
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    [kind, a, b, c, d]
 }
 
 impl Connection {
@@ -496,7 +494,7 @@ impl Connection {
         loop {
             let count = frame_chunk_len(kind, remaining);
             let (chunk, rest) = remaining.split_at(count);
-            self.output.enqueue(output_frame(kind, chunk)).await?;
+            self.output.enqueue(&frame_header(kind, chunk.len()), chunk).await?;
             if rest.is_empty() { return Ok(()); }
             remaining = rest;
         }
@@ -565,7 +563,8 @@ impl Connection {
                         // while ordinary producers are waiting on output space.
                         // Publish it before cancellation wakes request tasks
                         // that can immediately print the final interrupt result.
-                        let notice = self.output.try_enqueue(output_frame(Stream::Err as u8, message.as_bytes()), true);
+                        let header = frame_header(Stream::Err as u8, message.len());
+                        let notice = self.output.try_enqueue(&header, message.as_bytes(), true);
                         self.cancel.cancel();
                         self.prompt.lock().unwrap().take();
                         notice?;
@@ -602,7 +601,7 @@ impl Session for Connection {
         loop {
             let count = frame_chunk_len(stream as u8, remaining);
             let (chunk, rest) = remaining.split_at(count);
-            self.output.try_enqueue(output_frame(stream as u8, chunk), false)?;
+            self.output.try_enqueue(&frame_header(stream as u8, chunk.len()), chunk, false)?;
             if rest.is_empty() { return Ok(()); }
             remaining = rest;
         }
@@ -775,7 +774,7 @@ impl Server {
         } else { None };
         let mut served_cli = false;
         let result = connection.finish_request(async {
-            connection.output.enqueue([b"SPS2".as_slice(), &self.build_id].concat()).await?;
+            connection.output.enqueue(b"SPS2", &self.build_id).await?;
             if shutdown { return connection.exit_status(0).await; }
             if follow {
                 let _observer = StatusObserver::new(self);

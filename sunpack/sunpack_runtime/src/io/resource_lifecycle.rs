@@ -3,7 +3,6 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 pub(crate) struct IdleRayonPool(Mutex<RayonPoolState>);
@@ -62,8 +61,16 @@ impl IdleRayonPool {
 
 #[derive(Default)]
 struct NativeRegistry {
+    last_id: u64,
     resources: HashMap<u64, ResourcePaths>,
     promotions: HashMap<u64, ActivePromotion>,
+}
+
+impl NativeRegistry {
+    fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+        self.last_id
+    }
 }
 
 #[derive(Debug)]
@@ -308,8 +315,6 @@ impl NativeResourceGuard {
     }
 
     fn register_normalized(paths: ResourcePaths) -> io::Result<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let mut registry = registry()
             .registry
             .lock()
@@ -321,6 +326,7 @@ impl NativeResourceGuard {
                 PromotionConflict { completion: PromotionCompletion(id), paths },
             ));
         }
+        let id = registry.next_id();
         registry.resources.insert(id, paths);
         Ok(Self { id })
     }
@@ -345,6 +351,7 @@ impl Drop for NativeResourceGuard {
             if registry.resources.capacity() > 256 {
                 crate::collections::trim_map(&mut registry.resources);
             }
+            drop(registry);
             if ready {
                 state.changed.notify_all();
             }
@@ -459,14 +466,12 @@ pub(crate) struct Promotion(u64);
 
 impl Promotion {
     pub(crate) fn begin(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         // Readers use canonical handle spellings. The registry uses folded
         // Windows keys, whose ordering can differ. Build both before locking.
         let resolved = ResourceRoots::new(paths.into_iter().map(resolve_path));
         let keys = ResourceRoots::new(resolved.0.iter().map(|path| resource_key(path)));
         let state = registry();
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        {
+        let id = {
             let mut registry = state.registry.lock()
                 .map_err(|_| io::Error::other("native resource registry poisoned"))?;
             if registry.promotions.values().any(|promotion| promotion.roots.overlaps(&keys.0)) {
@@ -477,8 +482,10 @@ impl Promotion {
                 .values()
                 .filter(|paths| keys.overlaps(paths.as_slice()))
                 .count();
+            let id = registry.next_id();
             registry.promotions.insert(id, ActivePromotion { roots: keys, remaining, after_release: Vec::new() });
-        }
+            id
+        };
         let guard = Self(id);
         // Evict cached handles before joining live readers. The published gate
         // prevents new overlapping readers from registering during the wait.

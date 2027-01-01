@@ -162,15 +162,15 @@ impl DirectoryRecoveryCache {
                 start_usn,
                 end_usn,
                 |index, name| {
-                    let path = if name.is_empty() {
-                        live[index].clone()
+                    let root = &live[index];
+                    if name.is_empty() {
+                        // A directory invalidation has no new spelling. Keep any
+                        // name already reported by its parent.
+                        paths.entry(crate::path_keys::path_key(root)).or_insert_with(|| root.clone());
                     } else {
-                        Path::new(&live[index])
-                            .join(name)
-                            .to_string_lossy()
-                            .into_owned()
-                    };
-                    paths.insert(crate::path_keys::path_key(&path), path);
+                        let path = Path::new(root).join(name).to_string_lossy().into_owned();
+                        paths.insert(crate::path_keys::path_key(&path), path);
+                    }
                     Ok(())
                 },
             )?;

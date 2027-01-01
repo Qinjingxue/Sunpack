@@ -299,13 +299,22 @@ fn directory_page_keeps_distinct_names_with_the_same_hash() {
     let first = (2, "same-length.7z");
     let second = (2, "same-length.01");
     let other_parent = (3, second.1);
-    for _ in 0..2 {
+    for usn in 0..2 {
         for change in [first, second, other_parent] {
             // Force the collision path without relying on the hash seed.
-            assert!(page.try_append(0, change));
+            assert!(page.try_append(0, usn, change));
         }
     }
     assert_eq!(page.finish(2).count, 3);
+
+    // Watch folds these spellings into one key and filters the last one.
+    let mut renamed = DirectoryPageBuilder::default();
+    for (usn, name) in ["A.zip", "a.zip", "A.zip"].into_iter().enumerate() {
+        assert!(renamed.try_append(0, usn as i64, (2, name)));
+    }
+    let renamed = renamed.finish(3);
+    assert_eq!(renamed.count, 2);
+    assert!(renamed.payload.ends_with(b"A.zip"));
 }
 
 #[test]

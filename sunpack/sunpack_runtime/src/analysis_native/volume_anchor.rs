@@ -14,7 +14,7 @@ use crate::scan::compression_stream::StreamReadiness;
 use crate::scan::pe_overlay::{probe_pe_prefix, PeState};
 use std::borrow::Cow;
 
-use crate::formats::signatures::{RAR4, RAR5, SEVEN_ZIP, ZIP_EOCD, ZIP_LOCAL};
+use crate::formats::signatures::{RAR4, RAR5, ZIP_EOCD};
 const ZIP_SPLIT_MARKER: &[u8] = b"PK\x07\x08";
 const RAR4_MAIN_HEADER_PASSWORD: u16 = 0x0080;
 const CHEAP_FAST_PROBE_THREADS: usize = 8;
@@ -165,7 +165,7 @@ impl VolumeAnchor {
         // The directory's cheap proof may predate this open generation.
         let prefix = reader.read_direct_at(start, 32)?;
         let mut anchor = self.clone();
-        if !probe_seven_zip(&prefix, 0, reader.len() - start, &mut anchor)
+        if !probe_seven_zip(&prefix, reader.len() - start, &mut anchor)
             || anchor.seven_zip_next_header.as_deref() != Some(header)
             || crate::formats::seven_zip::relation_header_crc(reader, start + header.offset, header.size)? == Some(header.crc)
         {
@@ -218,7 +218,7 @@ impl VolumeAnchor {
 
     /// A missing natural end makes the existing Embedded pass useful for
     /// Relations too. Keep the backwards tail fast path for a padded ZIP.
-    pub(crate) fn zip_carrier_scan_generation(&self) -> Option<&PhysicalFileGeneration> {
+    pub(crate) fn zip_carrier_scan_reader(&self) -> Option<ManagedReader> {
         use crate::formats::zip::{read_zip_local_member, EOCD_SEARCH_BYTES};
 
         let suffix = self.zip_eocd_search.as_deref().filter(|suffix| suffix.start != 0)?;
@@ -227,25 +227,26 @@ impl VolumeAnchor {
         {
             return None;
         }
-        let reader = self.open().ok()?.probe_reader();
+        let reader = self.open().ok()?;
         if reader.physical_generation() != Some(&suffix.generation) {
             return None;
         }
+        let probe = reader.probe_reader();
         let mut offset = 0;
         loop {
-            let fixed = reader.read_cached_at(offset, 30).ok()?;
+            let fixed = probe.read_cached_at(offset, 30).ok()?;
             if offset >= suffix.start && fixed.starts_with(b"PK\x01\x02") {
-                return Some(&suffix.generation);
+                return Some(reader);
             }
             let member = read_zip_local_member(&fixed, offset, reader.len(), |start, len| {
-                reader.read_cached_at(start, len)
+                probe.read_cached_at(start, len)
             }).ok()??;
             // Descriptor-based and masked sizes cannot locate the next field.
             if member.flags & 0x2008 != 0 {
                 return None;
             }
             if member.data_end >= reader.len() {
-                return Some(&suffix.generation);
+                return Some(reader);
             }
             // Avoid a seek per member on densely packed ZIPs. Their existing
             // reverse search remains cheaper than walking the local chain.
@@ -551,35 +552,22 @@ fn probe_cheap_prefix(
     mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> VolumeAnchor {
     let head = complete_anchor_prefix(prefix, &mut result, 0, &mut read);
-    let stream = crate::formats::StreamFormat::from_header(&head);
     // Relation is a split-volume recovery layer, not a general archive
     // detector.  The cheap pass only keeps structure that can itself seed
     // a split suspicion, plus the leading stream facts that prevent a
     // numbered ordinary archive from being mistaken for a volume.
-    if anchored_signature(&head, RAR5)
-        .or_else(|| anchored_signature(&head, RAR4))
-        .is_some_and(|offset| probe_rar(&head, offset, &mut result))
+    if probe_rar(&head, result.size, &mut result)
+        || probe_seven_zip(&head, result.size, &mut result)
+        || probe_zip_head(&head, &mut result)
     {
-        return result;
-    }
-    if anchored_signature(&head, SEVEN_ZIP)
-        .is_some_and(|offset| probe_seven_zip(&head, offset, result.size, &mut result))
-    {
-        return result;
-    }
-    if probe_zip_split_marker(&head, &mut result) {
-        return result;
-    }
-    if probe_zip_local_head(&head, &mut result) {
-        return result;
-    }
-    if probe_zip_eocd_head(&head, &mut result) {
         return result;
     }
     let pe = probe_pe_prefix(&head, result.size);
     result.pe_state = pe.state();
     result.pe_image_end = pe.image_end();
-    if let Some(stream) = stream { probe_standalone_stream(stream, &head, &mut result, read); }
+    if let Some(stream) = crate::formats::StreamFormat::from_header(&head) {
+        probe_standalone_stream(stream, &head, &mut result, read);
+    }
     if result.format.is_empty() && result.pe_state == PeState::None && result.size >= 512
         && prefix.get(..512).is_some_and(crate::formats::tar::valid_header)
     {
@@ -602,23 +590,12 @@ fn complete_anchor_prefix<'a>(
     base: u64,
     read: impl FnOnce(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> Cow<'a, [u8]> {
-    let required = if let Some(at) = anchored_signature(prefix, RAR5) {
-        rar5_header_len(&prefix[at + RAR5.len()..]).and_then(|n| (at + RAR5.len()).checked_add(n))
-    } else if let Some(at) = anchored_signature(prefix, RAR4) {
-        let main = at + RAR4.len();
-        u16_le(prefix, main + 5)
-            .filter(|&n| n >= 13)
-            .map(|n| main + n as usize)
+    let required = if let Some(main) = prefix.strip_prefix(RAR5) {
+        rar5_header_len(main).and_then(|n| RAR5.len().checked_add(n))
+    } else if let Some(main) = prefix.strip_prefix(RAR4) {
+        u16_le(main, 5).filter(|&n| n >= 13).map(|n| RAR4.len() + n as usize)
     } else {
-        let at = if prefix.starts_with(ZIP_SPLIT_MARKER) {
-            Some(4)
-        } else {
-            anchored_signature(prefix, ZIP_LOCAL)
-        };
-        at.and_then(|at| {
-            crate::formats::zip::relation_local_header_len(prefix, at)
-                .and_then(|len| at.checked_add(len))
-        })
+        zip_local_extent(prefix).map(|(end, _)| end)
     };
     let Some(required) = required.filter(|&n| n > prefix.len()) else {
         return Cow::Borrowed(prefix);
@@ -655,62 +632,49 @@ fn merge_rar_volume(out: &mut VolumeAnchor, number: Option<u32>) {
     }
 }
 
-fn probe_zip_split_marker(prefix: &[u8], out: &mut VolumeAnchor) -> bool {
-    if !prefix.starts_with(ZIP_SPLIT_MARKER) || !plausible_zip_local(prefix, ZIP_SPLIT_MARKER.len())
-    {
-        return false;
-    }
+fn zip_local_extent(prefix: &[u8]) -> Option<(usize, bool)> {
+    let split = prefix.starts_with(ZIP_SPLIT_MARKER);
+    let at = if split { ZIP_SPLIT_MARKER.len() } else { 0 };
+    let len = crate::formats::zip::relation_local_header_len(prefix, at)?;
+    Some((at + len, split))
+}
+
+fn zip_local_head(prefix: &[u8]) -> Option<u32> {
+    let (end, split) = zip_local_extent(prefix)?;
+    (end <= prefix.len()).then_some(if split { ZIP_SPLIT_START } else { ZIP_LOCAL_HEADER })
+}
+
+fn probe_zip_head(prefix: &[u8], out: &mut VolumeAnchor) -> bool {
+    let Some(flag) = zip_local_head(prefix).or_else(|| {
+        (prefix.len() >= 22 && prefix.starts_with(ZIP_EOCD)).then_some(ZIP_EOCD_HEAD)
+    }) else { return false; };
     out.format = "zip";
-    out.strong = true;
-    out.multivolume = true;
-    out.continuation_to_next = true;
     out.structure_offset = Some(0);
-    out.internal_volume_number = Some(1);
-    out.flags |= FIRST | ZIP_SPLIT_START;
+    out.flags |= flag;
+    // A local entry can begin a continuation disk. Only a split marker
+    // proves the physical first disk before we have the terminal record.
+    out.strong = flag == ZIP_SPLIT_START;
+    if out.strong {
+        out.multivolume = true;
+        out.continuation_to_next = true;
+        out.internal_volume_number = Some(1);
+        out.flags |= FIRST;
+    }
     true
 }
 
-fn probe_zip_local_head(prefix: &[u8], out: &mut VolumeAnchor) -> bool {
-    if !prefix.starts_with(ZIP_LOCAL) || !plausible_zip_local(prefix, 0) {
-        return false;
-    }
-    out.format = "zip";
-    out.strong = false;
-    out.structure_offset = Some(0);
-    // A local header also occurs on continuation disks. Only a split marker
-    // or a paired raw-stream terminal can establish the first volume.
-    out.flags |= ZIP_LOCAL_HEADER;
-    true
-}
-
-fn probe_zip_eocd_head(prefix: &[u8], out: &mut VolumeAnchor) -> bool {
-    if !prefix.starts_with(ZIP_EOCD) || prefix.len() < 22 {
-        return false;
-    }
-    out.format = "zip";
-    out.strong = false;
-    out.structure_offset = Some(0);
-    out.flags |= ZIP_EOCD_HEAD;
-    true
-}
-
-fn probe_rar(prefix: &[u8], offset: usize, out: &mut VolumeAnchor) -> bool {
-    if prefix
-        .get(offset..)
-        .is_some_and(|value| value.starts_with(RAR5))
-    {
-        let header_offset = offset + RAR5.len();
-        let Some(main) = rar5_main_header(prefix, header_offset) else {
-            let data = &prefix[offset..];
-            let Some((body, end)) = rar5_archive_encryption_header(data) else { return false; };
-            initialize_rar_anchor(out, offset);
+fn probe_rar(prefix: &[u8], size: u64, out: &mut VolumeAnchor) -> bool {
+    if prefix.starts_with(RAR5) {
+        let Some(main) = rar5_main_header(prefix, RAR5.len()) else {
+            let Some((body, end)) = rar5_archive_encryption_header(prefix) else { return false; };
+            initialize_rar_anchor(out);
             out.encrypted = true;
             out.flags |= RAR_VERSION_5;
-            out.rar5_encryption = rar5_encryption_identity(data, body, end).map(Arc::new);
+            out.rar5_encryption = rar5_encryption_identity(prefix, body, end).map(Arc::new);
             out.needs_password = true;
             return true;
         };
-        initialize_rar_anchor(out, offset);
+        initialize_rar_anchor(out);
         out.flags |= RAR_VERSION_5;
         out.rar_next_header_offset = Some(main.end as u64);
         out.multivolume = main.archive_flags & 0x01 != 0;
@@ -719,15 +683,15 @@ fn probe_rar(prefix: &[u8], offset: usize, out: &mut VolumeAnchor) -> bool {
             out.flags |= RAR_PART_NUMBERING | if main.volume_number.is_none() { FIRST } else { MEMBER };
         } else {
             out.standalone = true;
-            let available = out.size.saturating_sub(header_offset as u64);
+            let available = size.saturating_sub(RAR5.len() as u64);
             if main.service_offset.is_some_and(|offset| offset >= available) {
                 out.flags |= STANDALONE_TRUNCATED;
             }
         }
-    } else if let Some(flags) = rar4_main_flags(prefix, offset + RAR4.len()) {
-        initialize_rar_anchor(out, offset);
-        out.rar_next_header_offset = u16_le(prefix, offset + RAR4.len() + 5)
-            .map(|size| offset as u64 + RAR4.len() as u64 + u64::from(size));
+    } else if let Some(main) = prefix.strip_prefix(RAR4) {
+        let Some((flags, size)) = rar4_main_header(main) else { return false; };
+        initialize_rar_anchor(out);
+        out.rar_next_header_offset = Some((RAR4.len() + size) as u64);
         // RAR4 MHD_VOLUME and MHD_FIRSTVOLUME.
         out.encrypted = flags & RAR4_MAIN_HEADER_PASSWORD != 0;
         out.needs_password = out.encrypted;
@@ -745,10 +709,10 @@ fn probe_rar(prefix: &[u8], offset: usize, out: &mut VolumeAnchor) -> bool {
     true
 }
 
-fn initialize_rar_anchor(out: &mut VolumeAnchor, offset: usize) {
+fn initialize_rar_anchor(out: &mut VolumeAnchor) {
     out.format = "rar";
     out.strong = true;
-    out.structure_offset = Some(offset as u64);
+    out.structure_offset = Some(0);
 }
 
 /// RAR4 MHD_NEWNUMBERING decides how 7-Zip derives the next volume name
@@ -761,37 +725,23 @@ fn rar4_numbering(flags: u16) -> u32 {
     }
 }
 
-fn rar4_main_flags(data: &[u8], offset: usize) -> Option<u16> {
-    let stored_crc = u16_le(data, offset)?;
-    let header_type = *data.get(offset + 2)?;
-    if header_type != 0x73 {
+fn rar4_main_header(data: &[u8]) -> Option<(u16, usize)> {
+    let size = usize::from(u16_le(data, 5)?);
+    if data[2] != 0x73 || size < 13 || (crc32(data.get(2..size)?) & 0xffff) as u16 != u16_le(data, 0)? {
         return None;
     }
-    let header_size = u16_le(data, offset + 5)? as usize;
-    if header_size < 13 {
-        return None;
-    }
-    let header = data.get(offset + 2..offset.checked_add(header_size)?)?;
-    if (crc32(header) & 0xffff) as u16 != stored_crc {
-        return None;
-    }
-    u16_le(data, offset + 3)
+    Some((u16_le(data, 3)?, size))
 }
 
-fn probe_seven_zip(prefix: &[u8], offset: usize, size: u64, out: &mut VolumeAnchor) -> bool {
-    let Some(header) = prefix.get(offset..offset.saturating_add(32)) else {
-        return false;
-    };
-    let Some(next) = crate::formats::seven_zip::RelationNextHeader::parse(header) else {
+fn probe_seven_zip(prefix: &[u8], size: u64, out: &mut VolumeAnchor) -> bool {
+    let Some(next) = crate::formats::seven_zip::RelationNextHeader::parse(prefix) else {
         return false;
     };
     out.format = "7z";
-    out.structure_offset = Some(offset as u64);
+    out.structure_offset = Some(0);
     out.flags |= FIRST;
     out.internal_volume_number = Some(1);
-    let Some(logical_size) = (offset as u64).checked_add(next.end()) else {
-        return false;
-    };
+    let logical_size = next.end();
     out.seven_zip_next_header = Some(Arc::new(next));
     out.expected_logical_size = Some(logical_size);
     out.strong = true;
@@ -827,11 +777,10 @@ fn probe_zip_reader(
             || u32_le(record, 12) == Some(u32::MAX)
             || u32_le(record, 16) == Some(u32::MAX);
         if needs64 {
-            let absolute = base + tail_start + eocd.offset as u64;
-            let found =
-                crate::formats::zip::zip64::locate_end_record(absolute, None, |offset, len| {
-                    out.read_counted_at(reader, offset, len)
-                });
+            let at = tail_start + eocd.offset as u64;
+            let found = crate::formats::zip::zip64::locate_end_record(at, None, |offset, len| {
+                out.read_counted_at(reader, base + offset, len)
+            });
             if let Ok(Some(found)) = found {
                 let r = found.record;
                 // ZIP64 fills sentinel fields only. Contradictory identities
@@ -848,7 +797,7 @@ fn probe_zip_reader(
                         size: r.cd_size,
                         entries: r.total_entries,
                         disk_entries: r.disk_entries,
-                        end: found.offset - base,
+                        end: found.offset,
                     }));
                 }
             }
@@ -908,38 +857,20 @@ fn probe_zip_eocd(
     out: &mut VolumeAnchor,
     eocd: Option<crate::formats::zip::EocdInfo>,
 ) -> bool {
-    let split_start_offset = prefix
-        .starts_with(ZIP_SPLIT_MARKER)
-        .then_some(ZIP_SPLIT_MARKER.len())
-        .filter(|offset| plausible_zip_local(prefix, *offset));
-    let empty_eocd_offset = zip_empty_eocd_offset(prefix);
-    let start_offset = split_start_offset.or_else(|| {
-        anchored_signature(prefix, ZIP_LOCAL)
-            .filter(|offset| plausible_zip_local(prefix, *offset))
-            .or(empty_eocd_offset)
-    });
-    let empty_eocd_start = empty_eocd_offset == Some(0);
+    let local = zip_local_head(prefix);
+    let empty_eocd_start = prefix.first_chunk::<22>()
+        .is_some_and(|record| record.starts_with(ZIP_EOCD) && record[4..20] == [0; 16]);
+    let head = local.is_some() || empty_eocd_start;
     let eocd_index = eocd.map(|record| record.offset);
-    if start_offset.is_none() && eocd_index.is_none() {
+    if !head && eocd_index.is_none() {
         return false;
     }
     out.format = "zip";
     out.strong = true;
-    if let Some(offset) = start_offset {
-        out.structure_offset = Some(if split_start_offset.is_some() {
-            0
-        } else {
-            offset as u64
-        });
-        out.flags |= FIRST;
-        // A local entry can also begin a later disk. Only the split marker
-        // proves the physical first disk before EOCD information is known.
-        out.internal_volume_number = split_start_offset.map(|_| 1);
-        if split_start_offset.is_some() {
-            out.flags |= ZIP_SPLIT_START;
-        } else if offset == 0 && empty_eocd_offset != Some(offset) {
-            out.flags |= ZIP_LOCAL_HEADER;
-        }
+    if head {
+        out.structure_offset = Some(0);
+        out.flags |= FIRST | local.unwrap_or_default();
+        out.internal_volume_number = (local == Some(ZIP_SPLIT_START)).then_some(1);
     }
     let mut split_terminal = false;
     if let Some(index) = eocd_index {
@@ -1004,19 +935,18 @@ fn probe_zip_eocd(
             );
         }
     }
-    let has_first = start_offset.is_some() && !(split_terminal && empty_eocd_start);
-    if has_first && eocd_index.is_some() && !split_terminal {
-        out.standalone = true;
-    } else if eocd_index.is_some() && !split_terminal && start_offset.is_none() {
-        // A single-disk EOCD without a visible local header is not enough to
-        // prove either standalone content or a split terminal.  Keep it
-        // non-multivolume so carrier ZIPs do not block watch, while leaving
-        // filename-declared `.zip.00N` members available to Relations.
-        out.flags |= ZIP_TAIL_WITHOUT_HEAD;
+    if eocd_index.is_some() && !split_terminal {
+        if head {
+            out.standalone = true;
+        } else {
+            // A single-disk tail without its head may belong to a carrier or
+            // to a raw split. Keep both interpretations open to Relations.
+            out.flags |= ZIP_TAIL_WITHOUT_HEAD;
+        }
     } else {
         out.multivolume = true;
         out.continuation_from_previous = eocd_index.is_some();
-        out.continuation_to_next = has_first;
+        out.continuation_to_next = head && !(split_terminal && empty_eocd_start);
     }
     out.discard_zip_continuation_head();
     true
@@ -1546,15 +1476,8 @@ fn probe_anchor_reader_prefix(
     let prefix = complete_anchor_prefix(prefix, result, offset, read);
     let prefix = prefix.as_ref();
     let remaining = reader.len().saturating_sub(offset);
-    if (format.is_empty() || format == "rar")
-        && (prefix.starts_with(RAR4) || prefix.starts_with(RAR5))
-        && probe_rar(prefix, 0, result)
-    {
-        return Ok(true);
-    }
-    if (format.is_empty() || format == "7z")
-        && prefix.starts_with(SEVEN_ZIP)
-        && probe_seven_zip(prefix, 0, remaining, result)
+    if ((format.is_empty() || format == "rar") && probe_rar(prefix, remaining, result))
+        || ((format.is_empty() || format == "7z") && probe_seven_zip(prefix, remaining, result))
     {
         return Ok(true);
     }
@@ -1600,34 +1523,6 @@ fn probe_standalone_stream(
     out.strong = true;
     out.standalone = true;
     out.flags |= FIRST;
-}
-
-fn anchored_signature(data: &[u8], signature: &[u8]) -> Option<usize> {
-    data.starts_with(signature).then_some(0)
-}
-
-fn zip_empty_eocd_offset(data: &[u8]) -> Option<usize> {
-    let offset = anchored_signature(data, ZIP_EOCD)?;
-    let record = data.get(offset..offset + 22)?;
-    let disk = u16::from_le_bytes([record[4], record[5]]);
-    let cd_disk = u16::from_le_bytes([record[6], record[7]]);
-    let entries_on_disk = u16::from_le_bytes([record[8], record[9]]);
-    let total_entries = u16::from_le_bytes([record[10], record[11]]);
-    let cd_size = u32::from_le_bytes(record[12..16].try_into().ok()?);
-    let cd_offset = u32::from_le_bytes(record[16..20].try_into().ok()?);
-    (disk == 0
-        && cd_disk == 0
-        && entries_on_disk == 0
-        && total_entries == 0
-        && cd_size == 0
-        && cd_offset == 0)
-        .then_some(offset)
-}
-
-fn plausible_zip_local(data: &[u8], offset: usize) -> bool {
-    crate::formats::zip::relation_local_header_len(data, offset)
-        .and_then(|len| offset.checked_add(len))
-        .is_some_and(|end| end <= data.len())
 }
 
 fn u16_le(data: &[u8], offset: usize) -> Option<u16> {

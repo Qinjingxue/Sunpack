@@ -1056,6 +1056,9 @@ fn reload_scheduler_policy_skips_live_settings() {
     assert!(!scheduler_configuration_changed(&previous, &next));
     next.extraction.content_requirement = config::ContentRequirement::AllowPartial;
     assert!(!scheduler_configuration_changed(&previous, &next));
+    next.watch.event_log_retention_days += 1;
+    next.watch.toast_report_retention_days += 1;
+    assert!(!scheduler_configuration_changed(&previous, &next));
     next.watch.toast_enabled = !previous.watch.toast_enabled;
     assert!(scheduler_configuration_changed(&previous, &next));
     next = previous.clone();

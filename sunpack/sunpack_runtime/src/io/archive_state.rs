@@ -664,20 +664,22 @@ impl VolumeAttemptPlan {
         let mut layouts = std::mem::take(&mut self.layouts).into_vec();
         let numbered =
             |layout: &VolumeLayout| layout.slots.iter().zip(1u32..).all(|(s, n)| s.number == n);
-        let mut complete = false;
-        let admitted: Vec<_> = layouts
-            .iter()
-            .map(|layout| feasible(layout, None))
-            .collect();
-        if admitted.iter().all(|&ok| ok) {
-            complete = layouts.iter().any(numbered);
+        // Compact in preference order. Until the first match, keep every
+        // layout intact for partial extraction.
+        let mut kept = 0;
+        for index in 0..layouts.len() {
+            if feasible(&layouts[index], None) {
+                if kept != index { layouts.swap(kept, index); }
+                kept += 1;
+            }
+        }
+        let complete = layouts[..kept].iter().any(numbered);
+        if kept == layouts.len() {
             self.layouts = layouts.into_boxed_slice();
             return !complete;
         }
-        if admitted.iter().any(|&ok| ok) {
-            let mut keep = admitted.into_iter();
-            layouts.retain(|_| keep.next().unwrap());
-            complete = layouts.iter().any(numbered);
+        if kept != 0 {
+            layouts.truncate(kept);
         } else {
             // With no feasible full layout, retain recoverable disks and their
             // original numbers for partial extraction and Watch retries.

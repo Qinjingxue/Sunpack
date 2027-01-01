@@ -447,7 +447,7 @@ fn stdin_first_worker_death_keeps_worker_lost() {
     *process.child.lock().unwrap() = ChildState::Running(child);
     let mailbox = register(&process.shared, "admitted");
     let write = process.shared.send(Arc::new(vec![1]));
-    let error = write.wait_blocking().unwrap_err();
+    let error = crate::pipeline::block_on(write.wait()).unwrap_err();
     assert_eq!(error.get_ref().unwrap().downcast_ref::<CommunicationError>().unwrap().kind, "worker_lost");
     let error = mailbox.updates.lock().unwrap().result.take().unwrap().err().unwrap();
     assert_eq!(error.get_ref().unwrap().downcast_ref::<CommunicationError>().unwrap().kind, "worker_lost");
@@ -626,13 +626,13 @@ fn partial_write_failure_reaps_before_waking_senders_and_exit_stops_idle_writer(
     assert!(mailbox.updates.lock().unwrap().result.is_none());
     reap.send(()).unwrap();
     writer.join().unwrap();
-    let error = first.wait_blocking().unwrap_err();
+    let error = crate::pipeline::block_on(first.wait()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     assert_eq!(error.to_string(), "injected partial write");
     assert_eq!(error.get_ref().unwrap().downcast_ref::<CommunicationError>().unwrap().kind, "process_io");
     for write in [queued, shared.send(Arc::new(vec![3]))] {
         assert_eq!(
-            write.wait_blocking().unwrap_err().kind(),
+            crate::pipeline::block_on(write.wait()).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe,
         );
     }
@@ -828,7 +828,7 @@ fn rejection_retries_immediately_when_no_other_job_can_finish() {
     assert!(process.shared.poll_retry("queued", &queued, &live, &mut cx).is_pending());
     cancelled.cancel();
     let write = process.shared.state.lock().unwrap().writes.pop_front().unwrap();
-    write.completion.finish(Err(cancelled_io()));
+    write.completion.complete(Err(cancelled_io()));
     assert!(matches!(send.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
     take_retry(&process.shared, "queued", &queued, &live).unwrap();
 }

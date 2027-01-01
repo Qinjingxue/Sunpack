@@ -284,12 +284,8 @@ fn transact_request(
     query: Option<DirectoryQuery<'_>>,
     payload: &mut Vec<u8>,
 ) -> io::Result<Response> {
-    // Only these read-only requests are safe to replay after the pipe dies:
-    // a request may have reached the broker before the connection was lost.
-    let replay_safe = matches!(
-        request.opcode,
-        Opcode::ProbeVolume | Opcode::ReadChangeReasons
-    );
+    // All queries are read-only. A directory page carries its own journal
+    // and cursor, and its observer runs only after the whole reply arrives.
     let encoded = request.encode();
     let (generation, frame, mut idle) = {
         let mut state = ClientState::lock()?;
@@ -312,7 +308,7 @@ fn transact_request(
             }
             Err(error) => {
                 drop(connection);
-                if !replay_safe || !is_transient_broker_io(&error) {
+                if !is_transient_broker_io(&error) {
                     return Err(error);
                 }
                 // A stale cached pipe can be replaced immediately. Back off

@@ -164,21 +164,22 @@ fn invalid_local_request_keeps_the_idle_lease() {
 }
 
 #[test]
-fn directory_recovery_allows_another_request_between_pages() {
+fn directory_recovery_interleaves_requests_and_replays_only_the_disconnected_page() {
     let _test_client = TEST_CLIENT.lock().unwrap();
     let name = wide(&format!(
         r"\\.\pipe\SunPack.WatchBroker.Test.interleave.{}",
         std::process::id()
     ));
-    let server = listen(&name, 1);
+    let server = listen(&name, 2);
     let client = open_pipe(&name).unwrap();
     accept(&server);
     seed_lease(client);
+    let replacement = listen(&name, 2);
+    let returned = open_pipe(&name).unwrap();
+    accept(&replacement);
     thread::scope(|workers| {
         let server = workers.spawn(move || {
-            // Keep ownership of the pipe in this thread even if a reply assertion fails.
-            let server = server;
-            let serve = |opcode, start, next, name: &[u8]| {
+            let serve = |server: &BrokerConnection, opcode, start, next, name: &[u8], disconnect: bool| {
                 let mut request = [0; REQUEST_BYTES];
                 read_exact(server.0, &mut request).unwrap();
                 let request = Request::decode(&request).unwrap();
@@ -189,7 +190,7 @@ fn directory_recovery_allows_another_request_between_pages() {
                 reply.next_usn = next;
                 let mut payload = Vec::new();
                 if opcode == Opcode::ReadDirectoriesChanges {
-                    read_directory_query(&server);
+                    read_directory_query(server);
                     payload.extend_from_slice(&0u32.to_le_bytes());
                     payload.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     payload.extend_from_slice(name);
@@ -197,13 +198,19 @@ fn directory_recovery_allows_another_request_between_pages() {
                     reply.reasons_without_close = 1;
                 }
                 write_exact(server.0, &reply.encode()).unwrap();
-                if !payload.is_empty() {
+                if !payload.is_empty() && !disconnect {
                     write_exact(server.0, &payload).unwrap();
                 }
             };
-            serve(Opcode::ReadDirectoriesChanges, 0, 2, b"first");
-            serve(Opcode::ProbeVolume, 0, 3, b"");
-            serve(Opcode::ReadDirectoriesChanges, 2, 3, b"second");
+            serve(&server, Opcode::ReadDirectoriesChanges, 0, 2, b"first", false);
+            serve(&server, Opcode::ProbeVolume, 0, 3, b"", false);
+
+            // A second pipe returns to the pool while the first one is lost
+            // between the reply header and the second page's payload.
+            serve(&server, Opcode::ReadDirectoriesChanges, 2, 3, b"second", true);
+            STATE.lock().unwrap().idle = Some(returned);
+            drop(server);
+            serve(&replacement, Opcode::ReadDirectoriesChanges, 2, 3, b"second", false);
         });
         let mut names = Vec::new();
         let result = broker_for_each_directory_change(

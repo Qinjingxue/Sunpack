@@ -445,34 +445,44 @@ impl JournalBuffer {
     }
 }
 
+struct DirectoryRow {
+    offset: usize,
+    last_usn: i64,
+}
+
 #[derive(Default)]
 struct DirectoryPageBuilder {
     payload: Vec<u8>,
-    offsets: HashMap<u64, u32>,
-    collisions: Vec<(u64, u32)>,
+    offsets: HashMap<u64, DirectoryRow>,
+    collisions: Vec<(u64, DirectoryRow)>,
+    reordered: bool,
 }
 
 impl DirectoryPageBuilder {
     // A duplicate fits even on a full page. Probe the index only once.
-    fn try_append(&mut self, hash: u64, (index, name): DirectoryChange<'_>) -> bool {
-        let entry = self.offsets.entry(hash);
-        if let Entry::Occupied(existing) = &entry {
-            let matches = |offset: u32| {
-                let record = &self.payload[offset as usize..];
+    fn try_append(&mut self, hash: u64, usn: i64, (index, name): DirectoryChange<'_>) -> bool {
+        let mut entry = self.offsets.entry(hash);
+        if let Entry::Occupied(existing) = &mut entry {
+            let matches = |row: &DirectoryRow| {
+                let record = &self.payload[row.offset..];
                 record[..4] == index.to_le_bytes()
                     && record[4..8] == (name.len() as u32).to_le_bytes()
                     && record[8..8 + name.len()] == *name.as_bytes()
             };
-            if matches(*existing.get())
-                || self
-                    .collisions
-                    .iter()
-                    .any(|&(key, other)| key == hash && matches(other))
-            {
+            let rows = std::iter::once(existing.get_mut()).chain(
+                self.collisions.iter_mut().filter(|(key, _)| *key == hash).map(|(_, row)| row)
+            );
+            for row in rows {
+                if !matches(row) { continue; }
+                // Watch folds names after transport. A -> a -> A must end in A.
+                if !name.is_empty() {
+                    row.last_usn = usn;
+                    self.reordered |= row.offset + 8 + name.len() != self.payload.len();
+                }
                 return true;
             }
         }
-        let offset = self.payload.len() as u32;
+        let row = DirectoryRow { offset: self.payload.len(), last_usn: usn };
         let needed = self.payload.len() + 8 + name.len();
         if needed > MAX_DIRECTORY_RESPONSE_BYTES {
             return false;
@@ -487,9 +497,9 @@ impl DirectoryPageBuilder {
         self.payload.extend_from_slice(name.as_bytes());
         match entry {
             Entry::Vacant(entry) => {
-                entry.insert(offset);
+                entry.insert(row);
             }
-            Entry::Occupied(_) => self.collisions.push((hash, offset)),
+            Entry::Occupied(_) => self.collisions.push((hash, row)),
         }
         true
     }
@@ -499,11 +509,24 @@ impl DirectoryPageBuilder {
     }
 
     fn finish(self, next_usn: i64) -> DirectoryChangesPage {
-        DirectoryChangesPage {
-            count: self.count(),
-            payload: self.payload,
-            next_usn,
-        }
+        let count = self.count();
+        let payload = if self.reordered {
+            let mut rows: Vec<_> = self.offsets.into_values()
+                .chain(self.collisions.into_iter().map(|(_, row)| row))
+                .filter(|row| row.offset < self.payload.len())
+                .collect();
+            rows.sort_unstable_by_key(|row| (row.last_usn, row.offset));
+            let mut ordered = Vec::with_capacity(self.payload.len());
+            for row in rows {
+                let record = &self.payload[row.offset..];
+                let length = u32::from_le_bytes(record[4..8].try_into().unwrap()) as usize;
+                ordered.extend_from_slice(&record[..8 + length]);
+            }
+            ordered
+        } else {
+            self.payload
+        };
+        DirectoryChangesPage { count, payload, next_usn }
     }
 }
 
@@ -536,7 +559,7 @@ fn scan_directories_page(
             let count = page.count();
             for change in record.changes.into_iter().flatten() {
                 let hash = page.offsets.hasher().hash_one(change);
-                if page.try_append(hash, change) {
+                if page.try_append(hash, record.usn, change) {
                     continue;
                 }
                 if start == 0 || record.usn <= start_usn {
@@ -545,9 +568,9 @@ fn scan_directories_page(
                         "non-progressing USN page",
                     ));
                 }
-                // Discard the index and undo any prefix of this record.
+                // Undo any prefix of this record before ordering the completed rows.
                 page.payload.truncate(start);
-                return Ok(DirectoryChangesPage { payload: page.payload, count, next_usn: record.usn });
+                return Ok(DirectoryChangesPage { count, ..page.finish(record.usn) });
             }
         }
         cursor = returned_next;

@@ -353,7 +353,7 @@ fn real_prompt_resize_cancel_and_panic_flush_settle_all_connection_work() {
     client.write_all(&help_request(&server)).unwrap();
     let mut response = Vec::new();
     client.read_to_end(&mut response).unwrap();
-    assert!(response.ends_with(&output_frame(0, &0_i32.to_be_bytes())));
+    assert!(response.ends_with(&[0, 0, 0, 0, 4, 0, 0, 0, 0]));
     next.join().unwrap().unwrap();
 }
 

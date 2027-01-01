@@ -1,6 +1,6 @@
 //! One completion port for all persistent connections. Kernel-owned buffers
 //! remain registered until completion, including cancellation and dropped waits.
-use super::super::cli::reporting::Reply;
+use crate::io::reply::Reply;
 use crate::pipeline::Cancellation;
 use crate::io::cancellation::Subscription;
 use std::cell::UnsafeCell;

@@ -1627,9 +1627,8 @@ impl<'run, O: Observer> Run<'run, O> {
             use crate::scan::catalog::catalog_stem;
 
             let mut roots = HashMap::new();
-            for task in &batch.tasks {
-                roots.entry(catalog_stem(&task.entry().entry_path))
-                    .or_insert(task.entry().entry_path.as_str());
+            for (index, task) in batch.tasks.iter().enumerate() {
+                roots.entry(catalog_stem(&task.entry().entry_path)).or_insert(index);
             }
             for error in std::mem::take(&mut batch.errors) {
                 let root = (error.kind == InputErrorKind::EmbeddedDiscovery)
@@ -1637,8 +1636,8 @@ impl<'run, O: Observer> Run<'run, O> {
                     .and_then(|stem| roots.get(&stem).copied());
                 // The request owns residual failures from the same discovery
                 // bucket, including when a sibling archive makes it visible.
-                if let Some(path) = root {
-                    root_errors.entry(path.to_owned()).or_insert_with(Vec::new).push(error);
+                if let Some(index) = root {
+                    root_errors.entry(index).or_insert_with(Vec::new).push(error);
                 } else {
                     batch.errors.push(error);
                 }
@@ -1658,22 +1657,17 @@ impl<'run, O: Observer> Run<'run, O> {
         if task_count == 0 { return Ok(outcome); }
         let children = spawner.clone();
         let owner = Arc::clone(self);
-        let has_root_errors = !root_errors.is_empty();
-        let root_errors = Mutex::new(root_errors);
         // Register every planned consumer before any one of them can finish.
         debug_assert!(registered.as_ref().is_none_or(|owners| !dedup_aliases && owners.len() == batch.tasks.len()));
         let mut sources = registered.or_else(|| self.cleanup_owners(&batch.tasks)).map(Vec::into_iter);
         let tasks = batch.tasks.into_iter().enumerate().map(move |(index, task)| {
             let sources = sources.as_mut().and_then(Iterator::next);
-            (index, task, sources)
+            (index, task, sources, root_errors.remove(&index))
         });
-        let executed = spawner.bounded_map(tasks, move |(index, task, sources)| {
+        let executed = spawner.bounded_map(tasks, move |(index, task, sources, root_errors)| {
             let keys = (!resolved_paths.is_empty()).then(|| source_lease_keys(&task, &resolved_paths));
             let requested = requested.as_ref().filter(|_| task.owned_paths.len() > 1)
                 .map(|(members, layouts)| (Arc::clone(members), (!dedup_aliases).then(|| layouts[index])));
-            let root_errors = has_root_errors
-                .then(|| root_errors.lock().unwrap().remove(&task.entry().entry_path))
-                .flatten();
             let this = Arc::clone(&owner);
             let children = children.clone();
             let scope = inherited_scope.clone();
@@ -2245,8 +2239,7 @@ impl<'run, O: Observer> Run<'run, O> {
                             _ => &missing,
                         };
                         let replacement = discovery::retry_volume(
-                            &executed.input, &executed.result.source_paths,
-                            missing,
+                            &executed.input, &executed.result, &generations, missing,
                             &context,
                             this.options_at(depth)?,
                             &candidates,
@@ -2538,13 +2531,11 @@ impl<'run, O: Observer> Run<'run, O> {
                             && result.failure.is_none()
                             && this.request.config.post_extract.flatten_single_directory
                             && !cancel.cancelled();
-                        if flatten && children_complete {
-                            if !ran_recursive_children {
-                                if let Some(output) = result.output.as_deref() {
-                                    this.drain_cleanup(Some(output), &mut descendants).await;
-                                }
-                                Stage::Commit.enter(cancel).await?;
+                        if flatten && children_complete && !ran_recursive_children {
+                            if let Some(output) = result.output.as_deref() {
+                                this.drain_cleanup(Some(output), &mut descendants).await;
                             }
+                            Stage::Commit.enter(cancel).await?;
                         }
                         let source = sources.as_mut().filter(|_| !multi && cleanup_eligible && !cancel.cancelled());
                         let _sharing = match &source {
@@ -2589,17 +2580,8 @@ impl<'run, O: Observer> Run<'run, O> {
                             source.release(commit_completed && layout_complete);
                             if commit_completed && layout_complete { cleanup_plan = plan; }
                         }
-                        children.checkpoints.append(&mut descendants.checkpoints);
-                        outcome
-                            .generated_sources
-                            .append(&mut descendants.generated_sources);
-                        children.archives.append(&mut descendants.archives);
-                        children.errors.append(&mut descendants.errors);
-                        children.scan_incomplete |= descendants.scan_incomplete;
-                        children.uncommitted |= descendants.uncommitted;
-                        children
-                            .cleanup_results
-                            .append(&mut descendants.cleanup_results);
+                        outcome.generated_sources.append(&mut descendants.generated_sources);
+                        children.append_batch(descendants);
                     }
                     if multi && this.request.origin == Origin::Watch {
                         // The first finished segment can promote the whole carrier
@@ -2692,8 +2674,9 @@ impl<'run, O: Observer> Run<'run, O> {
                         }
                     }
                     if let Some(source) = source {
-                        source.release(!cancel.cancelled() && layout_complete);
-                        if !cancel.cancelled() && layout_complete { cleanup_plan = plan; }
+                        let committed = !cancel.cancelled() && layout_complete;
+                        source.release(committed);
+                        if committed { cleanup_plan = plan; }
                     }
                     }
                     if let Some(root) = &carrier {
@@ -2733,15 +2716,8 @@ impl<'run, O: Observer> Run<'run, O> {
                     // Cleanup belongs to this physical source family, not its output
                     // descendants. A failed/partial inner archive must keep its own
                     // source, but does not revoke a fully extracted outer source.
-                    let sources_complete = layout_complete && cleanup_eligible && !cancel.cancelled();
                     let mut root_cleanup = None;
-                    if let Some(sources) = sources.as_mut().filter(|_| sources_complete) {
-                        let SourceCleanup { sources: actions, .. } = cleanup_plan.unwrap_or_else(|| {
-                            let plan = this.plan_cleanup(sources, &physical_sources, &generations,
-                                cleanup_mode, watch_root, depth);
-                            sources.release(true);
-                            plan
-                        });
+                    if let Some(SourceCleanup { sources: actions, .. }) = cleanup_plan.filter(|_| !cancel.cancelled()) {
                         if let Some(family) = completed_family {
                             Stage::Work.enter(&Cancellation::default()).await?;
                             // Before child receipts are spliced in, a single winning
@@ -2857,15 +2833,9 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     // Capture above visits only this carrier's receipts, never its
                     // descendant tree. Splice outstanding descendant ownership last.
-                    outcome.checkpoints.append(&mut children.checkpoints);
                     outcome.archives.append(&mut completed.into());
-                    outcome.archives.append(&mut children.archives);
-                    outcome.errors.append(&mut children.errors);
-                    outcome.scan_incomplete |= children.scan_incomplete;
-                    outcome
-                        .cleanup_results
-                        .append(&mut children.cleanup_results);
-                    outcome.uncommitted = !outputs_committed || children.uncommitted;
+                    outcome.uncommitted = !outputs_committed;
+                    outcome.append_batch(children);
                     // Watch releases this root's admission claim after publication.
                     // Its source cleanup shares the task lease until it has finished.
                     if let Some(cleanup) = root_cleanup {

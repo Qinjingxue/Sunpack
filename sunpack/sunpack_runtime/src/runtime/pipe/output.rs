@@ -24,37 +24,49 @@ fn wait(waiters: &mut Vec<Waker>, waker: &Waker) {
     if !waiters.iter().any(|old| old.will_wake(waker)) { waiters.push(waker.clone()); }
 }
 impl State {
-    fn push(&mut self, frame: Vec<u8>) -> Option<Waker> {
-        self.bytes += frame.len();
-        self.frames.push_back(frame);
+    fn push(&mut self, header: &[u8], data: &[u8]) -> Option<Waker> {
+        // Preserve the wire frames, but share one byte-pipe write for small
+        // frames already queued. Never delay a write to fill a buffer.
+        let len = header.len() + data.len();
+        let packet = match self.frames.back_mut() {
+            Some(tail) if tail.len() + len <= super::PIPE_BUFFER => tail,
+            _ => {
+                self.frames.push_back(Vec::with_capacity(len));
+                self.frames.back_mut().unwrap()
+            }
+        };
+        packet.extend_from_slice(header);
+        packet.extend_from_slice(data);
+        self.bytes += len;
         self.reader.take()
     }
 }
 fn wake(waiters: impl IntoIterator<Item = Waker>) { for waiter in waiters { waiter.wake(); } }
 impl Output {
     pub(super) fn closed(&self) -> bool { self.0.lock().unwrap().closed }
-    pub(super) fn try_enqueue(&self, frame: Vec<u8>, control: bool) -> io::Result<()> {
-        if frame.len() > CAPACITY { return Err(io::ErrorKind::InvalidData.into()); }
+    pub(super) fn try_enqueue(&self, header: &[u8], data: &[u8], control: bool) -> io::Result<()> {
+        let len = header.len() + data.len();
+        if len > CAPACITY { return Err(io::ErrorKind::InvalidData.into()); }
         let reader = {
             let mut state = self.0.lock().unwrap();
             if state.closed { return Err(closed()); }
-            if !control && state.bytes + frame.len() > CAPACITY { return Err(io::ErrorKind::WouldBlock.into()); }
-            state.push(frame)
+            if !control && state.bytes + len > CAPACITY { return Err(io::ErrorKind::WouldBlock.into()); }
+            state.push(header, data)
         };
         wake(reader);
         Ok(())
     }
-    pub(super) async fn enqueue(&self, frame: Vec<u8>) -> io::Result<()> {
-        if frame.len() > CAPACITY { return Err(io::ErrorKind::InvalidData.into()); }
-        let mut frame = Some(frame);
+    pub(super) async fn enqueue(&self, header: &[u8], data: &[u8]) -> io::Result<()> {
+        let len = header.len() + data.len();
+        if len > CAPACITY { return Err(io::ErrorKind::InvalidData.into()); }
         poll_fn(|cx| {
             let mut state = self.0.lock().unwrap();
             if state.closed { return Poll::Ready(Err(closed())); }
-            if state.bytes + frame.as_ref().unwrap().len() > CAPACITY {
+            if state.bytes + len > CAPACITY {
                 wait(&mut state.space_waiters, cx.waker());
                 return Poll::Pending;
             }
-            let reader = state.push(frame.take().unwrap());
+            let reader = state.push(header, data);
             drop(state);
             wake(reader);
             Poll::Ready(Ok(()))
@@ -67,9 +79,6 @@ impl Output {
                 state.bytes -= frame.len();
                 debug_assert!(!state.writing);
                 state.writing = true;
-                if state.frames.capacity() > 256 {
-                    crate::collections::trim_deque(&mut state.frames);
-                }
                 let waiters = std::mem::take(&mut state.space_waiters);
                 drop(state);
                 wake(waiters);

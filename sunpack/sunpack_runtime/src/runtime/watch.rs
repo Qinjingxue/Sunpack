@@ -1,6 +1,6 @@
 use super::{cli, windows};
 use crate::collections::SmallOrderedSet;
-use cli::reporting::Reply;
+use crate::io::reply::Reply;
 use crate::pipeline::{block_on, AsyncGate, Stage};
 use std::future::poll_fn;
 use std::task::{Poll, Waker};
@@ -478,7 +478,7 @@ impl<T> Drop for CommandReply<T> {
         }
     }
 }
-fn command_reply<T: Default>() -> (CommandReply<T>, Arc<Reply<T>>) {
+fn command_reply<T>() -> (CommandReply<T>, Arc<Reply<T>>) {
     let reply = Arc::new(Reply::default());
     (CommandReply(Some(Arc::clone(&reply))), reply)
 }
@@ -2181,11 +2181,12 @@ impl RootPolicyProgress {
     }
 }
 
-// Matches main's _config_without_tray: these two fields affect the
-// service shell/process, not scheduler scan policy.
+// These settings apply to live services without invalidating discovery or retries.
 fn scheduler_configuration_changed(previous: &Config, next: &Config) -> bool {
     let mut normalized = next.clone();
     normalized.watch.tray_enabled = previous.watch.tray_enabled;
+    normalized.watch.event_log_retention_days = previous.watch.event_log_retention_days;
+    normalized.watch.toast_report_retention_days = previous.watch.toast_report_retention_days;
     normalized.runtime.process_mode = previous.runtime.process_mode;
     normalized.extraction.content_requirement = previous.extraction.content_requirement;
     previous != &normalized
@@ -2712,7 +2713,7 @@ impl Drop for RootReportCompletion {
 
 struct RootCompleted {
     request: u64,
-    reply: Arc<super::cli::reporting::Reply<Outcome>>,
+    reply: Arc<Reply<Outcome>>,
     batch: Arc<str>,
     root_key: String,
     groups: HashMap<String, Arc<TaskGroup>>,
@@ -3687,8 +3688,8 @@ impl Scheduler {
         let previous = config_changed.then(|| std::mem::replace(&mut self.settings, snapshot.config));
 
         let apply = (|| {
-            if roots_changed || config_changed { self.journal.state().clear_volume_checks(); }
             if scheduler_changed || roots_changed {
+                self.journal.state().clear_volume_checks();
                 self.activate_scan_options()?;
             }
             if config_changed {
@@ -4612,10 +4613,13 @@ impl Scheduler {
                 volume_cursors[volume.as_str()].0.clone().map(|(journal, end)| (volume, journal, end))
             });
             let cached = identity.and_then(|identity| self.catalog.cursor(&scope, identity));
-            if let (Ok((volume, journal, end)), Some((old_volume, old_journal, old_end))) =
-                (&current, &cached)
-            {
-                if volume == old_volume && journal == old_journal && (0..=*end).contains(old_end) {
+            // Only roots with a trusted cursor can consume a replay. A new
+            // root must not widen a sibling's range before its own inventory.
+            let replay = match (&current, &cached) {
+                (Ok((volume, journal, end)), Some((old_volume, old_journal, old_end)))
+                    if root.scanned && volume == old_volume && journal == old_journal
+                        && (1..=*end).contains(old_end) =>
+                {
                     let start = volume_cursors[volume.as_str()].1
                         .filter(|(saved_journal, next)| saved_journal == journal && (0..=*end).contains(next))
                         .map_or(*old_end, |(_, next)| (*old_end).min(next));
@@ -4623,9 +4627,11 @@ impl Scheduler {
                         .or_insert_with(|| (*journal, start, *end, Vec::new()));
                     *first = (*first).min(start);
                     scopes.push(scope.clone());
+                    true
                 }
-            }
-            (id, root, scope, identity, current, cached)
+                _ => false,
+            };
+            (id, root, scope, identity, current, cached, replay)
         }).collect::<Vec<_>>();
         if !self.resuming && !reopened.is_empty() {
             // A returning root can have durable work with the same inventory
@@ -4673,7 +4679,7 @@ impl Scheduler {
         let mut cursors = Vec::new();
         let mut failures = HashSet::new();
         let mut baseline_count = 0;
-        for (id, root, scope, identity, current, cached) in probes {
+        for (id, root, scope, identity, current, cached, replay) in probes {
             let baseline = self.resuming || self.baseline_roots.contains(&id);
             let mut removed = Vec::new();
             let update = if baseline { CatalogUpdate::Adopt } else { CatalogUpdate::Refresh };
@@ -4683,64 +4689,14 @@ impl Scheduler {
                     (errors, arrivals)
                 })
             };
-            let range = match (&current, &cached) {
-                (Ok((volume, journal, end)), Some((old_volume, old_journal, old_end)))
-                    if volume == old_volume
-                        && journal == old_journal
-                        && (1..=*end).contains(old_end) =>
-                {
-                    ranges.get(volume).map(|changes| (volume, changes))
-                }
-                _ => None,
-            };
+            let range = current.as_ref().ok().filter(|_| replay).and_then(|(volume, _, _)| {
+                Some((volume, ranges.get(volume)?.as_ref().ok()?))
+            });
             baseline_count += usize::from(baseline);
             let named_changes = changed.and_then(|roots| roots.get(&id));
             let mut paths = Vec::new();
             let mut errors = Vec::new();
-            if !root.scanned || range.is_none_or(|(_, entries)| entries.is_err()) {
-                // A normal live refresh reports arrivals even without a trusted
-                // cursor. Startup with no prior cursor adopts inventory quietly.
-                let options = self.scan_options(root.deep)?;
-                let scan = if baseline || !startup || cached.is_some() {
-                    refresh(options, &self.catalog, None)
-                } else {
-                    options.catalog_update(&self.catalog, &scope, None, CatalogUpdate::Inventory)
-                        .map(|(errors, arrivals, _)| (errors, arrivals))
-                };
-                match scan {
-                    Ok((failures, arrivals)) => {
-                        errors = failures;
-                        paths = arrivals;
-                    }
-                    Err(error) => {
-                        self.journal.log(history!("filesystem_scan_failed", path: root.path, error: error.to_string()));
-                        if let Ok((volume, _, _)) = current {
-                            failures.insert(volume);
-                        }
-                        continue;
-                    }
-                }
-                self.journal
-                    .log(history!("catalog_rebuilt", root: root.path, errors: errors));
-                // The catalog compares size and timestamps. Named notifications
-                // can also report a replacement or overwrite with identical metadata.
-                if let Some(changes) = named_changes {
-                    for path in changes.keys() {
-                        let path = path.to_string_lossy();
-                        if !scope.contains(&path) || self.catalog.is_owned(&path) {
-                            continue;
-                        }
-                        match fs::metadata(path.as_ref()) {
-                            Ok(metadata) if metadata.is_file() && !baseline => paths.push(path.into_owned()),
-                            Err(error) if missing_path(&error) => {
-                                self.departed(&path, true, None)?;
-                                if !baseline { paths.push(path.into_owned()); }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else if let Some((volume, Ok(changes))) = range {
+            if let Some((volume, changes)) = range {
                 let mut covered = HashSet::new();
                 let mut full_refresh = false;
                 // A directory notification can arrive before its USN record
@@ -4802,6 +4758,49 @@ impl Scheduler {
                     }
                     if !baseline && (missing || metadata.is_ok_and(|metadata| metadata.is_file())) {
                         paths.push(path.to_owned());
+                    }
+                }
+            } else {
+                // A normal live refresh reports arrivals even without a trusted
+                // cursor. Startup with no prior cursor adopts inventory quietly.
+                let options = self.scan_options(root.deep)?;
+                let scan = if baseline || !startup || cached.is_some() {
+                    refresh(options, &self.catalog, None)
+                } else {
+                    options.catalog_update(&self.catalog, &scope, None, CatalogUpdate::Inventory)
+                        .map(|(errors, arrivals, _)| (errors, arrivals))
+                };
+                match scan {
+                    Ok((failures, arrivals)) => {
+                        errors = failures;
+                        paths = arrivals;
+                    }
+                    Err(error) => {
+                        self.journal.log(history!("filesystem_scan_failed", path: root.path, error: error.to_string()));
+                        if let Ok((volume, _, _)) = current {
+                            failures.insert(volume);
+                        }
+                        continue;
+                    }
+                }
+                self.journal
+                    .log(history!("catalog_rebuilt", root: root.path, errors: errors));
+                // The catalog compares size and timestamps. Named notifications
+                // can also report a replacement or overwrite with identical metadata.
+                if let Some(changes) = named_changes {
+                    for path in changes.keys() {
+                        let path = path.to_string_lossy();
+                        if !scope.contains(&path) || self.catalog.is_owned(&path) {
+                            continue;
+                        }
+                        match fs::metadata(path.as_ref()) {
+                            Ok(metadata) if metadata.is_file() && !baseline => paths.push(path.into_owned()),
+                            Err(error) if missing_path(&error) => {
+                                self.departed(&path, true, None)?;
+                                if !baseline { paths.push(path.into_owned()); }
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -5573,11 +5572,13 @@ impl Scheduler {
     }
 
     fn retry_missing_volumes(&mut self, roots: Option<&HashSet<String>>) -> io::Result<()> {
-        for entry in self.journal.state().entry_items(crate::watch_store::EntryRecord::is_missing_volume) {
-            let Some(route) = self.blocker_route(&entry) else { continue; };
-            if roots.is_none_or(|roots| roots.contains(&route.0)) {
-                // Startup and scheduler restarts also reconcile incomplete layouts.
-                self.check_volume_waiter(&entry, Some(route))?;
+        let state = self.journal.state();
+        if state.has_missing_volume_blockers() {
+            for entry in state.entry_items(crate::watch_store::EntryRecord::is_missing_volume) {
+                let Some(route) = self.blocker_route(&entry) else { continue; };
+                if roots.is_none_or(|roots| roots.contains(&route.0)) {
+                    self.check_volume_waiter(&entry, Some(route))?;
+                }
             }
         }
         self.persist_candidates(BTreeMap::new(), true)
@@ -8267,7 +8268,7 @@ impl Observer for WatchObserver {
         drop(shared_outputs);
         (aliases, outputs)
         };
-        let reply = Arc::new(super::cli::reporting::Reply::default());
+        let reply = Arc::new(Reply::default());
         self.hub.root_completed(RootCompleted {
             request,
             reply: Arc::clone(&reply), batch: Arc::clone(&self.batch.id), root_key: root, groups,

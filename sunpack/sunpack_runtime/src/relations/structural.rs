@@ -106,7 +106,7 @@ impl StructuralFacts {
 pub(super) fn collect(
     rows: &mut [RelationInput],
     index: &BucketIndex,
-    mut prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
+    mut prepared_zip_scans: Option<&mut crate::scan::embedded::PreparedZipScans>,
 ) -> ZipInteriors {
     let pe_rows = {
         let mut pe_rows = Vec::new();
@@ -218,13 +218,15 @@ pub(super) fn collect(
         rows[i].anchor = Some(Arc::new(anchor));
         remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
     }
-    let mut interiors = ZipInteriors::default();
+    let mut buckets = Vec::new();
+    let mut candidates = Vec::new();
     for indexes in index.rows_by_stem.values() {
         let anchors = || indexes.iter().filter_map(|&i| rows[i].anchor.as_deref());
-        let zip_bucket = anchors().any(|a| a.format == "zip" && !a.standalone);
-        let terminal = zip_bucket && anchors().any(|a| a.format == "zip" && a.has_any(TERMINAL));
+        if !anchors().any(|a| a.format == "zip" && !a.standalone) { continue; }
+        let terminal = anchors().any(|a| a.format == "zip" && a.has_any(TERMINAL));
         let mapped_bucket = mapped && terminal && anchors().any(|a| !a.standalone && a.view.is_some());
-        if zip_bucket && (!terminal || mapped_bucket) {
+        buckets.push((indexes, mapped_bucket));
+        if !terminal || mapped_bucket {
             let possible_tails = || indexes.iter().copied().filter(|&i| {
                 rows[i].relation_member_eligible
                     && rows[i].anchor.as_ref().is_some_and(|a| {
@@ -240,48 +242,39 @@ pub(super) fn collect(
             // Another archive's visible tail cannot rule out a buried tail.
             let search = !terminal || possible_tails().any(|i| !known_offset(i))
                 && (missing_view_zip_tail(rows, indexes) || !zip_heads_have_directory_proof(rows, indexes));
-            let candidates: Vec<_> = possible_tails().filter(|&i| search || known_offset(i)).collect();
-            if let (Some(prepared), [i], [_]) =
-                (prepared_zip_scan.as_deref_mut(), candidates.as_slice(), indexes.as_slice())
-            {
-                let anchor = rows[*i].anchor.as_ref().unwrap();
-                if let Some(generation) = anchor.zip_carrier_scan_generation() {
-                    if let Ok(scan) = crate::scan::embedded::PreparedZipScan::scan(
-                        &anchor.path, generation.clone(),
-                    ) {
-                        if scan.zip_eocd_absent() {
-                            let mut out = (**anchor).clone();
-                            out.mark_zip_eocd_absent(generation.clone());
-                            rows[*i].anchor = Some(Arc::new(out));
-                        }
-                        // A positive signature still goes through Relations'
-                        // exact fallback before any Embedded projection.
-                        *prepared = Some(scan);
-                    }
-                }
-            }
-            let prepared = prepared_zip_scan.as_deref().and_then(Option::as_ref);
-            let updates: Vec<_> = candidates
-                .par_iter()
-                .map(|&i| {
-                    let anchor = rows[i].anchor.as_ref().unwrap();
-                    let known_eocd = prepared.and_then(|scan| scan.unique_zip_eocd(&anchor.path));
-                    (
-                        i,
-                        crate::analysis_native::volume_anchor::upgrade_relation_zip_carrier_tail(
-                            anchor, known_eocd,
-                        ),
-                    )
-                })
-                .collect();
-            for (i, anchor) in updates {
-                rows[i].anchor = Some(Arc::new(anchor));
-                remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
-            }
+            // A lone selected file has no speculative volume peers to decode.
+            let share = prepared_zip_scans.is_some() && indexes.len() == 1;
+            candidates.extend(possible_tails().filter(|&i| search || known_offset(i)).map(|i| (i, share)));
         }
-        refine_zip_members(rows, indexes, None, mapped_bucket.then_some(&mut interiors));
     }
-    for indexes in index.rows_by_stem.values() {
+    // Distinct stems have disjoint rows. Share the existing file/chunk CPU
+    // budget across all of them, then refine each bucket in its original order.
+    use crate::scan::embedded::PreparedZipScan;
+    let anchor = |i: usize| rows[i].anchor.as_deref().unwrap();
+    let updates = crate::scan::dispatch::scan(candidates, |&(i, _)| anchor(i).size, &cancellation, |(i, share)| {
+        let before = anchor(i);
+        let scan = if share { PreparedZipScan::scan(before) } else { None };
+        let after = if let Some(generation) = scan.as_ref().and_then(PreparedZipScan::absent_generation) {
+            let mut after = before.clone();
+            after.mark_zip_eocd_absent(generation.clone());
+            after
+        } else {
+            // A signature still needs the exact directory proof.
+            let known = scan.as_ref().and_then(PreparedZipScan::unique_zip_eocd);
+            crate::analysis_native::volume_anchor::upgrade_relation_zip_carrier_tail(before, known)
+        };
+        Some((i, after, scan))
+    });
+    for (_, (i, anchor, scan)) in updates {
+        if let (Some(prepared), Some(scan)) = (prepared_zip_scans.as_deref_mut(), scan) {
+            prepared.insert(anchor.path.clone(), scan);
+        }
+        rows[i].anchor = Some(Arc::new(anchor));
+        remember_tail_facts(&rows[i], rows[i].anchor.as_ref().unwrap());
+    }
+    let mut interiors = ZipInteriors::default();
+    for (indexes, mapped_bucket) in buckets {
+        refine_zip_members(rows, indexes, None, mapped_bucket.then_some(&mut interiors));
         let raw_head = indexes.iter().any(|i| {
             rows[*i]
                 .anchor

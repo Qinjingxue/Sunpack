@@ -61,14 +61,17 @@ fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
     let table = NativeCandidateTable::from_directory_with_shared_zip_scan(
         &raw, &filtered, Some((&targets, &selected)), false, true, false
     );
-    let prepared = table.prepared_zip_scan.as_ref().unwrap();
-    assert!(prepared.zip_eocd_absent());
+    let mut combined = NativeCandidateTable::default();
+    combined.extend(table);
+    let prepared = combined.prepared_zip_scans.get(path_str).expect("merged scope lost its scan");
+    assert_eq!(prepared.absent_generation(), ManagedReader::open(&path).unwrap().physical_generation());
+    assert!(prepared.absent_generation().is_some());
     let EmbeddedOutcome::Scan(scan) =
         scan_embedded_candidate(path_str, false, Some(PeState::None), Some(prepared), ScanRetention::Archives, None)
     else {
         panic!("the carrier should retain the independent archive");
     };
-    assert!(Arc::ptr_eq(&scan, &prepared.reuse(path_str).unwrap()));
+    assert!(Arc::ptr_eq(&scan, &prepared.reuse(&ManagedReader::open(&path).unwrap()).unwrap()));
     assert!(scan.candidates().iter().any(|candidate| {
         candidate.format == "gzip" && candidate.offset == gzip_start
     }));
@@ -81,7 +84,7 @@ fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
         .set_times(std::fs::FileTimes::new().set_modified(original.modified().unwrap())).unwrap();
     std::fs::remove_file(&path).unwrap();
     std::fs::rename(replacement, &path).unwrap();
-    assert!(prepared.reuse(path_str).is_none());
+    assert!(prepared.reuse(&ManagedReader::open(&path).unwrap()).is_none());
     std::fs::remove_file(path).unwrap();
 }
 

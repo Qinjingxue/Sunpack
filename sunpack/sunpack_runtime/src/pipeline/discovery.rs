@@ -784,7 +784,8 @@ fn assign_retry_scopes(tasks: &mut [Task], scopes: &[Arc<RetryScope>]) {
 
 pub(super) fn retry_volume(
     original: &ArchiveInput,
-    source_paths: &[PathBuf],
+    result: &super::ArchiveResult,
+    generations: &HashMap<String, PhysicalFileGeneration>,
     missing: &[PathBuf],
     context: &RetryScope,
     options: &NativeDirectoryScanOptions,
@@ -796,7 +797,7 @@ pub(super) fn retry_volume(
     // snapshot below to find replacements, without redefining the input group
     // from a second set of file existence checks.
     let missing: HashSet<_> = missing.iter().map(|path| path_key(&path.to_string_lossy())).collect();
-    let mut surviving = source_paths.iter().filter_map(|path| {
+    let mut surviving = result.source_paths.iter().filter_map(|path| {
         let key = path_key(&path.to_string_lossy());
         (!missing.contains(&key)).then_some((path, key))
     });
@@ -812,6 +813,18 @@ pub(super) fn retry_volume(
         retry_catalog(request, &context.scope),
         request.origin == Origin::Watch,
     )?;
+    // A failed attempt tried the supplied compositions with this request's
+    // password snapshot. Check live identities even for a Watch catalog hit.
+    // No new member and no changed generation means no new evidence to scan.
+    let exhausted = result.failure.as_ref().and_then(|f| f.evidence.as_deref())
+        .and_then(|e| e.missing_volume_evidence.as_deref()) == Some("volume_attempts_exhausted")
+        && result.source_paths.iter().all(|path| {
+            generations.get(&path_key(&path.to_string_lossy())).is_some_and(|saved|
+                crate::io::reader::capture_file_generation(path).is_ok_and(|current| current == *saved))
+        });
+    if exhausted && raw.rows().all(|row| required.contains(&path_key(&raw.table.paths[row]))) {
+        return Ok(None);
+    }
     let replacement = |mut task: Task| {
         if raw.watch_peers.is_some() {
             task.context = Some(TaskContext::Retry(Arc::new(RetryScope {
@@ -827,7 +840,10 @@ pub(super) fn retry_volume(
         filesystem_logical_name(&original.entry_path),
     )]);
     let table = directory_table(&context.scope.root, &filtered, &raw, Some(targets), candidates, &mut verified, request)?;
-    let has_views = !table.read_scopes.is_empty();
+    // Deep scans produce only embedded rows. Mapped or offset members also
+    // need the original projection to distinguish heads sharing one path.
+    let needs_projection = request.deep || !table.read_scopes.is_empty()
+        || original.source_extents().any(|extent| extent.start != 0 || extent.view.is_some());
     let original_key = path_key(&original.entry_path);
     let head_identity = |head: Option<&InputExtent>| {
         (head.map_or(0, |e| e.start), head.and_then(|e| e.view.as_ref()).map(|v| (v.method, v.depth)))
@@ -836,14 +852,16 @@ pub(super) fn retry_volume(
     let saved_heads = std::cell::OnceCell::new();
     let matches = |logical: &LogicalInput| {
         let input = &logical.input;
+        // An unrelated peer can leave the refreshed plan unchanged.
         if logical.failure.is_some() || !input.mode.structured()
+            || (exhausted && logical.password == result.password && input == original)
             || !original.analysis.compatible_directory(&input.analysis)
             || (!original.format_hint.is_empty() && input.format_hint != original.format_hint) {
             return false;
         }
         // A surviving head can contain independent archives at different offsets
         // or in different views. A newly found first volume may have another path.
-        if has_views && path_key(&input.entry_path) == original_key
+        if needs_projection && path_key(&input.entry_path) == original_key
             && first(input) != first(original) {
             let saved = saved_heads.get_or_init(|| std::iter::once(first(original)).chain(
                 original.volume_attempts.iter().flat_map(|plan| plan.head_sources())
@@ -864,7 +882,7 @@ pub(super) fn retry_volume(
             })
         })
     };
-    if has_views {
+    if needs_projection {
         let discovered = Discovered::project(table, candidates, &verified, request, Projection::Input, None)?;
         for mut task in discovered.tasks {
             if let Some(index) = task.inputs.iter().position(&matches) {

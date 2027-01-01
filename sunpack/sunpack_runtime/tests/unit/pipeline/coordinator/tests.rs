@@ -2187,19 +2187,19 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let mut writer = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&last).unwrap();
     writer.write_all(&[0; 13]).unwrap();
     writer.write_all(&next_header).unwrap();
-    assert!(discovery::retry_volume(task.entry(), &original.source_paths, &[], context, &options, &candidates, &request)
+    assert!(discovery::retry_volume(task.entry(), &original, &HashMap::new(), &[], context, &options, &candidates, &request)
         .unwrap().is_none());
     assert!(output.join("damaged.bin").is_file());
     drop(writer);
-    assert!(discovery::retry_volume(task.entry(), &original.source_paths, &[], context, &options, &candidates, &request)
+    assert!(discovery::retry_volume(task.entry(), &original, &HashMap::new(), &[], context, &options, &candidates, &request)
         .unwrap().is_some());
     // A live retry cannot replace a member that was still present at
     // admission. Only names admitted as departed may be left behind.
     let departed = root.join("split.7z.002.downloading");
     original.source_paths.push(departed.clone());
-    assert!(discovery::retry_volume(task.entry(), &original.source_paths, &[], context, &options, &candidates, &request)
+    assert!(discovery::retry_volume(task.entry(), &original, &HashMap::new(), &[], context, &options, &candidates, &request)
         .unwrap().is_none());
-    assert!(discovery::retry_volume(task.entry(), &original.source_paths, &[departed], context, &options, &candidates, &request)
+    assert!(discovery::retry_volume(task.entry(), &original, &HashMap::new(), &[departed], context, &options, &candidates, &request)
         .unwrap().is_some());
     run.discard_failed_output(&original, &output, &mut Outcome::default()).unwrap();
     assert!(!output.exists());
@@ -2257,11 +2257,21 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let bound = family.members(&current);
     assert!(std::ptr::eq(bound, &current));
     drop(writer);
+    let (admitted, _, _) = run.capture_generations(proposal, true);
+    let refresh = |result: &ArchiveResult| discovery::retry_volume(proposal.entry(), result, &admitted,
+        &[], context, &options, &candidates, &request).unwrap();
+    let mut result = receipt(proposal.entry(), proposal.source, 1);
+    result.failure = Some(Failure::new(FailureKind::MissingVolume, "no remaining layout"));
+    assert!(refresh(&result).is_some());
+    result.failure.as_mut().unwrap().evidence = worker_evidence(serde_json::from_value(
+        json!({"missing_volume_evidence": "volume_attempts_exhausted"})).unwrap(), None);
+    assert!(refresh(&result).is_none(), "don't re-extract an unchanged exhausted family");
     let previous = root.join("previous");
     fs::rename(&last, &previous).unwrap();
     fs::copy(&previous, &last).unwrap();
     let (TaskAdmission::Changed(changed), _) = admit() else { panic!("same-sized peer was replaced"); };
     assert_eq!(changed, [last.clone()]);
+    assert!(refresh(&result).is_some(), "same name and size, different file");
     let mut outcome = Outcome::default();
     let selected = Request {
         inputs: Arc::from([last.clone(), previous.clone(), first.clone(), last.clone()]), ..request.clone()
@@ -2306,6 +2316,16 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     options.catalog_update(&catalog, scope, None, CatalogUpdate::Refresh).unwrap();
     late.watch_catalog = Some(Arc::clone(&catalog));
     drop(discovery::discover(&late, &options, &candidates, true).unwrap());
+    // Deep plain scans resolve volumes from embedded rows, including heads at
+    // a nonzero offset. Keep that identity when a missing peer becomes ready.
+    let mut deep = Request { deep: true, ..late.clone() };
+    Arc::make_mut(&mut deep.config).filesystem.read_views =
+        crate::io::view::ConfiguredViews::parse([Some("plain")].into_iter()).unwrap();
+    let deep_options = discovery::scan_options(&deep.config, true).unwrap();
+    let pending = discovery::discover(&deep, &deep_options, &candidates, true).unwrap();
+    let [head] = pending.tasks.as_slice() else { panic!("expected an incomplete carrier") };
+    let Some(discovery::TaskContext::Retry(context)) = &head.context else { panic!("missing retry scope") };
+    assert_eq!(head.entry().parts[0].extent.start, 7);
     fs::copy(&previous, &last).unwrap();
     options.catalog_update(&catalog, scope, last.to_str(), CatalogUpdate::Refresh).unwrap();
     late.inputs = Arc::from([last.clone()]);
@@ -2315,6 +2335,12 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     assert_eq!(Path::new(&task.entry().entry_path), first);
     assert_eq!(task.entry().parts.len(), 2);
     drop(recovered);
+    let result = receipt(head.entry(), head.source, 1);
+    let retry = discovery::retry_volume(head.entry(), &result, &HashMap::new(), &[], context,
+        &deep_options, &candidates, &deep).unwrap().expect("late peer should complete the deep carrier");
+    assert_eq!(retry.entry().parts[0].extent.start, 7);
+    assert_eq!(retry.entry().parts[1].extent.path, last.to_string_lossy());
+    drop((pending, retry));
 
     drop(discovered);
     release_reader_resources_under_roots(vec![root.to_string_lossy().into_owned()]).unwrap();

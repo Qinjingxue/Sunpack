@@ -1277,12 +1277,12 @@ fn scan_directory_impl(
         if !metadata.is_dir() && outside_relation {
             continue;
         }
-        let row = next_row;
-        next_row += 1;
         if metadata.is_dir() {
             let rejected = max_depth.is_some_and(|limit| *depth >= limit)
                 || filters.rejects(&path, filter_root, true);
-            if matches!(target, ScanTarget::Recovery(_)) {
+            // Recovery and volume lookup traverse directories but consume
+            // only files. A directory is never a new volume candidate.
+            if matches!(target, ScanTarget::Recovery(_) | ScanTarget::Relation(_)) {
                 if !rejected { child_dirs.push(path); }
                 continue;
             }
@@ -1296,10 +1296,11 @@ fn scan_directory_impl(
             };
             if !rejected {
                 if collect_filtered {
-                    records.push(row);
+                    records.push(next_row);
                 }
                 child_dirs.push(path);
             }
+            next_row += 1;
             return Some(record);
         }
 
@@ -1323,8 +1324,9 @@ fn scan_directory_impl(
             relation_anchor: None,
         };
         if !hard_rejected {
-            records.push(row);
+            records.push(next_row);
         }
+        next_row += 1;
         return Some(record);
     });
     let raw_records = match probes {

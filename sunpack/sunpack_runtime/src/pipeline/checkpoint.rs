@@ -435,25 +435,18 @@ impl InputCheckpoint {
     ) -> bool {
         // A worker or output device failure says nothing about this input. Keep
         // its output slot and sibling receipts, but run the input again.
-        self.failure.as_ref().is_none_or(|receipt| !receipt.failure.worker_lost() && !receipt.failure.output_filesystem_error()
-                    // A discarded extraction can keep its planned slot only.
-                    && (self.has_output() || self.report.as_ref().is_none_or(|state| state.files == 0))
-                    && self.input.logical_name == input.logical_name
-                    && self.input.volume_style == input.volume_style
-                    && self.input.analysis == input.analysis
-                    && self.input.volume_attempts == input.volume_attempts
-            )
-            && (if self.failure.is_some() {
-                self.input.entry_path == input.entry_path
-                    && self.input.mode == input.mode && self.input.format_hint == input.format_hint
-                    && self.input.parts == input.parts
-            } else { self.layout_matches(input, generations) })
-            && self.sources.iter().all(|source| {
-                generations
-                    .get(&path_key(&source.path.to_string_lossy()))
-                    .is_some_and(|generation| generation.matches_input(&source.generation))
-            })
-
+        let matches = if let Some(receipt) = &self.failure {
+            !receipt.failure.worker_lost() && !receipt.failure.output_filesystem_error()
+                && (self.has_output() || self.report.as_ref().is_none_or(|state| state.files == 0))
+                && self.input.as_ref() == input
+        } else {
+            self.layout_matches(input, generations)
+        };
+        let mut key = String::new();
+        matches && self.sources.iter().all(|source| {
+            crate::path_keys::path_key_into(&source.path.to_string_lossy(), &mut key);
+            generations.get(&key).is_some_and(|generation| generation.matches_input(&source.generation))
+        })
     }
 
     pub(super) fn output_slot(&self) -> Option<&Path> {

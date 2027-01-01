@@ -13,10 +13,11 @@ use crate::scan::directory::{
     NativeDirectorySnapshot, FILE_ROUTE_DETECTION, FILE_ROUTE_RELATIONS, FILE_ROUTE_RESIDUAL,
 };
 use crate::scan::embedded::{
-    scan_embedded_path, NativeScanResult, PreparedZipScan, RarInputResolution,
+    scan_embedded_view, NativeScanResult, PreparedZipScan, PreparedZipScans, RarInputResolution,
     ResolvedEmbeddedScan, SevenZipViewEvidence,
 };
-use crate::scan::pe_overlay::{inspect_pe_image_native, PeProbe, PeState};
+use crate::io::reader::ManagedReader;
+use crate::scan::pe_overlay::{inspect_pe_image_reader, PeProbe, PeState};
 use rayon::prelude::*;
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
 use std::io;
@@ -88,7 +89,7 @@ pub(crate) struct NativeCandidateTable {
     pub(crate) plain_peer_scans: HashMap<String, Option<Arc<NativeScanResult>>>,
     pub(crate) read_scopes: Vec<ReadScope>,
     rows: Vec<Candidate>,
-    prepared_zip_scan: Option<PreparedZipScan>,
+    prepared_zip_scans: PreparedZipScans,
     // Decrypted continuations may outlive their headless proposal. Transfer
     // their existing facts to the same embedded peer frontier, without I/O.
     volume_seeds: Vec<(Arc<DirectorySnapshotTable>, usize, Arc<VolumeAnchor>)>,
@@ -310,8 +311,7 @@ impl NativeCandidateTable {
             routed_view = filtered.file_route_view(FILE_ROUTE_RELATIONS);
             &routed_view
         };
-        let prepared = (reuse_embedded && targeted.is_some_and(|view| view.rows().len() == 1))
-            .then_some(&mut self.prepared_zip_scan);
+        let prepared = (reuse_embedded && targeted.is_some()).then_some(&mut self.prepared_zip_scans);
         let mut groups =
             build_native_candidate_groups_from_snapshot(raw, selection, cached, prepared);
         // Only an explicit selection can nominate files on other routes.
@@ -536,7 +536,7 @@ fn scan_embedded_jobs<R: Send>(
             },
         };
         let outcome = scan_embedded_candidate(path, batch.force_scan, pe,
-            table.prepared_zip_scan.as_ref(), retention, delivered(path));
+            table.prepared_zip_scans.get(path), retention, delivered(path));
         batch.record_outcome(table, position, index, outcome, updates)
             .map(|row| project(table, row))
     };
@@ -593,7 +593,7 @@ impl NativeEmbeddedBatch {
         if self.ids.is_empty() {
             self.peer_rows = None;
             self.seen_paths = HashSet::new();
-            table.prepared_zip_scan = None;
+            table.prepared_zip_scans = PreparedZipScans::new();
         }
         Ok(results)
     }
@@ -1028,12 +1028,13 @@ impl NativeCandidateTable {
     pub(crate) fn take_read_scopes(&mut self) -> Vec<ReadScope> {
         self.rows = Vec::new();
         self.relation_sources = Vec::new();
-        self.prepared_zip_scan = None;
+        self.prepared_zip_scans = PreparedZipScans::new();
         std::mem::take(&mut self.read_scopes)
     }
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.rows.extend(other.rows);
+        self.prepared_zip_scans.extend(other.prepared_zip_scans);
         self.read_scopes.extend(other.read_scopes);
         for snapshot in other.relation_sources {
             if self.relation_sources.last().is_none_or(|last| !last.same_view(&snapshot)) {
@@ -1077,12 +1078,13 @@ impl NativeCandidateTable {
         };
         // Embedded is the only producer in deep mode. Keep raw peers for
         // directed volume recovery on both discovery paths.
-        let selected = selected.unwrap_or(filtered);
+        let selected = targets.map_or(filtered, |(_, rows)| rows);
         let file_rows = || {
             selected.rows().filter(|&row| !selected.table.is_dir(row)
                 && (deep || selected.table.file_route(row) != FILE_ROUTE_RELATIONS))
         };
-        let file_capacity = if groups.is_empty() {
+        let has_groups = !groups.is_empty();
+        let file_capacity = if !has_groups {
             selected.rows().len()
         } else {
             file_rows().count()
@@ -1092,7 +1094,7 @@ impl NativeCandidateTable {
         table.rows.extend(file_rows()
             .map(|row| Candidate::File(Arc::clone(&selected.table), row)));
         if let Some((targets, _)) = targets {
-            targets.retain(&mut table.rows);
+            if has_groups { targets.retain(&mut table.rows); }
             if deep || opaque_peers || (raw.watch_peers.is_some() && filtered.rows().any(|row|
                 filtered.table.relation_anchors[row].as_ref().is_some_and(CheapAnchor::has_embedded_volume_entry))) {
                 table.find_volume_entry_peers(filtered, targets, opaque_peers);
@@ -1301,27 +1303,7 @@ impl NativeCandidateTable {
         if routes.relations.len() == self.rows.len() {
             return Ok(routes);
         }
-        // Only other discovery routes consume the path claims. When Relations
-        // covers the entire batch, no normalized path copies are needed here.
-        // Both confirmed ownership and an unresolved relation exclude the
-        // path from ordinary detection. Speculative peers can still re-enter.
-        let mut excluded = HashSet::new();
-        let mut speculative = HashSet::new();
         let mut detection_residual = Vec::new();
-        for &(index, confirmed) in &routes.relations {
-            let Candidate::Relation(group) = &self.rows[index] else {
-                unreachable!();
-            };
-            if confirmed {
-                excluded.extend(group.owned_paths().map(path_key));
-                if include_embedded {
-                    speculative.extend(group.speculative_paths()
-                        .filter(|path| *path != group.entry_path()).map(path_key));
-                }
-            } else {
-                excluded.extend(group.related_paths().map(path_key));
-            }
-        }
         // Ordinary detection uses only the leading structure already read by
         // the filesystem probe. Embedded discovery owns carrier boundaries.
         for (index, row) in self.rows.iter().enumerate() {
@@ -1332,10 +1314,6 @@ impl NativeCandidateTable {
             cancellation.check_io()?;
             let anchor = table.relation_anchors[*file_index].as_ref().and_then(CheapAnchor::anchor);
             if super::root::RootRoute::from_facts(anchor, None) == super::root::RootRoute::Detection {
-                let key = path_key(&table.paths[*file_index]);
-                // A standalone stream may share a source with an opaque
-                // volume choice. The latter does not prove exclusive ownership.
-                excluded.insert(key);
                 routes.detected.push(index);
             } else if include_embedded {
                 detection_residual.push(index);
@@ -1343,6 +1321,21 @@ impl NativeCandidateTable {
         }
         cancellation.check_io()?;
         if !include_embedded { return Ok(routes); }
+        // Only embedded discovery needs path claims. A speculative volume
+        // choice does not establish exclusive ownership of a stream.
+        let mut excluded = HashSet::new();
+        let mut speculative = HashSet::new();
+        for &(index, confirmed) in &routes.relations {
+            let Candidate::Relation(group) = &self.rows[index] else { unreachable!() };
+            if confirmed {
+                excluded.extend(group.owned_paths().map(path_key));
+                speculative.extend(group.speculative_paths()
+                    .filter(|path| *path != group.entry_path()).map(path_key));
+            } else {
+                excluded.extend(group.related_paths().map(path_key));
+            }
+        }
+        excluded.extend(routes.detected.iter().map(|&index| path_key(self.rows[index].embedded_source().0)));
         // Preserve the former stage order: filesystem residuals, Relations
         // residuals, then Detection residuals.
         let unconstrained = excluded.is_empty() && speculative.is_empty();
@@ -1549,23 +1542,24 @@ fn scan_embedded_candidate(
     retention: ScanRetention,
     delivered: Option<super::embedded::CompletedRanges>,
 ) -> EmbeddedOutcome {
-    if path.is_empty() {
+    if path.is_empty() || (!force_scan && pe_state == Some(PeState::Confirmed)) {
         return EmbeddedOutcome::Residual;
     }
-    if !force_scan {
-        // Only residuals reach Embedded. Consume refined native facts; filename
-        // extensions never establish executable identity or SFX policy.
-        let is_pe = match pe_state {
-            Some(PeState::Confirmed) => true,
-            Some(PeState::None) => false,
-            Some(PeState::Candidate) | None => match inspect_pe_image_native(path) {
-                Ok(PeProbe::Confirmed(_)) => true,
-                Ok(_) => false,
-                Err(error) => return EmbeddedOutcome::read_error(path, Arc::new(error)),
-            },
-        };
-        if is_pe {
+    // Inspect PE headers, generation and archive ranges on the same handle.
+    let reader = match ManagedReader::open(path) {
+        Ok(reader) => reader,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied
+            && std::fs::metadata(path).is_ok_and(|m| !m.is_file() || m.len() == 0) => {
             return EmbeddedOutcome::Residual;
+        }
+        Err(error) => return EmbeddedOutcome::read_error(path, Arc::new(error)),
+    };
+    if reader.len() == 0 { return EmbeddedOutcome::Residual; }
+    if !force_scan && pe_state != Some(PeState::None) {
+        match inspect_pe_image_reader(&reader) {
+            Ok(PeProbe::Confirmed(_)) => return EmbeddedOutcome::Residual,
+            Ok(_) => {}
+            Err(error) => return EmbeddedOutcome::read_error(path, Arc::new(error.into_io_error())),
         }
     }
     let keep_scan = |scan: &NativeScanResult| scan.has_candidates() || scan.seven_zip_view_evidence.is_some() || match retention {
@@ -1573,24 +1567,15 @@ fn scan_embedded_candidate(
         ScanRetention::ViewEvidence => scan.empty_middle.is_some(),
         ScanRetention::Peer => true,
     };
-    if let Some(scan) = prepared_zip_scan.and_then(|prepared| prepared.reuse(path)) {
+    if let Some(scan) = prepared_zip_scan.and_then(|prepared| prepared.reuse(&reader)) {
         return if keep_scan(&scan) { EmbeddedOutcome::Scan(scan) } else { EmbeddedOutcome::Residual };
-    }
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) => return EmbeddedOutcome::read_error(path, Arc::new(error)),
-    };
-    if !metadata.is_file() || metadata.len() == 0 {
-        return EmbeddedOutcome::Residual;
     }
     #[cfg(test)]
     peer_scan_tests::record_scan(path);
-    let result = if retention == ScanRetention::Archives && delivered.is_none() {
-        scan_embedded_path(path)
-    } else {
-        super::embedded::scan_physical(path, delivered)
-    };
-    match result {
+    let generation = if retention != ScanRetention::Archives || delivered.is_some() {
+        reader.physical_generation()
+    } else { None };
+    match scan_embedded_view(&reader, generation, None, delivered) {
         Ok(scan) if keep_scan(&scan) => EmbeddedOutcome::Scan(Arc::new(scan)),
         Ok(_) => EmbeddedOutcome::Residual,
         Err(error) => EmbeddedOutcome::read_error(path, Arc::new(error)),

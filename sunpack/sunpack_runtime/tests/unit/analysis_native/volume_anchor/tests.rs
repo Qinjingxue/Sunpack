@@ -1,4 +1,5 @@
 use super::*;
+use crate::formats::signatures::{SEVEN_ZIP, ZIP_LOCAL};
 use crate::password::rar::rar5_header_decryption_tests::{hex_bytes, PART1_HP_HEX, PART2_HP_HEX, SINGLE_HP_HEX};
 
 #[test]
@@ -341,6 +342,18 @@ fn zip64_disk_identity_upgrades_only_overflowed_classic_fields() {
     assert!(upgraded.has_any(ZIP_SPLIT_END));
     assert!(upgraded.bytes_read <= 512 + tail.len() as u64);
     std::fs::remove_file(path).unwrap();
+
+    // A disk-relative locator must never borrow the carrier's bytes.
+    let suffix = ManagedReader::from_bytes(tail.clone());
+    let truncated = probe_volume_anchor_reader_at_offset(&suffix, "", 56, "zip").unwrap();
+    assert!(truncated.zip_directory.is_none());
+    let mut bytes = vec![0u8; 128];
+    bytes.extend(tail);
+    let reader = ManagedReader::from_bytes(bytes);
+    let embedded = probe_volume_anchor_reader_at_offset(&reader, "", 128, "zip").unwrap();
+    assert_eq!(embedded.zip_directory.unwrap().end, 128);
+    assert_eq!(embedded.internal_volume_number, Some(70001));
+
     // Invalid ZIP64 bytes must not matter when classic identity is valid.
     let mut classic = b"PK\x05\x06".to_vec();
     classic.extend(4u16.to_le_bytes());
@@ -361,10 +374,10 @@ fn rar4_main_header_requires_its_stored_crc() {
     let stored = (crc32(&header[2..]) & 0xffff) as u16;
     header[..2].copy_from_slice(&stored.to_le_bytes());
 
-    assert_eq!(rar4_main_flags(&header, 0), Some(0x0101));
+    assert_eq!(rar4_main_header(&header), Some((0x0101, header.len())));
 
     header[8] ^= 0x01;
-    assert_eq!(rar4_main_flags(&header, 0), None);
+    assert_eq!(rar4_main_header(&header), None);
 }
 
 

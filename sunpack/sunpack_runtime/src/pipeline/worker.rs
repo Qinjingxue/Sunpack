@@ -6,6 +6,7 @@ use super::{ResourceWait, WorkerUpdates};
 pub(crate) use tests::coalesced_wait_batches;
 use crate::core::config::{ProcessMode, WorkerConfig};
 use crate::io::archive_state::ArchiveInput;
+use crate::io::reply::Reply;
 use crate::io::cancellation::{cancelled_io, Cancellation};
 use crate::scan::worker_event::{NativeWorkerManifestChunks, WorkerEvent, WorkerFrame, WorkerResult};
 use crate::scan::worker_wire::{encode_worker_frame, small_request, write_request, NativeWorkerFrameDecoder};
@@ -123,7 +124,7 @@ impl Drop for ModeWaiter<'_> {
 // without retaining a scheduler slot or creating a thread per request.
 struct InputFrame {
     payload: InputPayload,
-    completion: Arc<WriteCompletion>,
+    completion: Arc<Reply<()>>,
 }
 
 #[derive(Clone)]
@@ -165,47 +166,6 @@ pub(super) struct WorkerRequest {
 
 fn serialize_archive_input<S: Serializer>(input: &ArchiveInput, serializer: S) -> Result<S::Ok, S::Error> {
     input.worker_input().serialize(serializer)
-}
-
-#[derive(Default)]
-struct WriteCompletion(Mutex<WriteState>);
-
-#[derive(Default)]
-struct WriteState {
-    result: Option<io::Result<()>>,
-    waker: Option<Waker>,
-}
-
-impl WriteCompletion {
-    fn finish(&self, result: io::Result<()>) {
-        let wake = {
-            let mut state = self.0.lock().unwrap();
-            state.result = Some(result);
-            state.waker.take()
-        };
-        if let Some(wake) = wake {
-            wake.wake();
-        }
-    }
-
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = self.0.lock().unwrap();
-        if let Some(result) = state.result.take() {
-            Poll::Ready(result)
-        } else {
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    }
-
-    async fn wait(&self) -> io::Result<()> {
-        poll_fn(|cx| self.poll(cx)).await
-    }
-
-    #[cfg(test)]
-    fn wait_blocking(&self) -> io::Result<()> {
-        super::scheduling::block_on(self.wait())
-    }
 }
 
 #[derive(Debug)]
@@ -412,8 +372,8 @@ impl Process {
     pub(super) fn pid(&self) -> u32 { self.shared.state.lock().unwrap().pid }
 
     pub(super) async fn ready(&self, cancellation: &Cancellation) -> io::Result<usize> {
-        {
-            let state = self.shared.state.lock().unwrap();
+        let waiter = {
+            let mut state = self.shared.state.lock().unwrap();
             if let Some(reason) = &state.closed {
                 cancellation.check_io()?;
                 return Err(reason.error());
@@ -422,10 +382,13 @@ impl Process {
                 cancellation.check_io()?;
                 return Ok(state.thread_capacity.max(1));
             }
-        }
-        // Register before checking cancellation: even a cancellation between
-        // publication and this first poll must retire an unneeded startup.
-        let waiter = ReadyWaiter::new(&self.shared);
+            // Register with the readiness check so another borrower cannot
+            // abandon startup between observing us and seeing our interest.
+            let id = state.next_waiter;
+            state.next_waiter += 1;
+            state.ready_waiters.insert(id, None);
+            ReadyWaiter { shared: &self.shared, id }
+        };
         let shared = Arc::clone(&self.shared);
         let id = waiter.id;
         let _subscription = cancellation.subscribe(move || {
@@ -560,7 +523,7 @@ impl Process {
         let mailbox = Arc::new(Mailbox {
             interest,
             updates: Mutex::new(Updates {
-                retry_payload: Some(payload),
+                retry_payload: Some(payload.clone()),
                 ..Updates::default()
             }),
         });
@@ -571,9 +534,10 @@ impl Process {
         self.shared.register(job_id, Arc::clone(&mailbox))?;
         let mut active = ActiveSubmission(Some(self));
         let result = async {
-            let mut retry = false;
+            let mut first = Some(payload);
             loop {
-                let payload = mailbox.updates.lock().unwrap().retry_payload.clone();
+                let retry = first.is_none();
+                let payload = first.take().or_else(|| mailbox.updates.lock().unwrap().retry_payload.clone());
                 let sent = match payload {
                     Some(payload) => self.shared.send_payload(payload).wait().await,
                     None => Err(io::Error::new(
@@ -598,7 +562,6 @@ impl Process {
                     return Ok(result);
                 }
                 poll_fn(|cx| self.shared.poll_retry(job_id, &mailbox, cancellation, cx)).await?;
-                retry = true;
             }
         }
         .await;
@@ -614,7 +577,7 @@ impl Process {
         on_update: &mut impl FnMut(Update),
     ) -> io::Result<Box<WorkerResult>> {
         let mut sent_cancel = false;
-        let mut cancel_write: Option<Arc<WriteCompletion>> = None;
+        let mut cancel_write: Option<Arc<Reply<()>>> = None;
         poll_fn(|cx| {
             let (started, progress, resources, result, cancel_requested) = {
                 let mut updates = mailbox.updates.lock().unwrap();
@@ -705,16 +668,6 @@ impl Drop for Process {
 struct ReadyWaiter<'a> {
     shared: &'a Shared,
     id: u64,
-}
-
-impl<'a> ReadyWaiter<'a> {
-    fn new(shared: &'a Shared) -> Self {
-        let mut state = shared.state.lock().unwrap();
-        let id = state.next_waiter;
-        state.next_waiter += 1;
-        state.ready_waiters.insert(id, None);
-        Self { shared, id }
-    }
 }
 
 impl Drop for ReadyWaiter<'_> {
@@ -813,17 +766,17 @@ fn run_process(
 }
 
 impl Shared {
-    fn send(&self, bytes: Arc<Vec<u8>>) -> Arc<WriteCompletion> {
+    fn send(&self, bytes: Arc<Vec<u8>>) -> Arc<Reply<()>> {
         self.send_payload(InputPayload::Frame(bytes))
     }
 
-    fn send_payload(&self, payload: InputPayload) -> Arc<WriteCompletion> {
-        let completion = Arc::new(WriteCompletion::default());
+    fn send_payload(&self, payload: InputPayload) -> Arc<Reply<()>> {
+        let completion = Arc::new(Reply::default());
         let mut state = self.state.lock().unwrap();
         if let Some(reason) = &state.closed {
-            completion.finish(Err(reason.error()));
+            completion.complete(Err(reason.error()));
         } else if state.shutdown {
-            completion.finish(Err(io::Error::new(
+            completion.complete(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "worker input is closed",
             )));
@@ -1054,7 +1007,7 @@ impl Shared {
                 mailbox.update(|updates| updates.result = Some(Err(exit.error())));
             }
             for write in &writes {
-                write.completion.finish(Err(exit.error()));
+                write.completion.complete(Err(exit.error()));
             }
             state.closed = Some(exit);
             state.pid = 0;
@@ -1105,7 +1058,7 @@ impl State {
                     self.startup_command = Some(mode);
                     self.writes.push_back(InputFrame {
                         payload: InputPayload::Frame(Arc::new(bytes)),
-                        completion: Arc::new(WriteCompletion::default()),
+                        completion: Arc::new(Reply::default()),
                     });
                 }
                 Err(error) => self.abort_startup = Some(WorkerExit { failure_kind: "process_io", message: error.to_string().into(), kind: error.kind() }),
@@ -1216,10 +1169,10 @@ fn dispatch_stdin(mut input: impl Write, shared: &Shared, failed: impl FnOnce(&i
             let state = shared.changed.wait_while(state, |state| state.closed.is_none()).unwrap();
             let failure = state.closed.as_ref().unwrap().error();
             drop(state);
-            write.completion.finish(Err(failure));
+            write.completion.complete(Err(failure));
             return;
         }
-        write.completion.finish(result.unwrap());
+        write.completion.complete(result.unwrap());
     }
 }
 

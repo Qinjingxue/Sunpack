@@ -9,7 +9,7 @@ use std::io;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll, Wake, Waker};
 
 /// Serializes async lifecycle transitions without blocking the shared control driver.
@@ -121,7 +121,7 @@ pub(crate) struct Scheduler {
 #[derive(Default)]
 struct Admission {
     active: usize,
-    limit: Option<usize>,
+    limit: usize,
     pending: usize,
     waiting: VecDeque<(u64, Origin, Stage, Arc<TaskWake>)>,
     foreground: Queue,
@@ -266,7 +266,7 @@ impl Scheduler {
             capacity,
             next_id: AtomicU64::new(1),
             pool: IdleRayonPool::new(),
-            state: Mutex::default(),
+            state: Mutex::new(Admission { limit: capacity, ..Admission::default() }),
             driver: OnceLock::new(),
             initialize: Mutex::new(()),
             #[cfg(test)]
@@ -324,7 +324,7 @@ impl Scheduler {
         self: &Arc<Self>, request: u64, origin: Origin, stage: Stage, wake: &Arc<TaskWake>,
     ) -> Option<Slot> {
         let mut state = self.state.lock().unwrap();
-        let spare = state.active < state.limit.unwrap_or(self.capacity);
+        let spare = state.active < state.limit;
         if spare && !state.has_queued_work() {
             // With no older work, hand the slot straight to the request
             // driver. Queueing would allocate a bucket and send it back to
@@ -341,10 +341,7 @@ impl Scheduler {
         state.queue(request, origin, stage, wake);
         // A slot release or a capacity increase dispatches pending work.
         // Saturated submissions need only acquire the admission lock once.
-        if spare {
-            drop(state);
-            self.dispatch();
-        }
+        if spare { self.dispatch(state); }
         None
     }
 
@@ -352,27 +349,26 @@ impl Scheduler {
     /// finite executor ceiling; already executing work is never preempted.
     pub(super) fn configure_capacity(self: &Arc<Self>, value: usize) {
         let value = value.max(1).min(self.capacity);
-        let grew = {
-            let mut state = self.state.lock().unwrap();
-            let previous = state.limit.unwrap_or(self.capacity);
-            state.limit = Some(value);
-            value > previous
-        };
-        if grew { self.dispatch(); }
+        let mut state = self.state.lock().unwrap();
+        if value > std::mem::replace(&mut state.limit, value) {
+            self.dispatch(state);
+        }
     }
 
-    fn dispatch(self: &Arc<Self>) {
+    fn dispatch<'s>(self: &'s Arc<Self>, mut state: MutexGuard<'s, Admission>) {
         loop {
-            let wake = {
-                let mut state = self.state.lock().unwrap();
-                state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
-                if state.active >= state.limit.unwrap_or(self.capacity) { return; }
-                let Some(wake) = state.pop() else { return };
-                state.active += 1;
-                wake
-            };
-            if !wake.grant(self) {
-                let mut state = self.state.lock().unwrap();
+            state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
+            if state.active >= state.limit { return; }
+            let Some(wake) = state.pop() else { return };
+            state.active += 1;
+            let more = state.active < state.limit && state.has_queued_work();
+            // Each release, enqueue or capacity increase dispatches its own
+            // new work. A successful last grant needs no second lock.
+            drop(state);
+            let granted = wake.grant(self);
+            if granted && !more { return; }
+            state = self.state.lock().unwrap();
+            if !granted {
                 state.active -= 1;
                 state.pending -= 1;
             }
@@ -396,15 +392,10 @@ impl Scheduler {
     }
 
     fn release(self: &Arc<Self>) {
-        let has_queued_work = {
-            let mut state = self.state.lock().unwrap();
-            state.active -= 1;
-            state.pending -= 1;
-            state.has_queued_work()
-        };
-        if has_queued_work {
-            self.dispatch();
-        }
+        let mut state = self.state.lock().unwrap();
+        state.active -= 1;
+        state.pending -= 1;
+        if state.has_queued_work() { self.dispatch(state); }
     }
 
     pub(super) fn run<'a, T: Send + 'a>(
@@ -673,7 +664,6 @@ impl PollJob<'_> {
     }
 
     fn poll(self) {
-        let mut future = self.parked.lock().unwrap().take().unwrap();
         // A stage grant applies to this continuation only. External async wakes
         // resume as control work unless a new explicit stage boundary is reached.
         let previous = CURRENT_TASK.with(|task| task.replace(Some(PollContext {
@@ -683,13 +673,17 @@ impl PollJob<'_> {
         let _current = CurrentTask(previous);
         let waker = Waker::from(Arc::clone(&self.wake));
         // Spawner catches task panics and settles their Join before this returns.
+        let mut parked = self.parked.lock().unwrap();
+        let future = parked.as_mut().unwrap();
         let signal = match self.cancel.run(|| future.as_mut().poll(&mut Context::from_waker(&waker))) {
             Poll::Ready(()) => {
-                drop(future);
+                let done = parked.take();
+                drop(parked);
+                drop(done);
                 Signal::Done(self.wake.id)
             }
             Poll::Pending => {
-                *self.parked.lock().unwrap() = Some(future);
+                drop(parked);
                 let next = CURRENT_TASK.with(|task| task.borrow_mut().as_mut().unwrap().next.take());
                 Signal::Parked(self.wake.id, next)
             }
@@ -930,47 +924,41 @@ impl<'a> Spawner<'a> {
                 }
                 return results;
             }
-            let results = Arc::new(Mutex::new(
-                std::iter::repeat_with(|| None).take(len).collect::<Vec<Option<T>>>(),
-            ));
-            let remaining = Arc::new(Mutex::new(Some(items.enumerate())));
-            let operation = Arc::new(operation);
+            let results = std::iter::repeat_with(|| None).take(len).collect::<Vec<Option<T>>>();
+            let batch = Arc::new((operation, Mutex::new((Some(items.enumerate()), results))));
             let mut consumers = Vec::with_capacity(count);
             for _ in 0..count {
                 // Return each permit when its consumer drains. A slow sibling
                 // can then use the released capacity for its own descendants.
                 reservation.count -= 1;
                 let permit = ConsumerReservation { available: Arc::clone(&spawner.consumers), count: 1 };
-                let remaining = Arc::clone(&remaining);
-                let operation = Arc::clone(&operation);
-                let results = Arc::clone(&results);
+                let batch = Arc::clone(&batch);
                 let cancel = spawner.cancel.clone();
                 consumers.push(spawner.spawn(Box::pin(async move {
                     let _permit = permit;
-                    loop {
-                        // Cancellation stops claiming the tail, but already
-                        // started operations still run to their cleanup barrier.
-                        if cancel.cancelled() { break; }
-                        // Release the source Vec and any parallel iterators as
-                        // soon as the last item is claimed. A slow descendant
-                        // can keep the consumers alive for the whole subtree.
-                        let (index, item) = {
-                            let mut queue = remaining.lock().unwrap();
-                            let Some(next) = queue.as_mut().and_then(Iterator::next) else { break };
-                            if next.0 + 1 == len {
-                                let drained = queue.take();
-                                drop(queue);
-                                drop(drained);
-                            }
-                            next
-                        };
-                        let result = operation(item).await;
-                        results.lock().unwrap()[index] = Some(result);
+                    let (operation, work) = &*batch;
+                    // Commit the previous item before checking cancellation or
+                    // claiming the next one. No lock spans an async operation.
+                    let claim = |finished: Option<(usize, T)>| {
+                        let mut state = work.lock().unwrap();
+                        let (remaining, results) = &mut *state;
+                        if let Some((index, value)) = finished { results[index] = Some(value); }
+                        if cancel.cancelled() { return None; }
+                        let next = remaining.as_mut()?.next()?;
+                        if next.0 + 1 == len {
+                            // A slow descendant must not retain the source batch.
+                            let drained = remaining.take();
+                            drop(state);
+                            drop(drained);
+                        }
+                        Some(next)
+                    };
+                    let mut next = claim(None);
+                    while let Some((index, item)) = next {
+                        next = claim(Some((index, operation(item).await)));
                     }
                 })));
             }
-            drop(remaining);
-            drop(operation);
             for consumer in consumers {
                 consumer.wait().await;
             }
@@ -978,7 +966,7 @@ impl<'a> Spawner<'a> {
             // linear time, without retaining a result vector for each worker.
             // Every consumer has joined. Cancelled batches leave unclaimed
             // slots empty; retain only dispatched results, in discovery order.
-            let results = std::mem::take(&mut *results.lock().unwrap());
+            let results = std::mem::take(&mut batch.1.lock().unwrap().1);
             results.into_iter().flatten().collect()
         })
     }

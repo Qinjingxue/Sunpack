@@ -583,14 +583,7 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
         let reference = ManagedReader::from_bytes(data.clone());
         let mut expected = Vec::new();
         for hit in &hits {
-            let resolved = validate_candidate(
-                &reference,
-                reference.len(),
-                kind,
-                hit.offset(),
-                &mut Default::default(),
-            )
-            .unwrap();
+            let resolved = bounded_candidate(&reference, kind, hit.offset(), reference.len()).unwrap();
             if let Some(candidate) = resolved {
                 expected.push(candidate);
             }
