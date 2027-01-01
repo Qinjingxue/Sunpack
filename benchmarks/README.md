@@ -92,11 +92,19 @@ the persistent worker separately, with explicit solid and non-solid 7z, RAR5
 and RAR4 variants. Compressed TAR cases measure the first decompression layer.
 Process memory peaks are sampled lower bounds.
 
-Use `--compare-7z` to run stock 7-Zip after all worker measurements, or
-`--paired-7z` to alternate the order within each pair and reuse one worker per
-case. Both modes include file writeback and directory synchronization. The
-7-Zip total includes process startup and post-exit synchronization. ENC and
-formats without a stock handler or codec are skipped on the 7-Zip side.
+The worker matrix visits every case once per round. Each round starts from
+sorted case keys and shuffles them with one seeded generator (`--shuffle-seed`,
+default `20270101`). Warmup rounds also advance the generator.
+
+Use `--compare-7z` to replay the same schedule with stock 7-Zip after all
+worker measurements. With `--paired-7z`, each case keeps its own worker across
+rounds. Both tools run back to back, alternating which goes first for that
+case each round. Only one extraction runs at a time. The report records
+measurements in execution order. Both modes include file writeback and
+directory synchronization. The 7-Zip total includes process startup and
+post-exit synchronization. The 7-Zip side skips ENC and formats without a
+stock handler or codec.
+
 The worker matrix reports independent minima for elapsed time and sampled
 peak RSS in `cases` and `stock_7z_cases`. It minimizes each run's 7-Zip total
 directly. The minimum process and sync times can come from different runs.

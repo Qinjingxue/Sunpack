@@ -4,12 +4,13 @@ import argparse
 import ctypes
 import _winapi
 import platform
+import random
 import re
 import shutil
 import struct
 import subprocess
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import psutil
 from benchmarks.harness.corpus import _cached_corpus, _run_7z, _run_rar, DEFAULT_CACHE_ROOT, SEVEN_ZIP
@@ -232,21 +233,28 @@ def case_minima(rows):
 
 
 @contextmanager
-def worker_session(worker, sample_ms):
+def worker_session(worker):
     proc = subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         ready = read_frame(proc.stdout)
         if ready.get('type') != 'worker_ready': raise RuntimeError(f'Worker failed to start: {ready}')
-        process = psutil.Process(proc.pid)
-        sampler = ProcessSampler(sample_ms / 1000, processes=lambda: [process])
-        with sampler:
-            yield proc, sampler
+        yield proc, psutil.Process(proc.pid)
     finally:
         if proc.poll() is None:
             send(proc.stdin, {'worker_command':'shutdown'})
             proc.stdin.close()
             proc.wait()
         proc.stdout.close()
+
+
+def round_order(ordered, args):
+    rng = random.Random(args.shuffle_seed)
+    for run in range(-args.warmups, args.runs):
+        batch = list(enumerate(ordered))
+        rng.shuffle(batch)
+        for case_index, (key, item) in batch:
+            # Keep first turns balanced even when a case changes position.
+            yield run, key, item, (case_index + run) % 2 == 0
 
 
 def main(argv=None):
@@ -258,6 +266,8 @@ def main(argv=None):
     comparison.add_argument('--paired-7z', action='store_true',
                             help='Alternate worker and 7z.exe runs and start a fresh worker per case.')
     comparison.add_argument('--compare-7z', action='store_true', help='Also measure stock 7z.exe on the same archives.')
+    p.add_argument('--shuffle-seed', type=int, default=20270101,
+                   help='Seed for shuffling all cases once per round.')
     p.add_argument('--small-files', type=int, default=0,
                    help='Generate this many 1 KiB files before the large files to reproduce the random stream.')
     p.add_argument('--large-files', type=int, default=2)
@@ -300,50 +310,50 @@ def main(argv=None):
                 shutil.rmtree(output, ignore_errors=True)
 
         ordered = sorted(cases.items())
-        groups = ([pair] for pair in ordered) if args.paired_7z else [ordered]
-        for case_index, group in enumerate(groups):
-            with worker_session(worker, args.sample_ms) as (proc, sampler):
-                for key, item in group:
-                    archive = descriptor(item)
-                    paired = args.paired_7z and item['format'] not in stock_skips
-                    for run in range(-args.warmups, args.runs):
-                        worker_first = (case_index + run) % 2 == 0
-                        if paired and not worker_first:
-                            reference(key, item, run, worker_first)
-                        output = ws.outputs / (key.replace(':', '-') + '-' + str(run))
-                        output.mkdir()
-                        start_sample = len(sampler.samples)
-                        started = time.perf_counter()
-                        request = {'job_id': 'benchmark', 'operation':'extract', 'origin':'foreground', 'output_dir':str(output), 'archive_input':archive, 'password_candidates':[], 'report_progress':False}
-                        if item.get('password'):
-                            request.update(password=item['password'], encrypted=True)
-                        send(proc.stdin, request)
-                        while True:
-                            event = read_frame(proc.stdout)
-                            if event.get('type') == 'result' and event.get('job_id') == 'benchmark': break
-                        elapsed = time.perf_counter() - started
-                        sampler.take()
-                        samples = sampler.samples[start_sample:]
-                        if event.get('status') != 'ok': raise RuntimeError(f'{key}: {event}')
-                        output_info = output_summary(output)
-                        expected = item['expected_payload_bytes']
-                        if item['format'] in TAR_STREAMS:
-                            expected = Path(corpus['few_large:tar']['path']).stat().st_size
-                        if output_info['bytes'] != expected:
-                            raise RuntimeError(f'{key}: wrote {output_info["bytes"]} bytes, expected {expected}')
-                        if run >= 0:
-                            rows.append({'case':key, 'format':item['format'], 'run':run, 'seconds':elapsed, 'result':event,
-                                         'output':output_info, 'peak_rss_mib':max(s.rss_mib for s in samples)})
-                            print(f'{key} round {run + 1}: {elapsed:.3f}s', flush=True)
-                        shutil.rmtree(output)
-                        if paired and worker_first:
-                            reference(key, item, run, worker_first)
+        with ExitStack() as stack:
+            sessions = {}
+            for run, key, item, worker_first in round_order(ordered, args):
+                session = key if args.paired_7z else None
+                if session not in sessions:
+                    sessions[session] = stack.enter_context(worker_session(worker))
+                proc, process = sessions[session]
+                paired = args.paired_7z and item['format'] not in stock_skips
+                if paired and not worker_first:
+                    reference(key, item, run, worker_first)
+                archive = descriptor(item)
+                output = ws.outputs / (key.replace(':', '-') + '-' + str(run))
+                output.mkdir()
+                with ProcessSampler(args.sample_ms / 1000, processes=lambda p=process: [p]) as sampler:
+                    started = time.perf_counter()
+                    request = {'job_id': 'benchmark', 'operation':'extract', 'origin':'foreground', 'output_dir':str(output), 'archive_input':archive, 'password_candidates':[], 'report_progress':False}
+                    if item.get('password'):
+                        request.update(password=item['password'], encrypted=True)
+                    send(proc.stdin, request)
+                    while True:
+                        event = read_frame(proc.stdout)
+                        if event.get('type') == 'result' and event.get('job_id') == 'benchmark': break
+                    elapsed = time.perf_counter() - started
+                if event.get('status') != 'ok': raise RuntimeError(f'{key}: {event}')
+                output_info = output_summary(output)
+                expected = item['expected_payload_bytes']
+                if item['format'] in TAR_STREAMS:
+                    expected = Path(corpus['few_large:tar']['path']).stat().st_size
+                if output_info['bytes'] != expected:
+                    raise RuntimeError(f'{key}: wrote {output_info["bytes"]} bytes, expected {expected}')
+                if run >= 0:
+                    rows.append({'case':key, 'format':item['format'], 'run':run, 'seconds':elapsed, 'result':event,
+                                 'output':output_info, 'peak_rss_mib':max(s.rss_mib for s in sampler.samples)})
+                    print(f'{key} round {run + 1}: {elapsed:.3f}s', flush=True)
+                shutil.rmtree(output)
+                if paired and worker_first:
+                    reference(key, item, run, worker_first)
         if args.compare_7z or args.paired_7z:
             for key, item in ordered:
                 if reason := stock_skips.get(item['format']):
                     seven_zip_rows.append({'case': key, 'skipped': reason})
-                elif args.compare_7z:
-                    for run in range(-args.warmups, args.runs):
+            if args.compare_7z:
+                for run, key, item, _ in round_order(ordered, args):
+                    if item['format'] not in stock_skips:
                         reference(key, item, run)
             outputs = {(r['case'], r['run']): r['output'] for r in rows}
             for row in seven_zip_rows:

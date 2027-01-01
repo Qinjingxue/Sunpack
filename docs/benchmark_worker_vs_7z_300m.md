@@ -4,42 +4,42 @@
 
 ## Results with synchronized output
 
-The native worker had a lower minimum time in **18 of 18 cases** and was faster in 171 of 198 pairs. The sum of the case minima was **5,733.03 ms** for the worker and **11,672.56 ms** for 7-Zip (50.9% less time). This sum gives each case one run at its minimum time. It does not represent a concurrent batch or predict performance on a particular archive collection.
+The native worker had a lower minimum time in **all 18 cases** and was faster in 269 of 270 pairs. The sum of the case minima was **3,565.67 ms** for the worker and **11,489.92 ms** for 7-Zip (69.0% less time). This sum gives each case one run at its minimum time. It does not represent a concurrent batch or predict performance on a particular archive collection.
 
 [Raw paired measurements (CSV)](worker-vs-7z-300m-v1.5.11.csv) · [Benchmark source](../benchmarks/scenarios/worker_300m.py)
 
 | Format | Worker ms | 7-Zip total ms | Process ms | Sync ms | Time ratio | Worker RSS MiB | 7-Zip RSS MiB | Worker faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7z split | 186.61 | 302.30 | 199.57 | 95.49 | 0.617 | 125.60 | 458.45 | 5/11 |
-| 7z non-solid | 158.40 | 346.67 | 246.20 | 95.91 | 0.457 | 69.46 | 308.13 | 11/11 |
-| 7z solid | 243.75 | 299.12 | 202.84 | 89.15 | 0.815 | 253.31 | 458.40 | 3/11 |
-| BZip2 | 2,483.52 | 2,827.12 | 2,743.08 | 83.33 | 0.878 | 64.11 | 12.72 | 11/11 |
-| Gzip | 80.04 | 287.11 | 196.96 | 89.60 | 0.279 | 16.47 | 8.29 | 11/11 |
-| RAR5 split | 175.79 | 838.08 | 733.40 | 95.12 | 0.210 | 75.82 | 40.58 | 11/11 |
-| RAR4 non-solid | 155.40 | 268.35 | 171.97 | 93.78 | 0.579 | 21.32 | 11.58 | 8/11 |
-| RAR4 solid | 552.74 | 699.20 | 603.85 | 94.22 | 0.791 | 21.98 | 12.32 | 2/11 |
-| RAR5 non-solid | 74.20 | 270.32 | 176.39 | 93.93 | 0.275 | 51.43 | 39.70 | 11/11 |
-| RAR5 solid | 189.76 | 808.26 | 711.41 | 93.24 | 0.235 | 51.23 | 40.56 | 11/11 |
-| TAR | 78.99 | 221.95 | 115.26 | 93.87 | 0.356 | 16.06 | 7.39 | 10/11 |
-| TBZ2 | 689.54 | 2,870.53 | 2,783.57 | 82.70 | 0.240 | 64.19 | 12.72 | 11/11 |
-| TGZ | 78.47 | 292.31 | 197.25 | 90.93 | 0.268 | 16.48 | 8.30 | 11/11 |
-| TXZ | 154.24 | 273.80 | 172.83 | 94.45 | 0.563 | 383.05 | 458.61 | 11/11 |
-| TZST | 102.56 | 246.89 | 158.96 | 87.47 | 0.415 | 18.40 | 9.89 | 11/11 |
-| XZ | 155.13 | 268.76 | 174.62 | 90.47 | 0.577 | 380.62 | 458.60 | 11/11 |
-| ZIP | 73.37 | 295.08 | 193.00 | 91.24 | 0.249 | 18.86 | 8.08 | 11/11 |
-| ZST | 100.53 | 256.69 | 160.19 | 92.26 | 0.392 | 18.44 | 9.88 | 11/11 |
+| 7z split | 176.55 | 283.01 | 195.90 | 87.11 | 0.624 | 253.64 | 458.45 | 15/15 |
+| 7z non-solid | 85.27 | 325.24 | 238.05 | 87.19 | 0.262 | 68.86 | 308.13 | 15/15 |
+| 7z solid | 177.50 | 289.81 | 196.86 | 88.04 | 0.612 | 253.43 | 458.40 | 15/15 |
+| BZip2 | 696.25 | 2,857.99 | 2,777.26 | 80.74 | 0.244 | 64.73 | 12.71 | 15/15 |
+| Gzip | 75.47 | 286.98 | 189.74 | 90.17 | 0.263 | 16.95 | 8.29 | 15/15 |
+| RAR5 split | 117.05 | 813.48 | 727.68 | 83.49 | 0.144 | 85.05 | 40.57 | 15/15 |
+| RAR4 non-solid | 80.23 | 257.37 | 167.38 | 88.46 | 0.312 | 21.69 | 11.55 | 15/15 |
+| RAR4 solid | 508.70 | 690.54 | 603.61 | 84.32 | 0.737 | 22.50 | 12.32 | 15/15 |
+| RAR5 non-solid | 77.39 | 267.54 | 170.95 | 84.76 | 0.289 | 51.54 | 39.70 | 15/15 |
+| RAR5 solid | 160.50 | 797.42 | 707.96 | 84.82 | 0.201 | 51.59 | 40.55 | 15/15 |
+| TAR | 74.16 | 198.47 | 104.95 | 87.43 | 0.374 | 16.66 | 7.39 | 15/15 |
+| TBZ2 | 687.68 | 2,874.71 | 2,791.79 | 82.07 | 0.239 | 64.74 | 12.71 | 15/15 |
+| TGZ | 74.88 | 277.13 | 189.49 | 80.87 | 0.270 | 16.94 | 8.30 | 15/15 |
+| TXZ | 150.82 | 254.08 | 165.03 | 80.34 | 0.594 | 384.64 | 458.60 | 15/15 |
+| TZST | 99.18 | 247.49 | 154.26 | 88.38 | 0.401 | 18.84 | 9.88 | 15/15 |
+| XZ | 153.92 | 256.84 | 169.54 | 85.90 | 0.599 | 382.17 | 458.60 | 15/15 |
+| ZIP | 74.12 | 268.23 | 182.23 | 86.00 | 0.276 | 19.06 | 8.08 | 15/15 |
+| ZST | 95.98 | 243.57 | 153.77 | 88.05 | 0.394 | 19.12 | 9.88 | 14/15 |
 
-The worker was faster in only 5 of 11 pairs for split 7z, 3 for solid 7z and 2 for solid RAR4. On solid RAR4, the first two runs took about 553 ms each and the next nine took 2,664–2,770 ms. BZip2 and TBZ2 carried identical bytes, yet the worker minima were 2,484 and 690 ms. Cases ran at different times, so this run cannot isolate a codec or version effect.
+BZip2 and TBZ2 contain the same compressed data. With the cases shuffled each round, the worker minima were **696.25 ms** and **687.68 ms** respectively. The gap was 1.2% relative to TBZ2. The final column counts individual pairs in which the worker was faster.
 
-Each time and memory column reports its own minimum over 11 runs. For memory, take the highest sampled resident set size (RSS) in each run and then the lowest of those 11 peaks. Divide the worker minimum by the corresponding 7-Zip minimum for each ratio. Compute the 7-Zip total **per run** before taking the minimum. The lowest process time, sync time and peak RSS can come from different runs, so adding the two time minima can understate the fastest actual total.
+Each time and memory column reports its own minimum over 15 runs. For memory, take the highest sampled resident set size (RSS) in each run and then the lowest of those 15 peaks. Divide the worker minimum by the corresponding 7-Zip minimum for each ratio. Compute the 7-Zip total **per run** before taking the minimum. The lowest process time, sync time and peak RSS can come from different runs, so adding the two time minima can understate the fastest actual total.
 
 ## What the timer covers
 
-1. Each case used a fresh worker process. After the ready message, the harness sent 11 extraction requests to that process. It timed each request from just before sending it until the worker returned the result, including file writeback and directory synchronization. The worker received an archive descriptor directly. CLI discovery, Watch and worker startup are outside this measurement.
+1. Each case had its own worker process. After its ready message, the harness reused that process once per round. It timed each request from just before sending it until the worker returned the result, including file writeback and directory synchronization. The worker received an archive descriptor directly. CLI discovery, Watch and worker startup are outside this measurement.
 2. Each reference run started a new `7z.exe x -y -bd -bso0` process. Timing began before launch. After a successful exit, the harness reopened the output files and used `NtFlushBuffersFileEx` with `FLUSH_FLAGS_NO_SYNC` for file writeback, falling back to `FlushFileBuffers` when unsupported. It then called `FlushFileBuffers` on the output parent, root and subdirectories, following the worker's synchronization policy. The total includes reopening files and these extra calls. Power-loss survival was not tested.
-3. Both sides extracted the same archive into separate empty directories. Cases ran in sorted CSV case-key order. The worker ran first in the first pair. The starting side alternated between pairs and between cases. There were no warmups or cache resets. All runs were retained. Fixture creation, output checks and cleanup were outside the timers.
-4. The harness sampled the target process's working set every 20 ms. Each run contributed its highest observed sample. Python and the system file cache were excluded. Brief peaks may be missed.
-5. All 396 extractions reported success and matched the expected file counts and byte totals. Compressed TAR cases stopped after the outer layer, producing one 314,575,360-byte TAR. Other cases produced two files totaling 314,572,800 bytes. The benchmark did not compare contents byte by byte.
+3. Each of the 15 rounds covered all 18 cases once. We initialized Python 3.10.11’s `random.Random(20270101)` once. Each round shuffled a fresh copy of the sorted case keys with that generator. For each case the two tools ran consecutively on the same archive in separate empty directories. In round 1 the worker went first for even zero-based indices in the sorted list. Each case switched its starting tool every round, giving each tool nine first turns per round. Only one extraction ran at a time. There were no warmups or cache resets. All measurements were retained. Fixture creation, output checks and cleanup were outside the timers.
+4. The harness sampled the target process's working set every 20 ms. Each run contributed its highest observed sample. Python and the system file cache were excluded. Brief peaks may be missed. The worker RSS covers only the active worker. Other idle workers are excluded.
+5. All 540 extractions reported success and matched the expected file counts and byte totals. Compressed TAR cases stopped after the outer layer, producing one 314,575,360-byte TAR. Other cases produced two files totaling 314,572,800 bytes. The benchmark did not compare contents byte by byte.
 
 ## Inputs and environment
 
@@ -49,9 +49,9 @@ Each time and memory column reports its own minimum over 11 runs. For memory, ta
 
 | Format | Method and options | Volumes | Archive bytes | % of payload |
 | --- | ---: | ---: | ---: | ---: |
-| 7z split | LZMA2 · `-v16m` | 10 | 157,320,673 | 50.01% |
-| 7z solid | LZMA2 · `-ms=on` | 1 | 157,320,673 | 50.01% |
-| 7z non-solid | LZMA2 · `-ms=off` | 1 | 157,319,998 | 50.01% |
+| 7z split | LZMA2 · `-v16m` | 10 | 157,320,671 | 50.01% |
+| 7z solid | LZMA2 · `-ms=on` | 1 | 157,320,671 | 50.01% |
+| 7z non-solid | LZMA2 · `-ms=off` | 1 | 157,319,995 | 50.01% |
 | ZIP | Deflate / Store | 1 | 157,703,555 | 50.13% |
 | RAR5 split | RAR5 · `-v16m` | 10 | 157,594,577 | 50.10% |
 | RAR5 solid | RAR5 · `-ma5 -s` | 1 | 157,592,751 | 50.10% |
@@ -59,10 +59,10 @@ Each time and memory column reports its own minimum over 11 runs. For memory, ta
 | RAR4 solid | RAR4 · `-ma4 -s` | 1 | 157,769,630 | 50.15% |
 | RAR4 non-solid | RAR4 · `-ma4 -s-` | 1 | 157,365,992 | 50.03% |
 | TAR | TAR | 1 | 314,575,360 | 100.00% |
-| Gzip / TGZ | TAR + Deflate | 1 | 157,773,334 | 50.15% |
-| BZip2 / TBZ2 | TAR + BZip2 | 1 | 158,006,017 | 50.23% |
-| XZ / TXZ | TAR + LZMA2 | 1 | 157,321,260 | 50.01% |
-| ZST / TZST | TAR + Zstandard · `-3` | 1 | 157,305,942 | 50.01% |
+| Gzip / TGZ | TAR + Deflate | 1 | 157,773,340 | 50.15% |
+| BZip2 / TBZ2 | TAR + BZip2 | 1 | 158,006,005 | 50.23% |
+| XZ / TXZ | TAR + LZMA2 | 1 | 157,321,248 | 50.01% |
+| ZST / TZST | TAR + Zstandard · `-3` | 1 | 157,305,941 | 50.01% |
 
 Archive sizes sum all volumes. Percentages use the 300 MiB payload as denominator. TGZ, TBZ2, TXZ and TZST are copies of the corresponding compressed TAR streams, so these pairs share data and codecs.
 
@@ -77,7 +77,7 @@ uv run --locked --extra test python -m benchmarks worker format-matrix `
   --paired-7z --worker .cache/native/x64/release/sevenzip_bridge/Release/sunpack_sevenzip_worker.exe `
   --formats 7z-split,7z,bz2,gz,rar-split,rar4,rar,tar,tbz2,tgz,txz,tzst,xz,zip,zst `
   --small-files 8 --large-files 2 --large-file-mib 150 `
-  --runs 11 --warmups 0 --sample-ms 20 --rebuild-corpus
+  --runs 15 --shuffle-seed 20270101 --warmups 0 --sample-ms 20 --rebuild-corpus
 ```
 
-The run writes `benchmarks/results/worker-300m/<run>/result.json`. Join `rows` and `stock_7z_rows` by `case` and `run`. The CSV numbers rounds from 1 and uses `worker_first=1` when the worker ran first. Use `seconds × 1000` and `peak_rss_mib` for each side. On the 7-Zip side, `seconds` already includes `sync_seconds`. Check that all 18 cases are present and every reference row is comparable.
+The run writes `benchmarks/results/worker-300m/<run>/result.json`. Join `rows` and `stock_7z_rows` by `case` and `run`. The CSV follows execution order. Both `round` and `position` within a round start at 1. It uses `worker_first=1` when the worker ran first. Use `seconds × 1000` and `peak_rss_mib` for each side. On the 7-Zip side, `seconds` already includes `sync_seconds`. Check that all 18 cases are present and every reference row is comparable.

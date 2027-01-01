@@ -232,30 +232,30 @@ Acceptance tests:
 
 ### Reproducible worker vs. 7-Zip benchmark
 
-**SunPack v1.5.11** recorded a shorter minimum extraction time than **7-Zip 26.07** in all 18 cases. The table shows the lowest elapsed time including output synchronization and the lowest sampled peak RSS across 11 runs per case (300 MiB, x64, 2027-01-01).
+**SunPack v1.5.11** recorded a shorter minimum extraction time than **7-Zip 26.07** in all 18 cases. The table shows the lowest elapsed time including output synchronization and the lowest sampled peak RSS across 15 shuffled rounds (300 MiB, x64, 2027-01-01).
 
-[Method and reproduction](docs/benchmark_worker_vs_7z_300m.md) · [All 198 pairs (CSV)](docs/worker-vs-7z-300m-v1.5.11.csv)
+[Method and reproduction](docs/benchmark_worker_vs_7z_300m.md) · [All 270 pairs (CSV)](docs/worker-vs-7z-300m-v1.5.11.csv)
 
 | Format | Worker ms | 7-Zip ms | Time ratio | Worker RSS MiB | 7-Zip RSS MiB | RSS ratio |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7z split | 186.61 | 302.30 | 0.617 | 125.60 | 458.45 | 0.274 |
-| 7z non-solid | 158.40 | 346.67 | 0.457 | 69.46 | 308.13 | 0.225 |
-| 7z solid | 243.75 | 299.12 | 0.815 | 253.31 | 458.40 | 0.553 |
-| BZip2 | 2,483.52 | 2,827.12 | 0.878 | 64.11 | 12.72 | 5.039 |
-| Gzip | 80.04 | 287.11 | 0.279 | 16.47 | 8.29 | 1.986 |
-| RAR5 split | 175.79 | 838.08 | 0.210 | 75.82 | 40.58 | 1.868 |
-| RAR4 non-solid | 155.40 | 268.35 | 0.579 | 21.32 | 11.58 | 1.841 |
-| RAR4 solid | 552.74 | 699.20 | 0.791 | 21.98 | 12.32 | 1.784 |
-| RAR5 non-solid | 74.20 | 270.32 | 0.275 | 51.43 | 39.70 | 1.296 |
-| RAR5 solid | 189.76 | 808.26 | 0.235 | 51.23 | 40.56 | 1.263 |
-| TAR | 78.99 | 221.95 | 0.356 | 16.06 | 7.39 | 2.173 |
-| TBZ2 | 689.54 | 2,870.53 | 0.240 | 64.19 | 12.72 | 5.047 |
-| TGZ | 78.47 | 292.31 | 0.268 | 16.48 | 8.30 | 1.984 |
-| TXZ | 154.24 | 273.80 | 0.563 | 383.05 | 458.61 | 0.835 |
-| TZST | 102.56 | 246.89 | 0.415 | 18.40 | 9.89 | 1.861 |
-| XZ | 155.13 | 268.76 | 0.577 | 380.62 | 458.60 | 0.830 |
-| ZIP | 73.37 | 295.08 | 0.249 | 18.86 | 8.08 | 2.334 |
-| ZST | 100.53 | 256.69 | 0.392 | 18.44 | 9.88 | 1.866 |
+| 7z split | 176.55 | 283.01 | 0.624 | 253.64 | 458.45 | 0.553 |
+| 7z non-solid | 85.27 | 325.24 | 0.262 | 68.86 | 308.13 | 0.223 |
+| 7z solid | 177.50 | 289.81 | 0.612 | 253.43 | 458.40 | 0.553 |
+| BZip2 | 696.25 | 2,857.99 | 0.244 | 64.73 | 12.71 | 5.091 |
+| Gzip | 75.47 | 286.98 | 0.263 | 16.95 | 8.29 | 2.044 |
+| RAR5 split | 117.05 | 813.48 | 0.144 | 85.05 | 40.57 | 2.096 |
+| RAR4 non-solid | 80.23 | 257.37 | 0.312 | 21.69 | 11.55 | 1.878 |
+| RAR4 solid | 508.70 | 690.54 | 0.737 | 22.50 | 12.32 | 1.826 |
+| RAR5 non-solid | 77.39 | 267.54 | 0.289 | 51.54 | 39.70 | 1.298 |
+| RAR5 solid | 160.50 | 797.42 | 0.201 | 51.59 | 40.55 | 1.272 |
+| TAR | 74.16 | 198.47 | 0.374 | 16.66 | 7.39 | 2.254 |
+| TBZ2 | 687.68 | 2,874.71 | 0.239 | 64.74 | 12.71 | 5.093 |
+| TGZ | 74.88 | 277.13 | 0.270 | 16.94 | 8.30 | 2.042 |
+| TXZ | 150.82 | 254.08 | 0.594 | 384.64 | 458.60 | 0.839 |
+| TZST | 99.18 | 247.49 | 0.401 | 18.84 | 9.88 | 1.908 |
+| XZ | 153.92 | 256.84 | 0.599 | 382.17 | 458.60 | 0.833 |
+| ZIP | 74.12 | 268.23 | 0.276 | 19.06 | 8.08 | 2.360 |
+| ZST | 95.98 | 243.57 | 0.394 | 19.12 | 9.88 | 1.936 |
 
 ---
 
