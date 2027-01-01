@@ -10,7 +10,7 @@ import zlib
 from pathlib import Path
 from typing import Any, Callable
 ROOT = Path(__file__).resolve().parents[2]
-SEVEN_ZIP = ROOT / "tools/7z.exe"
+SEVEN_ZIP = Path(os.environ.get("SUNPACK_BENCHMARK_7Z") or ROOT / "tools/7z.exe").resolve()
 RAR = ROOT / "tools/winrar/Rar.exe"
 ZSTD = ROOT / "tools/zstd/zstd.exe"
 SUPPORTED = ("zip", "7z", "rar", "gz", "bz2", "xz", "zst", "tar", "tgz", "tbz2", "txz", "tzst")
@@ -274,7 +274,7 @@ def create_corpus(
 
 def _cache_key(small_files: int, large_files: int, large_file_mib: int) -> str:
     tool_fingerprints = []
-    for tool in (SEVEN_ZIP, RAR, ZSTD):
+    for tool in (SEVEN_ZIP, SEVEN_ZIP.with_suffix(".dll"), RAR, ZSTD):
         stat = tool.stat() if tool.exists() else None
         tool_fingerprints.append((tool.name, stat.st_size if stat else 0, stat.st_mtime_ns if stat else 0))
     payload = {

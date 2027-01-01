@@ -1,154 +1,83 @@
-# 可复现的 worker 与 7-Zip 对比测试
+# SunPack v1.5.11 原生 worker 与 7-Zip 26.07 解压对比
 
 **简体中文** | [English](../benchmark_worker_vs_7z_300m.md) | [繁體中文](../zh-TW/benchmark_worker_vs_7z_300m.md) | [日本語](../ja/benchmark_worker_vs_7z_300m.md) | [한국어](../ko/benchmark_worker_vs_7z_300m.md)
 
-本文是根目录 README 简表对应的详细测试记录，说明 SunPack 原生 worker
-与配套命令行 `7z.exe` 在所有生成格式上的端到端对比方法。
+## 计入写回和同步后的结果
 
-## 软件和机器
+18 项中有 **15 项**的 worker 耗时中位数更低。逐组比较，worker 在 198 组中有 171 组更快。将每项的耗时中位数各计一次，worker 合计 **9,731.33 ms**，7-Zip 合计 **12,468.61 ms**，worker 少用 **22.0%**。这个合计受各样本自身耗时影响，不能用来估算并发批次或日常归档的总耗时。
 
-测试软件身份：
+[逐组数据（CSV）](../worker-vs-7z-300m-v1.5.11.csv) · [基准脚本](../../benchmarks/scenarios/worker_300m.py)
 
-| 组件            | 值                                                                            |
-| --------------- | ----------------------------------------------------------------------------- |
-| SunPack         | v0.7.9                                                                        |
-| 仓库 HEAD       | `b9fdfa6d`                                                                    |
-| worker 源码     | commit `b9fdfa6d` |
-| BZip2 并行宽度  | 最多 4 个 lane：调用线程加最多 3 个 worker 线程                               |
-| worker 二进制   | `.cache/native/x64/release/sevenzip_bridge/Release/sunpack_sevenzip_worker.exe`       |
-| 7-Zip CLI       | 7-Zip 26.03 (x64)，`tools/7z.exe`                                             |
-| 7-Zip SHA-256   | `6ee3c0ed0b27663c1b948ae85a7c0bb073aed1498983182f3f0df1f6a8c30b2f`            |
-| worker SHA-256  | `03b96534876d1e847abf9f00dd73b120880a39a7959889964943e0bec6b56bc4`            |
-| 测试日期 / JSON | 2026-10-03；`benchmarks/results/worker-vs-7z-300m-v0.7.9-b9fdfa6-rss-20261003.json` |
+| 格式 | Worker (ms) | 7-Zip 总计 (ms) | 进程 (ms) | 同步 (ms) | 耗时比 | Worker 峰值 RSS (MiB) | 7-Zip 峰值 RSS (MiB) | Worker 更快的组数 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7z 分卷 | 493.83 | 348.36 | 210.76 | 133.20 | 1.418 | 254.04 | 458.45 | 5/11 |
+| 7z 非固实 | 210.21 | 408.75 | 251.97 | 156.54 | 0.514 | 82.50 | 308.13 | 11/11 |
+| 7z 固实 | 493.32 | 321.89 | 210.79 | 117.96 | 1.533 | 257.24 | 458.41 | 3/11 |
+| BZip2 | 2,526.31 | 2,861.23 | 2,769.98 | 90.96 | 0.883 | 64.19 | 12.73 | 11/11 |
+| Gzip | 147.46 | 355.79 | 205.00 | 151.06 | 0.414 | 16.59 | 8.30 | 11/11 |
+| RAR5 分卷 | 464.17 | 865.45 | 741.73 | 117.70 | 0.536 | 85.23 | 40.59 | 11/11 |
+| RAR4 非固实 | 250.51 | 338.28 | 187.07 | 150.22 | 0.741 | 25.35 | 11.59 | 8/11 |
+| RAR4 固实 | 2,732.70 | 723.49 | 610.76 | 98.98 | 3.777 | 22.08 | 12.34 | 2/11 |
+| RAR5 非固实 | 174.23 | 314.51 | 185.13 | 126.21 | 0.554 | 51.68 | 39.70 | 11/11 |
+| RAR5 固实 | 448.11 | 831.19 | 726.88 | 100.37 | 0.539 | 51.79 | 40.57 | 11/11 |
+| TAR | 153.50 | 287.16 | 126.58 | 158.00 | 0.535 | 20.05 | 7.39 | 10/11 |
+| TBZ2 | 699.14 | 2,889.51 | 2,805.47 | 84.92 | 0.242 | 64.29 | 12.73 | 11/11 |
+| TGZ | 141.13 | 345.81 | 205.97 | 142.76 | 0.408 | 16.62 | 8.30 | 11/11 |
+| TXZ | 216.53 | 326.83 | 178.77 | 147.92 | 0.663 | 384.16 | 458.61 | 11/11 |
+| TZST | 105.39 | 301.95 | 165.21 | 142.99 | 0.349 | 18.52 | 9.89 | 11/11 |
+| XZ | 215.80 | 288.87 | 177.55 | 110.09 | 0.747 | 384.17 | 458.61 | 11/11 |
+| ZIP | 152.63 | 354.09 | 198.91 | 150.72 | 0.431 | 19.01 | 8.09 | 11/11 |
+| ZST | 106.37 | 305.44 | 168.03 | 145.25 | 0.348 | 18.56 | 9.89 | 11/11 |
 
-测试机器：
+worker 在 7z 分卷、7z 固实和 RAR4 固实三项中较慢。RAR4 固实的前两轮约为 553 ms，后九轮为 2,664–2,770 ms。BZip2 与 TBZ2 的压缩流完全相同，worker 耗时中位数却分别为 2,526 和 699 ms。不同项目在不同时间段运行，本轮无法单独确定编解码器或版本对耗时的影响。
 
-| 属性             | 值                                                                                     |
-| ---------------- | -------------------------------------------------------------------------------------- |
-| 操作系统         | Windows 11，x64，build 26200                                              |
-| 电脑             | MSI Vector GP78HX 13VI                                                                 |
-| CPU              | 13th Gen Intel Core i9-13980HX，24 个物理核心 / 32 个逻辑处理器                        |
-| 内存             | 31.77 GiB                                                                              |
-| benchmark 所在盘 | `C:` NTFS，Samsung NVMe MZVL21T0HCLR-00B00，总容量 934.47 GiB，采集时约剩余 271.36 GiB |
+耗时和采样峰值 RSS 均取 11 次测量的中位数。耗时比为 worker 耗时除以 7-Zip 总耗时。表中的“进程”和“同步”两列拆分了 7-Zip 的耗时。每轮先算总耗时，再取中位数，因此两列中位数相加可能与总计不同。
 
-复现脚本也会在 JSON 中记录机器清单、当前电源计划、二进制 hash 和
-7-Zip 版本。
+## 计时与核对方法
 
-## corpus 和压缩包特征
+1. 每项启动一个新 worker，等它就绪后复用同一进程解压 11 次。每次从准备发送任务开始计时，到收到结果为止，包含文件写回和目录同步。脚本直接提供归档描述，不计 worker 启动、CLI 发现归档或 Watch 调度。
+2. 对照组每次都在启动 `7z.exe x -y -bd -bso0` 前开始计时。进程成功退出后，脚本重新打开各输出文件，像 worker 一样调用 `NtFlushBuffersFileEx`（`FLUSH_FLAGS_NO_SYNC`）写回文件，不支持时改用 `FlushFileBuffers`。再对输出目录的父目录、输出目录和各级子目录调用 `FlushFileBuffers`，完成后停表。因此 7-Zip 总耗时包括重新打开文件和补做同步的开销。实验未验证断电后的持久性。
+3. 两边使用同一份归档，分别写入独立的空目录。按 CSV 的 `case` 键排序执行，第一项第一组由 worker 先跑，组间轮换先后顺序，相邻两项的起始方也对调。无预热，不清空系统缓存，保留所有轮次。样本生成、输出核对和清理不计时。
+4. 每 20 ms 采样一次目标进程的常驻内存（RSS），取每轮观测到的最高值。统计不含 Python 和系统文件缓存，采样间隔内的瞬时峰值可能漏记。
+5. 396 次解压均成功，文件数和总字节数符合预期。压缩 TAR 只解开外层，输出一个 314,575,360 字节的 TAR，其中元数据和填充占 2,560 字节。其他项目输出两个文件，共 314,572,800 字节。本基准未逐字节比对内容。
 
-测试使用 `few_large` corpus，未压缩 payload 为 314,572,800 bytes（300 MiB），
-恰好包含两个成员：
+## 测试环境和样本
 
-- 一个确定性的 150 MiB 文件，内容为重复的 `sunpack-benchmark\n` 文本；
-- 一个使用固定种子 `20260729` 生成的确定性 150 MiB 随机文件。
+- 2027-01-01，Windows 11 x64 build 26200，MSI Vector GP78HX 13VI，Core i9-13980HX（24 核、32 线程），31.77 GiB 内存，平衡电源计划。输入和输出均在 C 盘 NTFS，使用 Samsung MZVL21T0HCLR-00B00 NVMe SSD。持续写入和磁盘剩余空间可能影响耗时。
+- 本地 x64 Release worker 使用 [v1.5.11 源码](https://github.com/Qinjingxue/Sunpack/tree/v1.5.11)，关闭 `SUP7Z_DEBUG`。同一套官方 [7-Zip 26.07 x64](https://github.com/ip7z/7zip/releases/tag/26.07) 程序和 DLL 负责生成 7z、ZIP、TAR、Gzip、BZip2、XZ，读取归档属性并执行全部对照解压。RAR4/5 由 RAR 6.22 生成，Zstandard 由 zstd 1.5.7 以级别 3 压缩 TAR 生成。
+- 重新生成的 `few_large` 样本包含两个 150 MiB 文件。一个按 1 MiB 分块重复 `sunpack-benchmark\n`，另一个使用种子 `20260729` 生成伪随机数据。生成器先用同一随机序列生成 8 个 1 KiB 小文件，这些小文件不进入测试归档。样本不含加密、载体、嵌套归档或缺卷。
 
-输入因此一半是高度可压缩数据，一半是不可压缩数据。没有加密、载体数据、
-嵌套归档或缺失分卷。corpus builder 使用 `small_files=8`、`large_files=2`、
-`large_file_mib=150`；`few_large` 归档只包含两个大文件。
+| 格式 | 方法与参数 | 卷数 | 归档字节数 | 占原始数据比例 |
+| --- | ---: | ---: | ---: | ---: |
+| 7z 分卷 | LZMA2 · `-v16m` | 10 | 157,320,673 | 50.01% |
+| 7z 固实 | LZMA2 · `-ms=on` | 1 | 157,320,673 | 50.01% |
+| 7z 非固实 | LZMA2 · `-ms=off` | 1 | 157,319,998 | 50.01% |
+| ZIP | Deflate / Store | 1 | 157,703,555 | 50.13% |
+| RAR5 分卷 | RAR5 · `-v16m` | 10 | 157,594,577 | 50.10% |
+| RAR5 固实 | RAR5 · `-ma5 -s` | 1 | 157,592,751 | 50.10% |
+| RAR5 非固实 | RAR5 · `-ma5 -s-` | 1 | 157,295,918 | 50.00% |
+| RAR4 固实 | RAR4 · `-ma4 -s` | 1 | 157,769,630 | 50.15% |
+| RAR4 非固实 | RAR4 · `-ma4 -s-` | 1 | 157,365,992 | 50.03% |
+| TAR | TAR | 1 | 314,575,360 | 100.00% |
+| Gzip / TGZ | TAR + Deflate | 1 | 157,773,334 | 50.15% |
+| BZip2 / TBZ2 | TAR + BZip2 | 1 | 158,006,017 | 50.23% |
+| XZ / TXZ | TAR + LZMA2 | 1 | 157,321,260 | 50.01% |
+| ZST / TZST | TAR + Zstandard · `-3` | 1 | 157,305,942 | 50.01% |
 
-| case             | 压缩方法和构造             | solid / 分卷布局         | 归档大小和比例                                           |
-| ---------------- | -------------------------- | ------------------------ | -------------------------------------------------------- |
-| 7z split         | LZMA2，7-Zip 默认          | 默认 solid 行为，`-v16m` | 10 卷；总计 157,320,673 bytes                            |
-| 7z solid         | LZMA2，`-ms=on`            | solid，单卷              | 157,320,673 bytes；占 payload 50.01%；payload/归档 2.00x |
-| 7z non-solid     | LZMA2，`-ms=off`           | 非 solid，单卷           | 157,319,998 bytes；50.01%；2.00x                         |
-| ZIP              | Deflate，7-Zip 默认        | 单个 ZIP                 | 157,703,555 bytes；50.13%；1.99x                         |
-| RAR5 split       | RAR5 默认方法              | 默认 solid 行为，`-v16m` | 10 卷；总计 157,594,577 bytes                            |
-| RAR5 solid       | RAR5 默认方法，`-s`        | solid，单卷              | 157,592,751 bytes；50.10%；2.00x                         |
-| RAR5 non-solid   | RAR5 默认方法，`-s-`       | 非 solid，单卷           | 157,295,918 bytes；50.00%；2.00x                         |
-| RAR4 solid       | RAR4 默认方法，`-ma4 -s`   | solid，单卷              | 157,769,630 bytes；50.15%；1.99x                         |
-| RAR4 non-solid   | RAR4 默认方法，`-ma4 -s-`  | 非 solid，单卷           | 157,365,992 bytes；50.03%；2.00x                         |
-| TAR              | 无压缩                     | 单个 TAR                 | 314,575,360 bytes；TAR 元数据/padding 增加 2,560 bytes   |
-| Gzip / TGZ       | TAR 外层 Deflate           | 压缩流字节相同           | 157,773,338 bytes；50.15%；1.99x                         |
-| BZip2 / TBZ2     | TAR 外层 BZip2             | 压缩流字节相同           | 158,006,027 bytes；50.23%；1.99x                         |
-| XZ / TXZ         | TAR 外层 LZMA2             | 压缩流字节相同           | 157,321,248 bytes；50.01%；2.00x                         |
-| Zstandard / TZST | TAR 外层 Zstandard level 3 | 压缩流字节相同           | 157,305,941 bytes；50.01%；2.00x                         |
+归档大小为所有卷的字节数之和，百分比以原始 300 MiB 为分母。TGZ、TBZ2、TXZ、TZST 分别是对应压缩 TAR 的同字节副本，因此表中有四对项目使用相同的压缩流。
 
-表中的百分比是 `归档 bytes / 300 MiB payload`，第二个比例是
-`payload bytes / 归档 bytes`。分卷归档大小为 `archive_catalog.archive_bytes_total`
-记录的所有卷大小之和。
+## 复现步骤
 
-7z、ZIP、TAR 和 TAR codec 样本由 7-Zip 生成，RAR4/RAR5 由 `Rar.exe` 生成，
-Zstandard 由 `zstd.exe -3` 生成。`tgz`、`tbz2`、`txz` 和 `tzst` 是对应
-压缩 TAR 的字节相同副本。
-
-## 测量方法
-
-- 每个 case 测量 5 次，不使用 warmup；
-- 每个 case 使用一个持久 native worker，5 次测量复用同一进程；
-- 每次 `7z.exe` 参考测试都启动新进程，包含进程启动时间；
-- 关闭 worker 诊断字段和预取；
-- 两种实现使用同一个生成归档；
-- 表格中的耗时为每个 case 的 wall time 中位数，单位为毫秒；
-- 每 20 ms 对 native worker 和 `7z.exe` 的进程树采样一次常驻集大小（RSS）。
-  每次运行记录采样到的峰值，表格展示每个 case 的 5 次峰值中位数，单位为 MiB。
-  RSS 只统计 worker/7-Zip 及其子进程，不含 Python benchmark 主进程。短于采样间隔
-  的瞬时峰值可能不会被捕获。
-
-这是端到端测量，不是纯 decoder 微基准：保留产品执行方式，命令行参考也包含进程启动时间。18 个 worker case 与 18 个 `7z.exe` case 均成功，输出正确。全矩阵 TBZ2 worker 用时呈双峰分布（1,560 至 6,405 ms），因此表中 TBZ2 行采用独立五次配对复测，报告位于 `benchmarks/results/worker-vs-7z-300m-v0.7.9-b9fdfa6-tbz2-confirm-20261003.json`。TAR 元数据解释了输出比两个原始成员多出的 2,560 bytes。
-
-## 结果
-
-### 耗时和峰值 RSS（每 case 中位数）
-
-先并列展示 worker 的耗时和 RSS，再展示 `7z.exe` 的对应数据。耗时比和 RSS
-比均为 worker 除以 7-Zip；小于 1 表示该项 worker 更低。
-
-| 格式 / 变体        | Worker 耗时（ms） | `7z.exe` 耗时（ms） | 耗时比   | Worker 峰值 RSS（MiB） | `7z.exe` 峰值 RSS（MiB） | RSS 比 |
-| -------------- | :------------ | :-------------- | :---- | :----------------- | :------------------- | :---- |
-| 7z split       | 141.886       | 203.605         | 0.697 | 476.199            | 458.379              | 1.039 |
-| 7z non-solid   | 188.029       | 250.020         | 0.752 | 324.137            | 308.047              | 1.052 |
-| 7z solid       | 142.802       | 204.641         | 0.698 | 475.652            | 458.309              | 1.038 |
-| BZip2          | 1,670.859     | 2,914.191       | 0.573 | 43.289             | 12.625               | 3.429 |
-| Gzip           | 81.731        | 209.743         | 0.390 | 25.188             | 8.215                | 3.066 |
-| RAR5 split     | 172.453       | 768.066         | 0.225 | 54.242             | 40.516               | 1.339 |
-| RAR4 non-solid | 80.926        | 185.464         | 0.436 | 27.488             | 11.598               | 2.370 |
-| RAR4 solid     | 539.789       | 652.330         | 0.827 | 28.211             | 12.348               | 2.285 |
-| RAR5 non-solid | 95.293        | 186.992         | 0.510 | 56.250             | 39.605               | 1.420 |
-| RAR5 solid     | 168.938       | 745.597         | 0.227 | 57.289             | 40.477               | 1.415 |
-| TAR            | 76.350        | 120.331         | 0.634 | 24.031             | 7.297                | 3.293 |
-| TBZ2           | 1,663.736     | 2,890.008       | 0.576 | 44.141             | 12.625               | 3.496 |
-| TGZ            | 84.974        | 213.233         | 0.399 | 25.215             | 8.219                | 3.068 |
-| TXZ            | 156.893       | 181.328         | 0.865 | 474.617            | 458.523              | 1.035 |
-| TZST           | 100.259       | 188.752         | 0.531 | 23.012             | 9.789                | 2.351 |
-| XZ             | 169.011       | 183.459         | 0.921 | 474.621            | 458.520              | 1.035 |
-| ZIP            | 76.254        | 198.892         | 0.383 | 25.289             | 7.984                | 3.167 |
-| ZST            | 104.599       | 181.936         | 0.575 | 23.039             | 9.789                | 2.354 |
-
-将独立 TBZ2 复测与其余 17 个全矩阵 case 合并后，各 case 耗时中位数之和为：
-worker 5,714.782 ms，`7z.exe` 10,478.588 ms（0.545x）。这不是一次串行运行。
-BZip2/TBZ2 worker 峰值约 43–44 MiB，`7z.exe` 约 12.6 MiB；solid 7z/XZ worker
-约 475 MiB，`7z.exe` 约 458 MiB。RSS 是采样到的每 case 峰值中位数，不跨格式求和。
-
-## 复现
-
-复现历史结果请使用 `b9fdfa6d` 源码及该提交构建的原生扩展和 worker。
-[当前基准入口](../../benchmarks/README.md)测量完整的 SunPack CLI 与 7-Zip。
+使用包含本文及配对选项的仓库版本，按[开发环境说明](development_setup.md)准备工具，执行 `.\scripts\setup_windows_dev.ps1 -BuildProfile release`。如要使用标签对应的二进制文件，将 `--worker` 指向 v1.5.11 x64 worker。配对选项在打标签后加入，请保留当前基准脚本。先确认下面命令列出的程序和 DLL 均为 26.07。如果工具目录仍是旧版，把环境变量指向另一个带配套 DLL 的 26.07 可执行文件。
 
 ```powershell
-git worktree add --detach ..\sunpack-benchmark-b9fdfa6d b9fdfa6d
-Set-Location ..\sunpack-benchmark-b9fdfa6d
-.\scripts\setup_windows_dev.ps1
-uv run python -m benchmarks extraction worker-vs-7z-300m `
-  --sunpack-version v0.7.9 `
-  --worker-source-commit b9fdfa6d `
-  --worker .cache/native/x64/release/sevenzip_bridge/Release/sunpack_sevenzip_worker.exe `
+$env:SUNPACK_BENCHMARK_7Z = (Resolve-Path .\tools\7z.exe).Path
+& $env:SUNPACK_BENCHMARK_7Z i | Select-Object -First 7
+uv run --locked --extra test python -m benchmarks worker format-matrix `
+  --paired-7z --worker .cache/native/x64/release/sevenzip_bridge/Release/sunpack_sevenzip_worker.exe `
+  --formats 7z-split,7z,bz2,gz,rar-split,rar4,rar,tar,tbz2,tgz,txz,tzst,xz,zip,zst `
   --small-files 8 --large-files 2 --large-file-mib 150 `
-  --runs 5 --warmups 0 `
-  --json-out benchmarks/results/worker-vs-7z-300m-v0.7.9-b9fdfa6-rss-20261003.json
+  --runs 11 --warmups 0 --sample-ms 20 --rebuild-corpus
 ```
 
-该检出目录也支持直接运行脚本：
-
-```powershell
-uv run python benchmarks/scenarios/worker_vs_7z_300m.py `
-  --sunpack-version v0.7.9 --worker-source-commit b9fdfa6d `
-  --worker .cache/native/x64/release/sevenzip_bridge/Release/sunpack_sevenzip_worker.exe `
-  --small-files 8 --large-files 2 `
-  --large-file-mib 150 --runs 5 --warmups 0 `
-  --json-out benchmarks/results/worker-vs-7z-300m-v0.7.9-b9fdfa6-rss-20261003.json
-```
-
-使用 `--metadata-only` 只生成 corpus 和 catalog，不执行解压；使用
-`--format zip --runs 1` 可做快速 smoke test。脚本会记录原始样本、7z `-slt`
-归档属性、分卷大小、压缩率、机器信息和耗时/RSS 中位数。RSS 每 20 ms
-从子进程采样，结果 JSON 保存每次测量的原始峰值。
+结果写入 `benchmarks/results/worker-300m/<run>/result.json`。按 `case` 和 `run` 配对 `rows` 与 `stock_7z_rows`。CSV 的轮次从 1 开始，`worker_first=1` 表示 worker 先运行。双方分别取 `seconds × 1000` 和 `peak_rss_mib`，7-Zip 的 `seconds` 已包含 `sync_seconds`。汇总前确认 18 项齐全，且所有对照行的 `comparable` 均为真。

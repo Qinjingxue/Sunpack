@@ -10,6 +10,7 @@ import statistics
 import struct
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 import psutil
 from benchmarks.harness.corpus import _cached_corpus, _run_7z, _run_rar, DEFAULT_CACHE_ROOT, SEVEN_ZIP
@@ -129,7 +130,7 @@ def stock_7z_skips():
     for name, codec in (('7z-zstd', '4F71101'), ('7z-lz4', '4F71104')):
         if not re.search(rf'^\s*\d+\s+\w*D\w*\s+0*{codec}\s', codecs, re.I | re.M):
             skips[name] = f'stock 7z.exe does not advertise 7z codec {codec}'
-    return skips
+    return skips, info.strip().splitlines()[0]
 
 
 def solid_cases(root, formats, payload_bytes, skipped):
@@ -217,12 +218,35 @@ def stock_seven_zip(item, output, sample_ms, seven_zip=SEVEN_ZIP):
             'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples)}
 
 
+@contextmanager
+def worker_session(worker, sample_ms):
+    proc = subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        ready = read_frame(proc.stdout)
+        if ready.get('type') != 'worker_ready': raise RuntimeError(f'Worker failed to start: {ready}')
+        process = psutil.Process(proc.pid)
+        sampler = ProcessSampler(sample_ms / 1000, processes=lambda: [process])
+        with sampler:
+            yield proc, sampler
+    finally:
+        if proc.poll() is None:
+            send(proc.stdin, {'worker_command':'shutdown'})
+            proc.stdin.close()
+            proc.wait()
+        proc.stdout.close()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--formats', default=','.join(FORMATS_300M))
     p.add_argument('--runs', type=int, default=3)
     p.add_argument('--warmups', type=int, default=1)
-    p.add_argument('--compare-7z', action='store_true', help='Also measure stock 7z.exe on the same archives.')
+    comparison = p.add_mutually_exclusive_group()
+    comparison.add_argument('--paired-7z', action='store_true',
+                            help='Alternate worker and 7z.exe runs and start a fresh worker per case.')
+    comparison.add_argument('--compare-7z', action='store_true', help='Also measure stock 7z.exe on the same archives.')
+    p.add_argument('--small-files', type=int, default=0,
+                   help='Generate this many 1 KiB files before the large files to reproduce the random stream.')
     p.add_argument('--large-files', type=int, default=2)
     p.add_argument('--large-file-mib', type=int, default=150)
     p.add_argument('--worker', type=Path)
@@ -236,10 +260,10 @@ def main(argv=None):
     args = p.parse_args(argv)
     requested = set(args.formats.split(','))
     if not requested or not requested.issubset(FORMATS_300M): p.error('unknown format')
-    if args.runs < 1 or args.warmups < 0 or args.large_files < 1 or args.large_file_mib < 1 or args.sample_ms <= 0: p.error('invalid run, fixture or sample settings')
+    if args.runs < 1 or args.warmups < 0 or args.small_files < 0 or args.large_files < 1 or args.large_file_mib < 1 or args.sample_ms <= 0: p.error('invalid run, fixture or sample settings')
     worker = args.worker or native_build_dir(Path(__file__).resolve().parents[2], args.arch, args.profile, 'sevenzip_bridge') / 'sunpack_sevenzip_worker.exe'
     with BenchmarkWorkspace('worker-300m', results_root=args.results_root, keep_workdir=args.keep_workdir) as ws:
-        corpus, skipped, cache = _cached_corpus(ws.corpus, cache_root=args.cache_root, small_files=0, large_files=args.large_files, large_file_mib=args.large_file_mib, rebuild=args.rebuild_corpus)
+        corpus, skipped, cache = _cached_corpus(ws.corpus, cache_root=args.cache_root, small_files=args.small_files, large_files=args.large_files, large_file_mib=args.large_file_mib, rebuild=args.rebuild_corpus)
         explicit_solid = {'7z', 'rar', 'rar4'}
         cases = {key:item for key,item in corpus.items()
                  if item['workload'] == 'few_large' and item['format'] in requested - explicit_solid}
@@ -249,19 +273,30 @@ def main(argv=None):
         cases.update(extras)
         cases.update(solid_cases(ws.corpus, requested, payload_bytes, skipped))
         if not cases: raise RuntimeError(f'No generated cases: {skipped}')
-        stock_skips = stock_7z_skips()
+        stock_skips, version = stock_7z_skips()
         catalog = {key: case_metadata(item, stock_skips.get(item['format'])) for key, item in cases.items()}
-        proc = subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        try:
-            ready = read_frame(proc.stdout)
-            if ready.get('type') != 'worker_ready': raise RuntimeError(f'Worker failed to start: {ready}')
-            process = psutil.Process(proc.pid)
-            sampler = ProcessSampler(args.sample_ms / 1000, processes=lambda: [process])
-            rows = []
-            with sampler:
-                for key, item in sorted(cases.items()):
+        rows, seven_zip_rows = [], []
+
+        def reference(key, item, run, worker_first=None):
+            output = ws.outputs / f'stock-7z-{key.replace(":", "-")}-{run}'
+            try:
+                baseline = stock_seven_zip(item, output, args.sample_ms)
+                if run >= 0:
+                    seven_zip_rows.append({'case': key, 'run': run, 'worker_first': worker_first, **baseline})
+            finally:
+                shutil.rmtree(output, ignore_errors=True)
+
+        ordered = sorted(cases.items())
+        groups = ([pair] for pair in ordered) if args.paired_7z else [ordered]
+        for case_index, group in enumerate(groups):
+            with worker_session(worker, args.sample_ms) as (proc, sampler):
+                for key, item in group:
                     archive = descriptor(item)
+                    paired = args.paired_7z and item['format'] not in stock_skips
                     for run in range(-args.warmups, args.runs):
+                        worker_first = (case_index + run) % 2 == 0
+                        if paired and not worker_first:
+                            reference(key, item, run, worker_first)
                         output = ws.outputs / (key.replace(':', '-') + '-' + str(run))
                         output.mkdir()
                         start_sample = len(sampler.samples)
@@ -288,27 +323,19 @@ def main(argv=None):
                                          'output':output_info, 'peak_rss_mib':max(s.rss_mib for s in samples)})
                             print(f'{key} round {run + 1}: {elapsed:.3f}s', flush=True)
                         shutil.rmtree(output)
-        finally:
-            if proc.poll() is None:
-                send(proc.stdin, {'worker_command':'shutdown'})
-                proc.stdin.close()
-                proc.wait()
-            proc.stdout.close()
-        seven_zip_rows = []
-        if args.compare_7z:
-            for key, item in sorted(cases.items()):
+                        if paired and worker_first:
+                            reference(key, item, run, worker_first)
+        if args.compare_7z or args.paired_7z:
+            for key, item in ordered:
                 if reason := stock_skips.get(item['format']):
                     seven_zip_rows.append({'case': key, 'skipped': reason})
-                    continue
-                for run in range(-args.warmups, args.runs):
-                    output = ws.outputs / f'stock-7z-{key.replace(":", "-")}-{run}'
-                    baseline = stock_seven_zip(item, output, args.sample_ms)
-                    if run >= 0:
-                        worker_row = next(row for row in rows if row['case'] == key and row['run'] == run)
-                        seven_zip_rows.append({'case': key, 'run': run, **baseline,
-                                               'comparable': baseline['exit_code'] == 0
-                                               and baseline['output']['bytes'] == worker_row['output']['bytes']})
-                    shutil.rmtree(output, ignore_errors=True)
+                elif args.compare_7z:
+                    for run in range(-args.warmups, args.runs):
+                        reference(key, item, run)
+            outputs = {(r['case'], r['run']): r['output'] for r in rows}
+            for row in seven_zip_rows:
+                if 'skipped' not in row:
+                    row['comparable'] = row['exit_code'] == 0 and row['output'] == outputs[row['case'], row['run']]
         revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         stat = worker.stat()
         report = {'boundary':'file writeback and directory sync included for both; worker reused, 7z startup included', 'platform':platform.platform(),
@@ -316,7 +343,7 @@ def main(argv=None):
                   'revision':revision.stdout.decode('ascii', 'replace').strip() if revision.returncode == 0 else None,
                   'worker_binary':{'path':str(worker.resolve()), 'size':stat.st_size, 'modified_ns':stat.st_mtime_ns}, 'catalog':catalog,
                   'options':vars(args), 'corpus_cache':cache, 'skipped':skipped, 'rows':rows,
-                  'stock_7z_rows': seven_zip_rows,
+                  'stock_7z': str(SEVEN_ZIP), 'stock_version': version, 'stock_7z_rows': seven_zip_rows,
                   'fixture':'deterministic alternating compressible/random 150 MiB files by default; ENC uses its own deterministic fixture and a known password',
                   'worker_format_support': {'zipx':'supported as ZIP', 'lz4':'native LZ4 handler', 'enc':'native ENC handler; known password passed directly'},
                   'sampling_note':'sampled worker peaks are lower bounds; compressed TAR streams extract one TAR layer',

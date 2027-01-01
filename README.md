@@ -232,44 +232,32 @@ Acceptance tests:
 
 ### Reproducible worker vs. 7-Zip benchmark
 
-Detailed machine identity, archive construction, compression methods, and
-reproduction instructions are in [the benchmark document](docs/benchmark_worker_vs_7z_300m.md).
-The latest four-thread IOCP experiment, including output flush timings, is documented in
-[the Gzip/ZIP concurrency report (Chinese)](docs/zh-CN/benchmark_worker_iocp_300m.md).
-The follow-up [full-format regression](docs/zh-CN/benchmark_worker_iocp_fullformats_300m.md)
-and [1/4/8 IOCP consumer comparison](docs/zh-CN/benchmark_worker_iocp_threads_300m.md)
-include paired timings and explicit output flushes.
-The [current 8-thread IOCP worker vs. concurrent 7z.exe retest](docs/zh-CN/benchmark_worker_iocp_vs_cli_300m.md)
-covers all 18 format/variant cases, a mixed queue, and targeted input/CPU diagnostics.
-The [subsequent parallelism optimization report](docs/zh-CN/benchmark_worker_parallel_300m.md)
-records retained CRC32/Open changes, administrator CPU sampling, and remaining gaps.
-These results use SunPack **v0.7.9** from repository commit `b9fdfa6d`, with the
-worker built from the same commit. The retest ran on 2026-10-03: 18 cases, five
-measured runs per case, and no warmups. Times and sampled process-tree peak RSS
-are per-case medians; RSS is in MiB. Worker time and memory are grouped together,
-followed by the same metrics for `7z.exe`. The raw full-matrix report is
-`benchmarks/results/worker-vs-7z-300m-v0.7.9-b9fdfa6-rss-20261003.json`.
+On 2027-01-01, the **SunPack v1.5.11** x64 worker (`279992fd`) had a lower median time than **7-Zip 26.07** in **15 of 18 cases**. The case medians sum to 9,731.33 ms and 12,468.61 ms respectively, a 22.0% reduction for this workload. This sum does not measure concurrent batch time.
 
-| Format / variant | Worker time (ms) | `7z.exe` time (ms) | Time ratio | Worker peak RSS (MiB) | `7z.exe` peak RSS (MiB) | RSS ratio |
-| ---------------- | :--------------- | :----------------- | :--------- | :-------------------- | :---------------------- | :-------- |
-| 7z split         | 141.886          | 203.605            | 0.697      | 476.199               | 458.379                 | 1.039     |
-| 7z non-solid     | 188.029          | 250.020            | 0.752      | 324.137               | 308.047                 | 1.052     |
-| 7z solid         | 142.802          | 204.641            | 0.698      | 475.652               | 458.309                 | 1.038     |
-| BZip2            | 1,670.859        | 2,914.191          | 0.573      | 43.289                | 12.625                  | 3.429     |
-| Gzip             | 81.731           | 209.743            | 0.390      | 25.188                | 8.215                   | 3.066     |
-| RAR5 split       | 172.453          | 768.066            | 0.225      | 54.242                | 40.516                  | 1.339     |
-| RAR4 non-solid   | 80.926           | 185.464            | 0.436      | 27.488                | 11.598                  | 2.370     |
-| RAR4 solid       | 539.789          | 652.330            | 0.827      | 28.211                | 12.348                  | 2.285     |
-| RAR5 non-solid   | 95.293           | 186.992            | 0.510      | 56.250                | 39.605                  | 1.420     |
-| RAR5 solid       | 168.938          | 745.597            | 0.227      | 57.289                | 40.477                  | 1.415     |
-| TAR              | 76.350           | 120.331            | 0.634      | 24.031                | 7.297                   | 3.293     |
-| TBZ2             | 1,663.736        | 2,890.008          | 0.576      | 44.141                | 12.625                  | 3.496     |
-| TGZ              | 84.974           | 213.233            | 0.399      | 25.215                | 8.219                   | 3.068     |
-| TXZ              | 156.893          | 181.328            | 0.865      | 474.617               | 458.523                 | 1.035     |
-| TZST             | 100.259          | 188.752            | 0.531      | 23.012                | 9.789                   | 2.351     |
-| XZ               | 169.011          | 183.459            | 0.921      | 474.621               | 458.520                 | 1.035     |
-| ZIP              | 76.254           | 198.892            | 0.383      | 25.289                | 7.984                   | 3.167     |
-| ZST              | 104.599          | 181.936            | 0.575      | 23.039                | 9.789                   | 2.354     |
+Each case used two 150 MiB files (300 MiB total). We measured 11 pairs per case, alternating the order without warmups. Timing includes file writeback and directory synchronization. The worker stayed running within each case. Each `7z.exe` run includes startup and the harness's post-exit sync. Times and sampled peak RSS are medians. Ratios divide the worker value by 7-Zip's.
+
+[Method and reproduction](docs/benchmark_worker_vs_7z_300m.md) · [All 198 pairs (CSV)](docs/worker-vs-7z-300m-v1.5.11.csv)
+
+| Format | Worker ms | 7-Zip ms | Time ratio | Worker RSS MiB | 7-Zip RSS MiB | RSS ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7z split | 493.83 | 348.36 | 1.418 | 254.04 | 458.45 | 0.554 |
+| 7z non-solid | 210.21 | 408.75 | 0.514 | 82.50 | 308.13 | 0.268 |
+| 7z solid | 493.32 | 321.89 | 1.533 | 257.24 | 458.41 | 0.561 |
+| BZip2 | 2,526.31 | 2,861.23 | 0.883 | 64.19 | 12.73 | 5.041 |
+| Gzip | 147.46 | 355.79 | 0.414 | 16.59 | 8.30 | 1.998 |
+| RAR5 split | 464.17 | 865.45 | 0.536 | 85.23 | 40.59 | 2.100 |
+| RAR4 non-solid | 250.51 | 338.28 | 0.741 | 25.35 | 11.59 | 2.187 |
+| RAR4 solid | 2,732.70 | 723.49 | 3.777 | 22.08 | 12.34 | 1.789 |
+| RAR5 non-solid | 174.23 | 314.51 | 0.554 | 51.68 | 39.70 | 1.302 |
+| RAR5 solid | 448.11 | 831.19 | 0.539 | 51.79 | 40.57 | 1.277 |
+| TAR | 153.50 | 287.16 | 0.535 | 20.05 | 7.39 | 2.712 |
+| TBZ2 | 699.14 | 2,889.51 | 0.242 | 64.29 | 12.73 | 5.052 |
+| TGZ | 141.13 | 345.81 | 0.408 | 16.62 | 8.30 | 2.001 |
+| TXZ | 216.53 | 326.83 | 0.663 | 384.16 | 458.61 | 0.838 |
+| TZST | 105.39 | 301.95 | 0.349 | 18.52 | 9.89 | 1.872 |
+| XZ | 215.80 | 288.87 | 0.747 | 384.17 | 458.61 | 0.838 |
+| ZIP | 152.63 | 354.09 | 0.431 | 19.01 | 8.09 | 2.351 |
+| ZST | 106.37 | 305.44 | 0.348 | 18.56 | 9.89 | 1.877 |
 
 ---
 

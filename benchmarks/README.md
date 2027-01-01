@@ -89,10 +89,21 @@ Java and the reference JAR. Missing optional generators are reported as skipped,
 `--sample FORMAT=PATH` accepts external formats. Watch requires permission to
 create its isolated temporary Broker service. The direct worker matrix measures
 the persistent worker separately, with explicit solid and non-solid 7z, RAR5
-and RAR4 variants. Use `--compare-7z` to run stock 7z.exe on supported cases.
-ENC and formats whose handler or codec is missing in stock 7z are skipped.
-Compressed TAR cases measure the first decompression layer. Process memory
-peaks are sampled lower bounds.
+and RAR4 variants. Compressed TAR cases measure the first decompression layer.
+Process memory peaks are sampled lower bounds.
+
+Use `--compare-7z` to run stock 7-Zip after all worker measurements, or
+`--paired-7z` to alternate the order within each pair and reuse one worker per
+case. Both modes include file writeback and directory synchronization. The
+7-Zip total includes process startup and post-exit synchronization. ENC and
+formats without a stock handler or codec are skipped on the 7-Zip side.
+
+Set `SUNPACK_BENCHMARK_7Z` to the path of `7z.exe` beside its matching DLL
+to select the same installation for fixture generation, listing and extraction.
+Use `--rebuild-corpus` to regenerate the inputs. The worker matrix option
+`--small-files` sets how many 1 KiB files the generator creates before the
+large files, advancing the seeded random stream. Only the large files enter
+the measured archives. See the [v1.5.11 command and results](../docs/benchmark_worker_vs_7z_300m.md).
 
 `scan game-tree --directory` scans immediate child directories as separate
 recursive output scopes. Add `--single-root` to scan the supplied directory as
