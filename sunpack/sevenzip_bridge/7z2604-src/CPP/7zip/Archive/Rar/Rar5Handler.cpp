@@ -3141,6 +3141,11 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   {
     CUnpacker unpacker;
     unpacker.NeedCrc = _needChecksumCheck;
+    #ifndef Z7_ST
+    // Equal output sizes can hide very different amounts of entropy work.
+    // The decoder borrows block workers only within the shared CPU/memory budget.
+    unpacker.NumThreads = _numThreads;
+    #endif
     CMyComPtr2_Create<ISequentialInStream, CVolsInStream> volsInStream;
     UInt64 curPackSize = 0;
     UInt32 chained = batch.Count;
@@ -3346,14 +3351,10 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
 
       bool wrongPassword;
       bool crcOK = true;
-      const UInt64 remaining = total - MyMin(total, batch.Progress.OutSize);
       lock.unlock();
       #ifndef Z7_ST
-      // Avoid staging Huffman blocks while other members can cover this
-      // work. A member larger than all remaining peers can still borrow
-      // block workers, as can a lone decoder on a solid chain.
-      const bool peers = item->Get_Method() && packSize && progress.NotifyStreaming();
-      unpacker.NumThreads = peers && curUnpackSize && curUnpackSize <= remaining / 2 ? 1 : _numThreads;
+      if (item->Get_Method() && packSize)
+        progress.NotifyStreaming();
       #endif
       HRESULT result = unpacker.Create(EXTERNAL_CODECS_VARS *item, isSolid, wrongPassword);
       if (result == S_OK && !wrongPassword)

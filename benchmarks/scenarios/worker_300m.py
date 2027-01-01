@@ -1,7 +1,8 @@
 """Reproducible direct worker extraction of generated 300 MiB format corpus."""
 from __future__ import annotations
 import argparse
-import json
+import ctypes
+import _winapi
 import platform
 import re
 import shutil
@@ -154,12 +155,50 @@ def solid_cases(root, formats, payload_bytes, skipped):
     return cases
 
 
-def stock_seven_zip(item, output, sample_ms):
+def flush_7z_output(output):
+    """Match the worker's per-file writeback and directory synchronization."""
+    flush_ex = getattr(ctypes.windll.ntdll, 'NtFlushBuffersFileEx', None)
+    flush = ctypes.WinDLL('kernel32', use_last_error=True).FlushFileBuffers
+    io_status = (ctypes.c_size_t * 2)()
+
+    def sync(path, directory):
+        flags = 0x02000000 if directory else 0  # FILE_FLAG_BACKUP_SEMANTICS
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_WRITE, 7, 0,
+                                    _winapi.OPEN_EXISTING, flags, 0)
+        try:
+            h = ctypes.c_void_p(handle)
+            # Like AsyncFileWriter::flush_file, avoid a device barrier per file.
+            if not directory and flush_ex:
+                status = flush_ex(h, 2, None, 0, io_status)  # FLUSH_FLAGS_NO_SYNC
+                if status == 0:
+                    return
+                error = ctypes.windll.ntdll.RtlNtStatusToDosError(status)
+                if error not in (1, 50, 87, 120):  # Unsupported operation
+                    raise ctypes.WinError(error)
+            if not flush(h):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            _winapi.CloseHandle(handle)
+
+    directories = [output]
+    for directory in directories:
+        for entry in directory.iterdir():
+            if entry.is_dir():
+                directories.append(entry)
+            else:
+                sync(entry, False)
+    sync(output.parent, True)
+    for directory in directories:
+        sync(directory, True)
+
+
+def stock_seven_zip(item, output, sample_ms, seven_zip=SEVEN_ZIP):
+    output.mkdir()
     process = None
     sampler = ProcessSampler(sample_ms / 1000, processes=lambda: [process] if process else [])
     with sampler:
         started = time.perf_counter()
-        with subprocess.Popen([str(SEVEN_ZIP), 'x', '-y', '-bd', '-bso0', f'-o{output}', str(item['path'])],
+        with subprocess.Popen([str(seven_zip), 'x', '-y', '-bd', '-bso0', f'-o{output}', str(item['path'])],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                               stderr=subprocess.PIPE) as child:
             try:
@@ -168,8 +207,12 @@ def stock_seven_zip(item, output, sample_ms):
                 pass
             sampler.take()
             _, stderr = child.communicate()
-            elapsed = time.perf_counter() - started
-    return {'seconds': elapsed, 'exit_code': child.returncode, 'output': output_summary(output),
+            exited = time.perf_counter()
+            if child.returncode == 0:
+                flush_7z_output(output)
+            finished = time.perf_counter()
+    return {'seconds': finished - started, 'process_seconds': exited - started,
+            'sync_seconds': finished - exited, 'exit_code': child.returncode, 'output': output_summary(output),
             'stderr': stderr.decode('utf-8', errors='replace'),
             'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples)}
 
@@ -268,7 +311,7 @@ def main(argv=None):
                     shutil.rmtree(output, ignore_errors=True)
         revision = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=Path(__file__).resolve().parents[2], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         stat = worker.stat()
-        report = {'boundary':'persistent worker only, excludes fixture generation and process startup', 'platform':platform.platform(),
+        report = {'boundary':'file writeback and directory sync included for both; worker reused, 7z startup included', 'platform':platform.platform(),
                   'environment': {'machine':platform.machine(), 'cpu':platform.processor(), 'logical_cpus':psutil.cpu_count(), 'physical_cpus':psutil.cpu_count(logical=False), 'ram_bytes':psutil.virtual_memory().total},
                   'revision':revision.stdout.decode('ascii', 'replace').strip() if revision.returncode == 0 else None,
                   'worker_binary':{'path':str(worker.resolve()), 'size':stat.st_size, 'modified_ns':stat.st_mtime_ns}, 'catalog':catalog,

@@ -1705,6 +1705,10 @@ namespace NCompress
 
       bool Grow(void *cpu, UInt64 retired)
       {
+        // Other jobs can release credits while this member is streaming.
+        // Check the parallel workspace when starting the pool, not at member open.
+        if (!ActiveWorkers && cpu && !sunpack_memory_parallel_budget(cpu))
+          return false;
         if (!sunpack_cpu_acquire_extra_for_context(cpu, 1, 1))
           return false;
         auto &thread = _threads[ActiveWorkers];
@@ -2578,7 +2582,7 @@ HRESULT CDecoder::CodeReal()
   HRESULT res;
 #ifndef Z7_ST
   void *const cpu = sunpack_cpu_current_job_context();
-  if (_numThreads > 1 && (!cpu || (sunpack_memory_parallel_budget(cpu) && sunpack_memory_can_borrow(0))))
+  if (_numThreads > 1 && (!cpu || sunpack_memory_can_borrow(0)))
     res = DecodeLZParallel();
   else
 #endif
