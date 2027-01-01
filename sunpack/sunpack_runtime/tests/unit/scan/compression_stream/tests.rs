@@ -44,6 +44,16 @@ fn fixed_fields_preserve_refill_edges_eof_and_io_errors() {
         cursor.read_chunks(usize::MAX, |_| {}).unwrap_err().code(),
         "unexpected_end_of_stream"
     );
+
+    // A bulk read may extend past a readable stream. The first byte
+    // actually needed from the failing suffix must still report I/O.
+    let mut read = |offset: u64, count: usize| {
+        if offset + count as u64 > 3 { return Err(io::Error::other("unreadable suffix")); }
+        Ok(vec![9u8; count])
+    };
+    let mut cursor = ByteCursor::new(&mut read, 0, BUFFER_SIZE as u64, Vec::new());
+    assert_eq!(cursor.read_array::<3>().unwrap(), [9; 3]);
+    assert!(matches!(cursor.read_byte(), Err(ValidationError::Io(_))));
 }
 
 // Encoders normally omit optional headers. Exercise CRC byte coverage,
@@ -491,6 +501,9 @@ fn long_streams_validate_without_archive_wide_quotas() {
     bzip.extend(group.repeat(COUNT / 8));
     bzip.extend([0x17, 0x72, 0x45, 0x38, 0x50, 0x90, 0, 0, 0, 0]);
     let source = reader(bzip);
+    // Exercise the same bit-boundary handoff as a carrier scan when idle
+    // lanes are available. The folded CRC spans many full 32-bit rotations.
+    let _producer = crate::scan::dispatch::Producer::caller();
     assert_eq!(
         validate_bzip2_structure(&source, 0..0, source.len(), None, |_| Ok(())).unwrap(),
         (source.len(), false)

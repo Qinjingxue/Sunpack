@@ -1,5 +1,6 @@
 use crate::formats::zstd::{frame_header_size, FrameHeader, MAGIC as ZSTD_MAGIC, MAX_FRAME_HEADER_SIZE};
 use crate::io::reader::{CachedBytes, ManagedReader};
+use super::dispatch::Lease;
 use crc32fast::{hash as crc32, Hasher};
 use std::borrow::Cow;
 use std::io;
@@ -7,6 +8,7 @@ use std::io;
 const BUFFER_SIZE: usize = 64 * 1024;
 const INITIAL_PROBE_BYTES: usize = 256;
 use crate::formats::signatures::{GZIP as GZIP_MAGIC, BZIP2 as BZIP2_MAGIC, XZ as XZ_MAGIC};
+const BZIP2_BLOCK_MARKER: u64 = 0x3141_5926_5359;
 const BZIP2_END_MARKER: u64 = 0x1772_4538_5090;
 const XZ_STREAM_HEADER_SIZE: usize = 12;
 pub(crate) const MAX_XZ_PREFIX_SIZE: usize = XZ_STREAM_HEADER_SIZE + 1024;
@@ -115,7 +117,13 @@ impl<'a, B: AsRef<[u8]>> ByteCursor<'a, B> {
                 .saturating_mul(4)
                 .min(BUFFER_SIZE)
         };
-        self.refill_window(window_size)
+        // Only the first byte is required here. Read-ahead, especially
+        // after adopting a helper's window, can reach an unrelated carrier.
+        match self.refill_window(window_size) {
+            Err(ValidationError::Io(e)) if self.limit - self.pos > 1
+                && !crate::io::cancellation::is_cancellation(&e) => self.refill_window(1),
+            result => result,
+        }
     }
 
     fn refill_window(&mut self, window_size: usize) -> ValidationResult<()> {
@@ -310,7 +318,7 @@ impl<'a, 'b, const MSB: bool, B: AsRef<[u8]>> Bits<'a, 'b, MSB, B> {
     }
 }
 
-const HUFFMAN_LOOKUP_BITS: u8 = 9;
+const HUFFMAN_LOOKUP_BITS: u8 = 10;
 const MAX_CODE_BITS: usize = 20;
 const LONG_CODE_LENGTHS: usize = MAX_CODE_BITS - HUFFMAN_LOOKUP_BITS as usize;
 const HUFFMAN_LENGTH_BITS: u8 = 5;
@@ -426,6 +434,12 @@ impl<const MSB: bool> Huffman<MSB> {
             return invalid("empty_huffman_tree");
         }
         bits.fill_available(width)?;
+        self.decode_buffered(bits)
+    }
+
+    #[inline(always)]
+    fn decode_buffered(&self, bits: &mut Bits<'_, '_, MSB, impl AsRef<[u8]>>) -> ValidationResult<u16> {
+        let width = self.lookup_bits;
         // At EOF unused accumulator bits are zero. Only accept a lookup
         // result if every bit of the code was actually in the input.
         let entry = self.lookup[bits.peek(width) as usize];
@@ -437,7 +451,7 @@ impl<const MSB: bool> Huffman<MSB> {
         self.decode_long(bits)
     }
 
-    #[cold]
+    #[inline(always)]
     fn decode_long(&self, bits: &mut Bits<'_, '_, MSB, impl AsRef<[u8]>>) -> ValidationResult<u16> {
         if bits.count < self.lookup_bits {
             return invalid("unexpected_end_of_stream");
@@ -855,29 +869,164 @@ fn stored_gzip_truncated(cursor: &mut ByteCursor<'_, impl AsRef<[u8]>>) -> Valid
     }
 }
 
-pub(crate) fn validate_gzip_structure(
-    reader: &ManagedReader,
-    prefix: std::ops::Range<u64>,
-    limit: u64,
-    mut visit: impl FnMut(u64) -> ValidationResult<()>,
-) -> ValidationResult<u64> {
-    let mut read = |offset, count| reader.read_cached_at(offset, count);
-    let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
-    let mut decoded_size = 0u64;
-    let mut tables = DeflateTables::default();
-    while cursor.next_member::<3>(prefix.start, |head| head == GZIP_MAGIC)? {
-        visit(cursor.position())?;
-        read_gzip_header(&mut cursor)?;
-        let member_size = parse_deflate(&mut LsbBits::new(&mut cursor), &mut tables)?;
+type NextMember<'a> = dyn FnMut(u64) -> Option<u64> + 'a;
+
+// Resume at the caller's existing bulk window boundaries. Starting a fresh
+// probe at every cut could turn an unrelated tail fault into a member error.
+struct StreamWindow {
+    position: u64,
+    start: u64,
+    bytes: CachedBytes,
+}
+
+impl ByteCursor<'_> {
+    fn enter_partition(&mut self, origin: u64, end: u64) -> ValidationResult<()> {
+        let at = self.pos;
+        let window = BUFFER_SIZE as u64;
+        let pages = (end - origin).div_ceil(window);
+        self.limit = self.limit.min(origin.saturating_add(pages.saturating_mul(window)));
+        self.pos = at - (at - origin) % window;
+        self.refill_window(BUFFER_SIZE)?;
+        self.pos = at;
+        Ok(())
+    }
+
+    fn into_window(self) -> StreamWindow {
+        StreamWindow { position: self.pos, start: self.buffer_start, bytes: self.buffer }
+    }
+
+    fn resume(&mut self, window: StreamWindow) {
+        self.pos = window.position;
+        self.buffer_start = window.start;
+        self.buffer = window.bytes;
+    }
+}
+
+trait Member<const N: usize>: Default {
+    fn accepts(head: &[u8; N]) -> bool;
+    fn read(
+        &mut self, reader: &ManagedReader, cursor: &mut ByteCursor<'_>, next: &mut NextMember<'_>,
+    ) -> ValidationResult<u64>;
+}
+
+impl Member<3> for DeflateTables {
+    fn accepts(head: &[u8; 3]) -> bool { head == GZIP_MAGIC }
+
+    fn read(
+        &mut self, _: &ManagedReader, cursor: &mut ByteCursor<'_>, _: &mut NextMember<'_>,
+    ) -> ValidationResult<u64> {
+        read_gzip_header(cursor)?;
+        let member_size = parse_deflate(&mut LsbBits::new(cursor), self)?;
         let trailer = cursor.read_array::<8>()?;
         let stored_size = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
         if stored_size != member_size as u32 {
             return invalid("gzip_isize_mismatch");
         }
-        decoded_size = add_decoded_size(decoded_size, member_size)?;
+        Ok(member_size)
     }
-    Ok(cursor.position())
 }
+
+// Only propose work after a complete member and an adjacent header. Space
+// cuts by a cursor window and grow the lookahead from the confirmed prefix.
+fn member_ranges(
+    root: u64, mut at: u64, limit: u64, find: &mut NextMember<'_>,
+) -> Vec<std::ops::Range<u64>> {
+    let helpers = Lease::available();
+    let proven = at - root;
+    let horizon = limit.min(at.saturating_add(proven.saturating_mul(1 + helpers as u64)));
+    let mut ranges: Vec<std::ops::Range<u64>> = Vec::new();
+    for _ in 0..helpers {
+        let Some(next) = find(at + 1) else { break; };
+        if next - at < BUFFER_SIZE as u64 || next >= horizon { break; }
+        if let Some(last) = ranges.last_mut() { last.end = next; }
+        ranges.push(next..horizon);
+        at = next;
+    }
+    ranges
+}
+
+fn walk_members<const N: usize, T: Member<N>>(
+    reader: &ManagedReader, prefix: std::ops::Range<u64>, limit: u64,
+    mut expected_first_end: Option<u64>, mut visit: impl FnMut(u64) -> ValidationResult<()>,
+    mut hints: Option<&mut NextMember<'_>>,
+) -> ValidationResult<(u64, bool)> {
+    let mut read = |offset, count| reader.read_cached_at(offset, count);
+    let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
+    let mut decoded = 0;
+    let mut tables = T::default();
+    let mut previous = 0;
+    let mut ready = Vec::new().into_iter().flatten();
+    while cursor.next_member(prefix.start, T::accepts)? {
+        let at = cursor.pos;
+        visit(at)?;
+        // Errors and suffix visits are observable only in physical order.
+        let size = if let Some((_, result)) = ready.find(|(start, _)| *start == at) {
+            let (window, size) = result?;
+            cursor.resume(window);
+            size
+        } else {
+            let ranges = match hints.as_deref_mut() {
+                Some(find) if previous >= BUFFER_SIZE as u64 => member_ranges(prefix.start, at, limit, find),
+                _ => Vec::new(),
+            };
+            if let Some(lease) = Lease::for_stream(ranges.len()) {
+                let origin = cursor.buffer_start;
+                let next = ranges[0].start;
+                let (size, pieces) = parallel_ranges(
+                    lease,
+                    || tables.read(reader, &mut cursor, &mut |from| (next >= from).then_some(next)),
+                    |i| {
+                        let range = &ranges[i - 1];
+                        let mut read = |offset, count| reader.read_cached_at(offset, count);
+                        let mut part = ByteCursor::new(&mut read, range.start, limit, CachedBytes::default());
+                        // The aligned prefetch may start before this member.
+                        // Let the main cursor verify it if that window fails.
+                        part.enter_partition(origin, range.end).ok()?;
+                        let result = T::default().read(reader, &mut part, &mut |_| None);
+                        // A candidate inside a payload can cut a valid member.
+                        // Its artificial EOF cannot establish a structural error.
+                        if part.limit < limit && matches!(result, Err(ValidationError::Invalid(_))) { return None; }
+                        Some((range.start, result.map(|size| (part.into_window(), size))))
+                    },
+                )?;
+                ready = pieces.into_iter().flatten();
+                size
+            } else {
+                let mut next = |from| expected_first_end.filter(|&end| end >= from)
+                    .or_else(|| hints.as_mut().and_then(|find| find(from)));
+                tables.read(reader, &mut cursor, &mut next)?
+            }
+        };
+        decoded = add_decoded_size(decoded, size)?;
+        previous = cursor.pos - at;
+        // ZIP method 12 payloads own exactly one validated Bzip2 stream.
+        if expected_first_end.take() == Some(cursor.pos) { return Ok((cursor.pos, true)); }
+    }
+    Ok((cursor.pos, false))
+}
+
+pub(super) fn validate_indexed_members(
+    reader: &ManagedReader, offset: u64, limit: u64, format: crate::formats::StreamFormat,
+    zip_end: Option<u64>, visit: &mut dyn FnMut(u64) -> ValidationResult<()>,
+    hints: &mut NextMember<'_>,
+) -> ValidationResult<(u64, bool)> {
+    use crate::formats::StreamFormat;
+    match format {
+        StreamFormat::Gzip => walk_members::<3, DeflateTables>(reader, offset..offset, limit, None, visit, Some(hints)),
+        StreamFormat::Bzip2 => walk_members::<4, BzipTables>(reader, offset..offset, limit, zip_end, visit, Some(hints)),
+        _ => unreachable!(),
+    }
+}
+
+pub(crate) fn validate_gzip_structure(
+    reader: &ManagedReader,
+    prefix: std::ops::Range<u64>,
+    limit: u64,
+    visit: impl FnMut(u64) -> ValidationResult<()>,
+) -> ValidationResult<u64> {
+    walk_members::<3, DeflateTables>(reader, prefix, limit, None, visit, None).map(|(end, _)| end)
+}
+
 
 pub(crate) fn bzip2_header_block_limit(header: &[u8; 4]) -> ValidationResult<usize> {
     if !header.starts_with(BZIP2_MAGIC) || !(b'1'..=b'9').contains(&header[3]) {
@@ -889,7 +1038,7 @@ pub(crate) fn bzip2_header_block_limit(header: &[u8; 4]) -> ValidationResult<usi
 pub(crate) fn bzip2_marker_is_end(marker: u64) -> ValidationResult<bool> {
     match marker {
         BZIP2_END_MARKER => Ok(true),
-        0x3141_5926_5359 => Ok(false),
+        BZIP2_BLOCK_MARKER => Ok(false),
         _ => invalid("bzip2_block_marker_invalid"),
     }
 }
@@ -974,38 +1123,63 @@ fn read_bzip2_block_header(
     Ok((orig_ptr, n_in_use, group_count, selector_count))
 }
 
-pub(crate) fn validate_bzip2_structure(
-    reader: &ManagedReader,
-    prefix: std::ops::Range<u64>,
-    limit: u64,
-    mut expected_first_end: Option<u64>,
-    mut visit: impl FnMut(u64) -> ValidationResult<()>,
-) -> ValidationResult<(u64, bool)> {
-    let mut read = |offset, count| reader.read_cached_at(offset, count);
-    let mut cursor = ByteCursor::new(&mut read, prefix.end, limit, CachedBytes::default());
-    let mut selectors = Vec::new();
-    let mut tables: [Huffman<true>; 6] = Default::default();
-    let mut lengths = [0u8; 258];
-    while cursor.next_member(prefix.start, |head| bzip2_header_block_limit(head).is_ok())? {
-        visit(cursor.position())?;
-        let header = cursor.read_array::<4>()?;
-        let block_limit = bzip2_header_block_limit(&header)?;
-        let mut bits = MsbBits::new(&mut cursor);
-        let mut combined_crc = 0u32;
+// A helper can only propose a continuation. The caller still owns the
+// reader, the physical-order walk, and the decision to accept its result.
+fn parallel_ranges<T: Send, R>(
+    lease: Lease,
+    first: impl FnOnce() -> ValidationResult<R>,
+    other: impl Fn(usize) -> Option<T> + Sync,
+) -> ValidationResult<(R, Vec<Option<T>>)> {
+    let cancel = crate::io::cancellation::Cancellation::current();
+    let mut results: Vec<_> = (1..lease.window()).map(|_| None).collect();
+    let main = rayon::in_place_scope(|scope| {
+        for (i, slot) in results.iter_mut().enumerate() {
+            let (cancel, other) = (&cancel, &other);
+            scope.spawn(move |_| *slot = cancel.run(|| other(i + 1)));
+        }
+        first()
+    });
+    cancel.check_io()?;
+    Ok((main?, results))
+}
+
+#[derive(Default)]
+struct BzipTables {
+    selectors: Vec<u8>,
+    tables: [Huffman<true>; 6],
+}
+
+#[derive(Default)]
+struct BzipRun {
+    crc: u32,
+    blocks: u64,
+    at_end: bool,
+}
+
+fn bzip_marker(bits: &mut MsbBits<'_, '_>) -> ValidationResult<bool> {
+    bzip2_marker_is_end((u64::from(bits.read(24)?) << 24) | u64::from(bits.read(24)?))
+}
+
+// Immediately after a validated 48-bit marker. Keep the byte and shift
+// separate so that a large virtual or multivolume offset cannot overflow.
+fn bzip_position(bits: &MsbBits<'_, '_>) -> BzipPosition {
+    (bits.cursor.pos - u64::from(bits.count.div_ceil(8)), bits.count.wrapping_neg() & 7)
+}
+
+impl BzipTables {
+    // Enter after a block marker. Leave after the next marker at or beyond
+    // the partition boundary, or after this member's end marker.
+    fn walk(
+        &mut self, bits: &mut MsbBits<'_, '_>, block_limit: usize, until: u64,
+    ) -> ValidationResult<BzipRun> {
+        let Self { selectors, tables } = self;
+        let mut lengths = [0u8; 258];
+        let mut run = BzipRun::default();
         loop {
-            let marker = (u64::from(bits.read(24)?) << 24) | u64::from(bits.read(24)?);
-            if bzip2_marker_is_end(marker)? {
-                let stored_combined = bits.read(32)?;
-                if stored_combined != combined_crc {
-                    return invalid("bzip2_combined_crc_mismatch");
-                }
-                bits.align_zero()?;
-                break;
-            }
-            let block_crc = bits.read(32)?;
-            combined_crc = combined_crc.rotate_left(1) ^ block_crc;
+            run.blocks += 1;
+            run.crc = run.crc.rotate_left(1) ^ bits.read(32)?;
             let (orig_ptr, n_in_use, group_count, selector_count) =
-                read_bzip2_block_header(&mut bits)?;
+                read_bzip2_block_header(bits)?;
             let alpha_size = n_in_use + 2;
             // bzip2 1.0.8 and 7-Zip consume extra selector records emitted
             // by lbzip2. At most 18,002 can be used by a 900 KB block.
@@ -1053,21 +1227,28 @@ pub(crate) fn validate_bzip2_structure(
             'symbols: {
                 // One selector owns up to 50 symbols. A run may continue
                 // across selectors, so keep its state outside the group.
-                for &selector in &selectors {
+                for &selector in selectors.iter() {
                     let table = &tables[usize::from(selector)];
-                    for _ in 0..50 {
-                        let symbol = table.decode(&mut bits)?;
-                        if symbol == eob {
-                            break 'symbols;
-                        }
-                        // RUNA adds the current weight, RUNB its double.
-                        // Other symbols add one and reset the weight. Prior
-                        // symbols bounded nblock, so weight <= nblock + 1.
-                        let next_weight = if symbol <= 1 { weight << 1 } else { 1 };
-                        nblock += if symbol == 0 { weight } else { next_weight };
-                        weight = next_weight;
-                        if nblock > block_limit {
-                            return invalid("bzip2_block_size_exceeded");
+                    // One refill covers even the longest first code and the
+                    // next prefix. The long-code path fills any remaining bits.
+                    let longest = table.ranges[..usize::from(table.range_count)]
+                        .last().map_or(table.lookup_bits, |range| range.length);
+                    for _ in 0..25 {
+                        bits.fill_available(longest + table.lookup_bits)?;
+                        for _ in 0..2 {
+                            let symbol = table.decode_buffered(bits)?;
+                            if symbol == eob {
+                                break 'symbols;
+                            }
+                            // RUNA adds the current weight, RUNB its double.
+                            // Other symbols add one and reset the weight. Prior
+                            // symbols bounded nblock, so weight <= nblock + 1.
+                            let next_weight = if symbol <= 1 { weight << 1 } else { 1 };
+                            nblock += if symbol == 0 { weight } else { next_weight };
+                            weight = next_weight;
+                            if nblock > block_limit {
+                                return invalid("bzip2_block_size_exceeded");
+                            }
                         }
                     }
                 }
@@ -1076,16 +1257,165 @@ pub(crate) fn validate_bzip2_structure(
             if nblock == 0 || orig_ptr >= nblock {
                 return invalid("bzip2_orig_ptr_out_of_range");
             }
-        }
-        // ZIP method 12 payloads own exactly one validated Bzip2 stream.
-        // A following stream outside the local size is a separate hit.
-        let end = cursor.position();
-        if expected_first_end.take() == Some(end) {
-            return Ok((end, true));
+            run.at_end = bzip_marker(bits)?;
+            if run.at_end || bzip_position(bits).0 - 6 >= until {
+                return Ok(run);
+            }
         }
     }
-    Ok((cursor.position(), false))
 }
+
+// Sample 13 bits at a fixed point in each four-byte stride. Every possible
+// alignment of both bzip2 markers gives a distinct key. Always verify the
+// full 48 bits; a matching marker alone never proves a block boundary.
+static BZIP_MARKERS: [u8; 8192] = {
+    let mut map = [0; 8192];
+    let mut i = 0;
+    while i < 64 {
+        let marker = if i < 32 { BZIP2_BLOCK_MARKER } else { BZIP2_END_MARKER };
+        let key = ((marker >> (i % 32 + 3)) & 8191) as usize;
+        assert!(map[key] == 0);
+        map[key] = i + 1;
+        i += 1;
+    }
+    map
+};
+
+fn bzip_boundary(cursor: &mut ByteCursor<'_>, until: u64) -> Option<u8> {
+    while cursor.pos < until {
+        cursor.refill_window(BUFFER_SIZE).ok()?;
+        let mut offset = 0;
+        while let Some(chunk) = cursor.buffer[offset..].first_chunk::<11>() {
+            let key = u16::from_be_bytes([chunk[4], chunk[5]]) >> 3;
+            let entry = BZIP_MARKERS[key as usize];
+            if entry != 0 {
+                let shift = (entry - 1) & 31;
+                let skip = usize::from(shift / 8);
+                let word = u64::from_be_bytes(*chunk[skip..].first_chunk().unwrap());
+                let marker = (word << (shift & 7)) >> 16;
+                if marker == BZIP2_END_MARKER { return None; }
+                if marker == BZIP2_BLOCK_MARKER {
+                    cursor.pos += (offset + skip) as u64;
+                    return (cursor.pos < until).then_some(shift & 7);
+                }
+            }
+            offset += 4;
+        }
+        if offset == 0 { break; }
+        // Revisit the short suffix so markers can straddle read windows.
+        cursor.pos += offset as u64;
+    }
+    None
+}
+
+type BzipPosition = (u64, u8);
+struct BzipPiece {
+    start: BzipPosition,
+    result: ValidationResult<BzipRun>,
+    bits: u64,
+    count: u8,
+    window: StreamWindow,
+}
+
+fn bzip_piece(
+    reader: &ManagedReader, origin: u64, start: u64, until: u64, limit: u64, block_limit: usize,
+) -> Option<BzipPiece> {
+    if start >= until { return None; }
+    let mut read = |offset, count| reader.read_cached_at(offset, count);
+    let mut cursor = ByteCursor::new(&mut read, start, limit, CachedBytes::default());
+    // One speculative cut per worker. A nominal block is a search hint,
+    // never a restriction on a valid block or on the serial parser.
+    let shift = bzip_boundary(&mut cursor, until.min(start.saturating_add(block_limit as u64)))?;
+    cursor.pos += 6;
+    let start = (cursor.pos, shift);
+    cursor.enter_partition(origin, until.saturating_add(block_limit as u64)).ok()?;
+    let mut bits = MsbBits::new(&mut cursor);
+    bits.read(shift).ok()?;
+    let result = BzipTables::default().walk(&mut bits, block_limit, until);
+    if bits.cursor.limit < limit && matches!(result, Err(ValidationError::Invalid(_))) { return None; }
+    Some(BzipPiece {
+        start, result, bits: bits.bits, count: bits.count, window: cursor.into_window(),
+    })
+}
+
+impl BzipRun {
+    fn append(&mut self, part: Self) {
+        self.crc = self.crc.rotate_left(part.blocks as u32) ^ part.crc;
+        self.blocks += part.blocks;
+        self.at_end = part.at_end;
+    }
+}
+
+impl Member<4> for BzipTables {
+    fn accepts(head: &[u8; 4]) -> bool { bzip2_header_block_limit(head).is_ok() }
+
+    fn read(
+        &mut self, reader: &ManagedReader, cursor: &mut ByteCursor<'_>, next: &mut NextMember<'_>,
+    ) -> ValidationResult<u64> {
+        let start = cursor.pos;
+        let block_limit = bzip2_header_block_limit(&cursor.read_array()?)?;
+        let limit = cursor.limit;
+        let mut bits = MsbBits::new(cursor);
+        let mut total = BzipRun { at_end: bzip_marker(&mut bits)?, ..Default::default() };
+        let mut hint = 0;
+        while !total.at_end {
+            let from = bzip_position(&bits).0 - 6;
+            let proven = from - start;
+            let window = BUFFER_SIZE as u64;
+            if from >= hint && total.blocks > 1 && Lease::available() != 0 {
+                hint = next(from + 1).unwrap_or(limit).min(limit);
+            }
+            let stop = if hint > from { hint } else { limit };
+            let remaining = stop - from;
+            // Avoid reading a whole unknown carrier suffix for a short stream.
+            // Grow both the lane count and their span from confirmed blocks.
+            let slots = (remaining / window).min(total.blocks);
+            let Some(lease) = Lease::for_stream(slots.saturating_sub(1) as usize)
+            else {
+                let until = from.saturating_add(proven.max(window));
+                total.append(self.walk(&mut bits, block_limit, until)?);
+                continue;
+            };
+
+            let stride = remaining.div_ceil(lease.window() as u64).min(proven);
+            let origin = bits.cursor.buffer_start;
+            let (run, pieces) = parallel_ranges(
+                lease,
+                || self.walk(&mut bits, block_limit, from + stride),
+                |i| {
+                    let lo = from.saturating_add(stride.saturating_mul(i as u64));
+                    bzip_piece(reader, origin, lo, stop.min(lo.saturating_add(stride)), limit, block_limit)
+                },
+            )?;
+            total.append(run);
+            for piece in pieces.into_iter().flatten() {
+                // Walk a missed or spurious cut only up to the next proposal.
+                if !total.at_end && piece.start > bzip_position(&bits) {
+                    total.append(self.walk(&mut bits, block_limit, piece.start.0 - 6)?);
+                }
+                if total.at_end || piece.start != bzip_position(&bits) { continue; }
+                total.append(piece.result?);
+                bits.cursor.resume(piece.window);
+                bits.bits = piece.bits;
+                bits.count = piece.count;
+            }
+        }
+        if bits.read(32)? != total.crc { return invalid("bzip2_combined_crc_mismatch"); }
+        bits.align_zero()?;
+        Ok(0)
+    }
+}
+
+pub(crate) fn validate_bzip2_structure(
+    reader: &ManagedReader,
+    prefix: std::ops::Range<u64>,
+    limit: u64,
+    expected_first_end: Option<u64>,
+    visit: impl FnMut(u64) -> ValidationResult<()>,
+) -> ValidationResult<(u64, bool)> {
+    walk_members::<4, BzipTables>(reader, prefix, limit, expected_first_end, visit, None)
+}
+
 
 pub(crate) fn read_vli_slice(data: &[u8], cursor: &mut usize) -> ValidationResult<u64> {
     read_vli(|| {

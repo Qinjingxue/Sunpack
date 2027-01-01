@@ -512,18 +512,28 @@ fn append_tar_member(data: &mut Vec<u8>, name: &str, payload: &[u8]) {
 // archives inside skipped payload remain independent carrier candidates.
 #[test]
 fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
+    let _producer = crate::scan::dispatch::Producer::caller();
     let mut gz = GzEncoder::new(Vec::new(), Compression::none());
     gz.write_all(b"inner gzip").unwrap();
     let inner_gz = gz.finish().unwrap();
     let mut empty = GzEncoder::new(Vec::new(), Compression::fast());
     empty.write_all(b"").unwrap();
     let empty_gz = empty.finish().unwrap();
+    // Put a genuine nested head beyond the next read window. The enclosing
+    // member fails, so only actual member starts can inherit that failure.
+    let zeros = vec![0; 70_000];
+    let mut large = GzEncoder::new(Vec::new(), Compression::none());
+    large.write_all(&zeros).unwrap();
+    let large = large.finish().unwrap();
     let mut outer = GzEncoder::new(Vec::new(), Compression::none());
+    outer.write_all(&zeros).unwrap();
     outer.write_all(&inner_gz).unwrap();
     let mut bad_gz = outer.finish().unwrap();
     let last = bad_gz.len() - 1;
     bad_gz[last] ^= 1;
     let mut gz_data = empty_gz.repeat(32);
+    gz_data.extend_from_slice(&large);
+    gz_data.extend_from_slice(&large);
     gz_data.extend_from_slice(&bad_gz);
 
     let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
@@ -572,26 +582,14 @@ fn failed_suffixes_keep_inner_archives_under_read_budget_and_propagate_io() {
         let reference = ManagedReader::from_bytes(data.clone());
         let mut expected = Vec::new();
         for hit in &hits {
-            let resolved = if kind == "bzip2" {
-                validate_bzip2(
-                    &reference,
-                    reference.len(),
-                    hit.offset(),
-                    &mut Default::default(),
-                    None,
-                )
-                .unwrap()
-                .map(|(end, _)| candidate("bzip2", hit.offset(), Some(end), CandidateKind::Archive))
-            } else {
-                validate_candidate(
-                    &reference,
-                    reference.len(),
-                    kind,
-                    hit.offset(),
-                    &mut Default::default(),
-                )
-                .unwrap()
-            };
+            let resolved = validate_candidate(
+                &reference,
+                reference.len(),
+                kind,
+                hit.offset(),
+                &mut Default::default(),
+            )
+            .unwrap();
             if let Some(candidate) = resolved {
                 expected.push(candidate);
             }

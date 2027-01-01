@@ -33,6 +33,15 @@ impl Lease {
         Self::borrow(LIMIT.get(), 3)
     }
 
+    pub(super) fn for_stream(helpers: usize) -> Option<Self> {
+        if helpers == 0 { return None; }
+        Self::borrow(LIMIT.get(), helpers)
+    }
+
+    pub(super) fn available() -> usize {
+        LIMIT.get().saturating_sub(ACTIVE.load(Ordering::Relaxed))
+    }
+
     pub(super) fn window(&self) -> usize { 1 + self.0 }
 }
 

@@ -14,7 +14,7 @@ use crate::io::reader::{
 use crate::io::ScanBatch;
 use crate::scan::compression_stream::{
     bzip2_header_block_limit, bzip2_prefix_valid, gzip_fixed_header_flags, parse_xz_footer,
-    resolve_xz_stream_start, validate_bzip2_structure,
+    resolve_xz_stream_start, validate_indexed_members,
     validate_xz_header, ValidationError, ValidationResult,
 };
 use aho_corasick::{packed, AhoCorasick};
@@ -501,6 +501,7 @@ fn scan_embedded_chunks(
 ) -> io::Result<NativeScanResult> {
     let cancellation = crate::io::cancellation::Cancellation::current();
     cancellation.check_io()?;
+    let _producer = super::dispatch::Producer::caller();
     let file_size = reader.len();
     let view = reader.read_view();
     // Resolve suffixes before hiding any hit or chunk. An invalid continuation
@@ -619,7 +620,6 @@ fn scan_embedded_chunks(
         { discarded_results = hits.discarded_results; }
         reuse.then_some(data)
     } else {
-        let _producer = super::dispatch::Producer::caller();
         let mut buffer = crate::io::resource_error::zeroed_bytes(chunk_bytes + overlap)?;
         let mut offset = 0;
         let mut reload_carry = false;
@@ -983,14 +983,21 @@ fn validate_raw_hits(
             Some(local)
         } else if kind == "xz" {
             validate_xz(reader, file_size, hit.offset(), &mut xz_footers)?
-        } else if kind == "bzip2" {
-            let Some((end, zip_member)) = validate_bzip2(
-                reader,
-                file_size,
-                hit.offset(),
-                &mut suffixes[StreamFormat::Bzip2 as usize],
-                zip_bzip2_ends.remove(&hit.offset()),
-            )?
+        } else if matches!(kind, "gzip" | "bzip2") {
+            let (stream, zip_end) = if kind == "bzip2" {
+                (StreamFormat::Bzip2, zip_bzip2_ends.remove(&hit.offset()))
+            } else {
+                (StreamFormat::Gzip, None)
+            };
+            let mut following = None;
+            let mut hints = |from| {
+                let hits = following.get_or_insert_with(|| raw_hits.iter_mask(1 << hit.pattern));
+                hits.seek_ge(from);
+                hits.next().map(|hit| hit.offset())
+            };
+            let Some((end, zip_member)) = suffixes[stream as usize].validate(hit.offset(), true, |visit| {
+                validate_indexed_members(reader, hit.offset(), file_size, stream, zip_end, visit, &mut hints)
+            })?
             else {
                 continue;
             };
@@ -998,7 +1005,7 @@ fn validate_raw_hits(
                 covered_until = end;
                 continue;
             }
-            Some(candidate("bzip2", hit.offset(), Some(end), CandidateKind::Archive))
+            Some(EmbeddedCandidate::bounded_archive(kind, hit.offset(), end))
         } else {
             if let Some(stream) = signature_stream(kind) {
                 validate_stream_candidate(reader, file_size, stream, kind, hit.offset(), &mut suffixes[stream as usize])?
@@ -2134,18 +2141,6 @@ impl FailedSuffixEvidence {
     }
 }
 
-
-fn validate_bzip2(
-    file: &ManagedReader,
-    size: u64,
-    offset: u64,
-    suffixes: &mut FailedSuffixEvidence,
-    zip_member_end: Option<u64>,
-) -> io::Result<Option<(u64, bool)>> {
-    suffixes.validate(offset, true, |visit| {
-        validate_bzip2_structure(file, offset..offset, size, zip_member_end, visit)
-    })
-}
 
 // One physical-order analysis owns these facts. Invalid footers and indexes
 // are discarded by advancing the cursor; only proven future roots are retained.
