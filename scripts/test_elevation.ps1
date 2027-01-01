@@ -75,7 +75,7 @@ function Invoke-TestScriptElevated {
     # without forwarding arbitrary process variables to the elevated host.
     $testSettings = foreach ($name in @(
         'SUNPACK_GUI_TEST_BINARY', 'SUNPACK_ACCEPTANCE_DIAGNOSTICS_DIR',
-        'SUNPACK_RUN_GAME_TREE_TEST', 'SUNPACK_GAME_TREE_ROOT', 'SUNPACK_SPACE_TEST_VHD_DIR'
+        'SUNPACK_SPACE_TEST_VHD_DIR'
     )) {
         $value = [Environment]::GetEnvironmentVariable($name, 'Process')
         if ($value) { '$env:' + $name + ' = ' + (ConvertTo-PowerShellSingleQuotedLiteral -Value $value) }

@@ -5,6 +5,7 @@
 #include <xxhash.h>
 #include <algorithm>
 #include <array>
+#include <cwchar>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
@@ -250,7 +251,14 @@ fs::path choose_path(HWND owner,PathDialog kind,const fs::path& initial) {
         check(dialog->SetOptions(common|FOS_DONTADDTORECENT|(save?FOS_OVERWRITEPROMPT|FOS_STRICTFILETYPES:FOS_FILEMUSTEXIST)));
         check(dialog->SetFileTypes(1,&zip));
         check(dialog->SetDefaultExtension(L"zip"));
-        if(save) check(dialog->SetFileName(L"SunPack.zip"));
+        if(save) {
+            SYSTEMTIME now;
+            GetLocalTime(&now);
+            wchar_t name[64];
+            swprintf_s(name,L"SunPack-Backup-%04d-%02d-%02d_%02d-%02d-%02d.zip",
+                       now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond);
+            check(dialog->SetFileName(name));
+        }
     }
     const auto result=dialog->Show(owner);
     if(result==HRESULT_FROM_WIN32(ERROR_CANCELLED)) return {};
