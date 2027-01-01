@@ -90,7 +90,6 @@ pub(crate) fn zip64_relation_disk_numbers(
     .ok()??;
     if found.locator.record_offset != tail_start.checked_add(found.offset)?
         || found.locator.record_disk != found.record.disk
-        || found.locator.total_disks != found.record.disk.checked_add(1)?
     {
         return None;
     }

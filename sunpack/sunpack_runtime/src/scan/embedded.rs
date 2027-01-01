@@ -1831,18 +1831,13 @@ fn parse_zip64_end_records(
     let locator_fields = zip64::parse_locator(&locator)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let recorded_record_offset = locator_fields.record_offset;
-    let disk_count = locator_fields.total_disks;
-    if locator_fields.record_disk != 0 || disk_count != 1 || eocd_offset < 32 {
+    if locator_fields.last_disk() != 0 || eocd_offset < 32 {
         return Ok(None);
     }
 
     let locator_offset = eocd_offset - 20;
     let valid = |offset: u64, record: &zip64::EndRecord| {
-        record.disk == 0
-            && record.cd_disk == 0
-            && record.disk_entries == record.total_entries
-            && offset >= recorded_record_offset
-            && record.cd_offset.checked_add(record.cd_size) == Some(recorded_record_offset)
+        offset >= recorded_record_offset && record.single_disk_at(recorded_record_offset)
     };
     let located = if let Some(records) = records {
         records.get(&locator_offset).and_then(|items| {

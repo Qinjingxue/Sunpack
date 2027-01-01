@@ -15,11 +15,28 @@ pub(crate) struct EndRecord {
     pub cd_offset: u64,
 }
 
+impl EndRecord {
+    pub(crate) fn single_disk_at(&self, offset: u64) -> bool {
+        self.disk == 0
+            && self.cd_disk == 0
+            && self.disk_entries == self.total_entries
+            && self.cd_offset.checked_add(self.cd_size) == Some(offset)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Locator {
     pub record_disk: u32,
     pub record_offset: u64,
-    pub total_disks: u32,
+    total_disks: u32,
+}
+
+impl Locator {
+    // Some single-disk writers leave the count zero. Disk 0 is then the
+    // only candidate, subject to evidence from the matching end record.
+    pub(crate) fn last_disk(self) -> u32 {
+        self.total_disks.saturating_sub(1)
+    }
 }
 
 pub(crate) fn record_size(bytes: &[u8]) -> Option<u64> {
@@ -67,6 +84,9 @@ pub(crate) fn parse_locator(bytes: &[u8]) -> Result<Locator, &'static str> {
     if locator.record_offset >= OFFSET_LIMIT {
         return Err("zip64_locator_offset_overflow");
     }
+    if locator.record_disk > locator.last_disk() {
+        return Err("zip64_locator_invalid");
+    }
     Ok(locator)
 }
 
@@ -98,9 +118,6 @@ pub(crate) fn locate_end_record<B: AsRef<[u8]>>(
         return Ok(None);
     }
     let locator = parse_locator(bytes).map_err(drop)?;
-    if locator.total_disks == 0 || locator.record_disk >= locator.total_disks {
-        return Err(());
-    }
     let base = match disk_starts {
         Some(starts) => *starts.get(locator.record_disk as usize).ok_or(())?,
         None => 0,
@@ -130,6 +147,11 @@ pub(crate) fn locate_record_before<B: AsRef<[u8]>>(
         // string inside its extension. Reject invalid fields immediately;
         // a malformed directory declaration must not trigger a file scan.
         let record = parse_record(fixed).ok_or(())?;
+        if record.disk != locator.last_disk()
+            || (locator.total_disks == 0 && !record.single_disk_at(locator.record_offset))
+        {
+            return Err(());
+        }
         Ok(Some(LocatedEndRecord {
             offset,
             record,

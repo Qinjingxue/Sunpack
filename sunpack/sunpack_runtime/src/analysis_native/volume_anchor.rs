@@ -786,7 +786,6 @@ fn probe_zip_reader(
                 // ZIP64 fills sentinel fields only. Contradictory identities
                 // are not a license to overwrite a classic volume number.
                 if found.locator.record_disk == r.disk
-                    && found.locator.total_disks == r.disk.checked_add(1).unwrap_or(0)
                     && (disk == u16::MAX || u32::from(disk) == r.disk)
                     && (cd_disk == u16::MAX || u32::from(cd_disk) == r.cd_disk)
                 {

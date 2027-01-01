@@ -8,8 +8,10 @@ import zlib
 
 import pytest
 
-from tests.helpers.real_archives import _NonSeekableZipWriter, run_cmd
+from tests.helpers.marker_utils import open_shared_file
+from tests.helpers.real_archives import _NonSeekableZipWriter, _upgrade_zip64_tail, run_cmd, zip_bytes
 from tests.real.archive_boundary import extract_report
+from tests.real.plan7_watch_downloads.plan7_support import watch_setup
 
 
 def _files_under(root):
@@ -83,6 +85,42 @@ def test_deep_zip_member_headers_do_not_compete_with_raw_split_head(package, tmp
     assert {p.name: p.read_bytes() for p in output.rglob("*") if p.is_file()} == {
         **entries, "independent.txt": b"independent",
     }
+
+
+@pytest.mark.requires_watch_broker
+def test_watch_zip64_zero_disk_count_with_password_candidates(package, tmp_path):
+    # Put the last member and directory beyond 4 GiB without allocating a
+    # large payload. zipfile writes real ZIP64 offsets for both records.
+    entries = {"first.txt": b"first track" * 1024, "audio/last.txt": b"last track" * 1024}
+    watch = watch_setup(package, tmp_path, passwords=["unrelated"], deep=False, start=False)
+    target = watch.root / "download.zip"
+    pending = target.with_suffix(".zip.crdownload")
+    with package.watch_session():
+        with open_shared_file(pending, "wb") as stream:
+            run_cmd(["fsutil", "sparse", "setflag", str(pending)], tmp_path)
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("first.txt", entries["first.txt"])
+                archive.start_dir = 1 << 32
+                archive.writestr("audio/last.txt", entries["audio/last.txt"])
+            stream.seek(-26, 2)  # Last locator field before the 22-byte EOCD.
+            stream.write(bytes(4))
+            stream.flush()
+            pending.replace(target)
+        event = package.await_watch_event("done", "failed_terminal", path=target.name, root=watch.root)
+    assert event["event"] == "done", event
+    assert _files_under(watch.output / target.stem) == entries
+
+
+def test_embedded_zip64_zero_disk_count(package, tmp_path):
+    entries = {"first.txt": b"start", "audio/last.txt": b"end"}
+    data = bytearray(_upgrade_zip64_tail(zip_bytes(entries)))
+    data[-26:-22] = bytes(4)
+    target = tmp_path / "download.opaque"
+    target.write_bytes(b"prefix" + data + b"suffix")
+    output = tmp_path / "out"
+    report = extract_report(package, target, output, passwords=["unrelated"])
+    assert report["summary"]["success_count"] == 1, report
+    assert _files_under(output / target.stem) == entries
 
 
 def test_zip64_stream_descriptors_with_reverse_central_directory(package, tmp_path):

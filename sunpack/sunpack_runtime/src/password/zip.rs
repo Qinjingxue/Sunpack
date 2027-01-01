@@ -284,8 +284,11 @@ fn resolve_password_zip64(
     let locator_bytes = volumes.read_disk_spanning_field(last_disk, at, 20, "zip.zip64_locator", FieldLocation::Tail)?;
     if !locator_bytes.starts_with(b"PK\x06\x07") { return Ok(None); }
     let locator = zip64::parse_locator(&locator_bytes).map_err(|_| invalid_password_directory())?;
-    if locator.total_disks as usize != volumes.len() || locator.record_disk as usize > last_disk {
-        return Err(invalid_password_directory());
+    if locator.last_disk() as usize != last_disk {
+        return Err(PreparedStatus::new(
+            "needs_volume_or_tail_damaged",
+            "ZIP64 locator disk count does not match the available volumes",
+        ));
     }
     let first = locator.record_disk as usize;
     let mut locator_offset = at;

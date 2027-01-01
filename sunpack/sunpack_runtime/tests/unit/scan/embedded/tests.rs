@@ -851,6 +851,31 @@ fn exact_7z_range_suppresses_valid_inner_stream_before_validation() {
 }
 
 #[test]
+fn zip64_zero_disk_count_requires_a_complete_single_disk_directory() {
+    let mut data = Vec::new();
+    append_zip64_archive(&mut data, b"track");
+    let eocd = data.len() - 22;
+    let locator = eocd - 20;
+    let record = locator - 56;
+    data[locator + 16] = 0;
+    let check = |bytes: &[u8], valid: bool| {
+        let disks = crate::formats::zip::zip64_relation_disk_numbers(bytes, eocd, 0);
+        assert_eq!(disks, valid.then_some((0, 0)));
+        let reader = ManagedReader::from_bytes(bytes.to_vec());
+        assert_eq!(root_zip_in_tail(&reader, bytes, 0, None).unwrap().is_some(), valid);
+    };
+    check(&data, true);
+    // An explicit second disk, a split directory or a gap before the
+    // end record must not be reinterpreted as a complete standalone ZIP.
+    for (field, value) in [(locator + 16, 2), (locator + 4, 1), (record + 20, 1),
+                          (record + 24, 0), (record + 48, 0)] {
+        let mut invalid = data.clone();
+        invalid[field] = value;
+        check(&invalid, false);
+    }
+}
+
+#[test]
 fn aggregates_embedded_zip64_from_locator_eocd_and_local_links() {
     // Each decoy claims a single-entry directory, but none points at one.
     let mut decoy = [0u8; 22];
