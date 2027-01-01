@@ -45,10 +45,10 @@ fn worker_manifest_preserves_binary_rows_and_validates_counts() {
     chunks.append(chunk()).unwrap();
     let manifest = chunks.finish(result_frame("job", 1)).unwrap().take_manifest().unwrap();
     assert!(manifest.complete());
-    let row = &manifest.records().unwrap()[0];
-    assert_eq!(row.path, "job-renamed.txt");
-    assert_eq!(&*row.magic, b"abc");
-    assert_eq!(row.mtime_ns, Some(123));
+    let (path, size, status, mtime, head) = manifest.records().unwrap()[0];
+    assert_eq!(path, "job-renamed.txt");
+    assert_eq!(head, b"abc");
+    assert_eq!((size, status, mtime), (3, 1, Some(123)));
 
     let mut incomplete = NativeWorkerManifestChunks::default();
     incomplete.append(chunk()).unwrap();
@@ -56,6 +56,12 @@ fn worker_manifest_preserves_binary_rows_and_validates_counts() {
         panic!("bad count")
     };
     assert!(mismatch.to_string().contains("count mismatch"));
+
+    let mut text_head = bytes;
+    let tag = text_head.windows(8).position(|v| v == b"\x08\x03\0\0\0abc").unwrap();
+    text_head[tag] = 7;
+    assert!(matches!(parse_worker_transport_event(&text_head).unwrap(),
+        WorkerFrame::Event(event) if event.kind == "protocol_error"));
 }
 
 #[test]

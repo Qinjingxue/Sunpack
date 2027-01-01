@@ -1187,8 +1187,10 @@ impl NativeCandidateTable {
         self.append_speculative_files(raw);
     }
 
-    pub(crate) fn dedupe(&mut self) {
-        if self.rows.len() < 2 {
+    pub(crate) fn dedupe(&mut self, unique_files: bool) {
+        // A lossless worker manifest has already reserved distinct names
+        // using the same NT case mapping. Relation entries can still overlap.
+        if self.rows.len() < 2 || (unique_files && self.rows.iter().all(|row| matches!(row, Candidate::File(..)))) {
             return;
         }
         let mut positions: HashMap<String, usize> = HashMap::new();

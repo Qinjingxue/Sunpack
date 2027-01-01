@@ -112,7 +112,13 @@ impl<'de> de::Deserializer<'de> for &mut Decoder<'de> {
             visitor.visit_some(self)
         }
     }
-    serde::forward_to_deserialize_any! { bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any }
+    // Serde's borrowed byte visitor also accepts text. A binary field must
+    // keep its wire type even when its contents happen to be valid UTF-8.
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Error> {
+        if self.byte()? != 8 { return Err(invalid("worker binary field expected")); }
+        visitor.visit_borrowed_bytes(self.string()?)
+    }
+    serde::forward_to_deserialize_any! { bool i8 i16 i32 i64 u8 u16 u32 u64 f32 f64 char str string byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any }
 }
 impl<'de> SeqAccess<'de> for &mut Decoder<'de> {
     type Error = Error;

@@ -566,7 +566,7 @@ pub(super) fn discover_ready(
     if tables.len() == 1 {
         let mut table = tables.pop().unwrap();
         let prepared = if let Some(emit) = ready.filter(|_| prepared_tasks.is_empty() && table.read_scopes.is_empty()) {
-            let mut scope = Discovered::prepare(&mut table, &verified, request, false)?;
+            let mut scope = Discovered::prepare(&mut table, &verified, request, Projection::Input)?;
             let mut tasks = scope.take_settled(&table);
             if !tasks.is_empty() {
                 assign_retry_scopes(&mut tasks, &retry_scopes);
@@ -574,12 +574,12 @@ pub(super) fn discover_ready(
             }
             Some(scope)
         } else { None };
-        result.absorb(Discovered::project(table, candidates, &verified, request, false, prepared)?);
+        result.absorb(Discovered::project(table, candidates, &verified, request, Projection::Input, prepared)?);
     } else if !tables.is_empty() {
         // Only a single table can have streamed early tasks. Independent
         // tables share the scan budget and return in discovery order.
         let rows = crate::scan::dispatch::scan(tables, NativeCandidateTable::scan_bytes, &request.cancel,
-            |table| Some(Discovered::project(table, candidates, &verified, request, false, None)));
+            |table| Some(Discovered::project(table, candidates, &verified, request, Projection::Input, None)));
         request.cancel.check_io()?;
         for (_, scoped) in rows { result.absorb(scoped?); }
     }
@@ -694,11 +694,12 @@ impl OutputSnapshot {
     }
 
     pub(super) fn discover(self, candidates: &CandidateSet, request: &Request) -> io::Result<Discovered> {
-        let Self { root, raw, filtered } = self;
+        let Self { root, raw, filtered, unique_files } = self;
         let mut passwords = VerifiedPasswords::new();
         let table = directory_table(&root, &filtered, &raw, None, candidates, &mut passwords, request)?;
         drop(filtered);
-        let mut result = Discovered::project(table, candidates, &passwords, request, true, None)?;
+        let mut result = Discovered::project(table, candidates, &passwords, request,
+            Projection::Output { unique_files }, None)?;
         drop(passwords);
         Self::authorize(root, raw, request, &mut result);
         Ok(result)
@@ -864,7 +865,7 @@ pub(super) fn retry_volume(
         })
     };
     if has_views {
-        let discovered = Discovered::project(table, candidates, &verified, request, false, None)?;
+        let discovered = Discovered::project(table, candidates, &verified, request, Projection::Input, None)?;
         for mut task in discovered.tasks {
             if let Some(index) = task.inputs.iter().position(&matches) {
                 if task.inputs.len() > 1 {
@@ -911,7 +912,7 @@ pub(super) fn find_watch_volume(
     // Reuse the complete projection, including embedded members and carriers.
     // This is a dependency lookup for an already admitted source; it neither
     // discovers unrelated arrivals nor traverses any output recursively.
-    let mut discovered = Discovered::project(table, candidates, &verified, request, false, None)?;
+    let mut discovered = Discovered::project(table, candidates, &verified, request, Projection::Input, None)?;
     drop(verified);
     if let Some(error) = discovered.errors.first() {
         if matches!(error.kind, InputErrorKind::WatchInputChanged(_)) {
@@ -1063,6 +1064,9 @@ fn probe_relations(
 
 enum ProjectedRow { Task(Task), Error(InputError, HashSet<String>) }
 
+#[derive(Clone, Copy)]
+enum Projection { Input, Output { unique_files: bool } }
+
 struct PreparedScope {
     discovered: Discovered,
     batch: NativeEmbeddedBatch,
@@ -1106,18 +1110,19 @@ impl Discovered {
         candidates: &CandidateSet,
         verified: &VerifiedPasswords,
         request: &Request,
-        recursive: bool,
+        projection: Projection,
         prepared: Option<PreparedScope>,
     ) -> io::Result<Self> {
         let mut scope = match prepared {
             Some(prepared) => prepared,
-            None => Self::prepare(&mut table, verified, request, recursive)?,
+            None => Self::prepare(&mut table, verified, request, projection)?,
         };
+        let watch_input = matches!(projection, Projection::Input) && request.origin == Origin::Watch;
         let mut embedded_tasks = Vec::new();
         while scope.batch.len() > 0 {
             request.cancel.check_io()?;
             let rows = scope.batch.scan_frontier(&mut table, |path| request.completed_ranges(path, None),
-                |table, row| Self::project_row(table, row, candidates, verified, !recursive && request.origin == Origin::Watch))?;
+                |table, row| Self::project_row(table, row, candidates, verified, watch_input))?;
             for row in rows {
                 match row {
                     Some(ProjectedRow::Task(task)) => embedded_tasks.push(task),
@@ -1152,12 +1157,15 @@ impl Discovered {
         table: &mut NativeCandidateTable,
         verified: &VerifiedPasswords,
         request: &Request,
-        recursive: bool,
+        projection: Projection,
     ) -> io::Result<PreparedScope> {
-        table.dedupe();
+        table.dedupe(matches!(projection, Projection::Output { unique_files: true }));
         let mut discovered = Self::default();
         let embedded = request.config.embedded_scan;
-        let ratio = if recursive { embedded.recursive_candidate_ratio } else { 0.0 };
+        let ratio = match projection {
+            Projection::Input => 0.0,
+            Projection::Output { .. } => embedded.recursive_candidate_ratio,
+        };
         let embedded_disabled = (!embedded.enabled && !request.deep) || ratio >= 1.0;
         let mut routes = if !request.deep {
             table.resolve(!embedded_disabled)?

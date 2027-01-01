@@ -1,10 +1,10 @@
 //! Binary worker envelopes and typed manifest chunks.
 use super::worker_wire::{frame_payload, protocol_error, Decoder};
 use crate::io::archive_state::VolumeSelection;
-use crate::scan::directory::{NativeWorkerManifest, OutputFileRecord};
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use crate::scan::directory::{ManifestPage, ManifestRow, NativeWorkerManifest};
+use serde::de::{self, Deserializer};
 use serde::Deserialize;
-use std::{fmt, io};
+use std::io;
 
 // Progress, admission and control events are consumed synchronously. Only
 // terminal results cross the mailbox, so queued jobs store a pointer to one.
@@ -29,7 +29,7 @@ pub(crate) struct WorkerEvent<'a> {
     pub completed_bytes: u64,
     pub total_bytes: u64,
     seq: Option<usize>,
-    rows: Option<WorkerRows>,
+    rows: Option<ManifestPage>,
     #[serde(rename = "verified_manifest", deserialize_with = "unexpected_manifest")]
     _summary: (),
 }
@@ -166,44 +166,35 @@ pub(crate) fn parse_worker_transport_event(frame: &[u8]) -> io::Result<WorkerFra
 
 #[derive(Default)]
 pub(crate) struct NativeWorkerManifestChunks {
-    manifest_seq: usize,
-    files: Vec<OutputFileRecord>,
+    files: Vec<ManifestPage>,
 }
 
 impl NativeWorkerManifestChunks {
     pub(crate) fn append(&mut self, frame: WorkerEvent<'_>) -> io::Result<()> {
         let seq = frame.seq.ok_or_else(|| protocol_error("missing worker field seq"))?;
-        if seq != self.manifest_seq {
+        if seq != self.files.len() {
             return Err(protocol_error(format!(
-                "manifest chunk sequence {seq}, expected {}", self.manifest_seq
+                "manifest chunk sequence {seq}, expected {}", self.files.len()
             )));
         }
-        let Some(WorkerRows(mut files)) = frame.rows else {
-            return Err(protocol_error("worker manifest rows missing"));
-        };
-        if self.files.is_empty() {
-            self.files = files;
-        } else {
-            self.files.append(&mut files);
-        }
-        self.manifest_seq += 1;
+        self.files.push(frame.rows.ok_or_else(|| protocol_error("worker manifest rows missing"))?);
         Ok(())
     }
 
     pub(crate) fn finish(self, mut frame: Box<WorkerResult>) -> io::Result<Box<WorkerResult>> {
         let manifest = match frame.manifest.take() {
-            Some(ManifestPayload::Summary(summary)) if summary.chunk_count == Some(self.manifest_seq)
-                && summary.file_count == self.files.len() => {
+            Some(ManifestPayload::Summary(summary)) if summary.chunk_count == Some(self.files.len())
+                && summary.file_count == self.files.iter().map(ManifestPage::len).sum::<usize>() => {
                 NativeWorkerManifest::from_parts(
                     self.files, summary.complete, summary.total_size,
                 )
             }
-            Some(ManifestPayload::Summary(summary)) if summary.chunk_count.is_none() && self.manifest_seq == 0 => {
+            Some(ManifestPayload::Summary(summary)) if summary.chunk_count.is_none() && self.files.is_empty() => {
                 NativeWorkerManifest::summary(
                     summary.file_count, summary.complete, summary.total_size,
                 )
             }
-            None if self.manifest_seq == 0 => return Ok(frame),
+            None if self.files.is_empty() => return Ok(frame),
             _ => return Err(protocol_error("worker manifest chunk summary count mismatch")),
         };
         frame.manifest = Some(ManifestPayload::Verified(manifest));
@@ -211,57 +202,10 @@ impl NativeWorkerManifestChunks {
     }
 }
 
-/// One output path, size, status, optional mtime, and magic prefix per file.
-struct WorkerRows(Vec<OutputFileRecord>);
-
-type WorkerRow<'a> = (&'a str, u64, u8, Option<u64>, MagicBytes);
-
-impl<'de> Deserialize<'de> for WorkerRows {
+impl<'de> Deserialize<'de> for ManifestPage {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct RowsVisitor;
-
-        impl<'de> Visitor<'de> for RowsVisitor {
-            type Value = WorkerRows;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("worker manifest rows")
-            }
-
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<WorkerRows, A::Error> {
-                let mut files = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-                while let Some((path, size, status, mtime_ns, magic)) =
-                    seq.next_element::<WorkerRow<'de>>()?
-                {
-                    files.push(OutputFileRecord {
-                        path: path.to_owned(),
-                        size,
-                        status,
-                        mtime_ns,
-                        magic: magic.0,
-                    });
-                }
-                Ok(WorkerRows(files))
-            }
-        }
-
-        deserializer.deserialize_seq(RowsVisitor)
-    }
-}
-
-struct MagicBytes(Box<[u8]>);
-impl<'de> Deserialize<'de> for MagicBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct BytesVisitor;
-        impl<'de> Visitor<'de> for BytesVisitor {
-            type Value = MagicBytes;
-            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
-                f.write_str("worker magic bytes")
-            }
-            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<MagicBytes, E> {
-                Ok(MagicBytes(bytes.into()))
-            }
-        }
-        deserializer.deserialize_bytes(BytesVisitor)
+        let rows = Vec::<ManifestRow<'de>>::deserialize(deserializer)?;
+        Ok(Self::new(&rows))
     }
 }
 

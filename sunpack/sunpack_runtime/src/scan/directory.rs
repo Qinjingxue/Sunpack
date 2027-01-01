@@ -1,6 +1,6 @@
 use crate::io::directory_errors::{DirectoryReadError, DirectoryReadErrors};
 use rayon::prelude::*;
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -223,13 +223,56 @@ struct DirectoryScanRecords {
     errors: DirectoryReadErrors,
 }
 
-#[derive(Debug)]
-pub(crate) struct OutputFileRecord {
-    pub(crate) path: String,
-    pub(crate) size: u64,
-    pub(crate) status: u8,
-    pub(crate) mtime_ns: Option<u64>,
-    pub(crate) magic: Box<[u8]>,
+// A worker chunk has a bounded lifetime. Store its UTF-8 names and binary
+// prefixes contiguously instead of allocating both for every output file.
+pub(crate) struct ManifestPage {
+    names: String,
+    prefixes: Vec<u8>,
+    files: Vec<OutputFileRecord>,
+}
+
+struct OutputFileRecord {
+    path_end: usize,
+    size: u64,
+    status: u8,
+    mtime_ns: Option<u64>,
+    magic_end: usize,
+}
+
+// Relative path, size, completion status, mtime, binary prefix in wire order.
+pub(super) type ManifestRow<'a> = (&'a str, u64, u8, Option<u64>, &'a [u8]);
+
+impl ManifestPage {
+    pub(crate) fn new(rows: &[ManifestRow<'_>]) -> Self {
+        let (name_bytes, prefix_bytes) = rows.iter().fold((0, 0), |(names, prefixes), row| {
+            (names + row.0.len(), prefixes + row.4.len())
+        });
+        let mut names = String::with_capacity(name_bytes);
+        let mut prefixes = Vec::with_capacity(prefix_bytes);
+        let files = rows.iter().map(|&(path, size, status, mtime_ns, magic)| {
+            names.push_str(path);
+            prefixes.extend_from_slice(magic);
+            OutputFileRecord {
+                path_end: names.len(), size, status, mtime_ns, magic_end: prefixes.len(),
+            }
+        }).collect();
+        Self { names, prefixes, files }
+    }
+
+    pub(super) fn len(&self) -> usize { self.files.len() }
+
+    fn complete(&self) -> bool { self.files.iter().all(|row| row.status == 1) }
+
+    fn records(&self) -> impl DoubleEndedIterator<Item = ManifestRow<'_>> {
+        self.files.iter().enumerate().map(|(index, file)| {
+            let (path, head) = if index == 0 { (0, 0) } else {
+                let previous = &self.files[index - 1];
+                (previous.path_end, previous.magic_end)
+            };
+            (&self.names[path..file.path_end], file.size, file.status, file.mtime_ns,
+                &self.prefixes[head..file.magic_end])
+        })
+    }
 }
 
 pub(crate) struct NativeWorkerManifest {
@@ -240,18 +283,18 @@ pub(crate) struct NativeWorkerManifest {
 
 enum ManifestFiles {
     Summary(usize),
-    Rows(Vec<OutputFileRecord>),
+    Rows(Vec<ManifestPage>),
 }
 
 impl NativeWorkerManifest {
     pub(crate) fn from_parts(
-        files: Vec<OutputFileRecord>,
+        files: Vec<ManifestPage>,
         complete: bool,
         total_size: u64,
     ) -> Self {
         // The immutable table owns this fact. Consumers must not repeatedly
         // walk every row, or trust a complete summary with incomplete rows.
-        let complete = complete && files.iter().all(|item| item.status == 1);
+        let complete = complete && files.iter().all(ManifestPage::complete);
         Self {
             files: ManifestFiles::Rows(files),
             complete,
@@ -264,10 +307,10 @@ impl NativeWorkerManifest {
     }
 
     #[cfg(test)]
-    pub(crate) fn records(&self) -> Option<&[OutputFileRecord]> {
+    pub(crate) fn records(&self) -> Option<Vec<ManifestRow<'_>>> {
         match &self.files {
             ManifestFiles::Summary(_) => None,
-            ManifestFiles::Rows(rows) => Some(rows),
+            ManifestFiles::Rows(rows) => Some(rows.iter().flat_map(ManifestPage::records).collect()),
         }
     }
 
@@ -284,15 +327,23 @@ impl NativeWorkerManifest {
         let prefix = watch.then(|| lexical_normalize_path(Path::new(root)).join(""));
         let prefix = prefix.as_deref().map(Path::to_string_lossy);
         let mut excluded = Vec::new();
-        files.retain(|row| {
-            if row.status == 1 { return true; }
-            if let Some(path) = prefix.as_deref().and_then(|prefix| inventory_file_path(prefix, &row.path)) {
-                excluded.push(path);
-            }
-            false
+        files.retain_mut(|page| {
+            if page.complete() { return collect_rows && !page.files.is_empty(); }
+            // Only mixed pages need repacking. Keeping just their row indices
+            // would also retain every failed member's name and byte prefix.
+            let confirmed: Vec<_> = page.records().filter(|row| {
+                if row.2 == 1 { return collect_rows; }
+                if let Some(path) = prefix.as_deref().and_then(|prefix| inventory_file_path(prefix, row.0)) {
+                    excluded.push(path);
+                }
+                false
+            }).collect();
+            if confirmed.is_empty() { return false; }
+            *page = ManifestPage::new(&confirmed);
+            true
         });
-        if collect_rows { crate::collections::trim_vec(&mut files); }
-        let inventory = (collect_rows && !files.is_empty()).then(|| NativeOutputInventory {
+        crate::collections::trim_vec(&mut files);
+        let inventory = (!files.is_empty()).then(|| NativeOutputInventory {
             root: root.to_owned(), files: OutputInventoryFiles::Manifest(files),
         });
         (inventory, excluded)
@@ -305,7 +356,7 @@ impl NativeWorkerManifest {
         let (file_count, inventory) = match self.files {
             ManifestFiles::Summary(count) if !collect_rows => (count, None),
             ManifestFiles::Summary(_) => return None,
-            ManifestFiles::Rows(files) => (files.len(), collect_rows.then(|| NativeOutputInventory {
+            ManifestFiles::Rows(files) => (files.iter().map(ManifestPage::len).sum(), collect_rows.then(|| NativeOutputInventory {
                 root: root.to_owned(),
                 files: OutputInventoryFiles::Manifest(files),
             })),
@@ -328,20 +379,20 @@ pub(crate) struct NativeOutputInventory {
 
 enum OutputInventoryFiles {
     Disk(OutputTreeInventory),
-    Manifest(Vec<OutputFileRecord>),
+    Manifest(Vec<ManifestPage>),
 }
 
 /// Prepared before prompting, so the manifest and its prefix bytes can retire.
 pub(crate) struct OutputSnapshot {
     pub(crate) root: String,
+    pub(crate) unique_files: bool,
     pub(crate) filtered: NativeDirectorySnapshot,
     pub(crate) raw: NativeDirectorySnapshot,
 }
 
 impl OutputSnapshot {
     pub(crate) fn has_files(&self) -> bool {
-        // Inventory construction puts every directory before every file.
-        self.filtered.rows().next_back().is_some_and(|row| !self.filtered.table.is_dir(row))
+        self.filtered.rows().len() != 0
     }
 }
 
@@ -351,48 +402,65 @@ impl NativeOutputInventory {
         options: &NativeDirectoryScanOptions,
     ) -> (OutputSnapshot, Vec<DirectoryReadError>) {
         let root = lexical_normalize_path(Path::new(&self.root));
-        let (mut files, directory_ends, manifest_prefixes, lossy_paths, errors) = match self.files {
-            OutputInventoryFiles::Disk(inventory) => {
-                (inventory.files, Some(inventory.directory_ends), None, inventory.lossy_paths, inventory.errors)
+        let mut filters = PathFilterScratch::new(options, false);
+        // A lossy path can shadow an earlier entry even if the later entry
+        // fails the filters. Consume in reverse and keep output order below.
+        let mut lossy_names = HashSet::new();
+        let mut prepare = |record: &mut DirectoryEntryRecord, head: &[u8], lossy: bool| {
+            record.relation_member_eligible = (!lossy || lossy_names.insert(record.path.clone()))
+                && options.accepts_mtime(record.mtime_ns)
+                && !filters.rejects_file(Path::new(&record.path), &root);
+            if record.relation_member_eligible {
+                if let Some(size) = record.size.filter(|&size| head.len() >= size.min(512) as usize) {
+                    record.relation_anchor = Some(probe_volume_anchor_from_head(&record.path, size, head));
+                }
+            }
+        };
+        let (mut files, unique_files, errors) = match self.files {
+            OutputInventoryFiles::Disk(mut inventory) => {
+                for record in inventory.files.iter_mut().rev() {
+                    let lossy = inventory.lossy_paths && record.path.contains(char::REPLACEMENT_CHARACTER);
+                    prepare(record, &[], lossy);
+                }
+                (inventory.files, false, inventory.errors)
             }
             OutputInventoryFiles::Manifest(manifest) => {
                 let prefix = root.join("");
                 let prefix = prefix.to_string_lossy();
-                let mut lossy = false;
-                let mut records = Vec::with_capacity(manifest.len());
-                let mut prefixes = Vec::with_capacity(manifest.len());
-                for item in manifest {
-                    let Some(path) = inventory_file_path(&prefix, &item.path) else {
-                        continue;
-                    };
-                    lossy |= item.path.contains(char::REPLACEMENT_CHARACTER);
-                    records.push(output_file_record(path, item.size, item.mtime_ns));
-                    // Filtering now owns the path and metadata. Keep only the probe bytes.
-                    prefixes.push(item.magic);
+                let mut records = Vec::with_capacity(manifest.iter().map(ManifestPage::len).sum());
+                for page in manifest.into_iter().rev() {
+                    for (name, size, _, mtime, head) in page.records().rev() {
+                        let Some(path) = inventory_file_path(&prefix, name) else { continue; };
+                        let mut record = output_file_record(path, size, mtime);
+                        prepare(&mut record, head, name.contains(char::REPLACEMENT_CHARACTER));
+                        records.push(record);
+                    }
                 }
-                (records, None, Some(prefixes), lossy, DirectoryReadErrors::default())
+                records.reverse();
+                (records, lossy_names.is_empty(), DirectoryReadErrors::default())
             }
         };
-        let (directories, filtered) = build_inventory_snapshot_views(
-            &root,
-            &mut files,
-            directory_ends,
-            manifest_prefixes,
-            options,
-            lossy_paths,
-        );
+        drop(lossy_names);
+        drop(filters);
+        // Size exceptions can admit a short sibling of an eligible anchor.
+        // Keep the raw file rows for authorization, which derives each branch
+        // from its paths without needing a separate table of parent directories.
+        let filtered = {
+            let accepts = options.size_filter(&files);
+            files.iter().enumerate()
+                .filter_map(|(i, file)| (file.relation_member_eligible && accepts(file)).then_some(i))
+                .collect()
+        };
         if let Some(probes) = options.probes(true, None) {
             probes.populate(&mut files, &mut [], &self.root);
         }
         let (filtered, raw) = NativeDirectorySnapshot::from_views(
             filtered,
-            // Directory rows precede files in both views. Consume the two
-            // buffers directly instead of copying every file into one Vec.
-            directories.into_iter().chain(files),
+            files,
             DirectoryReadErrors::default(),
             Vec::new(),
         );
-        (OutputSnapshot { root: self.root, filtered, raw }, errors.into_messages())
+        (OutputSnapshot { root: self.root, unique_files, filtered, raw }, errors.into_messages())
     }
 }
 
@@ -771,80 +839,6 @@ pub(crate) fn classify_scan_targets(paths: &[String]) -> (Vec<u8>, DirectoryRead
     (kinds, errors)
 }
 
-fn build_inventory_snapshot_views(
-    root: &Path,
-    raw_files: &mut [DirectoryEntryRecord],
-    directory_ends: Option<Vec<usize>>,
-    manifest_prefixes: Option<Vec<Box<[u8]>>>,
-    options: &NativeDirectoryScanOptions,
-    lossy_paths: bool,
-) -> (Vec<DirectoryEntryRecord>, Vec<usize>) {
-    // The worker numbers collisions before reporting a final relative name.
-    // Only lossy UTF-16 conversion can collapse those names or disk entries.
-    if lossy_paths {
-        let mut seen = HashSet::new();
-        for record in raw_files.iter_mut().rev() {
-            if record.path.contains(char::REPLACEMENT_CHARACTER) && !seen.insert(record.path.as_str()) {
-                record.relation_member_eligible = false;
-            }
-        }
-    }
-    // As in CLI scans and Watch, mtime is a hard exclusion. A stale part
-    // must neither seed a size exception nor re-enter as a raw sibling.
-    let mut filters = PathFilterScratch::new(options, false);
-    let mut pre_mtime_accepted = Vec::with_capacity(raw_files.len());
-    for record in raw_files.iter_mut() {
-        let path = Path::new(&record.path);
-        let eligible = record.relation_member_eligible && !filters.rejects_file(path, root);
-        pre_mtime_accepted.push(eligible);
-        record.relation_member_eligible = eligible && options.accepts_mtime(record.mtime_ns);
-        if record.relation_member_eligible && record.size == Some(0) {
-            record.relation_anchor = Some(probe_volume_anchor_from_head(&record.path, 0, &[]));
-        }
-    }
-    drop(filters);
-    if options.size_range.is_some() {
-        let accepts = options.size_filter(raw_files);
-        for (eligible, record) in pre_mtime_accepted.iter_mut().zip(raw_files.iter()) {
-            *eligible = *eligible && accepts(record);
-        }
-    }
-    if let Some(prefixes) = manifest_prefixes {
-        for (record, prefix) in raw_files.iter_mut().zip(prefixes) {
-            if !record.relation_member_eligible || record.relation_anchor.is_some() { continue; }
-            let Some(size) = record.size.filter(|&size| prefix.len() >= size.min(512) as usize) else { continue; };
-            record.relation_anchor = Some(probe_volume_anchor_from_head(&record.path, size, &prefix));
-        }
-    }
-
-    // Keep parents of files accepted before the final mtime filter, even
-    // when that final filter removes every file in a directory.
-    let (directories, mut filtered) = if let Some(directory_ends) = directory_ends {
-        let mut start = 0;
-        ancestor_directory_records(
-            root,
-            directory_ends.into_iter().map(|end| {
-                let accepted = pre_mtime_accepted[start..end].contains(&true);
-                let file = &raw_files[start];
-                start = end;
-                (file, accepted)
-            }),
-        )
-    } else {
-        ancestor_directory_records(
-            root,
-            raw_files.iter().zip(pre_mtime_accepted.iter().copied()),
-        )
-    };
-    let file_start = directories.len();
-    let accepted = raw_files
-        .iter()
-        .enumerate()
-        .filter(|(index, record)| pre_mtime_accepted[*index] && record.relation_member_eligible);
-    filtered.extend(accepted.map(|(index, _)| file_start + index));
-    (directories, filtered)
-}
-
 fn output_file_record(path: String, size: u64, mtime_ns: Option<u64>) -> DirectoryEntryRecord {
     DirectoryEntryRecord {
         path,
@@ -887,53 +881,6 @@ fn lexical_normalize_path(path: &Path) -> PathBuf {
     normalized
 }
 
-fn ancestor_directory_records<'a>(
-    root: &Path,
-    files: impl Iterator<Item = (&'a DirectoryEntryRecord, bool)>,
-) -> (Vec<DirectoryEntryRecord>, Vec<usize>) {
-    let mut directories = HashMap::new();
-    for (file, accepted) in files {
-        for directory in Path::new(&file.path).ancestors().skip(1) {
-            if directory == root {
-                break;
-            }
-            match directories.entry(directory) {
-                Entry::Vacant(entry) => {
-                    if relative_to(directory, root).is_none_or(|path| path.as_os_str().is_empty()) {
-                        break;
-                    }
-                    entry.insert(accepted);
-                }
-                Entry::Occupied(mut entry) if accepted && !*entry.get() => {
-                    entry.insert(true);
-                }
-                // This directory's ancestors already have the same visibility.
-                Entry::Occupied(_) => break,
-            }
-        }
-    }
-    let mut directories: Vec<_> = directories.into_iter().collect();
-    directories.sort_by_cached_key(|(path, _)| {
-        (
-            path.components().count(),
-            crate::path_keys::case_key(&path.to_string_lossy()),
-        )
-    });
-    let mut raw = Vec::with_capacity(directories.len());
-    let mut filtered = Vec::new();
-    for (path, accepted) in directories {
-        if accepted {
-            filtered.push(raw.len());
-        }
-        raw.push(DirectoryEntryRecord {
-            path: path_to_string(path),
-            is_dir: true,
-            ..Default::default()
-        });
-    }
-    (raw, filtered)
-}
-
 pub(crate) fn scan_output_stats(output_dir: &str, collect_rows: bool) -> OutputStats {
     let root = Path::new(output_dir);
     let mut stats = OutputStats::default();
@@ -962,7 +909,6 @@ pub(crate) fn scan_output_stats(output_dir: &str, collect_rows: bool) -> OutputS
 struct OutputTreeInventory {
     errors: DirectoryReadErrors,
     files: Vec<DirectoryEntryRecord>,
-    directory_ends: Vec<usize>,
     lossy_paths: bool,
 }
 
@@ -987,10 +933,9 @@ fn walk_output_tree(root: &Path, stats: &mut OutputStats, mut inventory: Option<
                 .join("")
         });
         let prefix = prefix.as_ref().map(|prefix| prefix.to_string_lossy());
-        let first_file = inventory.as_mut().zip(prefix.as_ref()).map(|(inventory, prefix)| {
+        if let Some((inventory, prefix)) = inventory.as_mut().zip(prefix.as_ref()) {
             inventory.lossy_paths |= matches!(prefix, std::borrow::Cow::Owned(_));
-            inventory.files.len()
-        });
+        }
         for item in entries {
             let entry = match item {
                 Ok(entry) => entry,
@@ -1032,12 +977,6 @@ fn walk_output_tree(root: &Path, stats: &mut OutputStats, mut inventory: Option<
                 path.push_str(&name);
                 inventory.files.push(output_file_record(path, size, metadata_mtime_ns(&metadata)));
             }
-        }
-        if let Some((inventory, _)) = inventory.as_mut().zip(first_file)
-            .filter(|(inventory, first_file)| inventory.files.len() != *first_file) {
-            // Direct children are contiguous; ancestor projection visits a
-            // directory once even if it contains many accepted files.
-            inventory.directory_ends.push(inventory.files.len());
         }
     }
 }

@@ -90,7 +90,7 @@ fn native_extraction_requests_inventory_rows_only_for_recursion() {
             if output_inventory {
                 let records = manifest.records().unwrap();
                 assert_eq!(records.len(), 1);
-                assert_eq!(records[0].magic.as_ref(), content);
+                assert_eq!(records[0].4, content);
             }
             let stats = manifest.into_output_stats(&output_dir, output_inventory).unwrap();
             assert_eq!(stats.file_count, 1);

@@ -1485,16 +1485,12 @@ fn departed_discovered_tasks_skip_before_started_across_modes_and_depths() {
 }
 
 fn output_manifest(files: &[(&str, &[u8])]) -> crate::scan::directory::NativeWorkerManifest {
-    use crate::scan::directory::{NativeWorkerManifest, OutputFileRecord};
+    use crate::scan::directory::{ManifestPage, NativeWorkerManifest};
 
-    let records = files.iter().map(|(path, data)| OutputFileRecord {
-        path: (*path).to_owned(),
-        size: data.len() as u64,
-        status: 1,
-        mtime_ns: Some(1),
-        magic: Box::from(&data[..data.len().min(512)]),
+    let records: Vec<_> = files.iter().map(|&(path, data)| {
+        (path, data.len() as u64, 1, Some(1), &data[..data.len().min(512)])
     }).collect();
-    NativeWorkerManifest::from_parts(records, true,
+    NativeWorkerManifest::from_parts(vec![ManifestPage::new(&records)], true,
         files.iter().map(|(_, data)| data.len() as u64).sum())
 }
 

@@ -312,19 +312,18 @@ fn recursive_manifest_projects_relative_files_and_filters_lossy_collisions() {
         ("dir/kept(1).bin", 10, 1), ("dir/failed", 10, 2), ("", 10, 2),
         ("../outside", 10, 1), (r"c:\outside", 10, 1), (r"\outside", 10, 2),
     ]
-        .map(|(name, size, status)| OutputFileRecord {
-            path: name.into(), size, status, mtime_ns: None, magic: Box::default(),
-        });
-    let (inventory, excluded) = NativeWorkerManifest::from_parts(files.into(), false, 91)
+        .map(|(name, size, status)| (name, size, status, None, &[][..]));
+    let pages = files.chunks(3).map(ManifestPage::new).collect();
+    let (inventory, excluded) = NativeWorkerManifest::from_parts(pages, false, 91)
         .partial_inventory(r"\\?\C:\output\", true, true);
     assert_eq!(excluded, [r"\\?\C:\output\dir\failed"]);
     let (OutputSnapshot { filtered, raw, .. }, _) = inventory.unwrap().into_snapshot(&NativeDirectoryScanOptions {
         probe_plain: false, size_range: Some(NumericBounds { min: 10, max: 10 }), ..Default::default()
     });
-    assert_eq!(raw.rows().len(), 6);
-    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5]);
-    assert_eq!(filtered.table.paths[4], r"\\?\C:\output\dir\kept�");
-    assert_eq!(filtered.table.paths[5], r"\\?\C:\output\dir\kept(1).bin");
+    assert_eq!(raw.rows().len(), 5);
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [3, 4]);
+    assert_eq!(filtered.table.paths[3], r"\\?\C:\output\dir\kept�");
+    assert_eq!(filtered.table.paths[4], r"\\?\C:\output\dir\kept(1).bin");
 }
 
 #[test]
@@ -358,11 +357,9 @@ fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
         ("keep.zip", 100, 2), ("keep.Z01", 1, 2), ("keep.zip.0000", 1, 2),
         ("keep.zip.001", 1, 2), ("keep.r01", 1, 2),
         ("good.7z", 100, 2), ("good.7z.1", 1, 2),
-    ].map(|(name, size, time)| OutputFileRecord {
-        path: name.into(), size, status: 1, mtime_ns: Some(time), magic: Box::default(),
-    });
-    let total = files.iter().map(|file| file.size).sum();
-    let inventory = NativeWorkerManifest::from_parts(files.into(), true, total)
+    ].map(|(name, size, time)| (name, size, 1, Some(time), &[][..]));
+    let total = files.iter().map(|file| file.1).sum();
+    let inventory = NativeWorkerManifest::from_parts(vec![ManifestPage::new(&files)], true, total)
         .into_output_stats(r"C:\out", true).unwrap().inventory.unwrap();
     let (OutputSnapshot { filtered, raw, .. }, _) = inventory.into_snapshot(&NativeDirectoryScanOptions {
         probe_plain: false,
@@ -370,10 +367,9 @@ fn recursive_mtime_exclusion_precedes_split_size_exceptions() {
         mtime_range: Some(NumericBounds { min: 2, max: 2 }),
         ..Default::default()
     });
-    // Keep the directory, all three ZIP numbering schemes and the short
-    // 7z part. A RAR part with the same stem has no matching anchor.
-    assert_eq!(filtered.rows().collect::<Vec<_>>(), [0, 4, 5, 6, 7, 9, 10]);
-    assert!(raw.table.is_dir(0));
+    // Keep all three ZIP numbering schemes and the short 7z part.
+    // A RAR part with the same stem has no matching anchor.
+    assert_eq!(filtered.rows().collect::<Vec<_>>(), [3, 4, 5, 6, 8, 9]);
     assert_eq!(raw.rows().filter(|&i| raw.table.relation_member_eligible(i)).collect::<Vec<_>>(),
-        [2, 4, 5, 6, 7, 8, 9, 10]);
+        [1, 3, 4, 5, 6, 7, 8, 9]);
 }
