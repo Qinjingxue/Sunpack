@@ -324,7 +324,7 @@ bool keeps_a_data_consumer_when_close_slots_are_full(const std::filesystem::path
     return full && capped && drained && hr == S_OK && processed == payload.size() && data_ok && closes_ok;
 }
 
-bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::path& directory) {
+bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::path& directory, std::size_t capacity) {
     using sunpack::sevenzip::NativeCpuBudget;
     using sunpack::sevenzip::NativeCpuJobContext;
     AsyncWriterConfig config;
@@ -332,30 +332,32 @@ bool output_drain_handoff_runs_only_for_pending_output(const std::filesystem::pa
     AsyncFileWriter writer(config);
     struct Latch {
         std::promise<void> proceed;
-        unsigned began = 0;
-        unsigned ended = 0;
-    } latch;
+        unsigned transfers = 0;
+        NativeCpuBudget budget;
+        explicit Latch(std::size_t capacity) : budget(capacity) {}
+    } latch(capacity);
     auto proceed = latch.proceed.get_future();
-    const auto path = (directory / L"handoff.bin").wstring();
+    const auto path = (directory / (L"handoff-" + std::to_wstring(capacity) + L".bin")).wstring();
     writer.set_open_probe_for_test([&](const std::wstring& opened) {
         if (opened == path) proceed.wait_for(std::chrono::seconds(5));
     });
-    NativeCpuBudget budget(1);
-    if (!budget.try_acquire_base()) return false;
-    NativeCpuJobContext cpu(budget, {
+    if (!latch.budget.try_acquire_base()) return false;
+    NativeCpuJobContext cpu(latch.budget, {
         &latch,
-        [](void* context) noexcept {
+        [](void* context, std::string_view) noexcept {
             auto& state = *static_cast<Latch*>(context);
-            if (++state.began != 1) return false;
+            if (++state.transfers != 1) return;
+            state.budget.release(1);
             state.proceed.set_value();
-            return true;
-        },
-        [](void* context) noexcept { ++static_cast<Latch*>(context)->ended; }});
-    if (writer.finish_job(writer.make_job(), &cpu) != S_OK || latch.began || latch.ended) return false;
+        }});
+    if (writer.finish_job(writer.make_job(), &cpu) != S_OK || latch.transfers || latch.budget.reserved_credits() != 1)
+        return false;
     const auto job = writer.make_job();
     const auto file = writer.make_file(job, path, 0);
     writer.close_file(file);
-    return writer.finish_job(job, &cpu) == S_OK && latch.began == 1 && latch.ended == 1 &&
+    // A later sibling may need this credit even if there was spare CPU at the fence.
+    return writer.finish_job(job, &cpu) == S_OK && latch.transfers == 1 &&
+        latch.budget.reserved_credits() == 0 && latch.budget.try_acquire_base() &&
         writer.take_file_snapshot(file).closed;
 }
 
@@ -389,6 +391,10 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     writer.close_file(queued);
     queued.reset();
     reject_cleanup_allocations = false;
+    // The queued close must not veto another decoder when the writer has
+    // space. Three active files still exhaust a three-block job window.
+    const bool admitted = writer.has_member_window(job->max_inflight_bytes) &&
+        !writer.has_member_window(3 * AsyncFileWriter::kBufferSize);
     UInt32 processed = 0;
     const auto staged = writer.write(output, payload.data(), static_cast<UInt32>(payload.size()), &processed);
     release.set_value();
@@ -405,7 +411,7 @@ bool full_queue_preserves_staged_output(const std::filesystem::path& directory) 
     }
     writer.close_file(output);
     const auto result = writer.finish_job(job);
-    if (!began || staged != S_OK || processed != payload.size() || !resumed || result != S_OK ||
+    if (!began || !admitted || staged != S_OK || processed != payload.size() || !resumed || result != S_OK ||
         !std::filesystem::is_regular_file(directory / L"queue-close.bin")) {
         std::cerr << "queue saturation lost a fully staged buffer or prevented its publication\n";
         return false;
@@ -979,7 +985,8 @@ int main() {
         blocked_open_does_not_block_other_jobs(directory) &&
         failed_writebacks_never_confirm_replay(directory) &&
         keeps_a_data_consumer_when_close_slots_are_full(directory) &&
-        output_drain_handoff_runs_only_for_pending_output(directory) &&
+        output_drain_handoff_runs_only_for_pending_output(directory, 1) &&
+        output_drain_handoff_runs_only_for_pending_output(directory, 2) &&
         full_queue_preserves_staged_output(directory) &&
         timestamp_failure_does_not_fail_content(directory) &&
         closes_after_delayed_open_failure(directory) &&

@@ -276,7 +276,9 @@ namespace sunpack::sevenzip
             std::size_t write_room() const noexcept
             {
                 assert(inflight_bytes <= 2 * staging_limit);
-                return 2 * staging_limit - inflight_bytes;
+                assert(job->inflight_bytes <= job->max_inflight_bytes);
+                return (std::min)(2 * staging_limit - inflight_bytes,
+                                  job->max_inflight_bytes - job->inflight_bytes);
             }
 #ifdef SUP7Z_DEBUG
             UInt64 accepted_bytes = 0;
@@ -417,28 +419,24 @@ namespace sunpack::sevenzip
             return job;
         }
 
-        static std::size_t first_block_limit(const JobStatePtr &job) noexcept
+        static std::size_t first_block_limit(std::size_t limit) noexcept
         {
-            return job->max_inflight_bytes >= kDefaultFileInFlightBytes ? kStreamBufferSize : kBufferSize;
+            return limit >= kDefaultFileInFlightBytes ? kStreamBufferSize : kBufferSize;
         }
 
         // Issued blocks drain independently. Each producer can hold one
         // partial block, and only the first unsealed file can have a large one.
         unsigned member_capacity(const JobStatePtr &job) const noexcept
         {
-            const auto extra = first_block_limit(job) - kBufferSize;
+            const auto extra = first_block_limit(job->max_inflight_bytes) - kBufferSize;
             const auto blocks = (job->max_inflight_bytes - extra) / kBufferSize;
             return static_cast<unsigned>((std::min)(buffers_.size(), blocks));
         }
 
-        bool has_member_window(const JobStatePtr &job) noexcept
+        bool has_member_window(std::size_t limit = kDefaultJobInFlightBytes) noexcept
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            // Allow decoders with no pending output to overlap, but leave
-            // the active files room to issue a full stream block each.
-            const auto slots = job->max_inflight_bytes / first_block_limit(job);
-            return !queued_work_count_locked() && job->pending_files == job->unsealed_files &&
-                active_files_.size() < (std::min)(buffers_.size(), slots);
+            return has_member_window_locked(limit);
         }
 
         FileStatePtr make_file(
@@ -483,7 +481,7 @@ namespace sunpack::sevenzip
             // open confirms direct I/O would split aligned streams and force
             // the pool to release and recommit pages on every short tail.
             if (!file->prefer_buffered && !job->unsealed_files)
-                file->staging_limit = first_block_limit(job);
+                file->staging_limit = first_block_limit(job->max_inflight_bytes);
             ++job->pending_files;
             ++job->unsealed_files;
             return file;
@@ -576,39 +574,31 @@ namespace sunpack::sevenzip
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
 
-                    producer_cv_.wait(lock, [this, &job, &file]
-                                      { return terminal_result(job) != S_OK || file->close_requested ||
-                                               can_accept_locked(job, file); });
-
-                    const HRESULT error = terminal_result(job);
-                    if (error != S_OK || file->close_requested)
+                    for (;;)
                     {
-                        return error == S_OK ? E_ABORT : error;
-                    }
+                        const HRESULT error = terminal_result(job);
+                        if (error != S_OK || file->close_requested)
+                            return error == S_OK ? E_ABORT : error;
 
-                    if (file->staging_buffer && file->staging_buffer->size == file->staging_limit &&
-                        !enqueue_staging_locked(file, false))
-                    {
-                        const HRESULT enqueue_error = terminal_result(job);
-                        if (enqueue_error != S_OK)
+                        buffer = file->staging_buffer;
+                        if (buffer && buffer->size == file->staging_limit)
                         {
-                            return enqueue_error;
+                            if (enqueue_staging_locked(file, false)) continue;
+                            const auto failure = terminal_result(job);
+                            if (failure != S_OK) return failure;
                         }
-                        continue;
+                        else if (buffer || !free_buffers_.empty())
+                        {
+                            previous_size = buffer ? buffer->size : 0;
+                            chunk = static_cast<UInt32>((std::min)({
+                                static_cast<std::size_t>(size - consumed),
+                                file->staging_limit - previous_size,
+                                file->write_room(),
+                            }));
+                            if (chunk) break;
+                        }
+                        producer_cv_.wait(lock);
                     }
-
-                    buffer = file->staging_buffer;
-                    if (!buffer && free_buffers_.empty()) continue;
-                    previous_size = buffer ? buffer->size : 0;
-                    const std::size_t job_available = job->max_inflight_bytes -
-                        (std::min)(job->inflight_bytes, job->max_inflight_bytes);
-                    const std::size_t chunk_size = (std::min)({
-                        static_cast<std::size_t>(size - consumed),
-                        file->staging_limit - previous_size,
-                        job_available,
-                        file->write_room(),
-                    });
-                    if (chunk_size == 0) continue;
 
                     if (!buffer)
                     {
@@ -617,9 +607,8 @@ namespace sunpack::sevenzip
                         buffer->file = file;
                         file->staging_buffer = buffer;
                     }
-                    chunk = static_cast<UInt32>(chunk_size);
-                    job->inflight_bytes += chunk_size;
-                    file->inflight_bytes += chunk_size;
+                    job->inflight_bytes += chunk;
+                    file->inflight_bytes += chunk;
                 }
 
                 // The producer owns staging until enqueue. Commit and copy
@@ -753,22 +742,17 @@ namespace sunpack::sevenzip
                     lock.lock();
                 }
                 const auto drained = [&job] { return job->pending_files == 0; };
-                bool handed_off = false;
                 if (!drained() && cpu && cpu->may_handoff_output_drain() &&
                     terminal_result(job) == S_OK)
                 {
-                    // Neither the scheduler nor credit reacquisition owns the writer mutex.
+                    // Snapshot pressure here. Never enter the scheduler with the writer locked.
+                    const auto saturated_volume = has_member_window_locked(job->max_inflight_bytes)
+                        ? std::string_view{} : std::string_view(gate_->key);
                     lock.unlock();
-                    handed_off = cpu->begin_output_drain_wait();
+                    cpu->handoff_output_drain(saturated_volume);
                     lock.lock();
                 }
                 producer_cv_.wait(lock, drained);
-                if (handed_off)
-                {
-                    lock.unlock();
-                    cpu->end_output_drain_wait();
-                    lock.lock();
-                }
             }
 
             const HRESULT result = terminal_result(job);
@@ -960,6 +944,14 @@ namespace sunpack::sevenzip
             return writer_count_ + (writer_count_ > 1);
         }
 
+        bool has_member_window_locked(std::size_t limit) const noexcept
+        {
+            // Leave room for a full stream block per active file. Issued
+            // writes and closes drain independently of the producers.
+            const auto slots = limit / first_block_limit(limit);
+            return active_files_.size() < (std::min)(buffers_.size(), slots);
+        }
+
         std::size_t queued_work_count_locked() const noexcept
         {
             return queued_work_ + pending_closes_.size();
@@ -1046,18 +1038,6 @@ namespace sunpack::sevenzip
             const HRESULT hr = job->first_error.load(std::memory_order_acquire);
             if (hr != S_OK) return hr;
             return stopped ? E_ABORT : S_OK;
-        }
-
-        bool can_accept_locked(const JobStatePtr &job, const FileStatePtr &file) const noexcept
-        {
-            if (!job || !file || file->close_requested) return false;
-            if (file->staging_buffer && file->staging_buffer->size == file->staging_limit)
-            {
-                return queued_work_count_locked() < queue_limit_;
-            }
-            return job->inflight_bytes < job->max_inflight_bytes &&
-                   file->write_room() != 0 &&
-                   (file->staging_buffer || !free_buffers_.empty());
         }
 
 #ifdef SUP7Z_DEBUG
@@ -1370,13 +1350,17 @@ namespace sunpack::sevenzip
             if (buffer->payload.committed > kSmallBufferSize && buffer->size <= buffer->payload.committed / 2)
                 buffer->payload.release();
             FileStatePtr file;
-            bool close;
+            bool close, wake;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
+                // A completion can unblock a write only at a buffer, file or
+                // job limit. Report any error raised while recording the receipt.
+                wake = free_buffers_.empty() || !buffer->file->write_room();
                 file = recycle_buffer_locked(buffer);
                 close = file->close_requested && file->outstanding_data == 0;
+                wake |= terminal_result(file->job) != S_OK;
             }
-            producer_cv_.notify_all();
+            if (wake) producer_cv_.notify_all();
             // Already on a writer. Use the same bounded close slots without
             // posting and dequeuing another packet for the last completion.
             if (close) dispatch_close(std::move(file));

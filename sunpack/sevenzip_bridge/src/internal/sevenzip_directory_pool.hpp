@@ -37,17 +37,20 @@ namespace sunpack::sevenzip
         template<class Work>
         Dispatch try_run(Work &work, std::size_t remaining) noexcept
         {
+            const auto groups = remaining / 4;
+            if (!groups) return Dispatch::unavailable;
             unsigned helpers;
             PTP_WORK task;
             TP_CALLBACK_ENVIRON env;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (retiring_) return Dispatch::unavailable;
-                helpers = static_cast<unsigned>((std::min<std::size_t>)(available_, remaining / 4));
+                helpers = static_cast<unsigned>((std::min<std::size_t>)(available_, groups));
                 if (!helpers) return Dispatch::busy;
                 // Check only when actually admitting a group. Allow for
                 // loader and stack growth beyond the initial 16 KiB commit.
-                if (!native_current_job_allows_parallelism(kHelpers * 64 * 1024))
+                const auto outstanding = kHelpers - available_ + helpers;
+                if (!native_current_job_allows_parallelism(outstanding * 64 * 1024))
                     return Dispatch::unavailable;
                 if (!pool_) pool_ = create_pool();
                 if (!pool_) return Dispatch::unavailable;

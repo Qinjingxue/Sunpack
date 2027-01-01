@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <string_view>
 
 namespace sunpack::sevenzip
 {
@@ -53,27 +54,19 @@ public:
     struct OutputDrainHandoff
     {
         void *context = nullptr;
-        bool (*begin)(void *) noexcept = nullptr;
-        void (*end)(void *) noexcept = nullptr;
-        const std::atomic<bool> *backlog = nullptr;
+        void (*release)(void *, std::string_view) noexcept = nullptr;
     };
 
     NativeCpuJobContext(NativeCpuBudget &budget, OutputDrainHandoff handoff) noexcept;
     std::size_t available_credits() const noexcept { return budget_.available_credits(); }
     bool may_handoff_output_drain() const noexcept
     {
-        return output_drain_.begin &&
-            (!output_drain_.backlog || output_drain_.backlog->load(std::memory_order_relaxed)) &&
-            !budget_.can_acquire_base() &&
-            current_extra_.load(std::memory_order_relaxed) == 0;
+        return output_drain_.release && current_extra_.load(std::memory_order_relaxed) == 0;
     }
-    bool begin_output_drain_wait() noexcept
+    void handoff_output_drain(std::string_view saturated_volume) noexcept
     {
-        // The original pressure sample armed the wait. Recheck queue state in the scheduler,
-        // not capacity here: another lender may have just returned its CPU credit.
-        return output_drain_.begin && output_drain_.begin(output_drain_.context);
+        output_drain_.release(output_drain_.context, saturated_volume);
     }
-    void end_output_drain_wait() noexcept { output_drain_.end(output_drain_.context); }
     ~NativeCpuJobContext();
 
     std::size_t acquire_extra(

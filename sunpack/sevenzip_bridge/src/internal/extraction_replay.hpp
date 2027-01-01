@@ -135,8 +135,17 @@ struct ExtractionReplay : VolumeReadUncertainty {
     std::map<std::uint32_t, ReplayFile> files;
     std::unique_ptr<DirectoryReservations> directories;
     std::array<std::uint8_t, 16> handler{};
-    bool root_was_empty = false, initialized = false;
-    bool receipt_allocation_failed = false;
+    // Only fresh output or a complete set of receipts can be replayed.
+    // An attempt without receipts is final even if pressure arrives later.
+    enum class Output { Fresh, Saved, Retired, ReceiptFailure };
+    Output output = Output::Fresh;
+    bool root_was_empty = false;
+    bool resuming() const noexcept { return output == Output::Saved; }
+    bool can_replay() const noexcept {
+        // Candidate switches roll back their output before writing again.
+        return output != Output::ReceiptFailure && (output != Output::Retired ||
+            candidate_discard_pending || (volumes.started && (volumes.needs_next || volumes.discard_pending)));
+    }
     // Candidate confirmation is an extraction transaction, including across
     // memory withdrawals. Never replay one password's bytes under another.
     std::size_t candidate_index = 0;
@@ -149,7 +158,8 @@ struct ExtractionReplay : VolumeReadUncertainty {
     bool candidate_decoder_uncertain = false;
     void clear_output() noexcept {
         files.clear(); directories.reset(); handler.fill(0);
-        root_was_empty = initialized = false;
+        root_was_empty = false;
+        output = Output::Fresh;
     }
 };
 inline thread_local ExtractionReplay *current_extraction_replay = nullptr;

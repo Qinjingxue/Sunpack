@@ -31,9 +31,6 @@ std::size_t NativeCpuBudget::acquire_up_to(
 {
     if (wanted == 0)
         return 0;
-    minimum_grant = (std::max)(std::size_t{1}, minimum_grant);
-    if (minimum_grant > wanted)
-        return 0;
 
     std::size_t reserved = reserved_credits_.load(std::memory_order_acquire);
     for (;;)

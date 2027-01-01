@@ -1452,14 +1452,14 @@ RequestExecution execute_request(
     WorkerRequest& request,
     // The registry lease in worker_loop covers the output-volume writer.
     const std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>& shared_writer,
-    const std::shared_ptr<std::atomic<bool>>& cancel_token
+    const std::atomic<bool>& user_cancelled
 ) {
     using namespace sunpack::sevenzip;
 
     const std::string& job_id = request.job_id;
-    if (auto *memory = current_native_memory_job(); memory && memory->revoked.load(std::memory_order_acquire))
-        return RequestOutcome{kMemoryRetry, {}};
-    if (cancel_token && cancel_token->load(std::memory_order_acquire)) {
+    auto& memory = *current_native_memory_job();
+    const auto& cancel_token = memory.cancel;
+    if (cancel_token->load(std::memory_order_acquire)) {
         return interrupted_result(job_id);
     }
 
@@ -1584,7 +1584,7 @@ RequestExecution execute_request(
                 }
                 const bool found = cursor.next(request.archive_input.volume_attempts, cancel_token.get());
                 if (!found) {
-                    if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
+                    if (cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
                     result.status = PasswordTestStatus::Damaged;
                     const bool ambiguous = replay.volume_password_ambiguous;
                     result.missing_volume = !ambiguous;
@@ -1639,12 +1639,10 @@ RequestExecution execute_request(
         }
         // Probe lanes share the job budget. An interrupted decoder cannot
         // establish a password/volume rejection; replay the same cursor.
-        if (auto* memory = current_native_memory_job()) {
-            if (memory->denied.load(std::memory_order_acquire) && !memory->revoked.load(std::memory_order_acquire))
-                memory->owner.retry(*memory);
-            if (memory->revoked.load(std::memory_order_acquire)) return RequestOutcome{kMemoryRetry, {}};
-        }
-        if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
+        if (memory.denied.load(std::memory_order_acquire) && !memory.revoked.load(std::memory_order_acquire))
+            memory.owner.retry(memory);
+        if (memory.revoked.load(std::memory_order_acquire)) return RequestOutcome{kMemoryRetry, {}};
+        if (cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
         if (selected_probe && rejects_volume_attempt(*selected_probe)) {
             if (volume_trials) {
 #ifdef SUP7Z_DEBUG
@@ -1773,8 +1771,7 @@ RequestExecution execute_request(
                         probe_index = probe.matched_index;
                     }
 #endif
-                    if (probe.encrypted && !(current_native_memory_job() &&
-                        current_native_memory_job()->revoked.load(std::memory_order_acquire)))
+                    if (probe.encrypted && !memory.revoked.load(std::memory_order_acquire))
                         replay.confirmed_candidate_index = probe.matched_index;
                     result = extract_with_password(password_candidates[probe.matched_index]);
                     result.matched_index = probe.matched_index;
@@ -1808,7 +1805,7 @@ RequestExecution execute_request(
                         replay.candidate_index = index = next_candidate(index + 1);
                         continue;
                     }
-                    if (cancel_token && cancel_token->load(std::memory_order_acquire)) break;
+                    if (cancel_token->load(std::memory_order_acquire)) break;
                     // A complete member proof makes further candidate trials unnecessary.
                     if (selected_probe && selected_probe->status == PasswordTestStatus::Ok &&
                         selected_probe->matched_index > static_cast<int>(index)) {
@@ -1818,15 +1815,15 @@ RequestExecution execute_request(
                     replay.candidate_index = index;
                     result = extract_with_password(password_candidates[index]);
                     const bool direct_ok = result.status == PasswordTestStatus::Ok;
+                    const bool interrupted = user_cancelled.load(std::memory_order_acquire) ||
+                        (replay.can_replay() && (memory.revoked.load(std::memory_order_acquire) ||
+                            memory.denied.load(std::memory_order_acquire)));
                     const bool uncertain_password = volume_trials && uncertain_volume_password(result, replay);
                     if (uncertain_password) replay.volume_password_uncertain = true;
                     // ENC authenticates the password during Open; later MAC/CRC failures are data damage.
                     if (!direct_ok && !uncertain_password && result.encrypted && result.archive_type != L"enc" &&
                         result.password_crc_proven_items == 0 &&
-                        !(cancel_token && cancel_token->load(std::memory_order_acquire)) &&
-                        result.status != PasswordTestStatus::Error && result.failure_kind != "resource_unavailable" &&
-                        !(current_native_memory_job() && current_native_memory_job()->revoked.load(std::memory_order_acquire)) &&
-                        !(current_native_memory_job() && current_native_memory_job()->denied.load(std::memory_order_acquire)) &&
+                        !interrupted && result.status != PasswordTestStatus::Error && result.failure_kind != "resource_unavailable" &&
                         !(result.status == PasswordTestStatus::WrongPassword && result.operation_result == kOpWrongPassword)) {
                         if (extraction_rejects_password(result)) {
                             result.status = PasswordTestStatus::WrongPassword;
@@ -1850,8 +1847,8 @@ RequestExecution execute_request(
                         result.status == PasswordTestStatus::Unsupported &&
                         result.operation_result == kSunpackEncryptedDecoderUnsupported;
                     if (direct_ok || replay.confirmed_candidate_index >= 0 ||
-                        (!result.password_candidates_all_rejected && !uncertain_password && !decoder_uncertain) || count == 1 ||
-                        (cancel_token && cancel_token->load(std::memory_order_acquire))) break;
+                        (!result.password_candidates_all_rejected && !uncertain_password && !decoder_uncertain) ||
+                        count == 1 || interrupted) break;
                     // A candidate-dependent decoder result leaves the batch
                     // inconclusive if every other key is rejected.
                     replay.candidate_decoder_uncertain |= decoder_uncertain;
@@ -1876,19 +1873,15 @@ RequestExecution execute_request(
             }
         }
 
-        if (replay.receipt_allocation_failed)
+        if (replay.output == ExtractionReplay::Output::ReceiptFailure)
             return RequestExecution{std::move(result)};
-        if (auto *memory = current_native_memory_job()) {
-            if ((result.failure_kind == "resource_unavailable" ||
-                 (memory->denied.load(std::memory_order_acquire) && result.status != PasswordTestStatus::Ok)) &&
-                !memory->revoked.load(std::memory_order_acquire))
-                memory->owner.retry(*memory);
-            // An interrupted attempt is internal. Never publish its provisional
-            // damage/password/output errors or a final result to the caller.
-            if (memory->revoked.load(std::memory_order_acquire) && result.status != PasswordTestStatus::Ok) return RequestOutcome{kMemoryRetry, {}};
+        if (result.status != PasswordTestStatus::Ok && replay.can_replay()) {
+            if ((result.failure_kind == "resource_unavailable" || memory.denied.load(std::memory_order_acquire)) &&
+                !memory.revoked.load(std::memory_order_acquire))
+                memory.owner.retry(memory);
+            if (memory.revoked.load(std::memory_order_acquire)) return RequestOutcome{kMemoryRetry, {}};
         }
-
-        if (cancel_token && cancel_token->load(std::memory_order_acquire)) return interrupted_result(job_id);
+        if (user_cancelled.load(std::memory_order_acquire)) return interrupted_result(job_id);
 
         const bool password_verified = request.verified_password || replay.confirmed_candidate_index >= 0;
         membership_failure = unconfirmed_volume_failure(result, replay, password_verified);
@@ -1968,11 +1961,11 @@ RequestExecution execute_request(
 RequestOutcome run_request(
     WorkerRequest& request,
     const std::shared_ptr<sunpack::sevenzip::AsyncFileWriter>& shared_writer,
-    const std::shared_ptr<std::atomic<bool>>& cancel_token,
+    const std::atomic<bool>& user_cancelled,
     const std::function<void()>& retire_extraction = {}
 ) {
     using namespace sunpack::sevenzip;
-    auto execution = execute_request(request, shared_writer, cancel_token);
+    auto execution = execute_request(request, shared_writer, user_cancelled);
     if (auto* finished = std::get_if<RequestOutcome>(&execution)) return std::move(*finished);
     auto& result = std::get<ExtractArchiveResult>(execution);
     const auto& job_id = request.job_id;
@@ -1982,6 +1975,7 @@ RequestOutcome run_request(
     // routing decision while it still belongs to this extraction.
     const bool partial_inventory = !ok && !result.output_trace.items.empty() &&
         (include_inventory || request.from_watch);
+    NativeMemoryScope response_memory(nullptr);
     std::string volume_selection;
     if (ok && !request.archive_input.volume_attempts.layouts.empty()) {
         const auto& cursor = current_extraction_replay->volumes;
@@ -1991,7 +1985,6 @@ RequestOutcome run_request(
     // Only the result inventory and routing ID can be needed while the
     // terminal reply waits for pipe capacity.
     if (retire_extraction) retire_extraction();
-    NativeMemoryScope response_memory(nullptr);
     // A preexisting output root needs a directory scan to include its old files.
     std::size_t complete_files = 0;
     const std::string manifest_field = (ok && result.output_inventory_complete) || partial_inventory
@@ -2181,8 +2174,6 @@ public:
                         throw;
                     }
                 }
-                refresh_output_drain_backlog_locked();
-                if (drain_loans_ != 0) spare_condition_.notify_one();
             }
         }
 
@@ -2195,7 +2186,6 @@ public:
             return;
         }
 
-        condition_.notify_one();
         // Native now owns the request. Send outside the scheduler lock, even
         // if a worker has already begun or completed this accepted job.
         print_job_event(job_id, "job_accepted");
@@ -2216,25 +2206,15 @@ public:
         }
         // Withdraw a queued job immediately, even while all CPU credits are in use.
         std::optional<Job> withdrawn;
-        bool drained = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (control->queued) {
                 withdrawn.emplace(withdraw_locked(*control));
-                refresh_output_drain_backlog_locked();
-                drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
-                if (drain_loans_ != 0) spare_condition_.notify_one();
             }
         }
         if (withdrawn) {
-            if (withdrawn->execution) memory_.end(withdrawn->execution->memory);
-            erase_cancel_token(job_id, *control);
-            withdrawn.reset();
             writer_to_wake.reset();
-            print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(job_id) +
-                (wire::key("status") + wire::text("cancelled") + wire::key("native_status") + wire::text("cancelled") + wire::key("hresult") + wire::number(-2147467260) + wire::end()));
-            print_job_event(job_id, "job_finished");
-            if (drained) drain_condition_.notify_all();
+            finish_job(*withdrawn);
             return;
         }
         memory_.changed();
@@ -2280,7 +2260,6 @@ public:
         }
         space_monitor_.stop();
         condition_.notify_all();
-        spare_condition_.notify_all();
         memory_.stop();
         if (monitor_thread_.joinable()) {
             monitor_thread_.join();
@@ -2412,6 +2391,7 @@ private:
         auto& queue = queue_for(job);
         const auto entry = queue.insert(replay ? queue.begin() : queue.end(), std::move(job));
         entry->control->queued = entry;
+        dispatch_locked();
     }
 
     Job withdraw_locked(JobControl& control) noexcept {
@@ -2450,73 +2430,37 @@ private:
         return foreground_queue_.size() + background_queue_.size() + parked_jobs_;
     }
 
-    void refresh_output_drain_backlog_locked() noexcept {
-        const bool backlog = foreground_queue_.size() + background_queue_.size() >= 2;
-        if (output_drain_backlog_.load(std::memory_order_relaxed) != backlog)
-            output_drain_backlog_.store(backlog, std::memory_order_relaxed);
-    }
-
     const Job& next_job_locked() const noexcept {
         return (foreground_queue_.empty() ? background_queue_ : foreground_queue_).front();
     }
 
-    // The adaptive lane never reorders the queue or overlaps the same writer.
-    bool can_overlap_output_locked(std::string_view draining_volume) const noexcept {
-        if (draining_volume.empty() || draining_volume.compare(0, 4, "job:") == 0 ||
-            queues_empty_locked()) return false;
-        const auto& next = next_job_locked();
-        return !next.request.scan_only && !next.request.output_volume_key.empty() &&
-            next.request.output_volume_key.compare(0, 4, "job:") != 0 && next.request.output_volume_key != draining_volume &&
-            !next.control->cancelled.load(std::memory_order_relaxed);
-    }
-
-    void notify_cpu_waiter_locked() noexcept {
-        if (drain_resumers_ != 0) {
-            resume_condition_.notify_one();
-        } else if (!queues_empty_locked()) {
-            condition_.notify_one();
-            if (drain_loans_ != 0) spare_condition_.notify_one();
-        }
-    }
-
-    bool begin_output_drain_wait(const sunpack::sevenzip::VolumeSpaceGatePtr& volume) noexcept {
-        {
+    bool handoff_output_drain(std::string_view saturated_volume) noexcept {
+        // A finished decoder can permanently return its CPU, including for
+        // later arrivals. Don't push an immediate successor into a full writer.
+        if (!saturated_volume.empty()) {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stopping_ || !output_drain_backlog_.load(std::memory_order_relaxed) ||
-                drain_resumers_ != 0 || active_jobs_ < worker_count_ ||
-                drain_loans_ == worker_count_ ||
-                (drain_loans_ != 0 && draining_volume_ != volume) ||
-                !can_overlap_output_locked(volume->key))
+            if (!queues_empty_locked() && next_job_locked().request.output_volume_key == saturated_volume)
                 return false;
-            try {
-                // Up to one standby per lender, created only when an actual
-                // drain would otherwise tie up a host. Creation failure falls
-                // back to the original blocking path.
-                if (spare_workers_.size() == drain_loans_)
-                    spare_workers_.emplace_back([this, generation = spare_generation_] { worker_loop(generation); });
-            } catch (const std::exception&) {
-                return false;
-            }
-            if (drain_loans_ == 0) draining_volume_ = volume;
-            ++drain_loans_;
         }
         cpu_budget_.release(1);
         return true;
     }
 
-    void end_output_drain_wait() noexcept {
-        std::unique_lock<std::mutex> lock(mutex_);
-        if (--drain_loans_ == 0) draining_volume_.reset();
-        ++drain_resumers_;
-        resume_condition_.wait(lock, [this] { return cpu_budget_.try_acquire_base(); });
-        --drain_resumers_;
-        if (cpu_budget_.can_acquire_base()) notify_cpu_waiter_locked();
-    }
-
-    Job pop_next_job_locked() {
-        Job job = withdraw_locked(*next_job_locked().control);
-        refresh_output_drain_backlog_locked();
-        return job;
+    // Either a new request or a free CPU can arrive last. Reuse idle hosts
+    // first. Only grow for live demand, at most one standby per base worker.
+    void dispatch_locked() noexcept {
+        if (queues_empty_locked() || !cpu_budget_.can_acquire_base()) return;
+        if (active_jobs_ < worker_count_ + spare_workers_.size()) {
+            condition_.notify_one();
+        } else if (!stopping_ && spare_workers_.size() < worker_count_ &&
+                   writer_registry_.has_member_window(next_job_locked().request.output_volume_key) &&
+                   memory_.may_start_helper()) {
+            try {
+                spare_workers_.emplace_back([this, generation = spare_generation_] { worker_loop(generation); });
+            } catch (const std::exception&) {
+                // The next retiring host still serves the queue.
+            }
+        }
     }
 
     static void on_cpu_capacity_available(void *context) noexcept {
@@ -2526,7 +2470,7 @@ private:
             // and its atomic update is outside the queue mutex. Synchronize
             // with the waiter's predicate check before delivering that edge.
             std::lock_guard<std::mutex> lock(self->mutex_);
-            self->notify_cpu_waiter_locked();
+            self->dispatch_locked();
         }
     }
 
@@ -2596,7 +2540,7 @@ private:
                         ++spare_generation_;
                         spare_waiters_ = 0;
                         retired.swap(spare_workers_);
-                        spare_condition_.notify_all();
+                        condition_.notify_all();
                     }
                     idle_cleanup_deadline_.reset();
                 }
@@ -2635,7 +2579,6 @@ private:
 
     bool finish_attempt_locked() noexcept {
         --active_jobs_;
-        if (drain_loans_ != 0) spare_condition_.notify_one();
         return arm_idle_cleanup_locked();
     }
 
@@ -2644,14 +2587,18 @@ private:
         return job_id.empty() ? std::string("job:unidentified") : "job:" + job_id;
     }
 
-    void finish_job(Job& job, RequestOutcome outcome) noexcept {
-        bool drained;
-        bool idle_cleanup_armed;
-        {
+    // Withdrawn jobs never acquired a CPU for this attempt. They can return
+    // any memory reservation and acknowledge cancellation directly.
+    void finish_job(Job& job, RequestOutcome* outcome = nullptr) noexcept {
+        bool drained = true;
+        bool idle_cleanup_armed = false;
+        if (outcome) {
             std::lock_guard<std::mutex> lock(mutex_);
             idle_cleanup_armed = finish_attempt_locked();
             drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
-            any_job_failed_ = any_job_failed_ || outcome.code != 0;
+            any_job_failed_ = any_job_failed_ || outcome->code != 0;
+        } else if (job.execution) {
+            memory_.end(job.execution->memory);
         }
         const auto finished_job_id = std::move(job.request.job_id);
         if (!finished_job_id.empty()) erase_cancel_token(finished_job_id, *job.control);
@@ -2660,11 +2607,14 @@ private:
         if (drained) drain_condition_.notify_all();
 
         try {
-            if (outcome.code == -100) {
+            if (!outcome) {
+                print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(finished_job_id) +
+                    (wire::key("status") + wire::text("cancelled") + wire::key("native_status") + wire::text("cancelled") + wire::key("hresult") + wire::number(-2147467260) + wire::end()));
+            } else if (outcome->code == -100) {
                 print_frame((wire::object() + wire::key("type") + wire::text("result") + wire::key("job_id")) + wire::text(finished_job_id) +
                     (wire::key("status") + wire::text("failed") + wire::key("native_status") + wire::text("error") + wire::key("failure_kind") + wire::text("native_exception") + wire::key("failure_stage") + wire::text("native_execution") + wire::key("message") + wire::text("unexpected native execution exception") + wire::end()));
             } else {
-                print_frame(std::move(outcome.response));
+                print_frame(std::move(outcome->response));
             }
             print_job_event(finished_job_id, "job_finished");
         } catch (...) {
@@ -2678,10 +2628,8 @@ private:
         const bool spare = spare_generation.has_value();
         for (;;) {
             Job job;
-            bool wake_next_job = false;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                auto& admission = spare ? spare_condition_ : condition_;
                 if (spare) {
                     if (stopping_ || *spare_generation != spare_generation_) break;
                     ++spare_waiters_;
@@ -2691,12 +2639,10 @@ private:
                         lock.lock();
                     }
                 }
-                admission.wait(lock, [this, spare_generation, spare] {
+                condition_.wait(lock, [this, spare_generation, spare] {
                     if (spare && (stopping_ || *spare_generation != spare_generation_)) return true;
                     const bool empty = queues_empty_locked();
-                    return (!empty && drain_resumers_ == 0 && cpu_budget_.can_acquire_base() &&
-                            (!spare || (drain_loans_ != 0 && active_jobs_ < worker_count_ + drain_loans_ &&
-                                can_overlap_output_locked(draining_volume_->key)))) ||
+                    return (!empty && cpu_budget_.can_acquire_base()) ||
                         (stopping_ && empty && parked_jobs_ == 0);
                 });
                 if (spare) {
@@ -2710,7 +2656,7 @@ private:
                     continue;
                 }
 
-                job = pop_next_job_locked();
+                job = withdraw_locked(*next_job_locked().control);
                 if (active_jobs_++ == 0) idle_cleanup_deadline_.reset();
                 if (queues_empty_locked()) {
                     // On canceling shutdown the first broadcast can reach
@@ -2718,14 +2664,8 @@ private:
                     // that last job makes the exit predicate true for all.
                     if (stopping_ && parked_jobs_ == 0) condition_.notify_all();
                 } else {
-                    wake_next_job = cpu_budget_.can_acquire_base();
-                    if (wake_next_job && drain_loans_ != 0) spare_condition_.notify_one();
+                    dispatch_locked();
                 }
-            }
-            // Hand admission forward one worker at a time when multiple
-            // credits are available, avoiding a notify-all thundering herd.
-            if (wake_next_job) {
-                condition_.notify_one();
             }
             const bool replaying = job.execution != nullptr;
             RequestOutcome outcome{-100, {}};
@@ -2740,7 +2680,7 @@ private:
                 // a replay is possible. Release this job's admission normally.
                 if (job.execution) memory_.end(job.execution->memory);
                 cpu_budget_.release(1);
-                finish_job(job, std::move(outcome));
+                finish_job(job, &outcome);
                 continue;
             }
             const std::string& job_id = job.request.job_id;
@@ -2759,11 +2699,15 @@ private:
                     wire::end()};
             };
             auto &memory_job = job.execution->memory;
+            struct OutputDrain {
+                NativeJobExecutor& executor;
+                bool released = false;
+            } output_drain{*this};
             bool executing = true;
             const auto retire_execution = [&] {
                 if (executing) {
                     executing = false;
-                    cpu_budget_.release(1);
+                    if (!output_drain.released) cpu_budget_.release(1);
                     memory_.end(memory_job);
                 }
             };
@@ -2773,22 +2717,12 @@ private:
                 if (control.cancelled.load(std::memory_order_acquire)) memory_job.cancel->store(true, std::memory_order_release);
             }
             {
-                struct OutputDrain {
-                    NativeJobExecutor& executor;
-                    const sunpack::sevenzip::AsyncFileWriter* writer = nullptr;
-                } output_drain{*this};
-                sunpack::sevenzip::NativeCpuJobContext::OutputDrainHandoff handoff;
-                if (!spare && !job.request.output_volume_key.empty()) {
-                    handoff = {
-                        &output_drain,
-                        [](void* context) noexcept {
-                            const auto& drain = *static_cast<const OutputDrain*>(context);
-                            return drain.writer && drain.executor.begin_output_drain_wait(drain.writer->space_gate());
-                        },
-                        [](void* context) noexcept {
-                            static_cast<const OutputDrain*>(context)->executor.end_output_drain_wait();
-                        }, &output_drain_backlog_};
-                }
+                sunpack::sevenzip::NativeCpuJobContext::OutputDrainHandoff handoff{
+                    &output_drain,
+                    [](void* context, std::string_view saturated_volume) noexcept {
+                        auto& drain = *static_cast<OutputDrain*>(context);
+                        drain.released = drain.executor.handoff_output_drain(saturated_volume);
+                    }};
 #ifdef SUP7Z_DEBUG
                 static const bool cpu_diagnostics = std::getenv("SUNPACK_NATIVE_CPU_DIAGNOSTICS") != nullptr;
 #endif
@@ -2805,8 +2739,6 @@ private:
                         auto lease = job.request.output_volume_key.empty()
                             ? writer_registry_.acquire(synthetic_volume_key(job_id))
                             : writer_registry_.acquire(job.request.output_volume_key);
-                        // A writer can hand off only while this attempt has its lease.
-                        output_drain.writer = lease.writer_pointer().get();
                         const auto weak = std::weak_ptr<sunpack::sevenzip::AsyncFileWriter>(lease.writer_pointer());
                         {
                             std::lock_guard<std::mutex> lock(cancel_mutex_);
@@ -2814,9 +2746,8 @@ private:
                         }
                         memory_.set_wake(memory_job, [weak] { if (auto writer = weak.lock()) writer->wake_waiters(); });
                         std::optional<sunpack::sevenzip::SpaceJobRegistration> registration(std::in_place, lease, job_id);
-                        outcome = run_request(job.request, lease.writer_pointer(), memory_job.cancel, [&] {
+                        outcome = run_request(job.request, lease.writer_pointer(), control.cancelled, [&] {
                             registration.reset();
-                            output_drain.writer = nullptr;
                             lease.reset();
                             replay_scope.restore();
                             replay.reset();
@@ -2826,13 +2757,13 @@ private:
                             job.request = std::move(terminal);
                             retire_execution();
                         });
-                    } else outcome = run_request(job.request, nullptr, memory_job.cancel);
+                    } else outcome = run_request(job.request, nullptr, control.cancelled);
                     if (outcome.response.size() > UINT32_MAX) {
                         outcome = {-100, {}};
                     }
                 } catch (const std::bad_alloc&) {
                     // A terminal manifest may already have reached the client.
-                    if (job.request.scan_only || (replay && !replay->receipt_allocation_failed)) {
+                    if (job.request.scan_only || (replay && replay->can_replay())) {
                         memory_.retry(memory_job);
                         outcome.code = kMemoryRetry;
                     }
@@ -2840,7 +2771,7 @@ private:
                     // MSVC std::thread reports _beginthreadex exhaustion as
                     // EAGAIN, including a failed small stack/CRT allocation.
                     // Writer-facility threads do not use the SDK allocator.
-                    if ((job.request.scan_only || (replay && !replay->receipt_allocation_failed)) &&
+                    if ((job.request.scan_only || (replay && replay->can_replay())) &&
                         error.code() == std::errc::resource_unavailable_try_again) {
                         memory_.retry(memory_job);
                         outcome.code = kMemoryRetry;
@@ -2910,20 +2841,23 @@ private:
                         + wire::end());
                 };
                 memory_.park(memory_job, control.cancelled, [this, parked](bool ready) {
-                    if (!ready) parked->control->cancelled.store(true, std::memory_order_release);
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
                         --parked_jobs_;
-                        enqueue_locked(std::move(*parked), true);
-                        refresh_output_drain_backlog_locked();
-                        if (drain_loans_ != 0) spare_condition_.notify_one();
+                        // Race cancellation against admission under the same
+                        // lock used by cancel() to withdraw an enqueued job.
+                        if (ready && !parked->control->cancelled.load(std::memory_order_acquire)) {
+                            enqueue_locked(std::move(*parked), true);
+                            return;
+                        }
+                        if (stopping_ && parked_jobs_ == 0 && queues_empty_locked()) condition_.notify_all();
                     }
-                    condition_.notify_one();
+                    finish_job(*parked);
                 }, notice);
                 continue;
             }
 
-            finish_job(job, std::move(outcome));
+            finish_job(job, &outcome);
         }
     }
 
@@ -2942,14 +2876,6 @@ private:
     std::mutex mutex_;
     std::condition_variable condition_;
     std::condition_variable drain_condition_;
-    std::condition_variable spare_condition_;
-    std::condition_variable resume_condition_;
-    // All simultaneous lenders share the writer registry's existing volume.
-    // The last returning loan releases this reference.
-    sunpack::sevenzip::VolumeSpaceGatePtr draining_volume_;
-    std::atomic<bool> output_drain_backlog_{false}; // Hint; rechecked under mutex_ before lending.
-    std::size_t drain_loans_ = 0;
-    std::size_t drain_resumers_ = 0;
     std::size_t spare_waiters_ = 0;
     std::size_t spare_generation_ = 0;
 

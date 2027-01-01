@@ -74,6 +74,13 @@ namespace sunpack::sevenzip
         // Hold the lease until every writer job using it has been finished.
         Lease acquire(const std::string &key);
 
+        bool has_member_window(std::string_view key) const noexcept
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = entries_.find(key);
+            return it == entries_.end() || !it->second.writer || it->second.writer->has_member_window();
+        }
+
 #ifdef SUP7Z_DEBUG
         std::size_t volume_count() const noexcept;
         std::size_t volume_bucket_count() const noexcept;

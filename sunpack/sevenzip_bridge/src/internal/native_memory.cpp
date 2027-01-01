@@ -317,22 +317,22 @@ void NativeMemoryManager::released(NativeMemoryJob &job, void *address, std::siz
     if (!waiters_.empty() || cached_headroom_ < static_cast<std::int64_t>(reserved_bytes_))
         SetEvent(change_);
 }
-bool NativeMemoryManager::may_start_thread(NativeMemoryJob &job, bool optional,
-                                           std::size_t optional_headroom) noexcept {
+// A helper can outlive its caller. Charge only free headroom, never a
+// decoder's admission. A worker shared by the queue has no owning job.
+bool NativeMemoryManager::may_start_helper(NativeMemoryJob *job, std::size_t headroom) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (job && (job->revoked.load(std::memory_order_acquire) || !job->may_expand())) return false;
+    if (can_fit(sample_locked(headroom != 0), headroom)) {
+        if (job) job->workspace = Workspace::Expanded;
+        return true;
+    }
+    reclaim_requested_ = true;
+    SetEvent(change_);
+    return false;
+}
+bool NativeMemoryManager::may_start_thread(NativeMemoryJob &job) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (job.revoked.load(std::memory_order_acquire)) return false;
-    if (optional) {
-        // Pool threads can outlive this attempt. Never fund them from a
-        // decoder's admission or turn an optional denial into a retry.
-        if (!job.may_expand()) return false;
-        if (can_fit(sample_locked(optional_headroom != 0), optional_headroom)) {
-            job.workspace = Workspace::Expanded;
-            return true;
-        }
-        reclaim_requested_ = true;
-        SetEvent(change_);
-        return false;
-    }
     auto headroom = sample_locked();
     if (headroom + static_cast<std::int64_t>(job.admission) < 0) headroom = sample_locked(true);
     if (headroom + static_cast<std::int64_t>(job.admission) >= 0) return true;

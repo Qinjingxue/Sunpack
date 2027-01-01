@@ -408,11 +408,14 @@ namespace sunpack::sevenzip
 
             if (set_memory_failure(result, "archive_open", hr)) return result;
 
-            const auto volume_read_failed = [&]() {
+            const auto volume_read_error = [&]() {
                 const HRESULT callback_error = raw_open_callback->input_error();
-                const HRESULT error = FAILED(callback_error) ? callback_error : static_cast<HRESULT>(result.input_trace.read_hresult);
+                return FAILED(callback_error) ? callback_error : static_cast<HRESULT>(result.input_trace.read_hresult);
+            };
+            const auto volume_read_failed = [&](HRESULT error) {
                 if (!FAILED(error)) return false;
                 if (set_memory_failure(result, "input_read", error)) return true;
+                const HRESULT callback_error = raw_open_callback->input_error();
                 if (FAILED(callback_error))
                     record_input_error(&result.input_trace, raw_open_callback->failed_volume_name(), callback_error);
                 if (is_missing_input_file(error)) {
@@ -426,7 +429,7 @@ namespace sunpack::sevenzip
                 }
                 return true;
             };
-            if (volume_read_failed()) return result;
+            if (volume_read_failed(volume_read_error())) return result;
 
             if (raw_open_callback->missing_volume_requested())
             {
@@ -492,8 +495,8 @@ namespace sunpack::sevenzip
             // The SDK fallback plan can try more than one handler. Only the
             // handler that produced the saved output may reuse its receipts.
             ExtractionReplayScope handler_replay(job_replay &&
-                (!job_replay->initialized || job_replay->handler == handler) ? job_replay : nullptr);
-            if (current_extraction_replay && !job_replay->initialized) job_replay->handler = handler;
+                (!job_replay->resuming() || job_replay->handler == handler) ? job_replay : nullptr);
+            if (current_extraction_replay && !job_replay->resuming()) job_replay->handler = handler;
 
             ExtractToDiskCallback *raw_extract_callback;
             {
@@ -532,9 +535,6 @@ namespace sunpack::sevenzip
 
             // Extraction success must not be published before every queued write and close
             // has finished and any delayed filesystem error has been folded back in.
-            if (is_memory_hresult(hr))
-                if (auto *memory = current_native_memory_job(); memory && !memory->revoked.load())
-                    memory->owner.retry(*memory);
             // Output callbacks have captured all item metadata. Release the
             // decoder and its cached dictionaries before draining disk output
             // or allocating a replay inventory under pressure.
@@ -547,11 +547,15 @@ namespace sunpack::sevenzip
                 input.Release();
                 raw_open_callback->retire_volume_lookup();
             }
+            const HRESULT read_error = volume_read_error();
+            if (is_memory_hresult(hr) || is_memory_hresult(read_error))
+                if (auto *memory = current_native_memory_job(); memory && !memory->revoked.load())
+                    memory->owner.retry(*memory);
             {
 #ifdef SUP7Z_DEBUG
                 PipelinePrepareScope scope(pipeline_timing.get(), PipelinePreparePhase::OutputFinalize);
 #endif
-                raw_extract_callback->finalize_output(current_native_cpu_job_context());
+                raw_extract_callback->finalize_output(hr == S_OK && SUCCEEDED(read_error));
             }
             const auto last_op_res = raw_extract_callback->operation_result();
             result.operation_result = last_op_res;
@@ -567,14 +571,14 @@ namespace sunpack::sevenzip
             last_encryption_evidence = last_encryption_evidence || result.encrypted;
             result.hresult = static_cast<int>(hr);
 
-            if (job_replay && job_replay->receipt_allocation_failed)
+            if (job_replay && job_replay->output == ExtractionReplay::Output::ReceiptFailure)
             {
                 set_memory_failure(result, "native_replay", E_OUTOFMEMORY);
                 result.message = "insufficient memory to retain completed output for replay";
                 return result;
             }
             if (set_memory_failure(result, "item_extract", hr)) return result;
-            const bool read_failed = volume_read_failed();
+            const bool read_failed = volume_read_failed(read_error);
             if (!read_failed && raw_extract_callback->output_error() &&
                 set_memory_failure(result, "output_write", static_cast<HRESULT>(result.output_trace.last_hresult)))
                 return result;

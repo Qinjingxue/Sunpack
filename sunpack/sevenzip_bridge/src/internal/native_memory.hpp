@@ -77,8 +77,8 @@ public:
     void stop() noexcept;
     void *allocate(NativeMemoryJob &job, std::size_t size, bool optional = false,
                    void *commit_address = nullptr) noexcept;
-    bool may_start_thread(NativeMemoryJob &job, bool optional = false,
-                          std::size_t optional_headroom = 0) noexcept;
+    bool may_start_thread(NativeMemoryJob &job) noexcept;
+    bool may_start_helper(NativeMemoryJob *job = nullptr, std::size_t headroom = 0) noexcept;
     std::size_t parallel_budget(NativeMemoryJob &job, std::size_t free_credits) noexcept;
     void consume_history(SunpackMemoryReservation &history) noexcept;
     void released(NativeMemoryJob &job, void *address, std::size_t size, std::size_t borrowed) noexcept;
@@ -132,7 +132,7 @@ inline NativeMemoryJob *current_native_memory_job() noexcept {
 }
 inline bool native_current_job_allows_parallelism(std::size_t headroom = 0) noexcept {
     auto *job = current_native_memory_job();
-    return !job || job->owner.may_start_thread(*job, true, headroom);
+    return !job || job->owner.may_start_helper(job, headroom);
 }
 inline std::shared_ptr<std::atomic<bool>> native_job_cancel_token() noexcept {
     const auto *job = current_native_memory_job();

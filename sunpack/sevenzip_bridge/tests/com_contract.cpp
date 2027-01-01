@@ -285,7 +285,7 @@ void check_completed_outputs_release_past_decoder_failure()
         check(raw->files_written() == 64 && trace.items.front().failed &&
               trace.items.front().operation_result == kOpDataError, "finalization retains the failed receipt");
         check(trace.last_hresult == E_OUTOFMEMORY && !trace.items[1].done &&
-              replay.initialized && replay.files.size() == 65 && replay.files.at(1).complete &&
+              replay.resuming() && replay.files.size() == 65 && replay.files.at(1).complete &&
               !replay.files.at(0).complete, "directory sync retry preserves swept and pending file receipts");
     }
     std::filesystem::remove_all(root);
@@ -365,6 +365,8 @@ void check_child_directory_sync()
     // must complete without rebuilding the pool or writing the payload twice.
     ExtractionReplay replay;
     ExtractionReplayScope scope(&replay);
+    NativeMemoryManager manager(0, {}, [] { return 1LL << 30; });
+    NativeMemoryJob job(manager);
     for (const bool retry : {false, true})
     {
         ExtractOutputTrace trace;
@@ -377,16 +379,19 @@ void check_child_directory_sync()
               stream->Write("x", 1, &written) == S_OK && written == 1, "nested replay payload accepted");
         stream.Release();
         check(callback->SetOperationResult(kOpOk) == S_OK, "nested replay decode completed");
+        // A late denial cannot reopen a successful output transaction.
+        NativeMemoryScope memory(&job);
+        job.denied.store(retry);
         if (!retry) reject_allocations = 1;
-        raw->finalize_output();
+        raw->finalize_output(true);
         reject_allocations = 0;
         if (!retry)
-            check(trace.last_hresult == E_OUTOFMEMORY && replay.initialized &&
+            check(trace.last_hresult == E_OUTOFMEMORY && replay.resuming() &&
                   replay.files.size() == 1 && replay.files.at(0).complete && !registry.reap_idle({}),
                   "directory allocation failure released helpers and preserved the file");
         else
             check(!raw->output_error() && trace.items.size() == 1 && trace.items[0].done &&
-                  !registry.reap_idle({}) && lease.writer().snapshot_meters().written_bytes == 1,
+                  !replay.can_replay() && !registry.reap_idle({}) && lease.writer().snapshot_meters().written_bytes == 1,
                   "directory replay reused the receipt without allocating helpers");
     }
     std::filesystem::remove_all(root);
@@ -1005,7 +1010,7 @@ void check_output_path_reservations()
     check(many.path_key_units_for_test() < 150'000, "reservations omit the shared absolute output root");
 
     ExtractionReplay interrupted;
-    interrupted.initialized = true;
+    interrupted.output = ExtractionReplay::Output::Saved;
     interrupted.directories = std::make_unique<DirectoryReservations>();
     interrupted.directories->emplace(L"logs", L"logs(1)");
     interrupted.files[0].path = (root / L"logs(1)" / L"A.txt").native();
@@ -1072,7 +1077,7 @@ void check_output_allocation_failures()
     reject_allocations = 0;
     {
         std::ifstream file(root / L"entry", std::ios::binary);
-        check(file.get() == 'x' && replay.receipt_allocation_failed,
+        check(file.get() == 'x' && replay.output == ExtractionReplay::Output::ReceiptFailure && !replay.can_replay(),
               "receipt allocation failure leaves written output and prohibits automatic replay");
     }
     std::filesystem::remove_all(root);

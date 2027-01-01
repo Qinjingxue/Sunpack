@@ -12,9 +12,16 @@
 using namespace sunpack::sevenzip;
 namespace {
 RequestOutcome run_fixture_request(WorkerRequest& request,
-    const std::shared_ptr<std::atomic<bool>>& cancel = {}) {
+    const std::atomic<bool>& cancelled = std::atomic<bool>{false}) {
     auto writer = request.scan_only ? nullptr : std::make_shared<AsyncFileWriter>();
-    return run_request(request, writer, cancel);
+    if (current_native_memory_job()) return run_request(request, writer, cancelled);
+    NativeMemoryManager manager(0, {}, [] { return 1LL << 30; });
+    NativeMemoryJob job(manager);
+    manager.begin(job);
+    NativeMemoryScope scope(&job);
+    auto outcome = run_request(request, writer, cancelled);
+    manager.end(job);
+    return outcome;
 }
 
 std::atomic<bool> withdraw_on_enumeration{false};
@@ -231,7 +238,7 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     auto request = withdrawal_request(archive, destination, after_failure);
     std::ostringstream output;
     auto* previous = std::cout.rdbuf(output.rdbuf());
-    auto outcome = run_fixture_request(request, job.cancel);
+    auto outcome = run_fixture_request(request);
     std::cout.rdbuf(previous);
     require(!withdraw_on_enumeration.load(), "did not reach cursor enumeration");
     require(outcome.code == kMemoryRetry && outcome.response.empty(), "withdrawal did not request a retry");
@@ -248,7 +255,7 @@ void request_recovery(const std::filesystem::path& archive, const std::filesyste
     if (user_cancel) job.cancel->store(true); // Same persistent-token projection as the executor.
     output.str("");
     previous = std::cout.rdbuf(output.rdbuf());
-    outcome = run_fixture_request(request, job.cancel);
+    outcome = run_fixture_request(request, canceled);
     std::cout.rdbuf(previous);
     if (user_cancel) {
         require(outcome.code == -101, "user cancellation was mistaken for resource retry");
@@ -598,17 +605,28 @@ void unavailable_member_is_not_reprobed_for_an_unread_slice(
     {
         // CPU credits collect both compositions. The memory arbiter defers
         // thread creation so the second lane observes the completed first.
-        NativeMemoryManager manager(0, {}, [] { return -1; });
-        NativeMemoryJob memory(manager);
         NativeCpuBudget budget(2);
+        std::atomic<bool> sampled{false};
+        NativeMemoryManager manager(0, {}, [&] {
+            if (budget.reserved_credits() != 0) sampled.store(true);
+            return -1;
+        });
+        NativeMemoryJob memory(manager);
         NativeCpuJobContext job(budget, {});
         NativeCpuContextScope cpu_scope(&job);
         NativeMemoryScope memory_scope(&memory);
         cold = probe_volume_wave(request, lookahead, nullptr, cache);
         require(cold.size() == (std::thread::hardware_concurrency() > 1 ? 2 : 1) &&
-            (cold.size() == 1 || (memory.denied.load() && cold.front().sources != cold.back().sources)) &&
+            (cold.size() == 1 || (sampled.load() && cold.front().sources != cold.back().sources)) &&
             cache.scheduled_probes == 1,
             "a deferred lane repeated the finished proof in the same wave");
+        require(!memory.denied.load() && !memory.revoked.load() && budget.reserved_credits() == 0,
+            "an optional probe thread forced a replay or retained a CPU credit");
+        require(!manager.may_start_helper(), "an additional worker bypassed the memory reserve");
+        // With exactly the same headroom, mandatory work must still signal
+        // pressure. Only the extra thread has a caller-thread fallback.
+        require(!manager.may_start_thread(memory) && memory.denied.load(),
+            "mandatory thread admission ignored the memory denial");
     }
     for (const auto& attempt : cold)
         require(attempt.probe && attempt.probe->status == PasswordTestStatus::Unsupported &&

@@ -35,7 +35,7 @@ public:
         }
         std::vector<std::exception_ptr> failures(count);
         std::vector<std::thread> threads;
-        threads.reserve(count ? count - 1 : 0);
+        threads.reserve(count - 1);
         auto invoke = [&](std::size_t lane) {
             NativeMemoryScope memory(memory_);
             NativeCpuContextScope cpu(cpu_);
@@ -46,7 +46,7 @@ public:
         std::exception_ptr launch_failure;
         try {
             for (; spawned < count; ++spawned) {
-                if (memory_ && !memory_->owner.may_start_thread(*memory_)) break;
+                if (memory_ && !memory_->owner.may_start_helper(memory_)) break;
                 threads.emplace_back(invoke, spawned);
             }
         } catch (const std::system_error&) { /* Use the already admitted lanes. */ }
@@ -54,7 +54,7 @@ public:
         // Logical lanes that run on the calling thread need no extra credit.
         limit(spawned);
         if (!launch_failure) {
-            if (count) invoke(0);
+            invoke(0);
             for (auto lane = spawned; lane < count; ++lane) invoke(lane);
         }
         for (auto& thread : threads) thread.join();

@@ -439,10 +439,10 @@ bool transfer_all(HANDLE pipe, Buffer* data, std::size_t size, Transfer transfer
     while (size != 0) {
         OVERLAPPED operation{};
         operation.hEvent = event;
-        ResetEvent(event);
+        // ReadFile and WriteFile reset the OVERLAPPED event at submission.
         DWORD processed = 0;
         const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(size, 0x7fffffff));
-        if (!transfer(pipe, data, chunk, &processed, &operation) && GetLastError() != ERROR_IO_PENDING) return false;
+        if (!transfer(pipe, data, chunk, nullptr, &operation) && GetLastError() != ERROR_IO_PENDING) return false;
         if (!GetOverlappedResult(pipe, &operation, &processed, TRUE) || processed == 0) return false;
         data += processed;
         size -= processed;

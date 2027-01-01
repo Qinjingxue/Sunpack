@@ -407,7 +407,6 @@ namespace sunpack::sevenzip
                 const HANDLE event = slot.overlapped.hEvent;
                 slot.overlapped = {};
                 slot.overlapped.hEvent = event;
-                ResetEvent(event);
                 slot.offset = next_offset_;
                 slot.size = static_cast<UInt32>(std::min<UInt64>(window_bytes_,
                     std::min<UInt64>(source.length, virtual_size_ - next_offset_)));

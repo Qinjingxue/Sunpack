@@ -444,7 +444,7 @@ namespace sunpack::sevenzip
     {
     public:
         explicit OutputPathAllocator(const std::filesystem::path &root, ExtractionReplay *replay = nullptr)
-            : directories_(replay && replay->initialized ? replay->directories : local_directories_),
+            : directories_(replay && replay->resuming() ? replay->directories : local_directories_),
               root_(root), replay_(replay) {
             if (replay_) {
                 for (const auto &item : replay_->files)
@@ -703,14 +703,14 @@ namespace sunpack::sevenzip
 
                 replay_(current_extraction_replay),
                 output_root_initially_empty_(
-                    replay_ && replay_->initialized ? replay_->root_was_empty : directory_is_empty_or_missing(output_root_)),
+                    replay_ && replay_->resuming() ? replay_->root_was_empty : directory_is_empty_or_missing(output_root_)),
                 output_paths_(std::in_place, output_root_, replay_)
         {
-            if (replay_ && !replay_->initialized)
+            if (replay_ && !replay_->resuming())
                 replay_->root_was_empty = output_root_initially_empty_;
             // A volume trial unwinds at the first failing member. Delay a
             // large reservation until the attempt actually reaches the batch.
-            if (replay_ && replay_->volumes.started && !replay_->initialized && estimated_items > kSnapshotBatch)
+            if (replay_ && replay_->volumes.started && !replay_->resuming() && estimated_items > kSnapshotBatch)
                 deferred_item_reservation_ = estimated_items;
             // Query the handler's property schema once. ZIP/7z/stream hot paths
             // need neither a per-file link query nor a link index.
@@ -770,7 +770,7 @@ namespace sunpack::sevenzip
         }
 #endif
 
-        void finalize_output(NativeCpuJobContext *cpu = nullptr) noexcept
+        void finalize_output(bool decoded = false) noexcept
         {
             if (!created_directories_)
             {
@@ -782,7 +782,11 @@ namespace sunpack::sevenzip
             output_paths_->retire_names();
             // Archives without hard links have no further use for member names.
             if (hard_links_.empty()) decltype(original_names_){}.swap(original_names_);
-            const HRESULT writer_error = async_writer_->finish_job(async_job_, cpu);
+            // Only hand off a finished decode. A failed member or unresolved
+            // link can still invalidate the selected input and cause a retry.
+            const HRESULT writer_error = async_writer_->finish_job(async_job_,
+                decoded && operation_result_ == kOpOk && hard_links_.empty()
+                    ? current_native_cpu_job_context() : nullptr);
             bool has_failed_file = false;
             for (const auto &state : async_files_)
             {
@@ -802,7 +806,7 @@ namespace sunpack::sevenzip
             if (!hard_links_.empty()) finalize_hard_links();
             decltype(hard_links_){}.swap(hard_links_);
             restore_directory_metadata();
-            const HRESULT directory_error = async_job_->cancelled() ? S_OK : sync_output_directories();
+            const HRESULT directory_error = async_job_->cancelled() ? E_ABORT : sync_output_directories();
             if (directory_error != S_OK)
             {
                 if (is_memory_hresult(directory_error)) async_writer_->directory_pool().reclaim();
@@ -818,12 +822,12 @@ namespace sunpack::sevenzip
                 operation_result_ = kOpDataError;
             }
             const auto *memory = current_native_memory_job();
-            // A user cancellation ends the job. Only a retryable attempt
-            // needs a new inventory of the output already written.
-            if (replay_ && (std::uncaught_exceptions() ||
+            // A successful decode plus its directory fence is final. Only a
+            // retryable failure needs a new inventory of the output already written.
+            if (replay_ && (!decoded || operation_result_ != kOpOk) && (std::uncaught_exceptions() ||
                 is_memory_hresult(writer_error) || is_memory_hresult(output_trace_.last_hresult) ||
                 (memory && (memory->revoked.load() || memory->denied.load())))) {
-                replay_->initialized = true;
+                replay_->output = ExtractionReplay::Output::Saved;
                 output_paths_->preserve_replay();
                 try {
                     for (auto &state : async_files_)
@@ -847,8 +851,10 @@ namespace sunpack::sevenzip
                 } catch (const std::bad_alloc &) {
                     // Restarting with incomplete receipts could duplicate files
                     // already written. Preserve those outputs and fail the job.
-                    replay_->receipt_allocation_failed = true;
+                    replay_->output = ExtractionReplay::Output::ReceiptFailure;
                 }
+            } else if (replay_) {
+                replay_->output = ExtractionReplay::Output::Retired;
             }
             // Earlier snapshot sweeps left only the trace for settled files.
             // Preserve those receipts for replay before withholding completion
@@ -1180,8 +1186,8 @@ namespace sunpack::sevenzip
 
         bool STDMETHODCALLTYPE CanAddMember(IInStream *input, bool first) noexcept override
         {
-            if (!async_writer_->has_member_window(async_job_) ||
-                (memory_ && !memory_->owner.may_start_thread(*memory_, true,
+            if (!async_writer_->has_member_window(async_job_->max_inflight_bytes) ||
+                (memory_ && !memory_->owner.may_start_helper(memory_,
                     NativeMemoryManager::small_workspace_bytes_per_credit))) return false;
             if (first)
                 if (auto *stream = dynamic_cast<ArchiveInput *>(input)) stream->stop_prefetch();
@@ -1591,15 +1597,14 @@ namespace sunpack::sevenzip
                 const auto parent = sync_output_directory(output_root_.parent_path().native());
                 if (parent != S_OK) return parent;
                 if (created_directories_->empty()) return sync_output_directory(output_root_.native());
-                constexpr std::size_t min_parallel = 16;
                 auto remaining = created_directories_->size();
                 // An optional pool must never be a prerequisite for replay.
-                bool parallel = !(replay_ && replay_->initialized);
+                bool parallel = !(replay_ && replay_->resuming());
                 const auto end = created_directories_->cend();
                 for (auto next = created_directories_->cbegin(); next != end; ++next, --remaining)
                 {
                     DWORD space_error = 0;
-                    if (parallel && remaining >= min_parallel)
+                    if (parallel)
                     {
                         DirectorySync sync{next, end};
                         const auto status = async_writer_->directory_pool().try_run(sync, remaining);
