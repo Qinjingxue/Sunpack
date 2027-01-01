@@ -97,6 +97,10 @@ Use `--compare-7z` to run stock 7-Zip after all worker measurements, or
 case. Both modes include file writeback and directory synchronization. The
 7-Zip total includes process startup and post-exit synchronization. ENC and
 formats without a stock handler or codec are skipped on the 7-Zip side.
+The worker matrix reports independent minima for elapsed time and sampled
+peak RSS in `cases` and `stock_7z_cases`. It minimizes each run's 7-Zip total
+directly. The minimum process and sync times can come from different runs.
+The complete measurements remain in `rows` and `stock_7z_rows`.
 
 Set `SUNPACK_BENCHMARK_7Z` to the path of `7z.exe` beside its matching DLL
 to select the same installation for fixture generation, listing and extraction.

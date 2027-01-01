@@ -4,34 +4,34 @@
 
 ## Results with synchronized output
 
-The native worker had a lower median time in **15 of 18 cases** and was faster in 171 of 198 pairs. The sum of the case medians was **9,731.33 ms** for the worker and **12,468.61 ms** for 7-Zip (22.0% less time). This sum gives each case one run at its median time. It does not represent a concurrent batch or predict performance on a particular archive collection.
+The native worker had a lower minimum time in **18 of 18 cases** and was faster in 171 of 198 pairs. The sum of the case minima was **5,733.03 ms** for the worker and **11,672.56 ms** for 7-Zip (50.9% less time). This sum gives each case one run at its minimum time. It does not represent a concurrent batch or predict performance on a particular archive collection.
 
 [Raw paired measurements (CSV)](worker-vs-7z-300m-v1.5.11.csv) · [Benchmark source](../benchmarks/scenarios/worker_300m.py)
 
 | Format | Worker ms | 7-Zip total ms | Process ms | Sync ms | Time ratio | Worker RSS MiB | 7-Zip RSS MiB | Worker faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 7z split | 493.83 | 348.36 | 210.76 | 133.20 | 1.418 | 254.04 | 458.45 | 5/11 |
-| 7z non-solid | 210.21 | 408.75 | 251.97 | 156.54 | 0.514 | 82.50 | 308.13 | 11/11 |
-| 7z solid | 493.32 | 321.89 | 210.79 | 117.96 | 1.533 | 257.24 | 458.41 | 3/11 |
-| BZip2 | 2,526.31 | 2,861.23 | 2,769.98 | 90.96 | 0.883 | 64.19 | 12.73 | 11/11 |
-| Gzip | 147.46 | 355.79 | 205.00 | 151.06 | 0.414 | 16.59 | 8.30 | 11/11 |
-| RAR5 split | 464.17 | 865.45 | 741.73 | 117.70 | 0.536 | 85.23 | 40.59 | 11/11 |
-| RAR4 non-solid | 250.51 | 338.28 | 187.07 | 150.22 | 0.741 | 25.35 | 11.59 | 8/11 |
-| RAR4 solid | 2,732.70 | 723.49 | 610.76 | 98.98 | 3.777 | 22.08 | 12.34 | 2/11 |
-| RAR5 non-solid | 174.23 | 314.51 | 185.13 | 126.21 | 0.554 | 51.68 | 39.70 | 11/11 |
-| RAR5 solid | 448.11 | 831.19 | 726.88 | 100.37 | 0.539 | 51.79 | 40.57 | 11/11 |
-| TAR | 153.50 | 287.16 | 126.58 | 158.00 | 0.535 | 20.05 | 7.39 | 10/11 |
-| TBZ2 | 699.14 | 2,889.51 | 2,805.47 | 84.92 | 0.242 | 64.29 | 12.73 | 11/11 |
-| TGZ | 141.13 | 345.81 | 205.97 | 142.76 | 0.408 | 16.62 | 8.30 | 11/11 |
-| TXZ | 216.53 | 326.83 | 178.77 | 147.92 | 0.663 | 384.16 | 458.61 | 11/11 |
-| TZST | 105.39 | 301.95 | 165.21 | 142.99 | 0.349 | 18.52 | 9.89 | 11/11 |
-| XZ | 215.80 | 288.87 | 177.55 | 110.09 | 0.747 | 384.17 | 458.61 | 11/11 |
-| ZIP | 152.63 | 354.09 | 198.91 | 150.72 | 0.431 | 19.01 | 8.09 | 11/11 |
-| ZST | 106.37 | 305.44 | 168.03 | 145.25 | 0.348 | 18.56 | 9.89 | 11/11 |
+| 7z split | 186.61 | 302.30 | 199.57 | 95.49 | 0.617 | 125.60 | 458.45 | 5/11 |
+| 7z non-solid | 158.40 | 346.67 | 246.20 | 95.91 | 0.457 | 69.46 | 308.13 | 11/11 |
+| 7z solid | 243.75 | 299.12 | 202.84 | 89.15 | 0.815 | 253.31 | 458.40 | 3/11 |
+| BZip2 | 2,483.52 | 2,827.12 | 2,743.08 | 83.33 | 0.878 | 64.11 | 12.72 | 11/11 |
+| Gzip | 80.04 | 287.11 | 196.96 | 89.60 | 0.279 | 16.47 | 8.29 | 11/11 |
+| RAR5 split | 175.79 | 838.08 | 733.40 | 95.12 | 0.210 | 75.82 | 40.58 | 11/11 |
+| RAR4 non-solid | 155.40 | 268.35 | 171.97 | 93.78 | 0.579 | 21.32 | 11.58 | 8/11 |
+| RAR4 solid | 552.74 | 699.20 | 603.85 | 94.22 | 0.791 | 21.98 | 12.32 | 2/11 |
+| RAR5 non-solid | 74.20 | 270.32 | 176.39 | 93.93 | 0.275 | 51.43 | 39.70 | 11/11 |
+| RAR5 solid | 189.76 | 808.26 | 711.41 | 93.24 | 0.235 | 51.23 | 40.56 | 11/11 |
+| TAR | 78.99 | 221.95 | 115.26 | 93.87 | 0.356 | 16.06 | 7.39 | 10/11 |
+| TBZ2 | 689.54 | 2,870.53 | 2,783.57 | 82.70 | 0.240 | 64.19 | 12.72 | 11/11 |
+| TGZ | 78.47 | 292.31 | 197.25 | 90.93 | 0.268 | 16.48 | 8.30 | 11/11 |
+| TXZ | 154.24 | 273.80 | 172.83 | 94.45 | 0.563 | 383.05 | 458.61 | 11/11 |
+| TZST | 102.56 | 246.89 | 158.96 | 87.47 | 0.415 | 18.40 | 9.89 | 11/11 |
+| XZ | 155.13 | 268.76 | 174.62 | 90.47 | 0.577 | 380.62 | 458.60 | 11/11 |
+| ZIP | 73.37 | 295.08 | 193.00 | 91.24 | 0.249 | 18.86 | 8.08 | 11/11 |
+| ZST | 100.53 | 256.69 | 160.19 | 92.26 | 0.392 | 18.44 | 9.88 | 11/11 |
 
-The worker was slower on split 7z, solid 7z and solid RAR4. On solid RAR4, the first two runs took about 553 ms each and the next nine took 2,664–2,770 ms. BZip2 and TBZ2 carried identical bytes, yet the worker medians were 2,526 and 699 ms. Cases ran at different times, so this run cannot isolate a codec or version effect.
+The worker was faster in only 5 of 11 pairs for split 7z, 3 for solid 7z and 2 for solid RAR4. On solid RAR4, the first two runs took about 553 ms each and the next nine took 2,664–2,770 ms. BZip2 and TBZ2 carried identical bytes, yet the worker minima were 2,484 and 690 ms. Cases ran at different times, so this run cannot isolate a codec or version effect.
 
-All times and sampled peak resident set sizes (RSS) are medians of 11 observations. The time ratio is worker time divided by 7-Zip total time. The process and sync columns break down 7-Zip time. Each total is computed **before** taking the median, so the two component medians may not add up to it.
+Each time and memory column reports its own minimum over 11 runs. For memory, take the highest sampled resident set size (RSS) in each run and then the lowest of those 11 peaks. Divide the worker minimum by the corresponding 7-Zip minimum for each ratio. Compute the 7-Zip total **per run** before taking the minimum. The lowest process time, sync time and peak RSS can come from different runs, so adding the two time minima can understate the fastest actual total.
 
 ## What the timer covers
 

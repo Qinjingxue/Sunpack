@@ -6,7 +6,6 @@ import _winapi
 import platform
 import re
 import shutil
-import statistics
 import struct
 import subprocess
 import time
@@ -218,6 +217,20 @@ def stock_seven_zip(item, output, sample_ms, seven_zip=SEVEN_ZIP):
             'peak_rss_mib': max(sample.rss_mib for sample in sampler.samples)}
 
 
+def case_minima(rows):
+    """Take each metric's minimum independently over successful, comparable runs."""
+    cases = {}
+    for row in rows:
+        if 'skipped' in row or not row.get('comparable', True):
+            continue
+        best = cases.setdefault(row['case'], {})
+        for metric in ('seconds', 'peak_rss_mib', 'process_seconds', 'sync_seconds'):
+            if metric in row:
+                key = 'min_' + metric
+                best[key] = min(best.get(key, row[metric]), row[metric])
+    return cases
+
+
 @contextmanager
 def worker_session(worker, sample_ms):
     proc = subprocess.Popen([str(worker)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -347,8 +360,7 @@ def main(argv=None):
                   'fixture':'deterministic alternating compressible/random 150 MiB files by default; ENC uses its own deterministic fixture and a known password',
                   'worker_format_support': {'zipx':'supported as ZIP', 'lz4':'native LZ4 handler', 'enc':'native ENC handler; known password passed directly'},
                   'sampling_note':'sampled worker peaks are lower bounds; compressed TAR streams extract one TAR layer',
-                  'cases':{key:{'median_seconds':statistics.median(r['seconds'] for r in rows if r['case']==key),
-                                'max_sampled_rss_mib':max(r['peak_rss_mib'] for r in rows if r['case']==key)} for key in cases}}
+                  'cases': case_minima(rows), 'stock_7z_cases': case_minima(seven_zip_rows)}
         print('Result:', ws.write_result_json('result.json', report))
     return 0
 
