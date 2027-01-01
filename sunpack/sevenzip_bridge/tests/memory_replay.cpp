@@ -692,6 +692,40 @@ void block_decoder_optional_workspace() {
             "block decoder fallback leaked workspace or requested a replay");
 }
 
+void independent_folders(const std::filesystem::path &directory) {
+    // Two 7z Copy folders. The first contains x (128 KiB) and a ('A'),
+    // the second also contains a ('B'). Its name must follow the solid
+    // folder's last name even if the second decoder produces bytes first.
+    constexpr char start[] =
+        "\x37\x7a\xbc\xaf\x27\x1c\x00\x04\x2b\x32\x6e\x87\x02\x00\x02\x00"
+        "\x00\x00\x00\x00\x38\x00\x00\x00\x00\x00\x00\x00\x54\xb9\xac\xe9";
+    constexpr char header[] =
+        "\x01\x04\x06\x00\x02\x09\xc2\x01\x00\x01\x00\x07\x0b\x02\x00\x01"
+        "\x01\x00\x01\x01\x00\x0c\xc2\x01\x00\x01\x00\x08\x0d\x02\x01\x09"
+        "\xc2\x00\x00\x00\x00\x05\x03\x11\x0d\x00\x78\x00\x00\x00\x61\x00"
+        "\x00\x00\x61\x00\x00\x00\x00\x00";
+    const auto archive = directory / L"folders.7z";
+    const auto output = directory / L"folders";
+    {
+        std::ofstream file(archive, std::ios::binary);
+        file.write(start, sizeof(start) - 1);
+        file.seekp(128 * 1024, std::ios::cur);
+        file.write("AB", 2).write(header, sizeof(header) - 1);
+    }
+    NativeCpuBudget budget(2);
+    require(budget.try_acquire_base(), "7z base CPU credit unavailable");
+    NativeCpuJobContext cpu(budget, {});
+    NativeCpuContextScope scope(&cpu);
+    const auto result = extract_archive(archive.wstring(), {}, {}, L"7z", L"", output.wstring(), L"",
+        std::make_shared<AsyncFileWriter>());
+    require(result.status == PasswordTestStatus::Ok && std::filesystem::file_size(output / L"x") == 128 * 1024 &&
+            std::ifstream(output / L"a").get() == 'A' && std::ifstream(output / L"a(1)").get() == 'B',
+            "independent 7z folders changed the order of duplicate names or their data");
+    require(cpu.snapshot().peak_extra_credits == 1 && budget.reserved_credits() == 1,
+            "independent 7z folders must borrow and return their extra CPU credit");
+    budget.release(1);
+}
+
 void bzip2_optional_workspace() {
     // Several incompressible blocks force the speculative input window
     // to grow while there is room for only the first set of BWT counters.
@@ -756,6 +790,7 @@ int main() {
     restart_working_set();
     concurrent_dictionaries();
     block_decoder_optional_workspace();
+    independent_folders(directory);
     bzip2_optional_workspace();
     sparse_replay(directory);
     replay_trims_already_written_tail(directory);

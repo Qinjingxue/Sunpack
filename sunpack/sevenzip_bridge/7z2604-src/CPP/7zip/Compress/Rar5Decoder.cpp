@@ -2578,7 +2578,7 @@ HRESULT CDecoder::CodeReal()
   HRESULT res;
 #ifndef Z7_ST
   void *const cpu = sunpack_cpu_current_job_context();
-  if (cpu ? sunpack_memory_parallel_budget(cpu) && sunpack_memory_can_borrow(0) : _numThreads > 1)
+  if (_numThreads > 1 && (!cpu || (sunpack_memory_parallel_budget(cpu) && sunpack_memory_can_borrow(0))))
     res = DecodeLZParallel();
   else
 #endif
@@ -2781,8 +2781,7 @@ Z7_COM7F_IMF(CDecoder::Code(ISequentialInStream *inStream, ISequentialOutStream 
 #ifndef Z7_ST
 Z7_COM7F_IMF(CDecoder::SetNumberOfThreads(UInt32 numThreads))
 {
-  if (!sunpack_cpu_current_job_context())
-    _numThreads = numThreads == 0 ? 1 : numThreads;
+  _numThreads = numThreads == 0 ? 1 : numThreads;
   return S_OK;
 }
 #endif

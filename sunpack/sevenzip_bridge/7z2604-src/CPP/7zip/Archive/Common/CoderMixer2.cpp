@@ -1,8 +1,10 @@
 // CoderMixer2.cpp
-// SunPack modifications recorded on 2026-09-23.
+// SunPack modifications recorded on 2026-09-23, 2027-01-01.
 
 #include "StdAfx.h"
 
+#include <new>
+#include "../../../Common/MyException.h"
 #include "CoderMixer2.h"
 #include "internal/decoder_cpu_budget.h"
 
@@ -872,19 +874,16 @@ void CCoderMT::Execute()
   // continue to acquire CPU credits from the parent archive job.
   void *previousCpuContext =
       sunpack_cpu_exchange_current_job_context(SunpackCpuContext);
-  try
-  {
-    Code(NULL);
-  }
-  catch(...)
-  {
-    Result = E_FAIL;
-  }
+  Code(NULL);
   sunpack_cpu_exchange_current_job_context(previousCpuContext);
 }
 
 void CCoderMT::Code(ICompressProgressInfo *progress)
+try
 {
+  // Closing either end wakes the peer. Even the pointer arrays below can
+  // throw after workers have started waiting on their binder.
+  CReleaser releaser(*this);
   unsigned numInStreams = EncodeMode ? 1 : NumStreams;
   unsigned numOutStreams = EncodeMode ? NumStreams : 1;
 
@@ -908,8 +907,6 @@ void CCoderMT::Code(ICompressProgressInfo *progress)
       PackSizePointers[i] = &PackSizes[i];
   */
 
-  CReleaser releaser(*this);
-  
   if (Coder)
     Result = Coder->Code(InStreamPointers[0], OutStreamPointers[0],
         EncodeMode ? UnpackSizePointer : PackSizePointers[0],
@@ -921,6 +918,9 @@ void CCoderMT::Code(ICompressProgressInfo *progress)
         OutStreamPointers.ConstData(), EncodeMode ? PackSizePointers.ConstData(): &UnpackSizePointer, numOutStreams,
         progress);
 }
+catch (const std::bad_alloc &) { Result = E_OUTOFMEMORY; }
+catch (const CSystemException &e) { Result = e.ErrorCode; }
+catch (...) { Result = E_FAIL; }
 
 HRESULT CMixerMT::SetBindInfo(const CBindInfo &bindInfo)
 {
@@ -1095,18 +1095,28 @@ HRESULT CMixerMT::Code(
         return HRESULT_FROM_WIN32(wres);
     }
 
+  WRes wres = 0;
   for (i = 0; i < _coders.Size(); i++)
     if (i != MainCoderIndex)
     {
-      const WRes wres = _coders[i].Start();
+      wres = _coders[i].Start();
       if (wres != 0)
-        return HRESULT_FROM_WIN32(wres);
+        break;
     }
 
-  _coders[MainCoderIndex].Code(progress);
+  const unsigned startedEnd = i;
+  if (wres == 0)
+    _coders[MainCoderIndex].Code(progress);
+  else
+  {
+    // Only started coders will run their releasers. Close the other ends
+    // before joining any worker that might already be blocked on them.
+    for (i = 0; i < _coders.Size(); i++)
+      if (i == MainCoderIndex || i >= startedEnd)
+        _coders[i].Release();
+  }
 
-  WRes wres = 0;
-  for (i = 0; i < _coders.Size(); i++)
+  for (i = 0; i < startedEnd; i++)
     if (i != MainCoderIndex)
     {
       WRes wres2 = _coders[i].WaitExecuteFinish();

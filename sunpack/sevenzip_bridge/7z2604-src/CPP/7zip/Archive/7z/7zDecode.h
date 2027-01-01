@@ -1,7 +1,12 @@
 // 7zDecode.h
+// SunPack modifications recorded on 2027-01-01.
 
 #ifndef ZIP7_INC_7Z_DECODE_H
 #define ZIP7_INC_7Z_DECODE_H
+
+#include <memory>
+#include <mutex>
+#include <optional>
 
 #include "../Common/CoderMixer2.h"
 
@@ -19,6 +24,19 @@ struct CBindInfoEx: public NCoderMixer2::CBindInfo
     CBindInfo::Clear();
     CoderMethodIDs.Clear();
   }
+};
+
+// All pack streams of a bonded graph, or of several active folders, share
+// one physical cursor. Folder batches also serialize prefetch shutdown here.
+struct CPackSource
+{
+  CMyComPtr<IInStream> Stream;
+  std::optional<UInt64> Pos;
+  std::mutex LocalMutex;
+  std::mutex &Mutex;
+
+  explicit CPackSource(IInStream *stream, std::mutex *batchMutex = nullptr):
+      Stream(stream), Mutex(batchMutex ? *batchMutex : LocalMutex) {}
 };
 
 class CDecoder
@@ -66,6 +84,7 @@ public:
       #if !defined(Z7_ST)
       , bool mtMode, UInt32 numThreads, UInt64 memUsage
       #endif
+      , std::shared_ptr<CPackSource> source = {}
       );
 };
 

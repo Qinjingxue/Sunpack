@@ -1,7 +1,7 @@
 // DeflateRegister.cpp
 //
-// Modified by SunPack, 2026-09-20:
-// route generic RFC1951 decoder creation through the adaptive SunPack backend.
+// Modified by SunPack, 2026-09-20, 2027-01-01.
+// Register the shared RFC 1951 coder for ZIP and 7z.
 
 #include "StdAfx.h"
 
@@ -18,7 +18,7 @@ namespace NDeflate {
 
 static void *CreateDec()
 {
-  return (void *)(ICompressCoder *)SunpackCreateAdaptiveDeflateDecoder();
+  return (void *)SunpackCreateDeflateDecoder();
 }
 
 #if !defined(Z7_EXTRACT_ONLY) && !defined(Z7_DEFLATE_EXTRACT_ONLY)

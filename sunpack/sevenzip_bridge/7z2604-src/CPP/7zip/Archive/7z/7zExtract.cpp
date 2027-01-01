@@ -1,6 +1,8 @@
 // 7zExtract.cpp
 // SunPack modifications recorded on 2026-09-19, 2026-09-22, 2026-11-18,
-// 2026-11-19.
+// 2026-11-19, 2027-01-01.
+
+#include <Windows.h>
 
 #include "StdAfx.h"
 
@@ -11,6 +13,7 @@
 #include "../../Common/ProgressUtils.h"
 #include "../../Common/StreamUtils.h"
 #include "../../Crypto/7zAes.h"
+#include "internal/member_batch.hpp"
 #include "internal/password_proof_property.hpp"
 
 #include "7zDecode.h"
@@ -40,7 +43,7 @@ private:
   UInt64 _folderRemaining;
 
   const UInt32 *_indexes;
-  // unsigned _startIndex;
+  UInt32 &_nextName;
   unsigned _numFiles;
   unsigned _fileIndex;
 
@@ -51,17 +54,25 @@ private:
 
 public:
   const CDbEx *_db;
-  CMyComPtr<IArchiveExtractCallback> ExtractCallback;
+  CSunpackMemberProgress *Progress;
 
   bool ExtraWriteWasCut;
 
-  CFolderOutStream():
+  UInt32 Ticket;
+  explicit CFolderOutStream(UInt32 &nextName):
       TestMode(false),
-      CheckCrc(true)
+      CheckCrc(true),
+      _nextName(nextName)
       {}
 
   HRESULT Init(unsigned startIndex, const UInt32 *indexes, unsigned numFiles, CNum folder, UInt64 outputSize);
   HRESULT FlushCorrupted(Int32 callbackOperationResult);
+
+  void ReleaseNames()
+  {
+    ++_nextName;
+    if (Progress->Batch->Task) Progress->Batch->NamesReady.notify_all();
+  }
 
   bool WasWritingFinished() const { return _numFiles == 0; }
 };
@@ -69,20 +80,19 @@ public:
 
 HRESULT CFolderOutStream::Init(unsigned startIndex, const UInt32 *indexes, unsigned numFiles, CNum folder, UInt64 outputSize)
 {
-  // _startIndex = startIndex;
   _fileIndex = startIndex;
   _indexes = indexes;
   _numFiles = numFiles;
   
   _fileIsOpen = false;
   ExtraWriteWasCut = false;
+  _folderRemaining = outputSize;
   // A single-substream folder digest is already exposed as the file CRC.
   // Only a complete multi-substream decode can validate the folder digest.
   _checkFolderCrc = CheckCrc && folder != kNumNoIndex && _db->NumUnpackStreamsVector[folder] > 1 &&
       _db->FolderCRCs.ValidAndDefined(folder) && outputSize == _db->GetFolderUnpackSize(folder);
   if (_checkFolderCrc)
   {
-    _folderRemaining = outputSize;
     _folderCrc = CRC_INIT_VAL;
     _expectedFolderCrc = _db->FolderCRCs.Vals[folder];
   }
@@ -92,6 +102,16 @@ HRESULT CFolderOutStream::Init(unsigned startIndex, const UInt32 *indexes, unsig
 
 HRESULT CFolderOutStream::OpenFile(bool isCorrupted)
 {
+  auto &batch = *Progress->Batch;
+  std::unique_lock<std::mutex> lock(batch.Mutex, std::defer_lock);
+  if (batch.Capacity > 1)
+  {
+    // Wait before requesting an output, without holding a writer buffer.
+    lock.lock();
+    if (_nextName != Ticket)
+      batch.NamesReady.wait(lock, [&] { return _nextName == Ticket || batch.Result != S_OK; });
+    RINOK(batch.Result)
+  }
   const CFileItem &fi = _db->Files[_fileIndex];
   const UInt32 nextFileIndex = (_indexes ? *_indexes : _fileIndex);
   Int32 askMode = (_fileIndex == nextFileIndex) ? TestMode ?
@@ -106,7 +126,7 @@ HRESULT CFolderOutStream::OpenFile(bool isCorrupted)
     askMode = NExtract::NAskMode::kTest;
   
   CMyComPtr<ISequentialOutStream> realOutStream;
-  RINOK(ExtractCallback->GetStream(_fileIndex, &realOutStream, askMode))
+  RINOK(batch.Callback->GetStream(_fileIndex, &realOutStream, askMode))
   
   _stream = realOutStream;
   _crc = CRC_INIT_VAL;
@@ -120,12 +140,18 @@ HRESULT CFolderOutStream::OpenFile(bool isCorrupted)
       && !_db->IsItemAnti(_fileIndex)
       && !fi.IsDir)
     askMode = NExtract::NAskMode::kSkip;
-  return ExtractCallback->PrepareOperation(askMode);
+  RINOK(batch.Callback->PrepareOperation(askMode))
+
+  // Preserve archive order for names and duplicates. The final stream can
+  // complete independently once its callback owns an output handle.
+  if (lock.owns_lock() && _numFiles == 1 && _fileIndex == nextFileIndex && _stream)
+    ReleaseNames();
+  return S_OK;
 }
 
 HRESULT CFolderOutStream::CloseFile_and_SetResult(Int32 res)
 {
-  _stream.Release();
+  auto &batch = *Progress->Batch;
   _fileIsOpen = false;
   
   if (!_indexes)
@@ -137,7 +163,14 @@ HRESULT CFolderOutStream::CloseFile_and_SetResult(Int32 res)
   }
 
   _fileIndex++;
-  return ExtractCallback->SetOperationResult(res);
+  const bool lastWithoutStream = batch.Capacity > 1 && !_numFiles && !_stream;
+  RINOK(batch.FinishMember(_stream, res))
+  if (lastWithoutStream)
+  {
+    std::lock_guard<std::mutex> lock(batch.Mutex);
+    ReleaseNames();
+  }
+  return S_OK;
 }
 
 HRESULT CFolderOutStream::CloseFile()
@@ -168,6 +201,8 @@ Z7_COM7F_IMF(CFolderOutStream::Write(const void *data, UInt32 size, UInt32 *proc
 {
   if (processedSize)
     *processedSize = 0;
+  if (size && _folderRemaining == Progress->Size && size < _folderRemaining)
+    Progress->NotifyStreaming();
   
   while (size != 0)
   {
@@ -186,10 +221,8 @@ Z7_COM7F_IMF(CFolderOutStream::Write(const void *data, UInt32 size, UInt32 *proc
       if (_calcCrc)
         _crc = CrcUpdate(_crc, data, cur);
       if (_checkFolderCrc)
-      {
         _folderCrc = CrcUpdate(_folderCrc, data, cur);
-        _folderRemaining -= cur;
-      }
+      _folderRemaining -= cur;
       if (processedSize)
         *processedSize += cur;
       data = (const Byte *)data + cur;
@@ -320,10 +353,6 @@ static HRESULT TestCopySubstream(const CDbEx &db, IInStream *stream, UInt32 inde
 Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
     Int32 testModeSpec, IArchiveExtractCallback *extractCallbackSpec))
 {
-  // for GCC
-  // CFolderOutStream *folderOutStream = new CFolderOutStream;
-  // CMyComPtr<ISequentialOutStream> outStream(folderOutStream);
-
   COM_TRY_BEGIN
   
   CMyComPtr<IArchiveExtractCallback> extractCallback = extractCallbackSpec;
@@ -368,172 +397,167 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
 
   RINOK(extractCallback->SetTotal(importantTotalUnpacked))
 
-  CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> lps;
-  lps->Init(extractCallback, false);
-
-  CDecoder decoder(
-    #if !defined(USE_MIXER_MT)
-      false
-    #elif !defined(USE_MIXER_ST)
-      true
-    #elif !defined(Z7_7Z_SET_PROPERTIES)
-      #ifdef Z7_ST
-        false
-      #else
-        true
-      #endif
-    #else
-      _useMultiThreadMixer
-    #endif
-    );
-
-  UInt64 curPacked, curUnpacked;
+  CSunpackMemberBatch batch(extractCallback, _inStream, numItems,
+      testModeSpec != 0 || _db.NumFolders <= 1);
+  std::shared_ptr<CPackSource> source;
+  if (batch.Capacity > 1)
+    source = std::make_shared<CPackSource>(_inStream, &batch.Mutex);
 
   CMyComPtr<IArchiveExtractCallbackMessage2> callbackMessage;
   extractCallback.QueryInterface(IID_IArchiveExtractCallbackMessage2, &callbackMessage);
+  #ifndef Z7_NO_CRYPTO
+  CMyComPtr<ICryptoGetTextPassword> getTextPassword;
+  extractCallback.QueryInterface(IID_ICryptoGetTextPassword, &getTextPassword);
+  #endif
 
-  CFolderOutStream *folderOutStream = new CFolderOutStream;
-  CMyComPtr<ISequentialOutStream> outStream(folderOutStream);
-
-  folderOutStream->_db = &_db;
-  folderOutStream->ExtractCallback = extractCallback;
-  folderOutStream->TestMode = (testModeSpec != 0);
-  folderOutStream->CheckCrc = (_crcSize != 0);
-
-  for (UInt32 i = 0;; lps->OutSize += curUnpacked, lps->InSize += curPacked)
+  UInt32 issued = 0, nextName = 0;
+  return batch.Execute([&](CSunpackMemberProgress &progress,
+      std::unique_lock<std::mutex> &lock) -> HRESULT
   {
-    RINOK(lps->SetCur())
-
-    if (i >= numItems)
-      break;
-
-    curUnpacked = 0;
-    curPacked = 0;
-
-    UInt32 fileIndex = allFilesMode ? i : indices[i];
-    const CNum folderIndex = _db.FileIndexToFolderIndexMap[fileIndex];
-
-    UInt32 numSolidFiles = 1;
-
-    if (folderIndex != kNumNoIndex)
-    {
-      curPacked = _db.GetFolderFullPackSize(folderIndex);
-      UInt32 nextFile = fileIndex + 1;
-      fileIndex = _db.FolderStartFileIndex[folderIndex];
-      UInt32 k;
-
-      for (k = i + 1; k < numItems; k++)
-      {
-        const UInt32 fileIndex2 = allFilesMode ? k : indices[k];
-        if (_db.FileIndexToFolderIndexMap[fileIndex2] != folderIndex
-            || fileIndex2 < nextFile)
-          break;
-        nextFile = fileIndex2 + 1;
-      }
-      
-      numSolidFiles = k - i;
-      
-      for (k = fileIndex; k < nextFile; k++)
-        curUnpacked += _db.Files[k].Size;
-    }
-
-    {
-      const HRESULT result = folderOutStream->Init(fileIndex,
-          allFilesMode ? NULL : indices + i,
-          numSolidFiles, folderIndex, curUnpacked);
-
-      i += numSolidFiles;
-
-      RINOK(result)
-    }
-
-    if (folderOutStream->WasWritingFinished())
-    {
-      // for debug: to test zero size stream unpacking
-      // if (folderIndex == kNumNoIndex)  // enable this check for debug
-      continue;
-    }
-
-    if (folderIndex == kNumNoIndex)
-      return E_FAIL;
-
-    #ifndef Z7_NO_CRYPTO
-    CMyComPtr<ICryptoGetTextPassword> getTextPassword;
-    if (extractCallback)
-      extractCallback.QueryInterface(IID_ICryptoGetTextPassword, &getTextPassword);
-    #endif
-
-    try
-    {
-      #ifndef Z7_NO_CRYPTO
-        bool isEncrypted = false;
-        bool passwordIsDefined = false;
-        UString_Wipe password;
+    CDecoder decoder(
+      #if !defined(USE_MIXER_MT)
+        false
+      #elif !defined(USE_MIXER_ST)
+        true
+      #elif !defined(Z7_7Z_SET_PROPERTIES)
+        #ifdef Z7_ST
+          false
+        #else
+          true
+        #endif
+      #else
+        _useMultiThreadMixer
       #endif
+      );
 
-      bool dataAfterEnd_Error = false;
+    CFolderOutStream *folderOutStream = new CFolderOutStream(nextName);
+    CMyComPtr<ISequentialOutStream> outStream(folderOutStream);
 
-      const HRESULT result = decoder.Decode(
-          EXTERNAL_CODECS_VARS
-          _inStream,
-          _db.ArcInfo.DataStartPosition,
-          _db, folderIndex,
-          &curUnpacked,
+    folderOutStream->_db = &_db;
+    folderOutStream->TestMode = (testModeSpec != 0);
+    folderOutStream->CheckCrc = (_crcSize != 0);
 
-          outStream,
-          lps,
-          NULL // *inStreamMainRes
-          , dataAfterEnd_Error
-          
-          Z7_7Z_DECODER_CRYPRO_VARS
-          #if !defined(Z7_ST)
-            , true, _numThreads, _memUsage_Decompress
-          #endif
-          );
+    folderOutStream->Progress = &progress;
+    UInt64 curPacked = 0;
+    for (;;)
+    {
+      if (!lock.owns_lock()) lock.lock();
+      RINOK(progress.Finish(curPacked))
+      if (!batch.More() || progress.Retire) return batch.Result;
 
-      if (result == S_FALSE || result == E_NOTIMPL || dataAfterEnd_Error)
+      const UInt32 i = batch.Next;
+      UInt64 &curUnpacked = progress.Size;
+      curUnpacked = 0;
+      curPacked = 0;
+
+      UInt32 fileIndex = allFilesMode ? i : indices[i];
+      const CNum folderIndex = _db.FileIndexToFolderIndexMap[fileIndex];
+
+      UInt32 numSolidFiles = 1;
+
+      if (folderIndex != kNumNoIndex)
       {
-        const bool wasFinished = folderOutStream->WasWritingFinished();
+        curPacked = _db.GetFolderFullPackSize(folderIndex);
+        UInt32 nextFile = fileIndex + 1;
+        fileIndex = _db.FolderStartFileIndex[folderIndex];
+        UInt32 k;
 
-        int resOp = NExtract::NOperationResult::kDataError;
-        
-        if (result != S_FALSE)
+        for (k = i + 1; k < numItems; k++)
         {
-          if (result == E_NOTIMPL)
-            resOp = NExtract::NOperationResult::kUnsupportedMethod;
-          else if (wasFinished && dataAfterEnd_Error)
-            resOp = NExtract::NOperationResult::kDataAfterEnd;
+          const UInt32 fileIndex2 = allFilesMode ? k : indices[k];
+          if (_db.FileIndexToFolderIndexMap[fileIndex2] != folderIndex
+              || fileIndex2 < nextFile)
+            break;
+          nextFile = fileIndex2 + 1;
         }
 
-        RINOK(folderOutStream->FlushCorrupted(resOp))
+        numSolidFiles = k - i;
 
-        if (wasFinished)
+        for (k = fileIndex; k < nextFile; k++)
+          curUnpacked += _db.Files[k].Size;
+      }
+
+      batch.Next += numSolidFiles;
+      folderOutStream->Ticket = issued++;
+      lock.unlock();
+      RINOK(folderOutStream->Init(fileIndex, allFilesMode ? NULL : indices + i,
+          numSolidFiles, folderIndex, curUnpacked))
+
+      if (folderOutStream->WasWritingFinished())
+        continue;
+      if (folderIndex == kNumNoIndex)
+        return E_FAIL;
+
+      try
+      {
+        #ifndef Z7_NO_CRYPTO
+          bool isEncrypted = false;
+          bool passwordIsDefined = false;
+          UString_Wipe password;
+        #endif
+
+        bool dataAfterEnd_Error = false;
+
+        const HRESULT result = decoder.Decode(
+            EXTERNAL_CODECS_VARS
+            _inStream,
+            _db.ArcInfo.DataStartPosition,
+            _db, folderIndex,
+            &curUnpacked,
+
+            outStream,
+            &progress,
+            NULL // *inStreamMainRes
+            , dataAfterEnd_Error
+
+            Z7_7Z_DECODER_CRYPRO_VARS
+            #if !defined(Z7_ST)
+              , true, _numThreads, _memUsage_Decompress
+            #endif
+            , source);
+
+        if (result == S_FALSE || result == E_NOTIMPL || dataAfterEnd_Error)
         {
-          // we don't show error, if it's after required files
-          if (/* !folderOutStream->ExtraWriteWasCut && */ callbackMessage)
+          const bool wasFinished = folderOutStream->WasWritingFinished();
+
+          int resOp = NExtract::NOperationResult::kDataError;
+
+          if (result != S_FALSE)
           {
-            RINOK(callbackMessage->ReportExtractResult(NEventIndexType::kBlockIndex, folderIndex, resOp))
+            if (result == E_NOTIMPL)
+              resOp = NExtract::NOperationResult::kUnsupportedMethod;
+            else if (wasFinished && dataAfterEnd_Error)
+              resOp = NExtract::NOperationResult::kDataAfterEnd;
           }
+
+          RINOK(folderOutStream->FlushCorrupted(resOp))
+
+          if (wasFinished)
+          {
+            // we don't show error, if it's after required files
+            if (/* !folderOutStream->ExtraWriteWasCut && */ callbackMessage)
+            {
+              RINOK(callbackMessage->ReportExtractResult(NEventIndexType::kBlockIndex, folderIndex, resOp))
+            }
+          }
+          continue;
         }
+
+        if (result != S_OK)
+          return result;
+
+        RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
         continue;
       }
-      
-      if (result != S_OK)
-        return result;
-
-      RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
-      continue;
+      catch(...)
+      {
+        RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
+        // continue;
+        // return E_FAIL;
+        throw;
+      }
     }
-    catch(...)
-    {
-      RINOK(folderOutStream->FlushCorrupted(NExtract::NOperationResult::kDataError))
-      // continue;
-      // return E_FAIL;
-      throw;
-    }
-  }
-
-  return S_OK;
+  });
 
   COM_TRY_END
 }

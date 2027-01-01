@@ -1,8 +1,10 @@
 // Rar5Handler.cpp
 // SunPack modifications recorded on 2026-09-19, 2026-09-20, 2026-09-22,
-// 2026-11-18, 2026-11-19.
+// 2026-11-18, 2026-11-19, 2027-01-01.
 // Modified for SunPack: preserve upstream archive/volume/extraction machinery
 // while delegating worker decoder concurrency exclusively to the CPU-credit broker.
+
+#include <Windows.h>
 
 #include "StdAfx.h"
 
@@ -42,7 +44,7 @@
 
 #include "../../Archive/Rar/RarVol.h"
 #include "Rar5Handler.h"
-#include "internal/decoder_cpu_budget.h"
+#include "internal/member_batch.hpp"
 #include "internal/password_proof_property.hpp"
 
 using namespace NWindows;
@@ -1041,7 +1043,7 @@ struct CUnpacker
   CFilterCoder *filterStreamSpec;
   CMyComPtr<ISequentialInStream> filterStream;
   CMyComPtr2<ICompressFilter, NCrypto::NRar5::CDecoder> cryptoDecoder;
-  CMyComPtr<ICryptoGetTextPassword> getTextPassword;
+  ICryptoGetTextPassword *getTextPassword = nullptr;
   CMyComPtr2<ISequentialOutStream, COutStreamWithHash> outStream;
 
   CByteBuffer _tempBuf;
@@ -2295,7 +2297,7 @@ HRESULT CHandler::Open2(IInStream *stream,
     IArchiveOpenCallback *openCallback)
 {
   CMyComPtr<IArchiveOpenVolumeCallback> openVolumeCallback;
-  // CMyComPtr<ICryptoGetTextPassword> getTextPassword;
+  CMyComPtr<ICryptoGetTextPassword> getTextPassword;
   NRar::CVolumeName seqName;
   CTempBuf tempBuf;
   CUnpacker unpacker;
@@ -2303,9 +2305,9 @@ HRESULT CHandler::Open2(IInStream *stream,
   if (openCallback)
   {
     openCallback->QueryInterface(IID_IArchiveOpenVolumeCallback, (void **)&openVolumeCallback);
-    openCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&unpacker.getTextPassword);
+    openCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&getTextPassword);
   }
-  // unpacker.getTextPassword = getTextPassword;
+  unpacker.getTextPassword = getTextPassword;
 
   enum { kReadUnchecked, kReadMetadata, kSkipMetadata } metadataMode = kReadUnchecked;
   const auto readMetadata = [&]() {
@@ -2703,7 +2705,9 @@ Z7_CLASS_IMP_NOQIB_1(
   , ISequentialInStream
 )
   UInt64 _rem;
-  ISequentialInStream *_stream;
+  IInStream *_stream;
+  UInt64 _pos;
+  CSunpackMemberBatch *_batch;
   const CObjectVector<CArc> *_arcs;
   const CObjectVector<CItem> *_items;
   int _itemIndex;
@@ -2714,8 +2718,9 @@ private:
 public:
   void Init(const CObjectVector<CArc> *arcs,
       const CObjectVector<CItem> *items,
-      unsigned itemIndex)
+      unsigned itemIndex, CSunpackMemberBatch *batch)
   {
+    _batch = batch;
     _arcs = arcs;
     _items = items;
     _itemIndex = (int)itemIndex;
@@ -2732,14 +2737,14 @@ Z7_COM7F_IMF(CVolsInStream::Read(void *data, UInt32 size, UInt32 *processedSize)
 
   while (size != 0)
   {
-    if (!_stream)
+    const bool start = !_stream;
+    if (start)
     {
       if (_itemIndex < 0)
         break;
       const CItem &item = (*_items)[_itemIndex];
-      IInStream *s = (*_arcs)[item.VolIndex].Stream;
-      RINOK(InStream_SeekSet(s, item.GetDataPosition()))
-      _stream = s;
+      _stream = (*_arcs)[item.VolIndex].Stream;
+      _pos = item.GetDataPosition();
       if (CrcIsOK && item.IsSplitAfter())
         _hash.Init(item);
       else
@@ -2751,7 +2756,14 @@ Z7_COM7F_IMF(CVolsInStream::Read(void *data, UInt32 size, UInt32 *processedSize)
       if (cur > _rem)
         cur = (UInt32)_rem;
       const UInt32 num = cur;
-      HRESULT res = _stream->Read(data, cur, &cur);
+      HRESULT res;
+      {
+        std::lock_guard<std::mutex> lock(_batch->Mutex);
+        if (start || _batch->Task)
+          RINOK(InStream_SeekSet(_stream, _pos))
+        res = _stream->Read(data, cur, &cur);
+      }
+      _pos += cur;
       _hash.Update(data, cur);
       realProcessedSize += cur;
       if (processedSize)
@@ -2867,9 +2879,8 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   */
 
   CObjectVector<CLinkFile> linkFiles;
-
+  UInt64 total = 0;
   {
-    UInt64 total = 0;
     bool isThereUndefinedSize = false;
     bool thereAreLinks = false;
     {
@@ -3118,300 +3129,250 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
 
   // ---------- UNPACK ----------
 
-  UInt64 totalUnpacked = 0;
-  UInt64 totalPacked = 0;
-  UInt64 curUnpackSize;
-  UInt64 curPackSize;
-
-  CUnpacker unpacker;
-  unpacker.NeedCrc = _needChecksumCheck;
-#ifndef Z7_ST
-  unpacker.NumThreads = _numThreads;
-#endif
-  CMyComPtr2_Create<ISequentialInStream, CVolsInStream> volsInStream;
-  CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> lps;
-  lps->Init(extractCallback, false);
-
-/*
-  bool prevSolidWasSkipped = false;
-  UInt64 solidDictSize_Skip = 0;
-*/
-
-  for (unsigned i = 0;; i++,
-      totalUnpacked += curUnpackSize,
-      totalPacked += curPackSize)
+  CMyComPtr<ICryptoGetTextPassword> password;
+  CSunpackMemberBatch batch(extractCallback, _arcs[0].Stream, _refs.Size(), testMode != 0);
+  const auto nextSelected = [&](UInt32 i) {
+    while (i < batch.Count && !extractStatuses[i]) ++i;
+    return i;
+  };
+  batch.Next = nextSelected(0);
+  const HRESULT batchStatus = batch.Execute([&](CSunpackMemberProgress &progress,
+      std::unique_lock<std::mutex> &lock) -> HRESULT
   {
-    lps->InSize = totalPacked;
-    lps->OutSize = totalUnpacked;
-    RINOK(lps->SetCur())
+    CUnpacker unpacker;
+    unpacker.NeedCrc = _needChecksumCheck;
+    CMyComPtr2_Create<ISequentialInStream, CVolsInStream> volsInStream;
+    UInt64 curPackSize = 0;
+    UInt32 chained = batch.Count;
+    for (;;)
     {
-      const unsigned num = _refs.Size();
-      if (i >= num)
-        break;
-      for (;;)
+      if (!lock.owns_lock()) lock.lock();
+      RINOK(progress.Finish(curPackSize))
+      if (chained < batch.Count) batch.Next = chained;
+      if (!batch.More() || (chained == batch.Count && progress.Retire)) return batch.Result;
+      const unsigned i = batch.Next;
+      batch.Next = nextSelected(i + 1);
+      UInt64 &curUnpackSize = progress.Size;
+
+      // isExtract means that we don't skip that item. So we need read data.
+      const bool isExtract = ((extractStatuses[i] & kStatus_Extract) != 0);
+      Int32 askMode =
+          isExtract ? (testMode ?
+            NExtract::NAskMode::kTest :
+            NExtract::NAskMode::kExtract) :
+            NExtract::NAskMode::kSkip;
+
+      unpacker.linkFile = NULL;
+
+      // if (!testMode)
+      if ((extractStatuses[i] & kStatus_Link) != 0)
       {
-        if (extractStatuses[i] != 0)
-          break;
-        i++;
-        if (i >= num)
-          break;
+        const int bufIndex = FindLinkBuf(linkFiles, i);
+        if (bufIndex < 0)
+          return E_FAIL;
+        unpacker.linkFile = &linkFiles[bufIndex];
       }
-      if (i >= num)
-        break;
-    }
-    curUnpackSize = 0;
-    curPackSize = 0;
-    
-    // isExtract means that we don't skip that item. So we need read data.
-    const bool isExtract = ((extractStatuses[i] & kStatus_Extract) != 0);
-    Int32 askMode =
-        isExtract ? (testMode ?
-          NExtract::NAskMode::kTest :
-          NExtract::NAskMode::kExtract) :
-          NExtract::NAskMode::kSkip;
 
-    unpacker.linkFile = NULL;
+      const unsigned index = i;
+      const CRefItem *ref = &_refs[index];
+      const CItem *item = &_items[ref->Item];
+      const CItem &lastItem = _items[ref->Last];
 
-    // if (!testMode)
-    if ((extractStatuses[i] & kStatus_Link) != 0)
-    {
-      const int bufIndex = FindLinkBuf(linkFiles, i);
-      if (bufIndex < 0)
-        return E_FAIL;
-      unpacker.linkFile = &linkFiles[bufIndex];
-    }
+      curUnpackSize = 0;
+      if (!lastItem.Is_UnknownSize())
+        curUnpackSize = lastItem.Size;
 
-    const unsigned index = i;
-    const CRefItem *ref = &_refs[index];
-    const CItem *item = &_items[ref->Item];
-    const CItem &lastItem = _items[ref->Last];
+      curPackSize = GetPackSize(index);
 
-    curUnpackSize = 0;
-    if (!lastItem.Is_UnknownSize())
-      curUnpackSize = lastItem.Size;
-
-    curPackSize = GetPackSize(index);
-
-    bool isSolid = false;
-    if (!item->IsService())
-    {
-      if (item->IsSolid())
-        isSolid = unpacker.SolidAllowed;
-      unpacker.SolidAllowed = isSolid;
-    }
-
-
-    // ----- request mem -----
-/*
-    // link files are complicated cases. (ref->Link >= 0)
-    // link file can refer to non-solid file that can have big dictionary
-    // link file can refer to solid files that requres buffer
-    if (!item->IsDir() && requestMem && ref->Link < 0)
-    {
-      bool needSkip = false;
-      if (isSolid)
-        needSkip = prevSolidWasSkipped;
-      else
+      bool isSolid = false;
+      if (!item->IsService())
       {
-        // isSolid == false
-        const unsigned algo = item->Get_AlgoVersion_RawBits();
-        // const unsigned m = item.Get_Method();
-        if (algo < Z7_ARRAY_SIZE(_methodMasks))
+        if (item->IsSolid())
+          isSolid = unpacker.SolidAllowed;
+        unpacker.SolidAllowed = isSolid;
+      }
+
+      CMyComPtr<ISequentialOutStream> realOutStream;
+      RINOK(extractCallback->GetStream((UInt32)index, &realOutStream, askMode))
+
+      // A solid continuation has to run on this unpacker. A buffered link
+      // producer or callback without an owned stream must finish before the
+      // next member can be claimed.
+      chained = batch.Count;
+      if (batch.More())
+      {
+        const auto &next = _items[_refs[batch.Next].Item];
+        if (next.IsSolid() || next.IsService() || unpacker.linkFile || !realOutStream)
         {
-          solidDictSize_Skip = item->Get_DictSize64();
-          if (solidDictSize_Skip > allowedSize)
-            needSkip = true;
+          chained = batch.Next;
+          batch.Next = batch.Count;
         }
       }
-      if (needSkip)
+
+      if (item->IsDir())
       {
-        UInt32 answerFlags = 0;
-        UInt64 allowedSize_File = allowedSize;
-        RINOK(requestMem->RequestMemoryUse(
-                  NRequestMemoryUseFlags::k_Limit_Exceeded |
-                  NRequestMemoryUseFlags::k_IsReport,
-              NEventIndexType::kInArcIndex,
-              index,
-              NULL, // path
-              solidDictSize_Skip, &allowedSize_File, &answerFlags))
-        if (!item->IsService())
-          prevSolidWasSkipped = true;
+        RINOK(extractCallback->PrepareOperation(askMode))
+        RINOK(batch.FinishMember(realOutStream, NExtract::NOperationResult::kOK))
         continue;
       }
-    }
-    if (!item->IsService() && item->IsDir())
-      prevSolidWasSkipped = false;
-*/
-    
-    CMyComPtr<ISequentialOutStream> realOutStream;
-    RINOK(extractCallback->GetStream((UInt32)index, &realOutStream, askMode))
 
-    if (item->IsDir())
-    {
-      RINOK(extractCallback->PrepareOperation(askMode))
-      RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kOK))
-      continue;
-    }
+      const int index2 = ref->Link;
 
-    const int index2 = ref->Link;
+      int bufIndex = -1;
 
-    int bufIndex = -1;
-
-    if (index2 >= 0)
-    {
-      const CRefItem &ref2 = _refs[index2];
-      const CItem &item2 = _items[ref2.Item];
-      const CItem &lastItem2 = _items[ref2.Last];
-      if (!item2.IsSolid())
+      if (index2 >= 0)
       {
-        item = &item2;
-        ref = &ref2;
-        if (!lastItem2.Is_UnknownSize())
-          curUnpackSize = lastItem2.Size;
+        const CRefItem &ref2 = _refs[index2];
+        const CItem &item2 = _items[ref2.Item];
+        const CItem &lastItem2 = _items[ref2.Last];
+        if (!item2.IsSolid())
+        {
+          item = &item2;
+          ref = &ref2;
+          if (!lastItem2.Is_UnknownSize())
+            curUnpackSize = lastItem2.Size;
+          else
+            curUnpackSize = 0;
+          curPackSize = GetPackSize((unsigned)index2);
+        }
         else
-          curUnpackSize = 0;
-        curPackSize = GetPackSize((unsigned)index2);
-      }
-      else
-      {
-        if ((unsigned)index2 < index)
-          bufIndex = FindLinkBuf(linkFiles, (unsigned)index2);
-      }
-    }
-
-    bool needCallback = true;
-
-    if (!realOutStream)
-    {
-      if (testMode)
-      {
-        if (item->NeedUse_as_CopyLink_or_HardLink())
         {
-          Int32 opRes = NExtract::NOperationResult::kOK;
-          if (bufIndex >= 0)
-          {
-            const CLinkFile &linkFile = linkFiles[bufIndex];
-            opRes = DecoderRes_to_OpRes(linkFile.Res, linkFile.crcOK);
-          }
-
-          RINOK(extractCallback->PrepareOperation(askMode))
-          RINOK(extractCallback->SetOperationResult(opRes))
-          continue;
+          if ((unsigned)index2 < index)
+            bufIndex = FindLinkBuf(linkFiles, (unsigned)index2);
         }
       }
-      else
+
+      bool needCallback = true;
+
+      if (!realOutStream)
       {
-        if (item->IsService())
-          continue;
-
-        needCallback = false;
-
-        if (!item->NeedUse_as_HardLink())
-        if (index2 < 0)
-
-        for (unsigned n = i + 1; n < _refs.Size(); n++)
+        if (testMode)
         {
-          const CItem &nextItem = _items[_refs[n].Item];
-          if (nextItem.IsService())
+          if (item->NeedUse_as_CopyLink_or_HardLink())
+          {
+            Int32 opRes = NExtract::NOperationResult::kOK;
+            if (bufIndex >= 0)
+            {
+              const CLinkFile &linkFile = linkFiles[bufIndex];
+              opRes = DecoderRes_to_OpRes(linkFile.Res, linkFile.crcOK);
+            }
+
+            RINOK(extractCallback->PrepareOperation(askMode))
+            RINOK(batch.FinishMember(realOutStream, opRes))
             continue;
-          if (!nextItem.IsSolid())
-            break;
-          if (extractStatuses[i] != 0)
-          {
-            needCallback = true;
-            break;
           }
         }
-        
-        askMode = NExtract::NAskMode::kSkip;
-      }
-    }
-
-    if (needCallback)
-    {
-      RINOK(extractCallback->PrepareOperation(askMode))
-    }
-
-    if (bufIndex >= 0)
-    {
-      CLinkFile &linkFile = linkFiles[bufIndex];
-     
-      if (isExtract)
-      {
-        if (linkFile.NumLinks == 0)
-          return E_FAIL;
-       
-        if (needCallback)
-        if (realOutStream)
+        else
         {
-          RINOK(CopyData_with_Progress(linkFile.Data, linkFile.Data.Size(), realOutStream, lps))
+          if (item->IsService())
+            continue;
+
+          needCallback = false;
+
+          if (!item->NeedUse_as_HardLink())
+          if (index2 < 0)
+
+          for (unsigned n = i + 1; n < _refs.Size(); n++)
+          {
+            const CItem &nextItem = _items[_refs[n].Item];
+            if (nextItem.IsService())
+              continue;
+            if (!nextItem.IsSolid())
+              break;
+            if (extractStatuses[i] != 0)
+            {
+              needCallback = true;
+              break;
+            }
+          }
+
+          askMode = NExtract::NAskMode::kSkip;
         }
-      
-        if (--linkFile.NumLinks == 0)
-          linkFile.Data.Free();
       }
-      
+
       if (needCallback)
       {
-        RINOK(extractCallback->SetOperationResult(DecoderRes_to_OpRes(linkFile.Res, linkFile.crcOK)))
+        RINOK(extractCallback->PrepareOperation(askMode))
       }
-      continue;
-    }
 
-    if (!needCallback)
-      continue;
-    
-    if (item->NeedUse_as_CopyLink())
-    {
-      const int opRes = realOutStream ?
-          NExtract::NOperationResult::kUnsupportedMethod:
-          NExtract::NOperationResult::kOK;
-      realOutStream.Release();
-      RINOK(extractCallback->SetOperationResult(opRes))
-      continue;
-    }
+      if (bufIndex >= 0)
+      {
+        CLinkFile &linkFile = linkFiles[bufIndex];
 
-    volsInStream->Init(&_arcs, &_items, ref->Item);
+        if (isExtract)
+        {
+          if (linkFile.NumLinks == 0)
+            return E_FAIL;
 
-    const UInt64 packSize = curPackSize;
+          if (needCallback)
+          if (realOutStream)
+          {
+            lock.unlock();
+            const HRESULT res = CopyData_with_Progress(linkFile.Data, linkFile.Data.Size(), realOutStream, &progress);
+            lock.lock();
+            RINOK(res)
+          }
 
-    if (item->IsEncrypted())
-      if (!unpacker.getTextPassword)
-        extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&unpacker.getTextPassword);
+          if (--linkFile.NumLinks == 0)
+            linkFile.Data.Free();
+        }
 
-    bool wrongPassword;
-    HRESULT result = unpacker.Create(EXTERNAL_CODECS_VARS *item, isSolid, wrongPassword);
+        if (needCallback)
+        {
+          RINOK(batch.FinishMember(realOutStream, DecoderRes_to_OpRes(linkFile.Res, linkFile.crcOK)))
+        }
+        continue;
+      }
 
-    if (wrongPassword)
-    {
-      realOutStream.Release();
-      RINOK(extractCallback->SetOperationResult(NExtract::NOperationResult::kWrongPassword))
-      continue;
-    }
-        
-    bool crcOK = true;
-    if (result == S_OK)
-      result = unpacker.Code(*item, _items[ref->Last], packSize, volsInStream, realOutStream, lps, crcOK);
-    realOutStream.Release();
-    if (!volsInStream->CrcIsOK)
-      crcOK = false;
+      if (!needCallback)
+        continue;
 
-    int opRes = crcOK ?
-        NExtract::NOperationResult::kOK:
-        NExtract::NOperationResult::kCRCError;
+      if (item->NeedUse_as_CopyLink())
+      {
+        const int opRes = realOutStream ?
+            NExtract::NOperationResult::kUnsupportedMethod:
+            NExtract::NOperationResult::kOK;
+        RINOK(batch.FinishMember(realOutStream, opRes))
+        continue;
+      }
 
-    if (result != S_OK)
-    {
-      if (result == S_FALSE)
-        opRes = NExtract::NOperationResult::kDataError;
-      else if (result == E_NOTIMPL)
-        opRes = NExtract::NOperationResult::kUnsupportedMethod;
-      else
+      volsInStream->Init(&_arcs, &_items, ref->Item, &batch);
+
+      const UInt64 packSize = curPackSize;
+
+      if (item->IsEncrypted() && !password)
+        extractCallback->QueryInterface(IID_ICryptoGetTextPassword, (void **)&password);
+      unpacker.getTextPassword = password;
+
+      bool wrongPassword;
+      bool crcOK = true;
+      const UInt64 remaining = total - MyMin(total, batch.Progress.OutSize);
+      lock.unlock();
+      #ifndef Z7_ST
+      // Avoid staging Huffman blocks while other members can cover this
+      // work. A member larger than all remaining peers can still borrow
+      // block workers, as can a lone decoder on a solid chain.
+      const bool peers = item->Get_Method() && packSize && progress.NotifyStreaming();
+      unpacker.NumThreads = peers && curUnpackSize && curUnpackSize <= remaining / 2 ? 1 : _numThreads;
+      #endif
+      HRESULT result = unpacker.Create(EXTERNAL_CODECS_VARS *item, isSolid, wrongPassword);
+      if (result == S_OK && !wrongPassword)
+        result = unpacker.Code(*item, _items[ref->Last], packSize, volsInStream, realOutStream, &progress, crcOK);
+      if (wrongPassword)
+      {
+        RINOK(batch.FinishMember(realOutStream, NExtract::NOperationResult::kWrongPassword))
+        continue;
+      }
+
+      if (!volsInStream->CrcIsOK)
+        crcOK = false;
+
+      if (result != S_OK && result != S_FALSE && result != E_NOTIMPL)
         return result;
+      RINOK(batch.FinishMember(realOutStream, DecoderRes_to_OpRes(result, crcOK)))
     }
-
-    RINOK(extractCallback->SetOperationResult(opRes))
-  }
+  });
+  RINOK(batchStatus)
 
   {
     FOR_VECTOR (k, linkFiles)

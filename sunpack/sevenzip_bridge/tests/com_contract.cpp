@@ -244,15 +244,17 @@ void check_completed_outputs_release_past_decoder_failure()
         auto *raw = new ExtractToDiskCallback(
             archive.Interface(), L"", win32_extended_path(root.wstring()), {}, trace, 65, writer);
         CMyComPtr<IArchiveExtractCallback> callback(raw);
-        // Duplicate paths are reserved in archive order. Finish the second
-        // first so a delayed failure cannot be attached to the newest file.
+        // A solid folder can start a skipped entry while earlier files
+        // finish in reverse order. Each result must retain its own index.
         CMyComPtr<ISunpackMemberResults> members;
-        CMyComPtr<ISequentialOutStream> first, second;
+        CMyComPtr<ISequentialOutStream> first, second, skipped;
         check(callback->QueryInterface(IID_ISunpackMemberResults, (void **)&members) == S_OK && members &&
               callback->GetStream(0, &first, kExtractMode) == S_OK && first &&
               callback->GetStream(1, &second, kExtractMode) == S_OK && second &&
               members->FinishMember(second.Detach(), kOpOk) == S_OK &&
+              callback->GetStream(2, &skipped, NArchive::NExtract::NAskMode::kSkip) == S_OK && !skipped &&
               members->FinishMember(first.Detach(), kOpDataError) == S_OK &&
+              callback->SetOperationResult(kOpOk) == S_OK && trace.items.front().operation_result == kOpDataError &&
               trace.items[0].output_path != trace.items[1].output_path && trace.items[1].done,
               "out-of-order decoder results stay with their reserved output");
         for (UInt32 index = 2; index < 64; ++index)

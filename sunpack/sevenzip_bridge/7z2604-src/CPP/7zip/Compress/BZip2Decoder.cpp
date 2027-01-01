@@ -909,35 +909,22 @@ struct CStreamingBZipMarker
 };
 
 
-static const std::array<Byte, 1u << 16> &StreamingBZipPrefixTable()
+// A 48-bit marker starting at bit b in 0..31 covers bits 32..44,
+// leaving b + 3 bits below them. These 13 bits distinguish all 64
+// (marker, start) pairs. Reserve code zero for a miss.
+static constexpr auto kStreamingBZipMarkerTable = []()
 {
-  static const std::array<Byte, 1u << 16> table = []()
+  std::array<Byte, 1u << 13> table = {};
+  for (unsigned i = 0; i < 64; ++i)
   {
-    std::array<Byte, 1u << 16> t = {};
-
-    for (unsigned word = 0; word < (1u << 16); word++)
-    {
-      Byte shifts = 0;
-      for (unsigned shift = 0; shift < 8; shift++)
-      {
-        const unsigned bits = 16 - shift;
-        const unsigned mask = (1u << bits) - 1;
-        const unsigned actual = word & mask;
-        const UInt64 blockPrefix =
-            kStreamingBZipBlockMagic >> (48 - bits);
-        const UInt64 endPrefix =
-            kStreamingBZipEndMagic >> (48 - bits);
-        if (actual == blockPrefix || actual == endPrefix)
-          shifts |= (Byte)(1u << shift);
-      }
-      t[word] = shifts;
-    }
-
-    return t;
-  }();
-
+    const UInt64 magic = i < 32 ? kStreamingBZipBlockMagic : kStreamingBZipEndMagic;
+    const size_t key = (size_t)(magic >> ((i & 31) + 3)) & (table.size() - 1);
+    if (table[key])
+      throw "BZip2 marker key collision"; // fails constant evaluation
+    table[key] = (Byte)(i + 1);
+  }
   return table;
-}
+}();
 
 
 class CStreamingBZipInput
@@ -968,48 +955,25 @@ class CStreamingBZipInput
     if (_size < 7)
       return;
 
-    const UInt64 firstPossible = _baseByte;
-    const UInt64 lastPossible =
-        _baseByte + (UInt64)_size - 7;
-
-    if (_scanByte < firstPossible)
-      _scanByte = firstPossible;
-
-    const auto &prefix = StreamingBZipPrefixTable();
-
-    while (_scanByte <= lastPossible)
+    const Byte *data = Data();
+    // Load56 needs seven bytes. Keep the final six for the next read,
+    // including any untested starts in the last four-byte group.
+    const size_t stop = _size - 6;
+    const size_t first = (size_t)((std::max)(_scanByte, _baseByte) - _baseByte);
+    for (size_t i = first; i < stop; i += 4)
     {
-      const size_t local = (size_t)(_scanByte - _baseByte);
-      const unsigned word =
-          ((unsigned)Data()[local] << 8) |
-          (unsigned)Data()[local + 1];
-
-      Byte shifts = prefix[word];
-      if (shifts != 0)
-      {
-        const UInt64 window = Load56(Data() + local);
-        while (shifts != 0)
-        {
-          unsigned shift = 0;
-          while (((shifts >> shift) & 1u) == 0)
-            shift++;
-          shifts = (Byte)(shifts & (Byte)(shifts - 1));
-
-          const UInt64 marker =
-              (window >> (8 - shift)) &
-              kStreamingBZipMagicMask;
-          if (marker == kStreamingBZipBlockMagic ||
-              marker == kStreamingBZipEndMagic)
-          {
-            _markers.emplace_back(
-                _scanByte * 8 + shift,
-                marker == kStreamingBZipEndMagic);
-          }
-        }
-      }
-
-      _scanByte++;
+      const unsigned key = ((unsigned)data[i + 4] << 5) | (data[i + 5] >> 3);
+      const unsigned code = kStreamingBZipMarkerTable[key];
+      if (!code) continue;
+      const unsigned bit = (code - 1) & 31;
+      const size_t offset = i + (bit >> 3);
+      if (offset >= stop) break;
+      const bool isEnd = code > 32;
+      const UInt64 marker = (Load56(data + offset) >> (8 - (bit & 7))) & kStreamingBZipMagicMask;
+      if (marker == (isEnd ? kStreamingBZipEndMagic : kStreamingBZipBlockMagic))
+        _markers.emplace_back((_baseByte + i) * 8 + bit, isEnd);
     }
+    _scanByte = _baseByte + stop;
   }
 
 public:

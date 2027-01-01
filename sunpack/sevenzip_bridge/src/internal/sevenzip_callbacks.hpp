@@ -1193,9 +1193,16 @@ namespace sunpack::sevenzip
             auto file = static_cast<AsyncFileOutStream *>(stream)->file();
             stream->Release();
             std::lock_guard<std::recursive_mutex> lock(state_mutex_);
+            // Another decoder can be between GetStream and SetOperationResult
+            // for a directory or a skipped solid member with no output stream.
+            const auto previous_trace = current_trace_index_;
+            const auto previous_index = current_index_;
             current_trace_index_ = file->trace_index;
             current_index_ = output_trace_.items[current_trace_index_].index;
-            return finish_operation(file, opRes);
+            const auto result = finish_operation(file, opRes);
+            current_trace_index_ = previous_trace;
+            current_index_ = previous_index;
+            return result;
         }
 
         HRESULT STDMETHODCALLTYPE SetOperationResult(Int32 opRes) noexcept override

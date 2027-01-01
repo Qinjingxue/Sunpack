@@ -11,9 +11,7 @@
 
 namespace {
 
-// Raw RFC1951 Deflate for "sunpack-zlib-ng-strong-aes-test\n" repeated
-// 2048 times (65536 bytes). Keep this fixture above the 64 KiB adaptive
-// routing threshold so the generic decoder contract actually exercises zlib-ng.
+// Raw RFC1951 Deflate for "sunpack-zlib-ng-strong-aes-test\n" repeated 2048 times.
 static const Byte kRawDeflate[] = {
     0xed,0xc9,0xb1,0x09,0x80,0x30,0x10,0x00,0xc0,0xde,0x5d,0x7e,0xa8,0x28,0x41,0x82,
     0x12,0xc5,0x8f,0x8d,0xd3,0xeb,0x1e,0x5e,0x75,0xc5,0xe5,0xdd,0xcf,0xb2,0x6c,0xf1,
@@ -55,6 +53,7 @@ Z7_CLASS_IMP_COM_1(
     const std::vector<Byte> *_data = nullptr;
     std::size_t _pos = 0;
 public:
+    UInt32 MaxRead = UINT32_MAX;
     void Init(const std::vector<Byte> &data)
     {
         _data = &data;
@@ -68,7 +67,7 @@ Z7_COM7F_IMF(CMemoryInStream::Read(void *data, UInt32 size, UInt32 *processedSiz
         *processedSize = 0;
     if (size == 0 || !_data || _pos >= _data->size())
         return S_OK;
-    const std::size_t amount = std::min<std::size_t>(size, _data->size() - _pos);
+    const std::size_t amount = std::min<std::size_t>((std::min)(size, MaxRead), _data->size() - _pos);
     std::memcpy(data, _data->data() + _pos, amount);
     _pos += amount;
     if (processedSize)
@@ -106,16 +105,6 @@ bool Check(bool condition, const char *message)
 
 int main()
 {
-    if (!Check(!SunpackShouldUseZlibNgDeflate(32 * 1024, 63 * 1024),
-               "adaptive policy keeps small streams on 7-Zip"))
-        return 1;
-    if (!Check(SunpackShouldUseZlibNgDeflate(90 * 1024, 100 * 1024),
-               "adaptive policy accepts 10 percent savings"))
-        return 1;
-    if (!Check(!SunpackShouldUseZlibNgDeflate(91 * 1024, 100 * 1024),
-               "adaptive policy rejects near-store streams"))
-        return 1;
-
     const std::string unit = "sunpack-zlib-ng-strong-aes-test\n";
     std::vector<Byte> expected;
     expected.reserve(unit.size() * 2048);
@@ -125,7 +114,7 @@ int main()
     std::vector<Byte> packed(std::begin(kRawDeflate), std::end(kRawDeflate));
     packed.insert(packed.end(), std::begin(kTrailingPadding), std::end(kTrailingPadding));
 
-    CMyComPtr<ICompressCoder> coder = SunpackCreateZlibNgDeflateDecoder();
+    CMyComPtr<ICompressCoder> coder = SunpackCreateDeflateDecoder();
     if (!Check(!!coder, "decoder allocation"))
         return 1;
 
@@ -197,53 +186,34 @@ int main()
     if (!Check(outStreamAgain->Data == expected, "cached coder reuse decoded bytes"))
         return 1;
 
-    // The generic 0x40108 registry decoder uses the same fast backend when
-    // packed/unpacked sizes clearly indicate useful compression.
-    CMyComPtr<ICompressCoder> adaptive = SunpackCreateAdaptiveDeflateDecoder();
-    if (!Check(!!adaptive, "adaptive decoder allocation"))
-        return 1;
-
-    CMyComPtr<ICompressSetFinishMode> adaptiveFinish;
-    if (!Check(
-            adaptive.QueryInterface(IID_ICompressSetFinishMode, &adaptiveFinish) == S_OK &&
-                !!adaptiveFinish,
-            "adaptive ICompressSetFinishMode"))
-        return 1;
-    if (!Check(adaptiveFinish->SetFinishMode(1) == S_OK, "adaptive SetFinishMode"))
-        return 1;
-
-    CMyComPtr<ICompressSetInStream> adaptiveSetIn;
-    if (!Check(
-            adaptive.QueryInterface(IID_ICompressSetInStream, &adaptiveSetIn) == S_OK &&
-                !!adaptiveSetIn,
-            "adaptive ICompressSetInStream"))
-        return 1;
-
-    CMyComPtr<ICompressSetOutStreamSize> adaptiveSetOutSize;
-    if (!Check(
-            adaptive.QueryInterface(IID_ICompressSetOutStreamSize, &adaptiveSetOutSize) == S_OK &&
-                !!adaptiveSetOutSize,
-            "adaptive ICompressSetOutStreamSize"))
-        return 1;
-
+    // Switching an existing coder to pull mode must not reuse buffered input
+    // from the last complete member, or leave stale data on switching back.
 #ifndef Z7_NO_READ_FROM_CODER
-    CMyComPtr<ISequentialInStream> adaptiveRead;
+    CMyComPtr<ICompressSetInStream> setIn;
+    CMyComPtr<ICompressSetOutStreamSize> setOut;
+    CMyComPtr<ISequentialInStream> pull;
+    inStream->Init(packed);
+    std::array<Byte, 137> prefix{};
+    UInt32 got = 0;
     if (!Check(
-            adaptive.QueryInterface(IID_ISequentialInStream, &adaptiveRead) == S_OK &&
-                !!adaptiveRead,
-            "adaptive ISequentialInStream"))
+            coder.QueryInterface(IID_ICompressSetInStream, &setIn) == S_OK &&
+            coder.QueryInterface(IID_ICompressSetOutStreamSize, &setOut) == S_OK &&
+            coder.QueryInterface(IID_ISequentialInStream, &pull) == S_OK &&
+            finishMode->SetFinishMode(0) == S_OK &&
+            setIn->SetInStream(inStream) == S_OK &&
+            setOut->SetOutStreamSize(&outSize) == S_OK &&
+            pull->Read(prefix.data(), static_cast<UInt32>(prefix.size()), &got) == S_OK &&
+            got == prefix.size() && std::equal(prefix.begin(), prefix.end(), expected.begin()) &&
+            setIn->ReleaseInStream() == S_OK, "read a prefix after complete decode"))
+        return 1;
+
+    inStreamAgain->Init(packedAgain);
+    outStreamAgain->Data.clear();
+    if (!Check(finishMode->SetFinishMode(1) == S_OK &&
+            coder->Code(inStreamAgain, outStreamAgain, nullptr, nullptr, nullptr) == S_OK &&
+            outStreamAgain->Data == expected, "complete decode after pull read without size hints"))
         return 1;
 #endif
-
-    CMyComPtr2_Create<ISequentialInStream, CMemoryInStream> adaptiveIn;
-    adaptiveIn->Init(packedAgain);
-    CMyComPtr2_Create<ISequentialOutStream, CVectorOutStream> adaptiveOut;
-    if (!Check(
-            adaptive->Code(adaptiveIn, adaptiveOut, &inSizeAgain, &outSize, nullptr) == S_OK,
-            "adaptive Code"))
-        return 1;
-    if (!Check(adaptiveOut->Data == expected, "adaptive decoded bytes"))
-        return 1;
 
     const std::string gzipUnitA = "sunpack-gzip-member-a\n";
     const std::string gzipUnitB = "sunpack-gzip-member-b\n";
@@ -255,21 +225,26 @@ int main()
 
     std::vector<Byte> gzipConcat(std::begin(kGzipMemberA), std::end(kGzipMemberA));
     gzipConcat.insert(gzipConcat.end(), std::begin(kGzipMemberB), std::end(kGzipMemberB));
-    CMyComPtr2_Create<ISequentialInStream, CMemoryInStream> gzipIn;
-    gzipIn->Init(gzipConcat);
-    CMyComPtr2_Create<ISequentialOutStream, CVectorOutStream> gzipOut;
-    SunpackGzipDecodeResult gzipResult;
-    if (!Check(
-            SunpackDecodeGzipWithZlibNg(gzipIn, gzipOut, nullptr, gzipResult) == S_OK,
-            "gzip helper call"))
-        return 1;
-    if (!Check(gzipResult.status == SunpackGzipDecodeStatus::kOk,
-               "concatenated gzip status"))
-        return 1;
-    if (!Check(gzipResult.numStreams == 2, "concatenated gzip member count"))
-        return 1;
-    if (!Check(gzipOut->Data == gzipExpected, "concatenated gzip decoded bytes"))
-        return 1;
+    // The next header may be buffered, split after one byte, or read afresh.
+    for (UInt32 chunk : { UINT32_MAX, UInt32(sizeof(kGzipMemberA) + 1), UInt32(sizeof(kGzipMemberA)) })
+    {
+        CMyComPtr2_Create<ISequentialInStream, CMemoryInStream> gzipIn;
+        gzipIn->Init(gzipConcat);
+        gzipIn->MaxRead = chunk;
+        CMyComPtr2_Create<ISequentialOutStream, CVectorOutStream> gzipOut;
+        SunpackGzipDecodeResult gzipResult;
+        if (!Check(
+                SunpackDecodeGzipWithZlibNg(gzipIn, gzipOut, nullptr, gzipResult) == S_OK,
+                "gzip helper call"))
+            return 1;
+        if (!Check(gzipResult.status == SunpackGzipDecodeStatus::kOk,
+                   "concatenated gzip status"))
+            return 1;
+        if (!Check(gzipResult.numStreams == 2, "concatenated gzip member count"))
+            return 1;
+        if (!Check(gzipOut->Data == gzipExpected, "concatenated gzip decoded bytes"))
+            return 1;
+    }
 
     std::vector<Byte> gzipBadCrc(std::begin(kGzipMemberA), std::end(kGzipMemberA));
     gzipBadCrc[gzipBadCrc.size() - 8] ^= 0x01;

@@ -1,4 +1,5 @@
 // OutStreamWithCRC.h
+// SunPack modifications recorded on 2027-01-01.
 
 #ifndef ZIP7_INC_OUT_STREAM_WITH_CRC_H
 #define ZIP7_INC_OUT_STREAM_WITH_CRC_H
@@ -9,6 +10,8 @@
 
 #include "../../IStream.h"
 
+class CSunpackMemberProgress;
+
 Z7_CLASS_IMP_NOQIB_1(
   COutStreamWithCRC
   , ISequentialOutStream
@@ -17,11 +20,13 @@ Z7_CLASS_IMP_NOQIB_1(
   UInt64 _size;
   UInt32 _crc;
   bool _calculate;
+  CSunpackMemberProgress *_progress = nullptr;
 public:
   void SetStream(ISequentialOutStream *stream) { _stream = stream; }
   void ReleaseStream() { _stream.Release(); }
-  void Init(bool calculate = true)
+  void Init(bool calculate = true, CSunpackMemberProgress *progress = nullptr)
   {
+    _progress = progress;
     _size = 0;
     _calculate = calculate;
     _crc = CRC_INIT_VAL;

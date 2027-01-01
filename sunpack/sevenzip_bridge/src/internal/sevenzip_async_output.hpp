@@ -417,20 +417,28 @@ namespace sunpack::sevenzip
             return job;
         }
 
-        // Only a partially filled block needs its producer to make progress.
-        // Issued blocks drain independently. Leave each producer enough room
-        // to finish even the largest staging block.
+        static std::size_t first_block_limit(const JobStatePtr &job) noexcept
+        {
+            return job->max_inflight_bytes >= kDefaultFileInFlightBytes ? kStreamBufferSize : kBufferSize;
+        }
+
+        // Issued blocks drain independently. Each producer can hold one
+        // partial block, and only the first unsealed file can have a large one.
         unsigned member_capacity(const JobStatePtr &job) const noexcept
         {
-            return static_cast<unsigned>((std::min)(buffers_.size(), job->max_inflight_bytes / kStreamBufferSize));
+            const auto extra = first_block_limit(job) - kBufferSize;
+            const auto blocks = (job->max_inflight_bytes - extra) / kBufferSize;
+            return static_cast<unsigned>((std::min)(buffers_.size(), blocks));
         }
 
         bool has_member_window(const JobStatePtr &job) noexcept
         {
-            // Pending writes and closes share the volume's IOCP. Only lend
-            // spare slots. Base producers never wait on this check.
             std::lock_guard<std::mutex> lock(mutex_);
-            return active_files_.size() < member_capacity(job);
+            // Allow decoders with no pending output to overlap, but leave
+            // the active files room to issue a full stream block each.
+            const auto slots = job->max_inflight_bytes / first_block_limit(job);
+            return !queued_work_count_locked() && job->pending_files == job->unsealed_files &&
+                active_files_.size() < (std::min)(buffers_.size(), slots);
         }
 
         FileStatePtr make_file(
@@ -474,9 +482,8 @@ namespace sunpack::sevenzip
             // Fix the block size before writing. Switching when the async
             // open confirms direct I/O would split aligned streams and force
             // the pool to release and recommit pages on every short tail.
-            if (!file->prefer_buffered && !job->unsealed_files &&
-                job->max_inflight_bytes >= kDefaultFileInFlightBytes)
-                file->staging_limit = kStreamBufferSize;
+            if (!file->prefer_buffered && !job->unsealed_files)
+                file->staging_limit = first_block_limit(job);
             ++job->pending_files;
             ++job->unsealed_files;
             return file;

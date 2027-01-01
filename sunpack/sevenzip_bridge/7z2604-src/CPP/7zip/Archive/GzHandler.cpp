@@ -1,8 +1,6 @@
 // GzHandler.cpp
-// SunPack modifications recorded on 2026-11-15.
-//
-// Modified by SunPack, 2026-09-20:
-// add a metadata-routed zlib-ng fast path for seekable gzip extraction.
+// SunPack modifications recorded on 2026-09-20, 2026-11-15, 2027-01-01.
+// Use zlib-ng for seekable gzip extraction.
 
 #include "StdAfx.h"
 
@@ -715,13 +713,10 @@ Z7_COM7F_IMF(CHandler::Extract(const UInt32 *indices, UInt32 numItems,
   CMyComPtr2_Create<ICompressProgressInfo, CLocalProgress> lps;
   lps->Init(extractCallback, true);
 
-  // Fast path only for seekable gzip opened through Open(). Sequential/stream
-  // inputs keep the mature 7-Zip CodeResume state machine below.  We also
-  // retain 7-Zip for FHCRC archives because its historical handler accepts
-  // header-CRC mismatches that zlib-ng intentionally rejects.
-  if (_stream &&
-      !_item.HeaderCrcIsPresent() &&
-      SunpackShouldUseZlibNgDeflate(_packSize, _item.Size32))
+  // Open() can rewind and validate all headers, including FHCRC, in one
+  // pass. ISIZE covers only the last member modulo 2^32. OpenSeq() must
+  // resume the already buffered input in the SDK state machine below.
+  if (_stream)
   {
     RINOK(InStream_SeekToBegin(_stream))
 

@@ -1,5 +1,7 @@
 // 7zDecode.cpp
+// SunPack modifications recorded on 2027-01-01.
 
+#include <Windows.h>
 #include "StdAfx.h"
 
 #include "../../Common/LimitedStreams.h"
@@ -8,7 +10,7 @@
 #include "../../Common/StreamUtils.h"
 
 #include "7zDecode.h"
-#include "internal/decoder_cpu_budget.h"
+#include "internal/member_batch.hpp"
 
 namespace NArchive {
 namespace N7z {
@@ -119,96 +121,48 @@ CDecoder::CDecoder(bool useMixerMT):
 }
 
 
-Z7_CLASS_IMP_COM_0(
-  CLockedInStream
-)
-public:
-  CMyComPtr<IInStream> Stream;
-  UInt64 Pos;
-
-  #ifdef USE_MIXER_MT
-  NWindows::NSynchronization::CCriticalSection CriticalSection;
-  #endif
-};
-
-
-#ifdef USE_MIXER_MT
-
 Z7_CLASS_IMP_COM_1(
-  CLockedSequentialInStreamMT
+  CPackCursor
   , ISequentialInStream
 )
-  CLockedInStream *_glob;
-  UInt64 _pos;
-  CMyComPtr<IUnknown> _globRef;
+  std::shared_ptr<CPackSource> _source;
+  UInt64 _pos, _remaining;
+  CSunpackMemberProgress *_progress;
 public:
-  void Init(CLockedInStream *lockedInStream, UInt64 startPos)
-  {
-    _globRef = lockedInStream;
-    _glob = lockedInStream;
-    _pos = startPos;
-  }
+  CPackCursor(const std::shared_ptr<CPackSource> &source, UInt64 pos,
+      UInt64 size, CSunpackMemberProgress *progress):
+      _source(source), _pos(pos), _remaining(size), _progress(progress) {}
 };
 
-Z7_COM7F_IMF(CLockedSequentialInStreamMT::Read(void *data, UInt32 size, UInt32 *processedSize))
+Z7_COM7F_IMF(CPackCursor::Read(void *data, UInt32 size, UInt32 *processedSize))
 {
-  NWindows::NSynchronization::CCriticalSectionLock lock(_glob->CriticalSection);
-
-  if (_pos != _glob->Pos)
+  if (processedSize) *processedSize = 0;
+  if (!size || !_remaining) return S_OK;
+  if (_remaining < size) size = (UInt32)_remaining;
+  std::unique_lock<std::mutex> lock(_source->Mutex);
+  if (_pos != _source->Pos)
   {
-    RINOK(InStream_SeekSet(_glob->Stream, _pos))
-    _glob->Pos = _pos;
+    _source->Pos.reset();
+    RINOK(InStream_SeekSet(_source->Stream, _pos))
   }
 
-  UInt32 realProcessedSize = 0;
-  const HRESULT res = _glob->Stream->Read(data, size, &realProcessedSize);
-  _pos += realProcessedSize;
-  _glob->Pos = _pos;
+  UInt32 actual = 0;
+  const HRESULT res = _source->Stream->Read(data, size, &actual);
+  _pos += actual;
+  if (res == S_OK) _source->Pos = _pos;
+  else _source->Pos.reset();
+  _remaining -= actual;
+  // A partial read proves this coder still has work before its first write.
+  if (res == S_OK && actual && _remaining && _progress)
+  {
+    lock.unlock();
+    _progress->NotifyStreaming();
+    _progress = nullptr;
+  }
   if (processedSize)
-    *processedSize = realProcessedSize;
+    *processedSize = actual;
   return res;
 }
-
-#endif
-
-
-#ifdef USE_MIXER_ST
-
-Z7_CLASS_IMP_COM_1(
-  CLockedSequentialInStreamST
-  , ISequentialInStream
-)
-  CLockedInStream *_glob;
-  UInt64 _pos;
-  CMyComPtr<IUnknown> _globRef;
-public:
-  void Init(CLockedInStream *lockedInStream, UInt64 startPos)
-  {
-    _globRef = lockedInStream;
-    _glob = lockedInStream;
-    _pos = startPos;
-  }
-};
-
-Z7_COM7F_IMF(CLockedSequentialInStreamST::Read(void *data, UInt32 size, UInt32 *processedSize))
-{
-  if (_pos != _glob->Pos)
-  {
-    RINOK(InStream_SeekSet(_glob->Stream, _pos))
-    _glob->Pos = _pos;
-  }
-
-  UInt32 realProcessedSize = 0;
-  const HRESULT res = _glob->Stream->Read(data, size, &realProcessedSize);
-  _pos += realProcessedSize;
-  _glob->Pos = _pos;
-  if (processedSize)
-    *processedSize = realProcessedSize;
-  return res;
-}
-
-#endif
-
 
 
 HRESULT CDecoder::Decode(
@@ -233,6 +187,7 @@ HRESULT CDecoder::Decode(
     #if !defined(Z7_ST)
     , bool mtMode, UInt32 numThreads, UInt64 memUsage
     #endif
+    , std::shared_ptr<CPackSource> source
     )
 {
   dataAfterEnd_Error = false;
@@ -282,6 +237,13 @@ HRESULT CDecoder::Decode(
   {
     const unsigned extra = folderInfo.Coders.Size() - 1;
     mixerCredits.Count = sunpack_cpu_acquire_extra_for_context(mixerCredits.Context, extra, extra);
+    // A compact replay can run the same graph on the caller. Select it
+    // before creating coders or consuming any pack stream.
+    if (mixerCredits.Count && !sunpack_memory_can_borrow(0))
+    {
+      sunpack_cpu_release_extra_for_context(mixerCredits.Context, mixerCredits.Count);
+      mixerCredits.Count = 0;
+    }
     useMixerMT = mixerCredits.Count == extra;
   }
   #endif
@@ -528,74 +490,25 @@ HRESULT CDecoder::Decode(
 
   CObjectVector< CMyComPtr<ISequentialInStream> > inStreams;
   
-  CMyComPtr2_Create<IUnknown, CLockedInStream> lockedInStream;
-
-  #ifdef USE_MIXER_MT
-  #ifdef USE_MIXER_ST
-  bool needMtLock = useMixerMT;
-  #endif
-  #endif
-
-  if (folderInfo.PackStreams.Size() > 1)
-  {
-    // lockedInStream.Pos = (UInt64)(Int64)-1;
-    // RINOK(InStream_GetPos(inStream, lockedInStream.Pos))
-    RINOK(inStream->Seek((Int64)(startPos + packPositions[0]), STREAM_SEEK_SET, &lockedInStream->Pos))
-    lockedInStream->Stream = inStream;
-
-    #ifdef USE_MIXER_MT
-    #ifdef USE_MIXER_ST
-    /*
-      For ST-mixer mode:
-      If parallel input stream reading from pack streams is possible,
-      we must use MT-lock for packed streams.
-      Internal decoders in 7-Zip will not read pack streams in parallel in ST-mixer mode.
-      So we force to needMtLock mode only if there is unknown (external) decoder.
-    */
-    if (!needMtLock && _mixer->IsThere_ExternalCoder_in_PackTree(_mixer->MainCoderIndex))
-      needMtLock = true;
-    #endif
-    #endif
-  }
+  auto *notify = source ? dynamic_cast<CSunpackMemberProgress *>(compressProgress) : nullptr;
+  if (!source && folderInfo.PackStreams.Size() > 1)
+    source = std::make_shared<CPackSource>(inStream);
 
   for (unsigned j = 0; j < folderInfo.PackStreams.Size(); j++)
   {
-    CMyComPtr<ISequentialInStream> packStream;
     const UInt64 packPos = startPos + packPositions[j];
-
-    if (folderInfo.PackStreams.Size() == 1)
-    {
-      RINOK(InStream_SeekSet(inStream, packPos))
-      packStream = inStream;
-    }
+    const UInt64 packSize = packPositions[j + 1] - packPositions[j];
+    auto &stream = inStreams.AddNew();
+    if (source)
+      stream = new CPackCursor(source, packPos, packSize, notify);
     else
     {
-      #ifdef USE_MIXER_MT
-      #ifdef USE_MIXER_ST
-      if (needMtLock)
-      #endif
-      {
-        CLockedSequentialInStreamMT *lockedStreamImpSpec = new CLockedSequentialInStreamMT;
-        packStream = lockedStreamImpSpec;
-        lockedStreamImpSpec->Init(lockedInStream.ClsPtr(), packPos);
-      }
-      #ifdef USE_MIXER_ST
-      else
-      #endif
-      #endif
-      {
-        #ifdef USE_MIXER_ST
-        CLockedSequentialInStreamST *lockedStreamImpSpec = new CLockedSequentialInStreamST;
-        packStream = lockedStreamImpSpec;
-        lockedStreamImpSpec->Init(lockedInStream.ClsPtr(), packPos);
-        #endif
-      }
+      RINOK(InStream_SeekSet(inStream, packPos))
+      CLimitedSequentialInStream *streamSpec = new CLimitedSequentialInStream;
+      stream = streamSpec;
+      streamSpec->SetStream(inStream);
+      streamSpec->Init(packSize);
     }
-
-    CLimitedSequentialInStream *streamSpec = new CLimitedSequentialInStream;
-    inStreams.AddNew() = streamSpec;
-    streamSpec->SetStream(packStream);
-    streamSpec->Init(packPositions[j + 1] - packPositions[j]);
   }
   
   const unsigned num = inStreams.Size();
