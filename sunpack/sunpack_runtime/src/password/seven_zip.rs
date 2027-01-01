@@ -443,13 +443,9 @@ fn prepare_seven_zip<R: Read + Seek>(
         FieldLocation::Head,
     )?;
     let next = seven_zip_tail_requirement(&start_header, total_len)?;
-    let enabled = start_header[6] == 0 && seven_zip_start_header_crc_matches(&start_header);
+    let enabled = start_header[6] == 0 && RelationNextHeader::start_crc_matches(&start_header);
     prepare_seven_zip_descriptor(&mut reader, total_len, next, enabled, evidence)
         .map_err(seven_zip_fixed_input_status)
-}
-
-fn seven_zip_start_header_crc_matches(start: &[u8; SEVEN_Z_HEADER_SIZE]) -> bool {
-    crc32fast::hash(&start[12..32]) == u32::from_le_bytes(start[8..12].try_into().unwrap())
 }
 
 fn seven_zip_fixed_input_status(error: PreparedStatus) -> PreparedStatus {

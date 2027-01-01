@@ -1,4 +1,5 @@
 use super::*;
+use crate::formats::signatures::SEVEN_ZIP;
 use crate::test_support::temp_file;
 use bzip2::write::BzEncoder;
 use bzip2::Compression as BzCompression;

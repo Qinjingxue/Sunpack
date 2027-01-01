@@ -192,11 +192,14 @@ def test_false_7z_start_header_cannot_hide_real_zip_in_carrier(package, tmp_path
     with ZipFile(buffer, "w") as archive:
         archive.writestr("real.txt", payload)
     zip_data = buffer.getvalue()
+
+    def start_header(next_header):
+        fields = struct.pack("<QQI", len(zip_data), len(next_header), zlib.crc32(next_header))
+        return bytes.fromhex("377abcaf271c0004") + struct.pack("<I", zlib.crc32(fields)) + fields
+
     invalid_next = b"\x7f"
-    fields = struct.pack("<QQI", len(zip_data), len(invalid_next), zlib.crc32(invalid_next))
-    fake = bytes.fromhex("377abcaf271c0004") + struct.pack("<I", zlib.crc32(fields)) + fields
     source = tmp_path / "false-header.图片"
-    source.write_bytes(b"prefix" + fake + zip_data + invalid_next + b"suffix")
+    source.write_bytes(b"prefix" + start_header(invalid_next) + zip_data + invalid_next + b"suffix")
     output = tmp_path / "out"
     if entry_mode == "cli":
         report = extract_report(package, source, output, cleanup="d")
@@ -210,3 +213,16 @@ def test_false_7z_start_header_cannot_hide_real_zip_in_carrier(package, tmp_path
     leaf, = (path for path in output.rglob("*") if path.is_file())
     assert leaf.name == "real.txt" and leaf.read_bytes() == payload
     assert not source.exists()
+
+    if entry_mode == "cli":
+        # Split the same invalid header itself. Its CRC still matches when
+        # the two parts are joined, so checking only that CRC hides the ZIP.
+        batch = tmp_path / "split"
+        batch.mkdir()
+        invalid_next += b"invalid next header" * 2
+        (batch / "false.001").write_bytes(b"prefix" + start_header(invalid_next) + zip_data + invalid_next[:4])
+        (batch / "false.002").write_bytes(invalid_next[4:])
+        split_output = tmp_path / "split-output"
+        extract_report(package, batch, split_output, recur="1", code=(0, 1))
+        leaf, = (path for path in split_output.rglob("*") if path.is_file())
+        assert leaf.name == "real.txt" and leaf.read_bytes() == payload

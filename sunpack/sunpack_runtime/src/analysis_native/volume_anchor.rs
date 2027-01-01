@@ -273,6 +273,15 @@ impl VolumeAnchor {
                     && (self.has_any(ZIP_LOCAL_HEADER | TERMINAL))))
     }
 
+    // A checked entry declaring data beyond this source can also use opaque
+    // continuations. Its logical end is relative to the start of this carrier.
+    pub(crate) fn declared_split_end(&self) -> Option<u64> {
+        self.expected_logical_size.filter(|&end| {
+            self.strong && self.multivolume && self.has_any(FIRST)
+                && end > self.carrier_limit.unwrap_or(self.size).min(self.size)
+        })
+    }
+
     pub(crate) fn has_unresolved_carrier_extent(&self) -> bool {
         self.payload_end.is_none()
             && (self.carrier_limit.is_some() || self.structure_offset.unwrap_or(0) > 0)
@@ -773,10 +782,6 @@ fn probe_seven_zip(prefix: &[u8], offset: usize, size: u64, out: &mut VolumeAnch
     let Some(header) = prefix.get(offset..offset.saturating_add(32)) else {
         return false;
     };
-    let stored_crc = u32::from_le_bytes(header[8..12].try_into().unwrap_or_default());
-    if crc32(&header[12..32]) != stored_crc {
-        return false;
-    }
     let Some(next) = crate::formats::seven_zip::RelationNextHeader::parse(header) else {
         return false;
     };

@@ -6,7 +6,9 @@ import pytest
 
 from tests.helpers.marker_utils import marker_present
 from tests.helpers.native_fixture import assemble_carrier, assert_exact_tree, create_lz4_frames
-from tests.helpers.real_archives import create_tar_archive, create_zip_multidisk_archive
+from tests.helpers.real_archives import (
+    create_7z_archive, create_tar_archive, create_zip_multidisk_archive, write_zip_member, zip_bytes,
+)
 from tests.real.archive_boundary import extract_report
 from tests.real.enc_support import ENC_PASSWORD, create_enc_case
 from tests.real.plan7_watch_downloads.plan7_support import (
@@ -23,6 +25,60 @@ def _payload_directory(output, case):
 @pytest.fixture(params=["cli", pytest.param("watch", marks=pytest.mark.requires_watch_broker)])
 def entry_mode(request):
     return request.param
+
+
+def test_split_archive_owns_inner_zip_but_keeps_independent_archives(package, tmp_path, entry_mode):
+    # The inner ZIP spans disks and its directory is visible on the last one.
+    # Stop after one level so that extracting the wrong root cannot pass.
+    src = tmp_path / "source"
+    src.mkdir()
+    inside = src / "inside.data"
+    write_zip_member(inside, "inner.dat", b"I" * (182 * 1024))
+    batch = tmp_path / "batch"
+    batch.mkdir()
+    create_7z_archive(src, batch / "pack.7z", split=True, split_volume_size=40 * 1024)
+    parts = sorted(batch.iterdir())
+    with parts[0].open("ab") as head:
+        head.write(zip_bytes({"first.dat": b"after the first disk"}))
+    with parts[-1].open("ab") as tail:
+        tail.write(zip_bytes({"peer.dat": b"independent"}))
+
+    def check_output(output, *entries):
+        actual = sorted((f.name, f.read_bytes()) for f in output.rglob("*") if f.is_file())
+        assert actual == sorted([("first.dat", b"after the first disk"), ("peer.dat", b"independent"), *entries])
+
+    complete = ("inside.data", inside.read_bytes())
+    if entry_mode == "watch":
+        # Shared carriers may be cleaned only after all deliveries finish.
+        watch = watch_setup(package, tmp_path, passwords=[], cleanup="d", recursive=True, start=False)
+        package.configure(recursive_extract=1)
+        watch.start()
+        sources = batch.rename(watch.root / batch.name)
+        wait_for(lambda: source_directory_cleaned(sources), "all split carriers released")
+        watch.stop()
+        watch.assert_no_terminal_failures()
+        check_output(watch.output, complete)
+        return
+
+    def check(label, *entries, code):
+        output = tmp_path / label
+        report = extract_report(package, batch, output, recur="1", code=code)
+        assert bool(report["summary"]["failed_count"]) == bool(code), report
+        check_output(output, *entries)
+
+    check("complete", complete, code=0)
+
+    # An incomplete mapping cannot claim the entire first carrier.
+    disk = parts[1]
+    size = disk.stat().st_size
+    disk.unlink()
+    check("missing", code=1)
+
+    # Matching volume names, lengths and a valid NextHeader do not prove the
+    # contents of a middle disk. A complete substitute must survive.
+    foreign = zip_bytes({"foreign.dat": b"replacement"})
+    disk.write_bytes(foreign.ljust(size, b"."))
+    check("replaced", ("foreign.dat", b"replacement"), code=1)
 
 
 @pytest.fixture

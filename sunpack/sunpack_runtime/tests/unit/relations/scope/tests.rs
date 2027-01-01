@@ -16,7 +16,10 @@ fn row(path: &str, seed: bool, eligible: bool) -> RelationInput {
 }
 
 fn scope(rows: &[RelationInput], selected: &[usize]) -> Vec<usize> {
-    related_rows(&RelationSource::Physical(rows), |key| selected.iter().any(|&i| rows[i].path_key == key), None)
+    let source = RelationSource::Physical(rows);
+    related_rows(&source, |key| selected.iter().any(|&i| rows[i].path_key == key), None)
+        .map(|row| rows.iter().position(|r| r.path == row.path).unwrap())
+        .collect()
 }
 
 #[test]

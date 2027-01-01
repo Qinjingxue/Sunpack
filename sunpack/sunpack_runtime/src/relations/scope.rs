@@ -119,28 +119,46 @@ impl Hash for CaseKey<'_> {
     }
 }
 
-pub(super) fn related_rows(
-    source: &RelationSource<'_>,
+pub(super) fn related_rows<'a>(
+    source: &'a RelationSource<'_>,
     selected: impl Fn(&str) -> bool,
-    excluded: Option<&HashSet<String>>,
-) -> Vec<usize> {
+    excluded: Option<&'a HashSet<String>>,
+) -> impl Iterator<Item = RelationInput> + 'a {
     let excluded = excluded.filter(|keys| !keys.is_empty());
-    let admitted = |key: &str| excluded.is_none_or(|keys| !keys.contains(key));
+    let admitted = move |key: &str| excluded.is_none_or(|keys| !keys.contains(key));
     let mut path = String::new();
     let mut rows = Vec::new();
     let mut all_selected = true;
+    let stem = move |row| CaseKey::new(first_dot_stem(physical_filename(source.path(row))));
+    let mut streams = HashMap::new();
     for row in source.indices() {
         path_key_into(source.path(row), &mut path);
         if selected(&path) && admitted(&path) {
             rows.push(row);
+            if excluded.is_some() {
+                if let Some(head) = source.anchor(row, Some(&path)).filter(|a| a.declared_split_end().is_some()) {
+                    streams.insert(stem(row), head.format);
+                }
+            }
         } else {
             all_selected = false;
         }
     }
+    // Closed slices have their own delivery route. Only a declared stream
+    // in this bucket may borrow their underlying bytes as a continuation.
+    let materialize = |rows: Vec<usize>, borrowed: Vec<(usize, &'static str)>| {
+        let mut borrowed = borrowed.into_iter().peekable();
+        rows.into_iter().map(move |i| {
+            let row = source.materialize(i);
+            match borrowed.next_if(|&(index, _)| index == i) {
+                Some((_, format)) => row.into_continuation(format),
+                None => row,
+            }
+        })
+    };
     if all_selected || rows.is_empty() {
-        return rows;
+        return materialize(rows, Vec::new());
     }
-    let stem = |row| CaseKey::new(first_dot_stem(physical_filename(source.path(row))));
     let stems: HashSet<_> = rows.iter().copied().map(stem).collect();
     let mut active = HashSet::new();
     // Snapshot facts without overrides can cheaply rule out seeds before
@@ -170,18 +188,25 @@ pub(super) fn related_rows(
         }
     }
     if active.is_empty() {
-        return rows;
+        return materialize(rows, Vec::new());
     }
-    // Both iterations follow the same source order, so selected rows
-    // merge back into the retained scopes without a second row index.
+    // Both iterations follow source order.
     let mut selected_rows = rows.into_iter().peekable();
-    source.indices().filter(|&row| {
-        selected_rows.next_if_eq(&row).is_some()
-            || active.contains(&stem(row)) && excluded.is_none_or(|keys| {
-                path_key_into(source.path(row), &mut path);
-                !keys.contains(path.as_str())
-            })
-    }).collect()
+    let mut borrowed = Vec::new();
+    let indexes = source.indices().filter(|&row| {
+        if selected_rows.next_if_eq(&row).is_some() { return true; }
+        let key = stem(row);
+        if !active.contains(&key) { return false; }
+        if excluded.is_some() {
+            path_key_into(source.path(row), &mut path);
+            if !admitted(&path) {
+                let Some(&format) = streams.get(&key) else { return false };
+                borrowed.push((row, format));
+            }
+        }
+        true
+    }).collect();
+    materialize(indexes, borrowed)
 }
 
 #[cfg(test)]

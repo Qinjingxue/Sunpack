@@ -166,11 +166,18 @@ pub(super) fn collect(
                 .as_ref()
                 .is_some_and(|a| a.format == "zip" && !a.standalone)
         });
+        // A terminal at the physical EOF takes precedence over interior
+        // signatures. Competing views have different logical EOFs. Refine
+        // those once their independent roles are represented in the bucket.
+        if has_views(rows, indexes) {
+            mapped = true;
+        } else {
+            refine_seven_zip_terminal(rows, indexes, rows.len());
+        }
         for &i in indexes {
             let Some(a) = &rows[i].anchor else {
                 continue;
             };
-            mapped |= a.view.is_some();
             if !rows[i].relation_member_eligible || a.standalone {
                 continue;
             }
@@ -273,7 +280,6 @@ pub(super) fn collect(
             }
         }
         refine_zip_members(rows, indexes, None, mapped_bucket.then_some(&mut interiors));
-        refine_seven_zip_terminal(rows, indexes);
     }
     for indexes in index.rows_by_stem.values() {
         let raw_head = indexes.iter().any(|i| {
@@ -735,7 +741,11 @@ pub(super) fn refine_zip_members(rows: &mut [RelationInput], indexes: &[usize], 
     }
 }
 
-fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize]) {
+pub(super) fn has_views(rows: &[RelationInput], indexes: &[usize]) -> bool {
+    indexes.iter().any(|&i| rows[i].anchor.as_ref().is_some_and(|a| a.view.is_some()))
+}
+
+pub(super) fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize], original: usize) {
     // Several heads can share a suffix length. Probe each such range only
     // once per physical view and keep the matching descriptor on the tail.
     let mut heads = indexes.iter().filter_map(|&i| {
@@ -755,7 +765,8 @@ fn refine_seven_zip_terminal(rows: &mut [RelationInput], indexes: &[usize]) {
     }
     for &i in indexes {
         let Some(a) = rows[i].anchor.as_ref().filter(|a| {
-            !a.probe_failed() && !a.standalone && a.format.is_empty() && a.size >= headers[0].size
+            !a.probe_failed() && !a.standalone && (a.format.is_empty() || i >= original)
+                && a.size >= headers[0].size
         }) else {
             continue;
         };

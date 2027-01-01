@@ -394,6 +394,22 @@ struct PendingEmbeddedVolume {
     scan: Option<Arc<NativeScanResult>>,
 }
 
+fn normalize_ranges(by_path: &mut HashMap<String, Vec<(u64, u64)>>) {
+    for ranges in by_path.values_mut() {
+        ranges.sort_unstable();
+        // A contained or empty interval cannot extend coverage. Keep
+        // increasing ends so the last preceding start answers a lookup.
+        let mut end = 0;
+        ranges.retain(|&(start, stop)| {
+            if stop <= end || stop <= start {
+                return false;
+            }
+            end = stop;
+            true
+        });
+    }
+}
+
 impl NativeEmbeddedBatch {
     /// Whole-file exclusions also cover later nominations from the raw inventory.
     /// Only a new anchor within an already queued source can reopen its path.
@@ -932,6 +948,28 @@ impl NativeEmbeddedBatch {
         self.excluded.retain(|key| !anchor_paths.contains(key));
         let excluded = &self.excluded;
         let mut groups = resolve_embedded_volumes(sources, anchors, excluded, cache);
+        let mut covered = HashMap::<_, Vec<_>>::new();
+        if !fallback.is_empty() || groups.len() > 1 {
+            for (head, end) in groups.iter().filter_map(NativeRelationGroup::required_prefix) {
+                // The outer head itself is not part of its interior.
+                let start = head.structure_offset.unwrap_or(0);
+                covered.entry(path_key(&head.path)).or_default().push((start + 1, end));
+            }
+            normalize_ranges(&mut covered);
+        }
+        if !covered.is_empty() || !self.claimed_ranges.is_empty() {
+            groups.retain(|group| group.entry_anchor().is_none_or(|a| {
+                let key = path_key(&a.path);
+                // Do not rematerialize an unpaired hint on a disk already
+                // considered by Relations. Closed archives retain their role.
+                if matches!(group, NativeRelationGroup::Ordinary(_, false)) && !a.standalone && !a.needs_password
+                    && self.claimed_ranges.contains_key(&key) {
+                    return false;
+                }
+                let at = a.structure_offset.unwrap_or(0);
+                !covered.get(&key).is_some_and(|ranges| at < super::embedded::covering_end(ranges, at, |r| *r))
+            }));
+        }
         if self.primary_len < table.rows.len() {
             // Ownership is physical: a related carrier may also hold a second
             // split head. Keep its connected groups before cleanup can own the
@@ -953,6 +991,9 @@ impl NativeEmbeddedBatch {
         for row in &mut fallback {
             if let EmbeddedVolumeOutcome::Embedded { index, scan } = row {
                 let key = path_key(table.rows[*index].path());
+                if let Some(spans) = covered.get(&key) {
+                    Arc::make_mut(&mut scan.scan).remove_covered(spans);
+                }
                 if let Some(ranges) = grouped_ranges.get(&key) {
                     scan.resolutions.retain(|offset, _| {
                         ranges.binary_search_by_key(offset, |(start, _)| *start).is_err()
@@ -1292,9 +1333,10 @@ impl NativeCandidateTable {
             let anchor = table.relation_anchors[*file_index].as_ref().and_then(CheapAnchor::anchor);
             if super::root::RootRoute::from_facts(anchor, None) == super::root::RootRoute::Detection {
                 let key = path_key(&table.paths[*file_index]);
-                if excluded.insert(key) {
-                    routes.detected.push(index);
-                }
+                // A standalone stream may share a source with an opaque
+                // volume choice. The latter does not prove exclusive ownership.
+                excluded.insert(key);
+                routes.detected.push(index);
             } else if include_embedded {
                 detection_residual.push(index);
             }
@@ -1448,19 +1490,7 @@ impl NativeCandidateTable {
                 }
             }
         }
-        for ranges in claimed_ranges.values_mut() {
-            ranges.sort_unstable();
-            // A contained or empty interval cannot extend coverage. Keep
-            // increasing ends so the last preceding start answers a lookup.
-            let mut end = 0;
-            ranges.retain(|&(start, stop)| {
-                if stop <= end || stop <= start {
-                    return false;
-                }
-                end = stop;
-                true
-            });
-        }
+        normalize_ranges(&mut claimed_ranges);
         if ids.len() != self.rows.len() {
             // A single route already follows table order. Only interleaved
             // routes need a reverse index to preserve their scan order.

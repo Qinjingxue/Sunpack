@@ -1137,13 +1137,15 @@ pub(super) fn discover<'a>(
     };
     // Embedded can nominate a later local header on a mandatory continuation.
     // Its physical bytes must be present in every eligible view of that disk.
-    let contains_plain_local = |extent: &InputExtent, start: u64| {
-        start >= extent.start
-            && start.checked_add(30).is_some_and(|end| {
-                extent.end.is_none_or(|limit| end <= limit)
-                    && extent.view.as_ref().is_none_or(|v| v.unchanged(start, end))
-            })
+    let contains_header = |start: u64, limit: Option<u64>, view: Option<&ReadView>| {
+        start.checked_add(30).is_some_and(|end| {
+            limit.is_none_or(|n| end <= n) && view.is_none_or(|v| v.unchanged(start, end))
+        })
     };
+    let contains_plain_local = |extent: &InputExtent, start: u64| {
+        start >= extent.start && contains_header(start, extent.end, extent.view.as_deref())
+    };
+    let mut enclosed_locals = HashSet::new();
     #[derive(Eq, Hash, PartialEq)]
     enum Continuation<'a> {
         Source(usize),
@@ -1276,6 +1278,17 @@ pub(super) fn discover<'a>(
                     a.view.clone(),
                 )
             }));
+            // A weak local can have entered through the plain view before
+            // a mapped head existed. Both must refer to the same header bytes.
+            if let Some((head, end)) = group.required_prefix() {
+                let key = path_key(&head.path);
+                let start = head.structure_offset.unwrap_or(0);
+                for at in plain_zip_locals(&key) {
+                    if start < at && contains_header(at, Some(end), head.view.as_deref()) {
+                        enclosed_locals.insert((key.clone(), at));
+                    }
+                }
+            }
             let relation = group.project();
             if !relation.input.source_extents().any(|e| {
                 e.view.is_some()
@@ -1472,7 +1485,18 @@ pub(super) fn discover<'a>(
     }
     let superseded_zip_head = |logical: &LogicalInput| {
         let input = &logical.input;
-        !proven_zip_heads.is_empty() && input.format_hint == "zip"
+        if input.format_hint != "zip" { return false; }
+        if !enclosed_locals.is_empty() && input.mode.structured() {
+            let interior = |e: &InputExtent| enclosed_locals.contains(&(path_key(&e.path), e.start))
+                && contains_plain_local(e, e.start);
+            if input.volume_attempts.as_ref().map_or_else(
+                || input.parts.first().is_some_and(|p| interior(&p.extent)),
+                |plan| plan.head_sources().all(interior),
+            ) {
+                return true;
+            }
+        }
+        !proven_zip_heads.is_empty()
             && input.volume_attempts.is_none() && input.analysis.zip_eocd_offset.is_none()
             && logical.failure.as_ref().is_some_and(|f| f.kind == FailureKind::MissingVolume)
             && input.parts.first().is_some_and(|part| {
@@ -1484,7 +1508,7 @@ pub(super) fn discover<'a>(
     proposals.retain(|task| !superseded_zip_head(&task.inputs[0]));
     // The expanded domain replaces earlier plain-only volume proposals for the
     // same head. Preserve independent siblings sharing its physical carrier.
-    if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.covered.is_empty() {
+    if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.covered.is_empty() || !enclosed_locals.is_empty() {
         out.tasks.retain_mut(|task| {
             let count = task.inputs.len();
             task.inputs.retain(|logical| {

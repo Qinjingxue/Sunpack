@@ -41,10 +41,14 @@ pub(crate) struct RelationNextHeader {
 impl RelationNextHeader {
     pub(crate) fn parse(header: &[u8]) -> Option<Self> {
         let header = header.first_chunk::<SEVEN_Z_HEADER_SIZE>()?;
-        if !header.starts_with(SEVEN_Z_MAGIC) || header[6] != 0 {
+        if !header.starts_with(SEVEN_Z_MAGIC) || header[6] != 0 || !Self::start_crc_matches(header) {
             return None;
         }
         Self::checked_fields(header)
+    }
+
+    pub(crate) fn start_crc_matches(header: &[u8; SEVEN_Z_HEADER_SIZE]) -> bool {
+        crc32(&header[12..]) == u32_le(header, 8)
     }
 
     pub(crate) fn checked_fields(header: &[u8; SEVEN_Z_HEADER_SIZE]) -> Option<Self> {
@@ -67,48 +71,55 @@ impl RelationNextHeader {
     }
 }
 
+// A split Next Header can cross physical inputs. Check the tag only on
+// the first byte and accumulate exactly the same proof for a local range.
+#[derive(Default)]
+pub(crate) struct NextHeaderCheck {
+    crc: crc32fast::Hasher,
+    size: u64,
+}
+
+impl NextHeaderCheck {
+    pub(crate) fn append(
+        &mut self,
+        reader: &crate::io::reader::ManagedReader,
+        mut offset: u64,
+        mut remaining: u64,
+    ) -> std::io::Result<bool> {
+        while remaining != 0 {
+            let bytes = reader.read_cached_at(offset, remaining.min(64 * 1024) as usize)?;
+            if bytes.is_empty() || self.size == 0 && !matches!(bytes[0], 1 | 0x17) {
+                return Ok(false);
+            }
+            self.crc.update(&bytes);
+            self.size += bytes.len() as u64;
+            remaining -= bytes.len() as u64;
+            offset += bytes.len() as u64;
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn matches(self, next: &RelationNextHeader) -> bool {
+        self.size == next.size && self.crc.finalize() == next.crc
+    }
+}
+
 pub(crate) fn relation_header_crc(
     reader: &crate::io::reader::ManagedReader,
     offset: u64,
     size: u64,
 ) -> std::io::Result<Option<u32>> {
+    if size == 0 || offset.checked_add(size).is_none_or(|end| end > reader.len()) {
+        return Ok(None);
+    }
     let reader = reader.probe_reader();
-    if offset
-        .checked_add(size)
-        .is_none_or(|end| end > reader.len())
+    let mut check = NextHeaderCheck::default();
+    // Most suffixes are data. Reject them before reading a bulk window.
+    let first = size.min(512);
+    if !check.append(&reader, offset, first)?
+        || !check.append(&reader, offset + first, size - first)?
     {
         return Ok(None);
     }
-    let first = reader.read_cached_at(offset, size.min(512) as usize)?;
-    if !matches!(first.first(), Some(1 | 0x17)) {
-        return Ok(None);
-    }
-    let mut crc = crc32fast::Hasher::new();
-    crc.update(&first);
-    update_relation_crc(
-        &reader,
-        offset + first.len() as u64,
-        size - first.len() as u64,
-        &mut crc,
-    )?;
-    Ok(Some(crc.finalize()))
-}
-
-pub(crate) fn update_relation_crc(
-    reader: &crate::io::reader::ManagedReader,
-    mut offset: u64,
-    mut remaining: u64,
-    crc: &mut crc32fast::Hasher,
-) -> std::io::Result<()> {
-    while remaining != 0 {
-        let len = remaining.min(64 * 1024) as usize;
-        let bytes = reader.read_cached_at(offset, len)?;
-        if bytes.len() != len {
-            return Err(std::io::ErrorKind::UnexpectedEof.into());
-        }
-        crc.update(&bytes);
-        remaining -= len as u64;
-        offset += len as u64;
-    }
-    Ok(())
+    Ok(Some(check.crc.finalize()))
 }

@@ -32,7 +32,8 @@ use rayon::prelude::*;
 mod hit_storage;
 use hit_storage::{Builder as HitBuilder, HitBuffer, HitView};
 
-use crate::formats::signatures::{PATTERNS, SEVEN_ZIP, TAR_USTAR, XZ, ZIP_EOCD, ZIP_LOCAL};
+use crate::formats::seven_zip::{NextHeaderCheck, RelationNextHeader};
+use crate::formats::signatures::{PATTERNS, TAR_USTAR, XZ, ZIP_EOCD, ZIP_LOCAL};
 #[cfg(test)]
 use crate::formats::signatures::{GZIP, ZSTD};
 const XZ_FOOTER_MAGIC: &[u8] = b"YZ";
@@ -224,7 +225,7 @@ impl RawHit {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct NativeScanResult {
     file_size: u64,
     candidates: Vec<EmbeddedCandidate>,
@@ -283,9 +284,10 @@ impl NativeScanResult {
     }
 
     /// A physical source may contain several independent volume inputs. ZIP
-    /// local records without a volume proof still nominate only one hypothesis.
+    /// local records in a contiguous chain nominate just their first member.
     pub(crate) fn relation_anchors(&self, path: &str, view: Option<&Arc<crate::io::view::ReadView>>) -> Vec<VolumeAnchor> {
         let mut zip_hypothesis = false;
+        let mut carrier = false;
         // Candidates are in physical order. Advance one shared boundary cursor
         // instead of rescanning every candidate for each logical volume head.
         let mut boundaries = self
@@ -297,10 +299,11 @@ impl NativeScanResult {
             .iter()
             .filter_map(|first| {
                 let split = first.kind == CandidateKind::SplitZipLocal;
+                carrier |= first.volume_anchor.is_some();
                 if first.volume_anchor.is_none() {
                     if first.format != "zip"
                         || first.end_offset.is_some()
-                        || (zip_hypothesis && !split)
+                        || (zip_hypothesis && !split && !carrier)
                     {
                         return None;
                     }
@@ -344,6 +347,11 @@ impl NativeScanResult {
 
     pub(crate) fn has_candidates(&self) -> bool {
         !self.candidates.is_empty()
+    }
+
+    pub(crate) fn remove_covered(&mut self, spans: &[(u64, u64)]) {
+        self.candidates.retain(|c| c.end_offset.is_none_or(|end|
+            end > covering_end(spans, c.offset, |r| *r)));
     }
 
     pub(crate) fn has_independent_archive(&self) -> bool {
@@ -973,12 +981,14 @@ fn validate_raw_hits(
             }
             let (head, next, count) = zip_chain.get_or_insert((candidates.len(), local.offset, 0));
             if local.offset == *next {
+                let continuation = *count > 0 && local.kind != CandidateKind::SplitZipLocal;
                 if local.kind == CandidateKind::InteriorZipLocal {
                     *next = end;
                     *count += 1;
                 } else if *count != 0 && local.kind == CandidateKind::Anchor {
                     candidates[*head].kind = CandidateKind::Anchor;
                 }
+                if continuation { continue; }
             }
             Some(local)
         } else if kind == "xz" {
@@ -1408,7 +1418,7 @@ fn fixed_header_invalid(pattern: usize, bytes: &[u8]) -> bool {
             .is_some_and(|header| zip_eocd_fixed(header).is_none()),
         Signature::SevenZip => bytes
             .get(..32)
-            .is_some_and(|header| !seven_zip_start_header_valid(header)),
+            .is_some_and(|header| RelationNextHeader::parse(header).is_none()),
         Signature::Gzip => bytes
             .get(..10)
             .is_some_and(|header| gzip_fixed_header_flags(header.try_into().unwrap()).is_err()),
@@ -1974,32 +1984,18 @@ pub(crate) fn validate_seven_zip(
     offset: u64,
 ) -> std::io::Result<Option<EmbeddedCandidate>> {
     let header = read_at(file, offset, 32)?;
-    if !seven_zip_start_header_valid(&header) {
-        return Ok(None);
-    }
-    let next_offset = u64::from_le_bytes(header[12..20].try_into().unwrap());
-    let next_size = u64::from_le_bytes(header[20..28].try_into().unwrap());
+    let Some(next) = RelationNextHeader::parse(&header) else { return Ok(None) };
     // An absent next header cannot authorize an intervening payload range.
-    if next_size == 0 && next_offset != 0 {
-        return Ok(None);
-    }
-    let Some(next_start) = offset
-        .checked_add(32)
-        .and_then(|value| value.checked_add(next_offset))
-    else {
-        return Ok(None);
-    };
-    let Some(end) = next_start.checked_add(next_size) else {
-        return Ok(None);
-    };
+    if next.size == 0 && next.offset != 32 { return Ok(None); }
+    let Some(end) = offset.checked_add(next.end()) else { return Ok(None) };
     if end <= size {
-        if let Some(complete) = validate_seven_zip_next(file, offset, next_start, end, &header)? {
-            return Ok(Some(complete));
+        let mut check = NextHeaderCheck::default();
+        if check.append(file, offset + next.offset, next.size)? && check.matches(&next) {
+            return Ok(Some(candidate("7z", offset, Some(end), CandidateKind::Archive)));
         }
     }
-    if next_size > 0 {
+    if next.size > 0 {
         let mut item = candidate("7z", offset, None, CandidateKind::Archive);
-        let next = crate::formats::seven_zip::RelationNextHeader::parse(&header).unwrap();
         item.volume_anchor = Some(Box::new(VolumeAnchor {
             size,
             format: "7z",
@@ -2016,51 +2012,6 @@ pub(crate) fn validate_seven_zip(
         return Ok(Some(item));
     }
     Ok(None)
-}
-
-fn validate_seven_zip_next(
-    file: &ManagedReader,
-    offset: u64,
-    next_start: u64,
-    end: u64,
-    header: &[u8],
-) -> io::Result<Option<EmbeddedCandidate>> {
-    // A CRC-valid start header proves only a proposed range. Never let an
-    // unverified proposal hide independent archives in a carrier. Stream the
-    // next header so a large metadata tree does not require a large allocation.
-    let mut checksum = crc32fast::Hasher::new();
-    let mut cursor = next_start;
-    let mut first = None;
-    while cursor < end {
-        let bytes = read_at(file, cursor, (end - cursor).min(64 * 1024) as usize)?;
-        if bytes.is_empty() {
-            return Ok(None);
-        }
-        if first.is_none() {
-            first = bytes.first().copied();
-            if !matches!(first, Some(0x01 | 0x17)) {
-                return Ok(None);
-            }
-        }
-        checksum.update(&bytes);
-        cursor += bytes.len() as u64;
-    }
-    if checksum.finalize() != u32::from_le_bytes(header[28..32].try_into().unwrap()) {
-        return Ok(None);
-    }
-    Ok(Some(candidate(
-        "7z",
-        offset,
-        Some(end),
-        CandidateKind::Archive,
-    )))
-}
-
-fn seven_zip_start_header_valid(header: &[u8]) -> bool {
-    header.len() >= 32
-        && header.starts_with(SEVEN_ZIP)
-        && header[6] == 0
-        && crc32(&header[12..32]) == u32::from_le_bytes(header[8..12].try_into().unwrap())
 }
 
 pub(crate) fn validate_rar(

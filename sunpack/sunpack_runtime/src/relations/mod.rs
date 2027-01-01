@@ -1,5 +1,5 @@
 use crate::analysis_native::volume_anchor::{
-    probe_volume_anchor_reader_at_offset, CheapAnchor, CheapAnchorCell, VolumeAnchor, EMBEDDED_VOLUME, FIRST,
+    probe_volume_anchor_reader_at_offset, CheapAnchor, CheapAnchorCell, VolumeAnchor, BOUNDED_SOURCE, EMBEDDED_VOLUME, FIRST,
     MEMBER, RAR_END_CHECKED, RAR_OLD_NUMBERING, RAR_PART_NUMBERING, RAR_PASSWORD_MATCHED_INCOMPLETE,
     SEVEN_ZIP_STUB, SFX_CHECKED, TERMINAL, UNRESOLVED_VOLUME, WINRAR_STUB, ZIP_CARRIER_CHECKED,
     ZIP_DIRECTORY_MEMBER, ZIP_EOCD_HEAD, ZIP_LOCAL_HEADER, ZIP_SINGLE_DISK, ZIP_SPLIT_END,
@@ -44,6 +44,18 @@ pub(crate) struct RelationInput {
 impl RelationInput {
     fn name(&self) -> &str {
         physical_filename(&self.path)
+    }
+
+    fn into_continuation(mut self, format: &'static str) -> Self {
+        if self.anchor.as_ref().is_some_and(|a| a.probe_failed()) { return self; }
+        let (view, flags) = self.anchor.as_ref()
+            .map(|a| (a.view.clone(), a.flags & BOUNDED_SOURCE)).unwrap_or_default();
+        self.anchor = Some(Arc::new(VolumeAnchor {
+            path: self.path.clone(), view, size: self.size.unwrap_or(0), format, flags,
+            continuation_from_previous: true, ..Default::default()
+        }));
+        self.anchor_cell = None;
+        self
     }
 
     fn anchor_mut(&mut self) -> Option<&mut VolumeAnchor> {
@@ -258,6 +270,38 @@ impl NativeRelationGroup {
             Self::Ordinary(_, confirmed) => *confirmed,
             Self::Proposal(validation) => validation_relation_confirmed(validation),
         }
+    }
+
+    // Only the part required by every complete layout belongs to this entry.
+    // Mutually exclusive choices for one disk contribute at most their maximum.
+    pub(crate) fn required_prefix(&self) -> Option<(&VolumeAnchor, u64)> {
+        let Self::Proposal(p) = self else { return None };
+        if p.status != ProposalStatus::Valid { return None; }
+        let head = self.entry_anchor()?;
+        let total = head.declared_split_end()?;
+        let end = if let Some(plan) = &p.attempts {
+            let mut lengths = HashMap::new();
+            let mut required = None;
+            for layout in &plan.layouts {
+                if layout.slots.last()?.0 as usize != layout.slots.len() { continue; }
+                let mut cut = total;
+                for (_, choices) in layout.slots.iter().skip(1) {
+                    let max = lengths.entry(Arc::as_ptr(choices)).or_insert_with(||
+                        choices.iter().map(|&i| {
+                            let s = &plan.sources[i];
+                            s.end.saturating_sub(s.start)
+                        }).max().unwrap_or(0));
+                    cut = cut.checked_sub(*max)?;
+                }
+                if cut <= head.extent_end() {
+                    required = Some(cut.min(required.unwrap_or(cut)));
+                }
+            }
+            required?
+        } else {
+            head.extent_end()
+        };
+        (end > head.structure_offset.unwrap_or(0)).then_some((head, end))
     }
 
     pub(crate) fn entry_anchor(&self) -> Option<&VolumeAnchor> {
@@ -590,7 +634,7 @@ pub(crate) fn resolve_embedded_volumes(
     // data. Require actual peers for this speculative split identity.
     // Index only nominated stems once, rather than rescan scopes per head.
     let speculative = |group: &NativeRelationGroup| {
-        !group.relation_confirmed()
+        (group.is_incomplete() || !group.relation_confirmed())
             && group
                 .entry_anchor()
                 .is_some_and(|a| a.has_any(crate::analysis_native::volume_anchor::SEVEN_ZIP_CARRIER_INTERRUPTED))
@@ -711,6 +755,11 @@ fn resolve_shared_carrier_volumes(
             cache.anchors.insert(key.clone(), Arc::clone(only));
             continue;
         }
+        if let Some(seed) = values.iter().filter(|a| BucketIndex::has_seed(a))
+            .max_by_key(|a| a.declared_split_end().is_some())
+        {
+            cache.anchors.insert(key.clone(), Arc::clone(seed));
+        }
         for anchor in values {
             let identity = (key.as_str(), anchor.format, anchor.view.as_ref());
             offsets.insert((identity, anchor.structure_offset));
@@ -728,8 +777,7 @@ fn resolve_shared_carrier_volumes(
     for snapshot in snapshots {
         let source = RelationSource::Snapshot(snapshot, Some(&cache));
         let mut buckets: HashMap<String, Vec<RelationInput>> = HashMap::new();
-        for index in related_rows(&source, selected, Some(excluded)) {
-            let row = source.materialize(index);
+        for row in related_rows(&source, selected, Some(excluded)) {
             buckets.entry(case_key(first_dot_stem(row.name()))).or_default().push(row);
         }
         for (stem, scope) in buckets {
@@ -766,7 +814,7 @@ fn resolve_shared_carrier_volumes(
             if name_index.rows_by_stem.is_empty() { continue; }
             // Proven logical slices may share a physical lease. Ordinary path
             // arbitration would erase a blocked sibling when another succeeds.
-            for validation in resolve_candidate_validations(&mut rows, &name_index, Some(&cache), None) {
+            for validation in resolve_candidate_validations(&mut rows, name_index, Some(&cache), None) {
                 if matches!(validation.status, ProposalStatus::Reject | ProposalStatus::Unsupported) {
                     continue;
                 }
@@ -917,19 +965,69 @@ fn resolve_shared_carrier_volumes(
     output
 }
 
+// An archive inside an opaque continuation describes a slice, not necessarily
+// the whole source. Keep both roles in the existing slot solver. The new
+// alternative carries neither an inferred disk number nor a claim to the path.
+fn retain_continuations(rows: &mut Vec<RelationInput>, index: &mut BucketIndex) {
+    for members in index.rows_by_stem.values_mut() {
+        let mut heads = members.iter().filter_map(|&i| {
+            rows[i].anchor.as_deref().filter(|a| a.declared_split_end().is_some())
+        });
+        let Some(first) = heads.next() else { continue };
+        let format = first.format;
+        let shared = heads.any(|a| a.format == format && a.path != first.path);
+        let available = |a: &VolumeAnchor| a.format.is_empty()
+            || (a.format == format && !a.standalone
+                && (!shared || a.structure_offset.unwrap_or(0) == 0));
+
+        // Slices of one physical row are adjacent. The ordinary case of
+        // one anchor per file needs neither a path index nor copies.
+        let mut extra = Vec::new();
+        let mut seen = HashSet::new();
+        for group in members.chunk_by(|&i, &j| rows[i].path_key == rows[j].path_key) {
+            if group.len() > 1 {
+                seen.clear();
+                seen.extend(group.iter().filter_map(|&i| rows[i].anchor.as_deref())
+                    .filter(|a| available(a)).map(|a| (a.view.as_ref(), a.size)));
+            }
+            for &i in group {
+                let Some(a) = rows[i].anchor.as_deref() else { continue };
+                if rows[i].relation_member_eligible && !a.probe_failed() && !available(a)
+                    && (group.len() == 1 || seen.insert((a.view.as_ref(), a.size)))
+                {
+                    extra.push(i);
+                }
+            }
+        }
+        let original = rows.len();
+        for i in extra {
+            let row = rows[i].clone().into_continuation(format);
+            members.push(rows.len());
+            rows.push(row);
+        }
+        if structural::has_views(rows, members) {
+            structural::refine_seven_zip_terminal(rows, members, original);
+        }
+    }
+}
+
 fn resolve_candidate_validations(
-    rows: &mut [RelationInput],
-    index: &BucketIndex,
+    rows: &mut Vec<RelationInput>,
+    mut index: BucketIndex,
     cached: Option<&RelationCache>,
     prepared_zip_scan: Option<&mut Option<crate::scan::embedded::PreparedZipScan>>,
 ) -> Vec<ProposalValidation> {
-    let interiors = structural::collect(rows, index, prepared_zip_scan);
-    let mut validations = assignment::resolve_buckets(rows, index, cached);
+    let original = rows.len();
+    let interiors = structural::collect(rows, &index, prepared_zip_scan);
+    retain_continuations(rows, &mut index);
+    let mut validations = assignment::resolve_buckets(rows, &index, cached);
     for validation in &mut validations {
         interiors.attach(validation);
         attempts::resolve_carrier_geometry(validation);
         validate::validate(validation);
     }
+    validate::remove_enclosed(&mut validations);
+    rows.truncate(original);
     validations
 }
 
@@ -943,13 +1041,10 @@ fn build_candidate_groups(
     let source = RelationSource::Snapshot(snapshot, cached);
     let mut output = Vec::new();
     let selected = |key: &str| filtered_keys.contains(key);
-    let mut directory_rows: Vec<_> = related_rows(&source, selected, excluded)
-        .into_iter()
-        .map(|row| source.materialize(row))
-        .collect();
+    let mut directory_rows: Vec<_> = related_rows(&source, selected, excluded).collect();
     let mut name_index = BucketIndex::build(&directory_rows);
     name_index.retain_selected(&directory_rows, selected);
-    let mut validations = resolve_candidate_validations(&mut directory_rows, &name_index, cached, prepared_zip_scan);
+    let mut validations = resolve_candidate_validations(&mut directory_rows, name_index, cached, prepared_zip_scan);
     validations.retain(|validation| match validation.status {
         ProposalStatus::Valid | ProposalStatus::NeedsPassword => true,
         ProposalStatus::Inconclusive => matches!(
@@ -1000,7 +1095,7 @@ fn build_candidate_groups(
 
     for row in directory_rows.into_iter().filter(|row| {
         filtered_keys.contains(&row.path_key)
-            && !claimed_paths.contains(row.path_key.as_str())
+            && (!claimed_paths.contains(row.path_key.as_str()) || row.anchor.as_deref().is_some_and(|a| a.standalone))
             && !row.anchor.as_ref().is_some_and(|a| {
                 a.unpaired_zip_interior() || (!a.standalone && !a.is_volume_entry()
                     && (a.multivolume || a.continuation_from_previous))

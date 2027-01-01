@@ -15,8 +15,7 @@ pub(crate) fn prepare_seven_zip_volume_input(
                 VirtualRangeReader::streaming(&ranges)
                     .read_exact(&mut start)
                     .ok()?;
-                let next = RelationNextHeader::parse(&start)?;
-                seven_zip_start_header_crc_matches(&start).then_some(next)
+                RelationNextHeader::parse(&start)
             })
     } else {
         None
@@ -72,7 +71,7 @@ fn prepare_seven_zip_attempts(
                 if !start.starts_with(SEVEN_Z_MAGIC) {
                     return Err(unknown());
                 }
-                if !seven_zip_start_header_crc_matches(&start) {
+                if !RelationNextHeader::start_crc_matches(&start) {
                     return Ok(None);
                 }
                 let Some(next) = RelationNextHeader::checked_fields(&start) else {

@@ -13,6 +13,75 @@ impl ProposalValidation {
     }
 }
 
+// Only a fixed, checked mapping can subsume another mapping. Its final
+// boundary must extend beyond the enclosed archive on the same last disk,
+// and every slice of the shorter input must lie inside that same suffix.
+pub(super) fn remove_enclosed(validations: &mut Vec<ProposalValidation>) {
+    if validations.len() < 2 { return; }
+    let fixed = |p: &&ProposalValidation| p.status == ProposalStatus::Valid
+        && p.attempts.is_none() && p.unresolved.is_empty() && p.proposal.volumes.len() > 1;
+    let mut ends = HashMap::new();
+    for p in validations.iter().filter(fixed) {
+        let mut parts = p.volume_anchors();
+        let Some((1, Some(head))) = parts.next() else { continue };
+        if head.declared_split_end().is_none() { continue; }
+        if let Some((_, Some(last))) = parts.next_back() {
+            if let Some(end) = last.proven_extent_end() {
+                ends.insert(last.path.as_str(), (end, p));
+            }
+        }
+    }
+    if ends.is_empty() { return; }
+    let mut enclosed = Vec::new();
+    for (i, p) in validations.iter().enumerate().filter(|(_, p)| fixed(p)) {
+        let Some((_, Some(last))) = p.volume_anchors().next_back() else { continue };
+        let Some(&(end, outer)) = ends.get(last.path.as_str()) else { continue };
+        if p.proposal.volumes.len() >= outer.proposal.volumes.len()
+            || last.proven_extent_end().is_none_or(|n| n >= end) { continue; }
+        if p.volume_anchors().rev().zip(outer.volume_anchors().rev()).all(|((_, a), (_, b))| {
+            a.zip(b).is_some_and(|(a,b)| a.path == b.path && a.view == b.view
+                && a.structure_offset.unwrap_or(0) >= b.structure_offset.unwrap_or(0)
+                && a.extent_end() <= b.extent_end())
+        }) {
+            enclosed.push(i);
+        }
+    }
+    if !enclosed.is_empty() {
+        let mut enclosed = enclosed.into_iter().peekable();
+        let mut index = 0;
+        validations.retain(|_| {
+            let keep = enclosed.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
+    }
+}
+
+// If the terminal is opaque the declared end can fall inside it. The
+// only head boundaries we can test are the physical EOF and an existing
+// carrier cut. A proven terminal instead determines the cut in the head.
+fn declared_cuts(validation: &ProposalValidation) -> Option<impl Iterator<Item = (u64, u64)> + use<>> {
+    let mut parts = validation.volume_anchors();
+    let (1, Some(head)) = parts.next()? else { return None };
+    let total = head.declared_split_end()?;
+    let last = parts.next_back()?.1?;
+    if last.has_any(TERMINAL) || last.proven_extent_end().is_some() || head.payload_end.is_some() {
+        return None;
+    }
+    let ends = parts.try_fold(total, |sum, (_, a)| sum.checked_sub(a?.payload_size()))?;
+    let limit = head.carrier_limit.filter(|&n| n < head.size && head.volume_header_within(n));
+    let (start, available) = (last.structure_offset.unwrap_or(0), last.payload_size());
+    Some(std::iter::once(head.size).chain(limit).filter_map(move |cut| {
+        let tail = ends.checked_sub(cut)?;
+        (tail != 0 && tail < available).then(|| (cut, start + tail))
+    }))
+}
+
+fn set_end(validation: &mut ProposalValidation, key: &str, end: Option<u64>) {
+    let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(key).unwrap();
+    Arc::make_mut(anchor).payload_end = end;
+}
+
 /// Attempt plans and ZIPs proven on a joined view are already validated.
 pub(super) fn validate(validation: &mut ProposalValidation) {
     if validation.status == ProposalStatus::Valid {
@@ -34,50 +103,57 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
         }
         return;
     }
-    let proposal = &validation.proposal;
-    let spanned = proposal.style == "zip_spanned";
-    let (unresolved_head, mapped) = {
+    let format = validation.proposal.format;
+    let spanned = validation.proposal.style == "zip_spanned";
+    if let Some(cuts) = declared_cuts(validation) {
+        for (head_end, tail_end) in cuts {
+            let head = path_key(&validation.proposal.volumes[0].0);
+            let tail = path_key(&validation.proposal.volumes.last().unwrap().0);
+            set_end(validation, &head, Some(head_end));
+            set_end(validation, &tail, Some(tail_end));
+            validate_assignment(validation, true);
+            if validation.status == ProposalStatus::Valid { return; }
+            set_end(validation, &tail, None);
+            set_end(validation, &head, None);
+        }
+    }
+    let (unresolved, mapped) = {
         let mut parts = validation.volume_anchors();
         match parts.next() {
             Some((1, Some(head))) if head.has_unresolved_carrier_extent() => {
-                let end = mapped_carrier_end(head, proposal.format, spanned, parts);
+                let end = mapped_carrier_end(head, format, spanned, parts);
                 (true, end.map(|end| (path_key(&head.path), end)))
             }
             _ => (false, None),
         }
     };
-    if let Some((key, end)) = mapped {
-        let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(&key).unwrap();
-        Arc::make_mut(anchor).payload_end = Some(end);
+    if let Some((key, end)) = &mapped {
+        set_end(validation, key, Some(*end));
     }
+    validate_assignment(validation, unresolved);
+    if validation.status != ProposalStatus::Valid {
+        if let Some((key, _)) = mapped { set_end(validation, &key, None); }
+    }
+}
+
+fn validate_assignment(validation: &mut ProposalValidation, unresolved: bool) {
+    let proposal = &validation.proposal;
+    let spanned = proposal.style == "zip_spanned";
     let result = assignment_status(proposal.format, spanned, validation.volume_anchors());
     (validation.status, validation.reason) = result;
-    // A unique filename mapping is still only a hypothesis until the actual
-    // NextHeader extent agrees with the CRC stored in the already-read head.
-    if proposal.format == "7z" && validation.status == ProposalStatus::Valid {
-        match verify_seven_zip_mapping(validation) {
-            Ok(Some(true)) => {}
-            Ok(Some(false)) => {
-                if unresolved_head {
-                    // Total size cannot locate carrier padding while a tail is
-                    // absent. Preserve the entry and its known members, without
-                    // publishing the speculative trim as a physical boundary.
-                    if let Some(head) = Arc::make_mut(&mut validation.facts).anchors
-                        .get_mut(&path_key(&proposal.volumes[0].0)) {
-                        Arc::make_mut(head).payload_end = None;
-                    }
-                    validation.status = ProposalStatus::Inconclusive;
-                    validation.reason = Some(RelationFailureReason::MissingVolume);
-                } else {
-                    validation.status = ProposalStatus::Reject;
-                    validation.reason = Some(RelationFailureReason::StructuralConflict);
-                }
-            }
-            Err(_) => {
-                validation.status = ProposalStatus::Inconclusive;
-                validation.reason = Some(RelationFailureReason::MissingVolume);
-            }
-            Ok(None) => {}
+    if proposal.format != "7z" || validation.status != ProposalStatus::Valid { return; }
+    // A filename assignment only becomes a verified mapping when the
+    // NextHeader agrees with the CRC stored in the already-read head.
+    match verify_seven_zip_mapping(validation) {
+        Ok(Some(true) | None) => {}
+        Ok(Some(false)) if !unresolved => {
+            validation.status = ProposalStatus::Reject;
+            validation.reason = Some(RelationFailureReason::StructuralConflict);
+        }
+        _ => {
+            // An unverified carrier cut may simply be missing its real tail.
+            validation.status = ProposalStatus::Inconclusive;
+            validation.reason = Some(RelationFailureReason::MissingVolume);
         }
     }
 }
@@ -182,7 +258,7 @@ pub(super) fn split_zip_end(rows: &[RelationInput], assignment: &assignment::Vol
 }
 
 fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<Option<bool>> {
-    use crate::formats::seven_zip::update_relation_crc;
+    use crate::formats::seven_zip::NextHeaderCheck;
     let mut parts = validation.volume_anchors().map(|(_, anchor)| anchor);
     let Some(first) = parts.next().flatten() else {
         return Ok(None);
@@ -200,9 +276,8 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
         .and_then(|a| a.seven_zip_next_header.as_ref()).filter(|tail| tail.size == next.size) {
         return Ok(Some(tail.crc == next.crc));
     }
-    let mut crc = crc32fast::Hasher::new();
+    let mut check = NextHeaderCheck::default();
     let mut logical = 0u64;
-    let mut consumed = 0u64;
     for part in std::iter::once(Some(first)).chain(parts) {
         let Some(anchor) = part else {
             return Ok(None);
@@ -215,13 +290,14 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
         let finish = end.min(stop);
         if begin < finish {
             let reader = anchor.open()?.probe_reader();
-            update_relation_crc(&reader, base + (begin - logical), finish - begin, &mut crc)?;
-            consumed += finish - begin;
+            if !check.append(&reader, base + (begin - logical), finish - begin)? {
+                return Ok(Some(false));
+            }
         }
         if stop >= end { break; }
         logical = stop;
     }
-    Ok(Some(consumed == next.size && crc.finalize() == next.crc))
+    Ok(Some(check.matches(next)))
 }
 
 pub(super) fn raw_zip_directory_heads(
@@ -283,9 +359,9 @@ fn carrier_end(head: &VolumeAnchor, length: u64) -> Option<u64> {
 }
 
 fn seven_zip_carrier_end(head: &VolumeAnchor, rest: u64) -> Option<u64> {
-    let total = head.expected_logical_size?.checked_sub(head.structure_offset.unwrap_or(0))?;
-    let end = carrier_end(head, total.checked_sub(rest)?)?;
-    (head.seven_zip_next_header.is_none() || head.volume_header_within(end)).then_some(end)
+    let end = head.expected_logical_size?.checked_sub(rest)?;
+    (end > head.structure_offset.unwrap_or(0) && end <= head.size
+        && (head.seven_zip_next_header.is_none() || head.volume_header_within(end))).then_some(end)
 }
 
 fn mapped_carrier_end<'a>(
@@ -386,8 +462,11 @@ pub(super) fn assignment_status<'a>(
                     rest.checked_add(end.unwrap_or_else(|| first.extent_end()).checked_sub(base)?)
                 });
                 match (expected, actual) {
-                    (Some(expected), Some(actual)) if actual == expected => ProposalStatus::Valid,
-                    (Some(expected), Some(actual)) if actual > expected => ProposalStatus::Reject,
+                    // A local range has already gone through the embedded
+                    // checker. A volume mapping must add actual bytes.
+                    (Some(expected), Some(actual)) if actual == expected
+                        && continuation_bytes != Some(0) => ProposalStatus::Valid,
+                    (Some(expected), Some(actual)) if actual >= expected => ProposalStatus::Reject,
                     _ => ProposalStatus::Inconclusive,
                 }
             } else {

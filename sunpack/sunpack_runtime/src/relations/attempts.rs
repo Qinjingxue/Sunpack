@@ -377,6 +377,8 @@ impl AttemptSource {
 }
 
 fn attempt_end(anchor: &VolumeAnchor) -> u64 {
+    // A later signature may be payload. Let the length constraints decide.
+    if anchor.declared_split_end().is_some() { return anchor.extent_end(); }
     anchor.extent_end().min(anchor.carrier_limit.unwrap_or(anchor.size))
 }
 
@@ -483,7 +485,7 @@ fn group_physical_head_views(
     let mut superseded = HashSet::new();
     for &(i, _) in heads.iter() {
         let a = view.rows[i].anchor.as_ref().unwrap();
-        let end = a.extent_end().min(a.carrier_limit.unwrap_or(a.size));
+        let end = attempt_end(a);
         let PhysicalRanges::Forward(start, Some(end)) =
             PhysicalRanges::new(a.view.as_deref(), a.structure_offset.unwrap_or(0), Some(end))
         else { continue; };
@@ -1156,7 +1158,7 @@ pub(super) fn build_with_tails(
         };
         proposal.attempts = Some(VolumeAttempts {
             directory_id: None,
-            head_size_from_total,
+            head_size_from_total: head_size_from_total.filter(|_| raw_tail),
             excluded_heads,
             tail_totals,
             minimum_size: raw_zip_minimum.or(minimum_size),
