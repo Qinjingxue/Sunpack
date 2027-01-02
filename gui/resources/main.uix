@@ -1196,12 +1196,10 @@ export default {
           <VirtualList id="configItems" class="column" estimated-height="140px"><div v-for="g in matchingBlocks" :key="g.key" :id="'block-'+g.id" :class="'setting-card '+appearance">
             <div v-if="g.id==='@backup'" class="setting-item">
               <div class="settings-row">
-                <div class="setting-copy">
-                  <label id="backupTitle" class="setting-title">{{ texts.backupTitle }}</label>
-                  <div class="action-row">
-                    <div class="row"><input type="checkbox" id="backupConfig" class="record-check" :checked="!!backupChecked.config" @change="v=>setChecked('backup','config',v)"/><label id="backupConfigLabel" @click="setChecked('backup','config',!backupChecked.config)">{{ texts.backupConfig }}</label></div>
-                    <div class="row"><input type="checkbox" id="backupPasswords" class="record-check" :checked="!!backupChecked.passwords" @change="v=>setChecked('backup','passwords',v)"/><label id="backupPasswordsLabel" @click="setChecked('backup','passwords',!backupChecked.passwords)">{{ texts.passwordText }}</label></div>
-                  </div>
+                <label id="backupTitle" class="setting-title">{{ texts.backupTitle }}</label>
+                <div class="action-row spacer">
+                  <div class="row"><input type="checkbox" id="backupConfig" class="record-check" :checked="!!backupChecked.config" @change="v=>setChecked('backup','config',v)"/><label id="backupConfigLabel" @click="setChecked('backup','config',!backupChecked.config)">{{ texts.backupConfig }}</label></div>
+                  <div class="row"><input type="checkbox" id="backupPasswords" class="record-check" :checked="!!backupChecked.passwords" @change="v=>setChecked('backup','passwords',v)"/><label id="backupPasswordsLabel" @click="setChecked('backup','passwords',!backupChecked.passwords)">{{ texts.passwordText }}</label></div>
                 </div>
                 <button id="backup" :enabled="!backupBusy &amp;&amp; !!(backupChecked.config||backupChecked.passwords)" @click="send('backup',backupChecked)">{{ texts.backup }}</button>
                 <button id="restore" :enabled="!backupBusy" @click="send('restore')">{{ texts.restore }}</button>
