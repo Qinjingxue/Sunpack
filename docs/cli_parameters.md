@@ -270,7 +270,7 @@ sunpack.exe doctor [-j]
 sunpack.exe doc [-j]
 ```
 
-`doctor` checks the configuration, runtime, SevenZip worker, Windows notifications and configured watch roots. For installed packages it also checks the data directory, Watch Broker service registration, system PATH, current user’s Explorer menus and Windows startup. Toast reports notification initialization and activation registration as one item. Disabled notifications are skipped. Missing watch roots produce warnings. The command does not start monitoring, extract archives, send notifications or modify the registry. It exits with `1` if any check fails and `0` otherwise.
+`doctor` checks the configuration, runtime, SevenZip worker, Windows notifications and configured watch roots. For installed packages it also checks the data directory, Watch Broker service registration, the current user’s PATH, Explorer menus and Windows startup settings. Toast reports notification initialization and activation registration as one item. Disabled notifications are skipped. Missing watch roots produce warnings. The command does not start monitoring, extract archives, send notifications or modify the registry. It exits with `1` if any check fails and `0` otherwise.
 
 ## version
 

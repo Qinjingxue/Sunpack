@@ -4,6 +4,7 @@
 #include <atomic>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -62,6 +63,8 @@ public:
 };
 bool startup_enabled();
 bool context_menu_enabled();
+enum class UserPathAction { Query, Add, Remove };
+std::optional<bool> user_path(const fs::path& launcher,UserPathAction action);
 // Per-user GUI preference, independent of the shared CLI/watch configuration.
 enum class ThemeChoice : DWORD { System = 0, Light = 1, Dark = 2 };
 ThemeChoice load_theme_choice() noexcept;

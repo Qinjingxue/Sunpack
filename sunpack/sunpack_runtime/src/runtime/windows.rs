@@ -529,29 +529,6 @@ pub(super) fn registry_text(hive: HKEY, path: &str, value: &str) -> io::Result<O
     Ok(Some(String::from_utf16_lossy(&value[..len])))
 }
 
-pub(super) fn registry_dword(hive: HKEY, path: &str, value: &str) -> io::Result<Option<u32>> {
-    let key = wide(OsStr::new(path));
-    let value = wide(OsStr::new(value));
-    let mut result = 0u32;
-    let mut size = 4u32;
-    let status = unsafe {
-        RegGetValueW(
-            hive,
-            key.as_ptr(),
-            value.as_ptr(),
-            0x10,
-            null_mut(),
-            (&mut result as *mut u32).cast(),
-            &mut size,
-        )
-    };
-    if status == 2 {
-        return Ok(None);
-    }
-    registry_result(status)?;
-    Ok(Some(result))
-}
-
 pub(super) fn startup_command() -> io::Result<String> {
     let exe = std::env::current_exe()?;
     let identity = super::RUNTIME_ID

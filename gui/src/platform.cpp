@@ -221,6 +221,89 @@ DirectoryWatcher::DirectoryWatcher(const fs::path& directory, std::function<unsi
     if(!alive_) { thread_.join(); throw std::runtime_error("watchNotificationsUnsupported"); }
 }
 DirectoryWatcher::~DirectoryWatcher() { SetEvent(stop_); if (thread_.joinable()) thread_.join(); }
+namespace {
+bool matches_path_entry(std::wstring entry, DWORD type, const std::wstring& target) {
+    const auto start=entry.find_first_not_of(L" \t\"");
+    if(start==entry.npos) return false;
+    entry.erase(0,start);
+    entry.erase(entry.find_last_not_of(L" \t\"\\/")+1);
+    if(type==REG_EXPAND_SZ && entry.find(L'%')!=entry.npos) {
+        // Expand only for comparison. Keep every other PATH entry verbatim.
+        const DWORD size=ExpandEnvironmentStringsW(entry.c_str(),nullptr,0);
+        std::wstring expanded(size,L'\0');
+        if(!size || ExpandEnvironmentStringsW(entry.c_str(),expanded.data(),size)!=size)
+            throw WinError(ERROR_INVALID_DATA,"opReadUserPath");
+        expanded.resize(size-1);
+        entry=std::move(expanded);
+    }
+    return fold_path(std::move(entry))==target;
+}
+
+std::wstring read_user_path(DWORD& type) {
+    constexpr DWORD flags=RRF_RT_REG_SZ|RRF_RT_REG_EXPAND_SZ|RRF_NOEXPAND;
+    DWORD bytes=0;
+    auto rc=RegGetValueW(HKEY_CURRENT_USER,L"Environment",L"Path",flags,nullptr,nullptr,&bytes);
+    if(rc==ERROR_FILE_NOT_FOUND) return {};
+    if(rc!=ERROR_SUCCESS) throw WinError(rc,"opReadUserPath");
+    std::wstring value(bytes/sizeof(wchar_t),L'\0');
+    rc=RegGetValueW(HKEY_CURRENT_USER,L"Environment",L"Path",flags,&type,value.data(),&bytes);
+    if(rc!=ERROR_SUCCESS) throw WinError(rc,"opReadUserPath");
+    value.resize(bytes/sizeof(wchar_t));
+    if(!value.empty() && !value.back()) value.pop_back();
+    if(value.find(L'\0')!=value.npos) throw WinError(ERROR_INVALID_DATA,"opReadUserPath");
+    return value;
+}
+}
+
+std::optional<bool> user_path(const fs::path& launcher, UserPathAction action) {
+    // Only expose the installed bin directory, never the bundled runtime DLLs.
+    const auto dir=launcher.parent_path();
+    if(!dir.is_absolute() || _wcsicmp(launcher.filename().c_str(),L"sunpack.exe") ||
+       _wcsicmp(dir.filename().c_str(),L"bin") || dir.native().find(L';')!=std::wstring::npos) return {};
+
+    std::optional<MutexLock> lock;
+    if(action!=UserPathAction::Query) lock.emplace(L"Local\\SunPack.UserPath");
+    DWORD type=REG_EXPAND_SZ;
+    auto value=read_user_path(type);
+    const auto target=fold_path(dir.wstring());
+    const bool remove=action==UserPathAction::Remove;
+    std::wstring remaining;
+    bool first=true;
+    for(size_t start=0;;) {
+        const auto end=value.find(L';',start);
+        if(matches_path_entry(value.substr(start,end-start),type,target)) {
+            if(!remove) return true;
+        } else if(remove) {
+            if(!first) remaining+=L';';
+            remaining.append(value,start,end-start);
+            first=false;
+        }
+        if(end==value.npos) break;
+        start=end+1;
+    }
+    if(remove) {
+        if(remaining==value) return false;
+        value=std::move(remaining);
+    } else {
+        std::error_code ec;
+        if(!fs::is_regular_file(launcher,ec)) {
+            if(action==UserPathAction::Query) return {};
+            throw std::runtime_error("cliMissing");
+        }
+        if(action==UserPathAction::Query) return false;
+        if(!value.empty() && value.back()!=L';') value+=L';';
+        value+=dir.native();
+    }
+    const auto rc=value.empty()?RegDeleteKeyValueW(HKEY_CURRENT_USER,L"Environment",L"Path"):
+        RegSetKeyValueW(HKEY_CURRENT_USER,L"Environment",L"Path",type,value.c_str(),DWORD((value.size()+1)*sizeof(wchar_t)));
+    if(rc!=ERROR_SUCCESS) throw WinError(rc,"opChangeUserPath");
+    lock.reset();
+    // A hung window must not block the worker after the write.
+    SendMessageTimeoutW(HWND_BROADCAST,WM_SETTINGCHANGE,0,reinterpret_cast<LPARAM>(L"Environment"),
+        SMTO_ABORTIFHUNG,1000,nullptr);
+    return !remove;
+}
+
 bool startup_enabled() {
     HKEY key{};
     auto rc = RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &key);

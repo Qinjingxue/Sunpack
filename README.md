@@ -56,7 +56,7 @@ Download the latest `sunpack-windows-<arch>-<version>-setup.exe` from [GitHub Re
 1. Pick the installer that matches your system architecture: `x64` for Intel/AMD 64-bit Windows, `arm64` for Windows on ARM.
 2. Run the installer and accept the UAC elevation prompt. It installs to `C:\Program Files\SunPack` by default; installing the Watch Broker service requires administrator privileges.
 3. Choose the optional items in the setup wizard as needed:
-   - Add the installation directory to the machine `PATH`. Reopen PowerShell after the installation completes.
+   - Add SunPack’s `bin` folder to your user `PATH`. You can add or remove it later in **Settings → Environment variable**. Reopen PowerShell after making changes.
    - Register the Explorer context menu for folders and folder backgrounds.
    - Start SunPack Watch with Windows (disabled by default).
 

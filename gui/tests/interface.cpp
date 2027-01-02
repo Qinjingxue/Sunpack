@@ -114,14 +114,20 @@ void settings_action_contract(const wchar_t* layout) {
     assert(root);
     auto* startup=root->FindById("startupToggle");
     auto* menu=root->FindById("contextMenuToggle");
+    auto* path=root->FindById("userPathToggle");
     assert(startup && startup->onClick && menu && menu->onClick && menu->enabled);
+    assert(path && path->onClick && !path->enabled);
+    ui_page_set_bool(page,"userPathEnabled",false);
 
     startup->onClick();
     assert(menu->enabled);
     menu->onClick();
-    assert(!menu->enabled);
+    assert(!menu->enabled && path->enabled);
+    path->onClick();
+    assert(!path->enabled);
     auto requests=state(page,"requests");
-    assert(requests.size()==2 && requests[0]["op"]=="cli" && requests[1]["op"]=="contextMenu");
+    assert(requests.size()==3 && requests[0]["op"]=="cli" && requests[1]["op"]=="contextMenu");
+    assert(requests[2]["op"]=="userPath" && requests[2]["payload"]["enabled"]==true);
     ui_widget_destroy(handle);
     ui_page_destroy(page);
 
@@ -601,6 +607,33 @@ void config_edits(Application& app,const fs::path& dir) {
     navigate(app,"tabConfig","config");
     auto blocks=state(app.page(),"matchingBlocks");
     assert(blocks[0]["id"]=="/cli" && blocks[1]["id"]=="@backup");
+    // This process's HKCU is redirected. Exercise both the UI round trip and
+    // preservation of unrelated raw entries, even across an external edit.
+    const auto bin=(dir/L"SunPack 测试"/"bin").wstring();
+    const auto other=L"%SystemRoot%\\System32;;"+bin+L"-old";
+    auto write_path=[](const std::wstring& value) {
+        assert(RegSetKeyValueW(HKEY_CURRENT_USER,L"Environment",L"Path",REG_EXPAND_SZ,
+            value.c_str(),DWORD((value.size()+1)*sizeof(wchar_t)))==ERROR_SUCCESS);
+    };
+    auto read_path=[] {
+        wchar_t value[4096];
+        DWORD bytes=sizeof(value);
+        assert(RegGetValueW(HKEY_CURRENT_USER,L"Environment",L"Path",RRF_NOEXPAND|RRF_RT_REG_EXPAND_SZ,
+            nullptr,value,&bytes)==ERROR_SUCCESS);
+        return std::wstring(value);
+    };
+    write_path(other);
+    assert(state(app.page(),"userPathAction")=="添加");
+    click(app,"userPathToggle");
+    pump([&]{return state(app.page(),"userPathAction")=="删除";},"Add to user PATH");
+    assert(read_path()==other+L";"+bin);
+    screenshot(app.window(),L"user-path.png");
+    write_path(L" \""+fold_path(bin)+L"/\" ;"+read_path()+L";D:\\Other");
+    search_config(app,L"PATH");
+    click(app,"userPathToggle");
+    pump([&]{return state(app.page(),"userPathAction")=="添加";},"Remove from user PATH");
+    assert(read_path()==other+L";D:\\Other");
+    search_config(app,L"");
     click(app,"backupConfig");
     assert(!window(app).Root()->FindById("backup")->enabled && window(app).Root()->FindById("restore")->enabled);
     click(app,"backupPasswordsLabel");
@@ -1607,6 +1640,11 @@ int wmain(int argc,wchar_t** argv) {
         options.allow_cli=true;
         options.cli={executable_path(),dir,{L"--fake-cli"}};
         if(checkInterface) options.cli.app_root=dir/"package";
+        if(checkConfiguration) {
+            options.cli.executable=dir/L"SunPack 测试"/"bin"/"sunpack.exe";
+            fs::create_directories(options.cli.executable.parent_path());
+            fs::copy_file(executable_path(),options.cli.executable);
+        }
         // Releasing a read-only handle does not publish a directory change.
         // The panel must become usable during the conflict and recover on its own.
         std::optional<Handle> config_lock;

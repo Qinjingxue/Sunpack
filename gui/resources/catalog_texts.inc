@@ -413,6 +413,13 @@ constexpr Message ui_messages[] = {
         "右クリックメニューの登録を変更",
         "오른쪽 버튼 메뉴 등록 변경",
     }},
+    {"opChangeUserPath", {
+        "更改用户 PATH",
+        "Update user PATH",
+        "變更使用者 PATH",
+        "ユーザー PATH を変更",
+        "사용자 PATH 변경",
+    }},
     {"opCliAttributes", {
         "设置 CLI 进程属性",
         "Set CLI process attributes",
@@ -587,6 +594,13 @@ constexpr Message ui_messages[] = {
         "讀取開機啟動項目",
         "自動起動エントリを読み取る",
         "자동 시작 항목 읽기",
+    }},
+    {"opReadUserPath", {
+        "读取用户 PATH",
+        "Read user PATH",
+        "讀取使用者 PATH",
+        "ユーザー PATH を読み取る",
+        "사용자 PATH 읽기",
     }},
     {"opReplaceFile", {
         "替换文件",
@@ -1497,6 +1511,13 @@ constexpr Message ui_messages[] = {
         "額外設定，保留原始值",
         "追加設定。元の値を保持します",
         "추가 설정이며 원래 값을 유지합니다",
+    }},
+    {"userPath", {
+        "环境变量",
+        "Environment variable",
+        "環境變數",
+        "環境変数",
+        "환경 변수",
     }},
     {"validation", {
         "输入值不符合此项说明。",

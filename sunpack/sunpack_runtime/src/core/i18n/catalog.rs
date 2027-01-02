@@ -419,7 +419,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "파일 탐색기 바로 가기 메뉴",
     ]),
     ("cli.doctor.check.data_dir", ["Program data", "程序数据目录", "程式資料目錄", "プログラムデータフォルダー", "프로그램 데이터 폴더"]),
-    ("cli.doctor.check.machine_path", ["Machine PATH", "系统 PATH", "系統 PATH", "システムの PATH", "시스템 PATH"]),
     ("cli.doctor.check.native", ["Runtime", "运行时", "執行階段", "ランタイム", "런타임"]),
     ("cli.doctor.check.sevenzip_worker", [
         "SevenZip worker",
@@ -436,6 +435,7 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "Windows 자동 시작",
     ]),
     ("cli.doctor.check.toast", ["Toast", "Toast", "桌面通知", "デスクトップ通知", "바탕 화면 알림"]),
+    ("cli.doctor.check.user_path", ["User PATH", "用户 PATH", "使用者 PATH", "ユーザー PATH", "사용자 PATH"]),
     ("cli.doctor.check.watch_root", ["Watch root", "监控目录", "監控資料夾", "監視フォルダー", "모니터링 폴더"]),
     ("cli.doctor.detail.activation_stale", [
         "activation command is stale: {command}",
@@ -487,33 +487,12 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "ファイルが存在しないかアクセスできません：{path}",
         "파일이 없거나 접근할 수 없습니다: {path}",
     ]),
-    ("cli.doctor.detail.install_marker_invalid", [
-        "invalid installer marker: {value}",
-        "安装程序标记无效：{value}",
-        "安裝程式標記無效：{value}",
-        "インストーラーのマーカーが無効です：{value}",
-        "설치 관리자 표시 값이 올바르지 않습니다: {value}",
-    ]),
-    ("cli.doctor.detail.install_marker_missing_launcher", [
-        "installer marker exists but launcher directory is missing",
-        "安装程序标记存在，但缺少启动器目录",
-        "安裝程式標記存在，但缺少啟動器目錄",
-        "インストーラーのマーカーはありますが、ランチャーフォルダーが見つかりません",
-        "설치 관리자 표시가 있지만 런처 폴더가 없습니다",
-    ]),
     ("cli.doctor.detail.menu_incomplete", [
         "registration is incomplete",
         "注册不完整",
         "註冊不完整",
         "登録が不完全です",
         "등록이 불완전합니다",
-    ]),
-    ("cli.doctor.detail.not_enabled_by_installer", [
-        "not enabled by installer",
-        "安装程序未启用此项",
-        "安裝程式未啟用此項",
-        "インストーラーによって有効化されていません",
-        "설치 관리자가 이 항목을 켜지 않았습니다",
     ]),
     ("cli.doctor.detail.not_installed", ["not installed", "未安装", "未安裝", "未インストール", "설치되지 않음"]),
     ("cli.doctor.detail.path_exposes_dlls", [
@@ -522,13 +501,6 @@ pub(super) static MESSAGES: &[(&str, [&str; Language::ALL.len()])] = &[
         "PATH 中的執行階段目錄會公開隨附的 DLL",
         "ランタイムのフォルダーが PATH に含まれ、同梱の DLL が参照可能です",
         "PATH에 런타임 폴더가 있어 함께 제공되는 DLL이 노출됩니다",
-    ]),
-    ("cli.doctor.detail.path_unavailable", [
-        "machine PATH is unavailable",
-        "无法读取系统 PATH",
-        "無法讀取系統 PATH",
-        "システムの PATH を取得できません",
-        "시스템 PATH를 읽을 수 없습니다",
     ]),
     ("cli.doctor.detail.presenter_failed", [
         "notification component failed to initialize: {error}",

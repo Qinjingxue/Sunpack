@@ -41,7 +41,7 @@ SunPack は Windows 10 バージョン 1709 以降と Windows 11 に対応しま
 
 1. [GitHub Releases](https://github.com/Qinjingxue/Sunpack/releases/latest) から `sunpack-windows-<arch>-<version>-setup.exe` を取得します。Intel/AMD の 64 ビット版 Windows には `x64`、Windows on ARM には `arm64` を選びます。
 2. インストーラーを実行し、UAC の確認を承認します。既定のインストール先は `C:\Program Files\SunPack` です。Watch Broker サービスのインストールには管理者権限が必要です。
-3. 必要に応じて、システムの `PATH` への追加、エクスプローラーの右クリックメニューへの登録、Windows サインイン時の Watch 起動を選びます。PATH に追加した場合は PowerShell を開き直します。
+3. 必要に応じて、ユーザー `PATH` への SunPack の `bin` フォルダーの追加、エクスプローラーの右クリックメニューへの登録、Windows サインイン時の Watch 起動を選びます。インストール後も「設定 → 環境変数」で追加・削除できます。変更後は PowerShell を開き直してください。
 
 WinGet でインストールするには、次のコマンドを実行します。
 

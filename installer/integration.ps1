@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('RegisterToast', 'EnableContextMenu', 'DisableContextMenu', 'EnableStartup',
-        'DisableStartup', 'StartDaemon', 'UninstallToast', 'RemoveGuiPreferences', 'GetContextMenuState')]
+        'DisableStartup', 'StartDaemon', 'UninstallToast', 'RemoveGuiPreferences', 'GetShellUserSid')]
     [string]$Action,
     [switch]$ShellUser,
     [switch]$MigrateContextMenu
@@ -129,23 +129,31 @@ public static class SunPackSetupShell {
         }
     }
 
-    public static int Run(string executable, string arguments, string directory) {
+    static IntPtr OpenDesktopToken() {
         IntPtr window = GetShellWindow();
         if (window == IntPtr.Zero) throw new InvalidOperationException("The interactive Windows shell is unavailable.");
         uint pid;
         if (GetWindowThreadProcessId(window, out pid) == 0) throw new Win32Exception();
-        EnablePrivilege("SeImpersonatePrivilege");
-
-        IntPtr shellToken;
         try {
-            shellToken = OpenShellToken(pid);
+            return OpenShellToken(pid);
         } catch (Win32Exception error) {
             if (error.NativeErrorCode != 5) throw; // ERROR_ACCESS_DENIED
             // Over-the-shoulder elevation can put Explorer and Setup under different accounts.
             EnablePrivilege("SeDebugPrivilege");
-            shellToken = OpenShellToken(pid);
+            return OpenShellToken(pid);
         }
+    }
 
+    public static string UserSid() {
+        IntPtr token = OpenDesktopToken();
+        try {
+            using (var identity = new WindowsIdentity(token)) return identity.User.Value;
+        } finally { CloseHandle(token); }
+    }
+
+    public static int Run(string executable, string arguments, string directory) {
+        EnablePrivilege("SeImpersonatePrivilege");
+        IntPtr shellToken = OpenDesktopToken();
         IntPtr primaryToken = IntPtr.Zero;
         ProcessInfo child;
         try {
@@ -171,17 +179,9 @@ public static class SunPackSetupShell {
     }
 }
 '@
-    if ($UserAction -eq 'GetContextMenuState') {
-        $system = [Environment]::SystemDirectory
-        $reg = Join-Path $system 'reg.exe'
-        foreach ($key in $contextMenuRoots) {
-            $code = [SunPackSetupShell]::Run($reg, ('query "HKCU\Software\Classes\{0}"' -f $key), $system)
-            if ($code -eq 0 -or ($MigrateContextMenu -and (Test-Path -LiteralPath "HKLM:\Software\Classes\$key"))) {
-                return 0
-            }
-            if ($code -ne 1) { return $code }
-        }
-        return 10
+    if ($UserAction -eq 'GetShellUserSid') {
+        [Console]::WriteLine([SunPackSetupShell]::UserSid())
+        return 0
     }
     $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1} -ShellUser' -f $PSCommandPath, $UserAction

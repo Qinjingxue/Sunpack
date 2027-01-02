@@ -74,8 +74,8 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<Inspection>, language: Lan
         checks.push(checked("data_dir", data_directory()));
         checks.push(checked("broker_service", broker_service(root, language)));
         checks.push(
-            machine_path(root, language)
-                .unwrap_or_else(|error| check("machine_path", "fail", error.to_string())),
+            user_path(root, language)
+                .unwrap_or_else(|error| check("user_path", "fail", error.to_string())),
         );
         checks.push(
             context_menu(root, language)
@@ -207,50 +207,23 @@ fn toast(cwd: &Path, language: Language) -> io::Result<String> {
     Ok(String::new())
 }
 
-fn machine_path(root: &Path, language: Language) -> io::Result<Check> {
-    match windows::registry_dword(
-        HKEY_LOCAL_MACHINE,
-        r"Software\SunPack",
-        "PathAddedByInstaller",
-    )? {
-        None => return Ok(check("machine_path", "skip", language.text("cli.doctor.detail.not_enabled_by_installer"))),
-        Some(1) => {}
-        Some(value) => {
-            return Ok(check(
-                "machine_path",
-                "fail",
-                language.translate("cli.doctor.detail.install_marker_invalid", &[("value", &value.to_string())]),
-            ))
-        }
-    }
-    let path = windows::registry_text(
-        HKEY_LOCAL_MACHINE,
-        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        "Path",
-    )?
-    .ok_or_else(|| io::Error::other(language.text("cli.doctor.detail.path_unavailable")))?;
+fn user_path(root: &Path, language: Language) -> io::Result<Check> {
+    let path = windows::registry_text(HKEY_CURRENT_USER, "Environment", "Path")?.unwrap_or_default();
     let launcher = root.join("bin");
     let root_key = normalized_path(&root.to_string_lossy());
     let launcher_key = normalized_path(&launcher.to_string_lossy());
     let mut found = false;
     for entry in path.split(';').map(normalized_path) {
         if entry == root_key {
-            return Ok(check(
-                "machine_path",
-                "fail",
-                language.text("cli.doctor.detail.path_exposes_dlls"),
-            ));
+            return Ok(check("user_path", "fail", language.text("cli.doctor.detail.path_exposes_dlls")));
         }
         found |= entry == launcher_key;
     }
     if !found {
-        return Ok(check(
-            "machine_path",
-            "fail",
-            language.text("cli.doctor.detail.install_marker_missing_launcher"),
-        ));
+        return Ok(check("user_path", "skip", language.text("cli.doctor.detail.disabled")));
     }
-    Ok(check("machine_path", "ok", launcher.display().to_string()))
+    required_file(&launcher.join("sunpack.exe"), language)?;
+    Ok(check("user_path", "ok", launcher.display().to_string()))
 }
 
 // Match the three entry points published by gui/src/context_menu.cpp.

@@ -59,7 +59,7 @@ void update_tags(TagCollection& tags,const std::string& id,const std::string& or
 // Keep host messages outside Core UI's startup/render message range.
 constexpr UINT Dispatch = WM_APP + 0x401, Update = WM_APP + 0x402, DateResult = WM_APP + 0x403, TaskRange = WM_APP + 0x404;
 constexpr unsigned Config = 1, Passwords = 2, Roots = 4, Log = 8, Startup = 16, ContextMenu = 32;
-constexpr unsigned Runtime = 64;
+constexpr unsigned Runtime = 64, UserPath = 128;
 using Clock=std::chrono::steady_clock;
 using motion::VisualBatch;
 struct ReadRetry {
@@ -548,7 +548,8 @@ void Application::apply_pending() {
             // pane or a configuration/password page with unchanged sources.
             if(apply_tasks) find_->Refresh("task");
             if(!password_snapshot.is_null()) find_->Refresh("password");
-            if(patch.contains("startupEnabled") || patch.contains("themeChoice") || patch.contains("contextMenuEnabled")) find_->Refresh("config");
+            if(patch.contains("startupEnabled") || patch.contains("themeChoice") ||
+               patch.contains("contextMenuEnabled") || patch.contains("userPathEnabled")) find_->Refresh("config");
         }
     }
 }
@@ -577,7 +578,7 @@ void Application::navigate(const std::string& tab) {
     // schedules layout. Avoid forcing an extra full-tree layout on every switch.
     motion::select(window_,"navIndicator",tab=="tasks"?"tabTasks":tab=="config"?"tabConfig":tab=="roots"?"tabRoots":"tabPasswords");
     if(tab=="tasks") { changed(Log); schedule_task_range(); }
-    if(tab=="config") changed(ContextMenu);
+    if(tab=="config") changed(ContextMenu|UserPath);
 }
 void Application::sync_toggles() {
     auto drafts=page_value(page_,"toggleDrafts");
@@ -985,6 +986,8 @@ void Application::handle_command(const std::string& op, Json& p) {
         command=TaskPage{p.at("window").get<std::vector<std::string>>(),p.value("cursor",std::string())};
     } else if(op=="contextMenu") {
         command=p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable;
+    } else if(op=="userPath") {
+        command=p.at("enabled").get<bool>()?UserPathAction::Add:UserPathAction::Remove;
     } else if(op=="cli") {
         auto action=p.value("action",std::string());
         if(action=="enable" || action=="disable") command=CliArgs{L"watch",wide(action)};
@@ -1091,7 +1094,9 @@ LRESULT CALLBACK Application::subclass(HWND hwnd,UINT message,WPARAM wparam,LPAR
             if(page_value(self->page_,"ready")==true) self->reveal();
             return 0;
         }
-        if(message==WM_ACTIVATE && LOWORD(wparam)!=WA_INACTIVE) { self->changed(Startup|ContextMenu); SetEvent(self->service_refresh_); }
+        if(message==WM_ACTIVATE && LOWORD(wparam)!=WA_INACTIVE) { self->changed(Startup|ContextMenu|UserPath); SetEvent(self->service_refresh_); }
+        if(message==WM_SETTINGCHANGE && lparam && !_wcsicmp(reinterpret_cast<const wchar_t*>(lparam),L"Environment"))
+            self->changed(UserPath);
         if(message==WM_SETTINGCHANGE && page_value(self->page_,"theme")=="system") apply_theme(self->page_,system_theme(),self->hwnd_);
     } catch(const std::exception& e) {
         self->action_error(self->localized_error(e));
@@ -1248,7 +1253,7 @@ void Application::work() {
         PasswordHistorySpans password_spans;
         bool config_read=false,passwords_read=false,roots_read=false;
         bool first_update=true;
-        std::optional<bool> startup,context_menu;
+        std::optional<bool> startup,context_menu,path_enabled;
         // Retry only after an observed publication race; no history cache.
         bool task_query_pending=true;
         std::vector<std::string> task_window{""};
@@ -1275,6 +1280,7 @@ void Application::work() {
             bool language_changed=first_update;
             bool task_page_requested=false;
             bool refresh_context_menu=false;
+            auto path_action=UserPathAction::Query;
             std::optional<SaveAck> ack;
             Json patch;
             ConfigSnapshot settings;
@@ -1391,6 +1397,11 @@ void Application::work() {
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
                         change_context_menu(options_.cli,*action,*action==ContextMenuAction::Enable
                             ?startup_language(dir):std::string{});
+                    } else if(auto* action=std::get_if<UserPathAction>(&command)) {
+                        patch["userPathBusy"]=false;
+                        if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
+                        path_action=*action;
+                        flags|=UserPath;
                     } else {
                         patch["cliBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
@@ -1571,6 +1582,17 @@ void Application::work() {
                 catch(const std::exception& e) { errors["contextMenu"]=Diagnostic::from(e); }
                 if(context_menu!=enabled) patch["contextMenuEnabled"]=enabled;
                 context_menu=enabled;
+            }
+            if(options_.allow_cli && (first_update || flags&UserPath)) {
+                try {
+                    auto enabled=user_path(options_.cli.executable,path_action);
+                    if(path_enabled!=enabled) patch["userPathEnabled"]=enabled?Json(*enabled):Json(nullptr);
+                    path_enabled=enabled;
+                    errors.erase("userPath");
+                } catch(const std::exception& e) {
+                    if(path_action==UserPathAction::Query) errors["userPath"]=Diagnostic::from(e);
+                    else patch["actionError"]=Diagnostic::from(e).display(language);
+                }
             }
             if(language_changed || errors!=reported_errors) {
                 auto& displayed=patch["errors"]=Json::object();

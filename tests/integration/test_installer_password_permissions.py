@@ -19,16 +19,17 @@ def test_installer_applies_upgrade_policy_before_replacing_application(tmp_path,
     uninstall_key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{9E8C73E5-C540-4E68-93E0-1FBAAFB89713}_is1"
     routines = []
     for name in (
-        "NormalizePathEntry", "PopPathEntry", "PathContains", "InstallerOwnsMachinePath",
-        "PathWithoutEntry", "AddMachinePath", "RemoveMachinePath",
+        "NormalizePathEntry", "PopPathEntry", "PathContains",
+        "RegGetValueW", "WritePath", "AddUserPath", "RemovePathEntries", "RemoveSunPackPaths",
         "PowerShellSingleQuotedString", "InstalledVersion",
         "RemoveDataDirectory", "ExistingApplicationDirectory",
         "ExistingLauncherPath", "IsDaemonRunning", "RestoreDaemonAfterUpgrade",
         "UpgradeConfigurationFields", "PrepareToInstall",
     ):
-        match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", source, re.M | re.S)
+        match = re.search(rf"^(?:function|procedure) {name}\b.*?(?:^end;|external '[^']+';)", source, re.M | re.S)
         assert match is not None, name
-        routines.append(match.group().replace("HKLM64", "HKCU").replace("HKLM", "HKCU").replace(uninstall_key, registry_key)
+        routines.append(match.group().replace("HKLM64", "HKCU").replace("HKLM", "HKCU").replace("HKU", "HKCU")
+                        .replace(uninstall_key, registry_key)
                         .replace(r"{commonappdata}\SunPack", r"{param:Data}")
                         .replace("sunpack.exe", "sunpack.cmd"))
     default_files = [line.replace("{#SourceDir}", str(repo_root))
@@ -64,11 +65,12 @@ PrepareRuntimeRunning=Runtime still running
 PrepareBrokerRemoveFailed=Broker still running
 PrepareOldFilesRemoveFailed=Cannot remove old files
 PrepareDataUpgradeFailed=Cannot upgrade configuration
-TaskAddToPathFailed=Cannot update PATH
+TaskUpdatePathFailed=Cannot update PATH
 [Code]
 const
   SunPackRegistryKey = '{registry_key}\\integration';
-  EnvironmentRegistryKey = '{registry_key}\\environment';
+  EnvironmentRegistryKey = '{registry_key}\\machine';
+  DesktopUser = '{registry_key}';
   PathMarkerName = 'PathAddedByInstaller';
 var
   StopStage: Integer;
@@ -79,8 +81,12 @@ var
 procedure ApplyStartupTaskDefault;
 begin
 end;
-procedure ApplyContextMenuTaskDefault;
+procedure ApplyShellTaskDefaults;
 begin
+end;
+function ResolveDesktopUser: Boolean;
+begin
+  Result := True;
 end;
 function RunInstallerIntegration(const Action: string; var ResultCode: Integer): Boolean;
 begin
@@ -106,7 +112,7 @@ begin
     if StopStage <> 2 then RaiseException('Installed before runtime/broker stop');
     RestoreDaemonAfterUpgrade;
     if ExpandConstant('{{param:AddPath|1}}') = '1' then
-      if not AddMachinePath then RaiseException('Cannot add PATH');
+      if not AddUserPath then RaiseException('Cannot add PATH');
     if InitializeLanguageOnInstall then
       SaveStringToFile(ExpandConstant('{{param:Fixture}}\\completed'), 'initialize language', False)
     else
@@ -162,11 +168,16 @@ end;
             }), encoding="utf-8")
             originals = {str(p.relative_to(fixture)): p.read_bytes()
                          for p in fixture.rglob("*") if p.is_file()}
-            initial_path = f"C:\\unrelated;{installed};{installed / 'bin'}"
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + r"\environment") as key:
-                winreg.SetValueEx(key, "Path", 0, winreg.REG_EXPAND_SZ, initial_path)
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + r"\integration") as key:
-                winreg.SetValueEx(key, "PathAddedByInstaller", 0, winreg.REG_DWORD, 1)
+            # A moved installation can leave both kinds of registration, even without a marker.
+            keep = f"%SystemRoot%\\System32;;{installed}\\bin-other"
+            machine = f"{keep};{installed};{installed / 'bin'}"
+            user = f' "{installed}\\BIN/" ;{keep};{app / "bin"}'
+            for suffix, value, kind in ((r"\machine", machine, winreg.REG_SZ), (r"\Environment", user, winreg.REG_EXPAND_SZ)):
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + suffix) as key:
+                    winreg.SetValueEx(key, "Path", 0, kind, value)
+            if index == 0:
+                with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + r"\integration") as key:
+                    winreg.SetValueEx(key, "PathAddedByInstaller", 0, winreg.REG_DWORD, 1)
             with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key) as key:
                 winreg.SetValueEx(key, "InstallLocation", 0, winreg.REG_SZ, str(installed))
                 if version is None:
@@ -224,11 +235,12 @@ end;
                         assert (data / name).read_bytes() == (repo_root / name).read_bytes()
                     assert not (custom / "state.snapshot").exists()
                     assert (custom / "unrelated.txt").read_bytes() == b"user owned"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key + r"\environment") as key:
-                expected = initial_path if failure else f"C:\\unrelated;{app / 'bin'}"
-                assert winreg.QueryValueEx(key, "Path")[0] == expected
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key + r"\machine") as key:
+                assert winreg.QueryValueEx(key, "Path") == (machine if failure else keep, winreg.REG_SZ)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key + r"\Environment") as key:
+                assert winreg.QueryValueEx(key, "Path") == (user if failure else f"{keep};{app / 'bin'}", winreg.REG_EXPAND_SZ)
     finally:
-        for suffix in (r"\environment", r"\integration"):
+        for suffix in (r"\machine", r"\Environment", r"\integration"):
             try:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry_key + suffix)
             except FileNotFoundError:
