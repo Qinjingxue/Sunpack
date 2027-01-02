@@ -727,7 +727,14 @@ void config_edits(Application& app,const fs::path& dir) {
     menu_click("menu-PromptPassword");
     assert(registry_missing(file_root) && registry_missing(file_class));
     click(app,"contextMenuFolder");
-    assert(window(app).Root()->FindById("menu-WatchFolder"));
+    // Check the newly mounted card before the next event turn can restyle it.
+    auto* watch=window(app).Root()->FindById("menu-WatchFolder");
+    auto* reference=window(app).Root()->FindById("themeSetting");
+    assert(watch && watch->Parent() && reference);
+    auto* card=watch->Parent();
+    gui_test::same_color(card->bgColor,reference->bgColor);
+    gui_test::same_color(card->css.borderColor,reference->css.borderColor);
+    assert(card->Children().front()->rect.right<watch->rect.left);
     screenshot(app.window(),L"context-menu-folder.png");
     click(app,"contextMenuBackground");
     menu_click("menu-DirectExtract");

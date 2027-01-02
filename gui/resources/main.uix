@@ -1371,7 +1371,7 @@ export default {
           <button id="contextMenuToggle" :enabled="canEditMenu" @click="send('contextMenu',{enabled:!contextMenuEnabled})">{{ contextMenuEnabled?texts.contextMenuOff:texts.contextMenuOn }}</button>
         </div>
         <ScrollView id="contextMenuScroll"><div id="contextMenuItems" class="column">
-          <div v-for="item in contextMenuItems" :key="item.bit" class="card settings-row">
+          <div v-for="item in contextMenuItems" :key="item.bit" class="card settings-row" :class="appearance">
             <div class="setting-copy"><label class="setting-title">{{ item.label }}</label></div>
             <toggle :id="'menu-'+item.id" :enabled="canEditMenu" :checked="!!(contextMenuState &amp; item.bit)" @change="v=>setMenuItem(item.bit,v)"/>
           </div>
