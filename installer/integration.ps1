@@ -1,10 +1,9 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('RegisterToast', 'EnableContextMenu', 'DisableContextMenu', 'EnableStartup',
+    [ValidateSet('RegisterToast', 'InstallContextMenu', 'EnableContextMenu', 'DisableContextMenu', 'UninstallContextMenu', 'EnableStartup',
         'DisableStartup', 'StartDaemon', 'UninstallToast', 'RemoveGuiPreferences', 'GetShellUserSid')]
     [string]$Action,
-    [switch]$ShellUser,
-    [switch]$MigrateContextMenu
+    [switch]$ShellUser
 )
 
 Set-StrictMode -Version Latest
@@ -21,7 +20,7 @@ function Remove-Registration([string]$Path) {
     if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
 }
 
-function Remove-LegacyContextMenu([string]$Hive) {
+function Remove-ContextMenu([string]$Hive) {
     foreach ($key in ($contextMenuRoots + @(
         'SunPack.FolderContextMenu', 'SunPack.BackgroundContextMenu', 'SunPack.FileContextMenu'
     ))) {
@@ -31,13 +30,6 @@ function Remove-LegacyContextMenu([string]$Hive) {
 
 function Invoke-ContextMenu([string]$Mode) {
     $gui = Join-Path $app 'SunPackGUI.exe'
-    if ($Mode -eq 'enable' -and $MigrateContextMenu) {
-        if (-not (Test-Path -LiteralPath $gui -PathType Leaf) -or
-            -not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-            throw 'SunPack context menu executables are missing.'
-        }
-        Remove-LegacyContextMenu 'HKCU:'
-    }
     $process = Start-Process -FilePath $gui -ArgumentList '--context-menu', $Mode -WorkingDirectory $app -WindowStyle Hidden -Wait -PassThru
     try { return $process.ExitCode }
     finally { $process.Dispose() }
@@ -185,7 +177,6 @@ public static class SunPackSetupShell {
     }
     $powershell = Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action {1} -ShellUser' -f $PSCommandPath, $UserAction
-    if ($MigrateContextMenu) { $arguments += ' -MigrateContextMenu' }
     return [SunPackSetupShell]::Run($powershell, $arguments, $app)
 }
 
@@ -197,8 +188,8 @@ if (-not $ShellUser) {
         Set-Item -LiteralPath $server -Value ('"{0}" --toast-activated' -f $launcher)
         Set-ItemProperty -LiteralPath $server -Name 'ServerExecutable' -Value $launcher
     }
-    if ($Action -in @('EnableContextMenu', 'DisableContextMenu')) {
-        Remove-LegacyContextMenu 'HKLM:'
+    if ($Action -in @('InstallContextMenu', 'EnableContextMenu', 'DisableContextMenu', 'UninstallContextMenu')) {
+        Remove-ContextMenu 'HKLM:'
     }
     if ($Action -eq 'UninstallToast') {
         try { Remove-Registration $toastClass }
@@ -220,8 +211,11 @@ switch ($Action) {
         $null = New-ItemProperty -LiteralPath $toastAppId -Name 'IconBackgroundColor' -Value 'FF0078D4' -PropertyType String -Force
         $null = New-ItemProperty -LiteralPath $toastAppId -Name 'CustomActivator' -Value $toastClsid -PropertyType String -Force
     }
+    'InstallContextMenu' { exit (Invoke-ContextMenu 'install') }
     'EnableContextMenu' { exit (Invoke-ContextMenu 'enable') }
     'DisableContextMenu' { exit (Invoke-ContextMenu 'disable') }
+    # Uninstall must also work with a missing GUI binary or damaged preferences.
+    'UninstallContextMenu' { Remove-ContextMenu 'HKCU:' }
     'EnableStartup' { Invoke-Launcher @('daemon', 'startup', 'enable') }
     'DisableStartup' { Invoke-Launcher @('daemon', 'startup', 'disable') }
     'StartDaemon' { Invoke-Launcher @('daemon', 'start') }

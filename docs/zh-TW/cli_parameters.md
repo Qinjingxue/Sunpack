@@ -284,7 +284,7 @@ sunpack.exe version
 
 ## Windows 右鍵選單
 
-可在 SunPack GUI 設定中管理目前使用者的檔案總管右鍵選單，也可在程式目錄中執行以下任一命令。
+在 SunPack GUI 左側選擇「右鍵選單」，分別設定檔案、資料夾和目錄背景的選單項目。關閉某頁的所有選項後，檔案總管會移除對應的 sunpack 入口。總開關會保留各項選擇，也可在程式目錄中用下列命令切換。
 
 ```powershell
 .\SunPackGUI.exe --context-menu enable

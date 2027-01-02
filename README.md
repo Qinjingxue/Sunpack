@@ -57,7 +57,7 @@ Download the latest `sunpack-windows-<arch>-<version>-setup.exe` from [GitHub Re
 2. Run the installer and accept the UAC elevation prompt. It installs to `C:\Program Files\SunPack` by default; installing the Watch Broker service requires administrator privileges.
 3. Choose the optional items in the setup wizard as needed:
    - Add SunPack’s `bin` folder to your user `PATH`. You can add or remove it later in **Settings → Environment variable**. Reopen PowerShell after making changes.
-   - Register the Explorer context menu for folders and folder backgrounds.
+   - Add the Explorer context menu. Use **Context menu** in the GUI to choose items for files, folders and folder backgrounds.
    - Start SunPack Watch with Windows (disabled by default).
 
 To install with WinGet, run:

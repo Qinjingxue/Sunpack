@@ -75,6 +75,7 @@ def test_uninstall_removes_only_gui_preferences(tmp_path, repo_root):
             winreg.SetValueEx(key, "Keep", 0, winreg.REG_DWORD, 1)
         with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path + "\\GUI") as key:
             winreg.SetValueEx(key, "Theme", 0, winreg.REG_DWORD, 2)
+            winreg.SetValueEx(key, "ContextMenu", 0, winreg.REG_DWORD, 3)
         command = [POWERSHELL, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                    "-File", str(helper), "-Action", "RemoveGuiPreferences", "-ShellUser"]
         for _ in range(2):  # Already absent preferences must not fail uninstall.

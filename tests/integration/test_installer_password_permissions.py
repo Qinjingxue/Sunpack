@@ -24,7 +24,7 @@ def test_installer_applies_upgrade_policy_before_replacing_application(tmp_path,
         "PowerShellSingleQuotedString", "InstalledVersion",
         "RemoveDataDirectory", "ExistingApplicationDirectory",
         "ExistingLauncherPath", "IsDaemonRunning", "RestoreDaemonAfterUpgrade",
-        "HasExplicitTaskSelection", "ApplyShellTaskDefaults", "ShouldSkipPage",
+        "HasExplicitTaskSelection", "HasContextMenu", "ApplyShellTaskDefaults", "ShouldSkipPage", "ApplySelectedContextMenuState",
         "UpgradeConfigurationFields", "PrepareToInstall",
     ):
         match = re.search(rf"^(?:function|procedure) {name}\b.*?(?:^end;|external '[^']+';)", source, re.M | re.S)
@@ -71,6 +71,8 @@ PrepareBrokerRemoveFailed=Broker still running
 PrepareOldFilesRemoveFailed=Cannot remove old files
 PrepareDataUpgradeFailed=Cannot upgrade configuration
 TaskUpdatePathFailed=Cannot update PATH
+TaskContextMenuFailed=Cannot register the menu
+TaskContextMenuRemoveFailed=Cannot remove the menu
 [Code]
 const
   SunPackRegistryKey = '{registry_key}\\integration';
@@ -81,14 +83,10 @@ const
   PathMarkerName = 'PathAddedByInstaller';
 var
   StopStage: Integer;
-  ShellTaskDefaultsApplied, MigrateLegacyContextMenu: Boolean;
+  ShellTaskDefaultsApplied, RestoreContextMenu: Boolean;
   DaemonStateCaptured: Boolean;
   RestartDaemon: Boolean;
   InitializeLanguageOnInstall, UpgradePrepared: Boolean;
-function HasContextMenu(const Surface: string): Boolean;
-begin
-  Result := False;
-end;
 function ResolveDesktopUser: Boolean;
 begin
   Result := True;
@@ -96,7 +94,9 @@ end;
 function RunInstallerIntegration(const Action: string; var ResultCode: Integer): Boolean;
 begin
   ResultCode := 0;
-  Result := SaveStringToFile(ExpandConstant('{{param:Fixture}}\\watch-action'), Action, True);
+  if Pos('ContextMenu', Action) > 0 then
+    Result := SaveStringToFile(ExpandConstant('{{param:Fixture}}\\menu-action'), Action, True)
+  else Result := SaveStringToFile(ExpandConstant('{{param:Fixture}}\\watch-action'), Action, True);
 end;
 function StopExistingProcessesAndWait: Boolean;
 begin
@@ -117,12 +117,14 @@ begin
   if WizardIsTaskSelected('addtopath') <> (ExpandConstant('{{param:ExpectPath|1}}') = '1') then
     RaiseException('Unexpected PATH default on entry');
   if ExpandConstant('{{param:UncheckPath|0}}') = '1' then WizardSelectTasks('!addtopath');
+  if ExpandConstant('{{param:SelectMenu|0}}') = '1' then WizardSelectTasks('contextmenu');
 end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
     if StopStage <> 2 then RaiseException('Installed before runtime/broker stop');
+    ApplySelectedContextMenuState;
     RestoreDaemonAfterUpgrade;
     if WizardIsTaskSelected('addtopath') then
       if not AddUserPath then RaiseException('Cannot add PATH');
@@ -145,6 +147,7 @@ end;
     ], capture_output=True, text=True)
     assert result.returncode == 0, log.read_text(encoding="utf-8-sig", errors="replace")
     assert (fresh / "completed").read_text() == "initialize language"
+    assert (fresh / "menu-action").read_text() == "InstallContextMenu"
 
     cases = [("v1.2.5", False, False), ("v1.2.6", True, False),
              ("v1.3.5-2-gabcdef0", True, False), ("1.4.0", True, False),
@@ -186,7 +189,12 @@ end;
             machine = keep if index in (1, 2) else f"{keep};{installed};{installed / 'bin'}"
             user = keep if index in (0, 2) else f' "{installed}\\BIN/" ;{keep};{app / "bin"}'
             # System only, user only, neither, then both with manual or explicit deselection.
-            selection = {3: ["/UncheckPath=1"], 4: ["/TASKS=contextmenu"]}.get(index, [])
+            selection = {1: ["/MERGETASKS=addtopath"], 2: ["/MERGETASKS=contextmenu"],
+                         3: ["/UncheckPath=1", "/SelectMenu=1"], 4: ["/TASKS=contextmenu"]}.get(index, [])
+            # Enabled but empty, off with retained choices, custom, off then added.
+            menu_state = (1, 2, 3, 0)[index % 4]
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + r"\Software\SunPack\GUI") as key:
+                winreg.SetValueEx(key, "ContextMenu", 0, winreg.REG_DWORD, menu_state)
             default_path = index not in (2, 4)
             for suffix, value, kind in ((r"\machine", machine, winreg.REG_SZ), (r"\Environment", user, winreg.REG_EXPAND_SZ)):
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + suffix) as key:
@@ -218,6 +226,9 @@ end;
             else:
                 assert result.returncode == 0, log.read_text(encoding="utf-8-sig", errors="replace")
                 assert (fixture / "completed").read_text() == ("ok" if migrate else "initialize language")
+                expected_menu = "InstallContextMenu" if index in (2, 3, 4) else (
+                    "EnableContextMenu" if menu_state & 1 else "DisableContextMenu")
+                assert (fixture / "menu-action").read_text() == expected_menu
                 action = fixture / "watch-action"
                 expected_action = "StartDaemon" if status and status["running"] else None
                 assert (action.read_text() if action.exists() else None) == expected_action
@@ -257,7 +268,8 @@ end;
                 expected = f"{keep};{app / 'bin'}" if default_path and index != 3 else keep
                 assert winreg.QueryValueEx(key, "Path") == (user if failure else expected, winreg.REG_EXPAND_SZ)
     finally:
-        for suffix in (r"\machine", r"\Environment", r"\integration"):
+        for suffix in (r"\machine", r"\Environment", r"\integration", r"\Software\SunPack\GUI",
+                       r"\Software\SunPack", r"\Software"):
             try:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry_key + suffix)
             except FileNotFoundError:

@@ -109,6 +109,7 @@ void settings_action_contract(const wchar_t* layout) {
     assert(page);
     ui_page_set_bool(page,"cliAllowed",true);
     ui_page_set_text(page,"tab",L"config");
+    ui_page_set_json(page,"contextMenuState","0");
     auto handle=ui_page_root(page);
     auto* root=ui::GetContext().handles.LookupRaw(handle);
     assert(root);
@@ -120,6 +121,7 @@ void settings_action_contract(const wchar_t* layout) {
     ui_page_set_bool(page,"userPathEnabled",false);
 
     startup->onClick();
+    ui_page_set_text(page,"tab",L"contextMenu");
     assert(menu->enabled);
     menu->onClick();
     assert(!menu->enabled && path->enabled);
@@ -702,11 +704,37 @@ void config_edits(Application& app,const fs::path& dir) {
         pump([&]{return state(app.page(),"language")==language;},"Switch interface language");
     };
     const std::wstring menu_path=L"Software\\Classes\\SunPack.FolderContextMenu\\shell\\DirectExtract";
+    const std::wstring file_root=L"Software\\Classes\\*\\shell\\SunPack";
+    const std::wstring file_class=L"Software\\Classes\\SunPack.FileContextMenu";
+    const auto menu_click=[&](const char* id) {
+        const auto previous=state(app.page(),"contextMenuState");
+        click(app,id);
+        pump([&]{return state(app.page(),"contextMenuState")!=previous && !state(app.page(),"contextMenuBusy").get<bool>();},id);
+        assert(state(app.page(),"actionError")=="");
+    };
+    navigate(app,"tabContextMenu","contextMenu");
+    assert(!state(app.page(),"contextMenuEnabled").get<bool>());
+    menu_click("contextMenuToggle");
+    const auto file_tab=rect(app,"contextMenuFile"),folder_tab=rect(app,"contextMenuFolder");
+    const auto background_tab=rect(app,"contextMenuBackground"),master=rect(app,"contextMenuToggle");
+    assert(file_tab.right<folder_tab.left && folder_tab.right<background_tab.left && background_tab.right<master.left);
+    const auto tab_gap=background_tab.left-folder_tab.right;
+    assert(std::abs(master.top-file_tab.top)<1 && std::abs(master.left-background_tab.right-tab_gap)<1);
+    assert(!window(app).Root()->FindById("menu-WatchFolder"));
+    screenshot(app.window(),L"context-menu.png");
+    menu_click("menu-DirectExtract");
+    assert(registry_missing(file_class+L"\\shell\\DirectExtract") && !registry_missing(file_root));
+    menu_click("menu-PromptPassword");
+    assert(registry_missing(file_root) && registry_missing(file_class));
+    click(app,"contextMenuFolder");
+    assert(window(app).Root()->FindById("menu-WatchFolder"));
+    screenshot(app.window(),L"context-menu-folder.png");
+    click(app,"contextMenuBackground");
+    menu_click("menu-DirectExtract");
+    const auto removed=L"Software\\Classes\\SunPack.BackgroundContextMenu\\shell\\DirectExtract";
+    assert(registry_missing(removed) && !registry_missing(menu_path));
+    navigate(app,"tabConfig","config");
     change_language(1,"en");
-    assert(!context_menu_enabled());
-    search_config(app,L"");
-    click(app,"contextMenuToggle");
-    pump([&]{return state(app.page(),"contextMenuEnabled")==true;},"Enable Explorer menu");
     assert(registry_string(menu_path,L"MUIVerb")==L"Extract files in this folder");
     // A single native round trip covers the save, renderer and shell bindings.
     // The model tests check the locale and shell strings for every language.
@@ -717,10 +745,28 @@ void config_edits(Application& app,const fs::path& dir) {
     change_language(1,"en");
     assert(state(app.page(),"contextMenuEnabled")==true);
     assert(registry_string(menu_path,L"MUIVerb")==L"Extract files in this folder");
-    search_config(app,L"");
-    click(app,"contextMenuToggle");
-    pump([&]{return state(app.page(),"contextMenuEnabled")==false;},"Disable Explorer menu");
-    assert(!context_menu_enabled());
+    navigate(app,"tabContextMenu","contextMenu");
+    assert(registry_missing(file_root) && registry_missing(removed));
+    menu_click("contextMenuToggle");
+    assert(registry_missing(menu_path));
+    click(app,"contextMenuFile");
+    menu_click("menu-PromptPassword");
+    assert(registry_missing(file_root) && registry_missing(file_class));
+    menu_click("contextMenuToggle");
+    assert(registry_string(file_root,L"ExtendedSubCommandsKey")==L"SunPack.FileContextMenu");
+    assert(!registry_missing(file_class+L"\\shell\\PromptPassword") && registry_missing(file_class+L"\\shell\\DirectExtract"));
+    assert(registry_missing(removed));
+    // A rejected registry operation must revert the native toggle too.
+    const auto saved=context_menu_state();
+    assert(RegSetKeyValueW(HKEY_CURRENT_USER,GuiPreferencesKey,L"ContextMenu",REG_SZ,L"x",4)==ERROR_SUCCESS);
+    click(app,"menu-DirectExtract");
+    pump([&]{return state(app.page(),"actionError")!="" && !state(app.page(),"contextMenuBusy").get<bool>();},"Reject menu edit");
+    auto* toggle=dynamic_cast<ui::ToggleWidget*>(window(app).Root()->FindById("menu-DirectExtract"));
+    assert(toggle && !toggle->On() && registry_missing(file_class+L"\\shell\\DirectExtract"));
+    save_gui_preference(L"ContextMenu",saved,"opChangeContextMenu");
+    menu_click("contextMenuToggle");
+    assert(!(context_menu_state() & ContextMenuMaster));
+    navigate(app,"tabConfig","config");
     assert(state(app.page(),"texts")["config"]=="Settings");
     auto& renderer=window(app).GetRenderer();
     auto layout=renderer.CreateTextLayout(L"Open setup 中文.zip",300,60,14);

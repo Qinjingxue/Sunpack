@@ -1,29 +1,51 @@
 #include "platform.hpp"
 #include "presentation.hpp"
-#include <shlobj.h>
 
 namespace spg {
 namespace {
 constexpr wchar_t classes[] = L"Software\\Classes\\";
+constexpr wchar_t preference[] = L"ContextMenu";
+enum Scope { Folder, Background, File };
 struct Menu {
+    Scope scope;
+    const char* title;
     const wchar_t* parent;
     const wchar_t* verbs;
     const wchar_t* target;
-    const char* extract_label;
-    const char* prompt_label;
-    const char* recursive_label;
-    bool directory;
 };
 // A drive or UNC root can end in a backslash. Appending \. keeps that
 // backslash away from the closing quote after Explorer expands the token.
 constexpr Menu menus[] = {
-    {L"Directory\\shell\\SunPack", L"SunPack.FolderContextMenu", L"%1\\.",
-        "shellExtractFolder", "shellPromptFolder", "shellRecursiveFolder", true},
-    {L"Directory\\Background\\shell\\SunPack", L"SunPack.BackgroundContextMenu", L"%V\\.",
-        "shellExtractBackground", "shellPromptBackground", "shellRecursiveBackground", true},
-    {L"*\\shell\\SunPack", L"SunPack.FileContextMenu", L"%1",
-        "shellExtractFile", "shellPromptFile", nullptr, false},
+    {File, "contextMenuFile", L"*\\shell\\SunPack", L"SunPack.FileContextMenu", L"%1"},
+    {Folder, "contextMenuFolder", L"Directory\\shell\\SunPack", L"SunPack.FolderContextMenu", L"%1\\."},
+    {Background, "contextMenuBackground", L"Directory\\Background\\shell\\SunPack", L"SunPack.BackgroundContextMenu", L"%V\\."},
 };
+
+// Bit 0 is the master switch. Each scope then has one byte of independent
+// selections, retained even when no Explorer keys are published.
+struct Verb {
+    DWORD flag;
+    const wchar_t* name;
+    const char* labels[3];
+    const wchar_t* suffix;
+    const wchar_t* file_suffix = nullptr;
+    const wchar_t* watch = nullptr;
+    constexpr DWORD bit(Scope scope) const { return flag << (1 + 8 * scope); }
+};
+constexpr Verb verbs[] = {
+    {1, L"DirectExtract", {"shellExtractFolder","shellExtractBackground","shellExtractFile"}, L" -pa", L" -d -pa"},
+    {2, L"PromptPassword", {"shellPromptFolder","shellPromptBackground","shellPromptFile"}, L" -a -pa", L" -a -d -pa"},
+    {4, L"RecursiveExtract", {"shellRecursiveFolder","shellRecursiveBackground"}, L" -R -pa"},
+    {8, L"WatchFolder", {"shellWatchFolder","shellWatchFolder"}, L"", nullptr, L"add "},
+    {16, L"WatchFolderRecursive", {"shellWatchRecursive","shellWatchRecursive"}, L" -R", nullptr, L"add "},
+    {32, L"UnwatchFolder", {"shellUnwatchFolder","shellUnwatchFolder"}, L"", nullptr, L"remove "},
+};
+constexpr DWORD scope_mask(Scope scope) {
+    DWORD mask = 0;
+    for (const auto& verb : verbs) if (verb.labels[scope]) mask |= verb.bit(scope);
+    return mask;
+}
+constexpr DWORD all_items = scope_mask(Folder) | scope_mask(Background) | scope_mask(File);
 
 bool missing(LSTATUS result) {
     return result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
@@ -57,74 +79,102 @@ struct MenuKey {
     }
 };
 
-void write_command(HKEY shell, const wchar_t* name, const std::wstring& label,
-    const std::wstring& icon, const std::wstring& command) {
-    MenuKey verb(shell, name);
-    MenuKey(verb.handle, L"command").set(nullptr, command);
-    verb.label(label, icon);
-}
-
-void write_menu_commands(const Menu& menu, const std::wstring& extract,
-    const std::wstring& watch, const std::wstring& icon, const std::string& language) {
-    const auto label = [&](const char* key) { return wide(tr(key,language)); };
-    const auto target = quote_arg(menu.target);
-    const auto command = extract + target + (menu.directory ? L" -o " + target : L" -d");
-    MenuKey shell(HKEY_CURRENT_USER, std::wstring(classes) + menu.verbs + L"\\shell");
-    write_command(shell.handle, L"DirectExtract", label(menu.extract_label), icon, command + L" -pa");
-    const auto prompt = menu.directory ? command + L" -a -pa" : extract + target + L" -a -d -pa";
-    write_command(shell.handle, L"PromptPassword", label(menu.prompt_label), icon, prompt);
-    if (!menu.directory) return;
-    write_command(shell.handle, L"RecursiveExtract", label(menu.recursive_label), icon, command + L" -R -pa");
-    write_command(shell.handle, L"WatchFolder", label("shellWatchFolder"), icon, watch + L"add " + target);
-    write_command(shell.handle, L"WatchFolderRecursive", label("shellWatchRecursive"), icon, watch + L"add " + target + L" -R");
-    write_command(shell.handle, L"UnwatchFolder", label("shellUnwatchFolder"), icon, watch + L"remove " + target);
-}
-
-bool delete_menu_tree(const wchar_t* path) {
+void delete_menu_tree(const std::wstring& path) {
     const auto result = RegDeleteTreeW(HKEY_CURRENT_USER, (std::wstring(classes) + path).c_str());
-    if (missing(result)) return false;
-    check_registry(result, "opChangeContextMenu");
-    return true;
-}
+    if (!missing(result)) check_registry(result, "opChangeContextMenu");
 }
 
-bool context_menu_enabled() {
-    // A surviving entry is enough to offer removal of a partial registration.
-    for (const auto& menu : menus) {
-        HKEY key{};
-        const auto result = RegOpenKeyExW(HKEY_CURRENT_USER, (std::wstring(classes) + menu.parent).c_str(),
-            0, KEY_QUERY_VALUE, &key);
-        if (result == ERROR_SUCCESS) { RegCloseKey(key); return true; }
-        if (!missing(result)) check_registry(result, "opReadContextMenu");
-    }
-    return false;
-}
-
-void change_context_menu(const CliCommand& cli, ContextMenuAction action, const std::string& language) {
-    MutexLock lock(L"Local\\SunPack.ContextMenu");
-    if (action == ContextMenuAction::Refresh && !context_menu_enabled()) return;
-    if (action == ContextMenuAction::Disable) {
-        bool changed = false;
-        for (const auto& menu : menus) changed |= delete_menu_tree(menu.parent);
-        for (const auto& menu : menus) changed |= delete_menu_tree(menu.verbs);
-        if (!changed) return;
-    } else {
+void publish(const CliCommand& cli, const std::string& language, DWORD state, DWORD update) {
+    const DWORD selected = state & ContextMenuMaster ? state & all_items : 0;
+    std::wstring icon, extract, watch;
+    if (selected & update) {
         std::error_code error;
         if (!fs::is_regular_file(cli.executable, error)) throw std::runtime_error("cliMissing");
         const auto icon_path = cli.app_root / L"sunpack.ico";
-        const auto icon = (fs::is_regular_file(icon_path, error) ? icon_path : cli.executable).wstring();
+        icon = (fs::is_regular_file(icon_path, error) ? icon_path : cli.executable).wstring();
         const auto launcher = quote_arg(cli.executable.wstring());
-        const auto extract = launcher + L" extract ";
-        const auto watch = quote_arg(executable_path().wstring()) + L" --cli " + launcher
+        extract = launcher + L" extract ";
+        watch = quote_arg(executable_path().wstring()) + L" --cli " + launcher
             + L" --app-root " + quote_arg(cli.app_root.wstring()) + L" --shell-watch ";
-        // Publish the Explorer parents after all their commands are ready.
-        for (const auto& menu : menus) write_menu_commands(menu, extract, watch, icon, language);
-        for (const auto& menu : menus) {
+    }
+    for (const auto& menu : menus) {
+        const DWORD mask = scope_mask(menu.scope);
+        if (!(mask & update)) continue;
+        if (!(mask & selected)) {
+            delete_menu_tree(menu.parent);
+            delete_menu_tree(menu.verbs);
+            continue;
+        }
+        const auto shell = std::wstring(menu.verbs) + L"\\shell\\";
+        const auto target = quote_arg(menu.target);
+        const auto base = extract + target + (menu.scope == File ? L"" : L" -o " + target);
+        for (const auto& verb : verbs) {
+            const DWORD bit = verb.bit(menu.scope);
+            if (!(bit & mask & update)) continue;
+            if (!(bit & selected)) {
+                delete_menu_tree(shell + verb.name);
+                continue;
+            }
+            const auto command = verb.watch ? watch + verb.watch + target + verb.suffix
+                : base + (menu.scope == File ? verb.file_suffix : verb.suffix);
+            MenuKey key(HKEY_CURRENT_USER, std::wstring(classes) + shell + verb.name);
+            MenuKey(key.handle, L"command").set(nullptr, command);
+            key.label(wide(tr(verb.labels[menu.scope],language)), icon);
+        }
+        // Publish the parent only after its commands exist.
+        if (selected & mask & update) {
             MenuKey parent(HKEY_CURRENT_USER, std::wstring(classes) + menu.parent);
             parent.set(L"ExtendedSubCommandsKey", menu.verbs);
             parent.label(L"sunpack", icon);
         }
     }
-    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+}
+}
+
+Json context_menu_scopes(const std::string& language) {
+    Json scopes = Json::array();
+    for (const auto& menu : menus) {
+        auto items = Json::array();
+        for (const auto& verb : verbs) if (const auto* label = verb.labels[menu.scope])
+            items.push_back({{"bit",verb.bit(menu.scope)},{"id",utf8(verb.name)},{"label",tr(label,language)}});
+        scopes.push_back({{"id",menu.title},{"title",tr(menu.title,language)},{"items",std::move(items)}});
+    }
+    return scopes;
+}
+
+DWORD context_menu_state() {
+    DWORD state, bytes = sizeof(state);
+    const auto result = RegGetValueW(HKEY_CURRENT_USER, GuiPreferencesKey, preference, RRF_RT_REG_DWORD,
+        nullptr, &state, &bytes);
+    if (missing(result)) return all_items;
+    check_registry(result, "opReadContextMenu");
+    return state & (ContextMenuMaster | all_items);
+}
+
+DWORD change_context_menu(const CliCommand& cli, ContextMenuEdit edit, const std::string& language) {
+    MutexLock lock(L"Local\\SunPack.ContextMenu");
+    const DWORD before = context_menu_state();
+    const bool master = edit.bit == ContextMenuMaster;
+    if (!master && (!(edit.bit & all_items) || (edit.bit & (edit.bit - 1))))
+        throw std::runtime_error("guiArguments");
+    DWORD state = before;
+    if (edit.action == ContextMenuAction::Enable) state |= edit.bit;
+    if (edit.action == ContextMenuAction::Disable) state &= ~edit.bit;
+    // Explicit setup selection fills an empty menu. A normal upgrade uses
+    // Enable to preserve even an intentionally empty set of selections.
+    if (edit.action == ContextMenuAction::Install && (!(state & ContextMenuMaster) || !(state & all_items)))
+        state = ContextMenuMaster | all_items;
+    if (edit.action == ContextMenuAction::Refresh && !(state & ContextMenuMaster)) return state;
+    const DWORD update = master ? all_items : (state & ContextMenuMaster ? edit.bit : 0);
+    try {
+        if (update) publish(cli, language, state, update);
+        if (state != before) save_gui_preference(preference,state,"opChangeContextMenu");
+    } catch (...) {
+        if (update && state != before) {
+            try { publish(cli, language, before, update); } catch (...) {}
+        }
+        throw;
+    }
+    return state;
 }
 }

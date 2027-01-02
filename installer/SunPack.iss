@@ -59,7 +59,7 @@ Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 [CustomMessages]
 english.ConfigLanguage=en
 english.TaskAddToPath=Add sunpack to the current user’s PATH
-english.TaskContextMenu=Register the sunpack folder context menu
+english.TaskContextMenu=Add sunpack to the Explorer context menu
 english.TaskAutostart=Start sunpack Watch when Windows starts
 english.GroupShellIntegration=Shell integration:
 english.GroupBackgroundWatch=Background watch:
@@ -74,7 +74,7 @@ english.StartupEnableCommandFailed=The startup configuration script failed (exit
 english.ToastRegisterLaunchFailed=Failed to launch the notification registration script.
 english.ToastRegisterCommandFailed=The notification registration script failed (exit code %d).
 english.TaskUpdatePathFailed=Could not update the PATH entries for sunpack.
-english.TaskContextMenuFailed=Failed to register the sunpack folder context menu.
+english.TaskContextMenuFailed=Failed to register the sunpack context menu.
 english.TaskContextMenuRemoveFailed=Failed to remove the existing sunpack context menu.
 english.PrepareRuntimeRunning=sunpack runtime processes are still running. Please stop them and run the installer again.
 english.PrepareBrokerRemoveFailed=The existing sunpack Watch Broker service could not be removed. Restart Windows and run the installer again.
@@ -90,7 +90,7 @@ english.EditableConfigCreateFailed=Failed to create the initial editable configu
 english.ConfigLanguageInitializationFailed=Failed to initialize SunPack configuration language.
 chinesesimplified.ConfigLanguage=zh
 chinesesimplified.TaskAddToPath=将 sunpack 添加到当前用户的 PATH
-chinesesimplified.TaskContextMenu=注册 sunpack 文件夹右键菜单
+chinesesimplified.TaskContextMenu=添加 sunpack 右键菜单
 chinesesimplified.TaskAutostart=Windows 启动时运行 sunpack 监控
 chinesesimplified.GroupShellIntegration=资源管理器集成：
 chinesesimplified.GroupBackgroundWatch=后台监控：
@@ -105,7 +105,7 @@ chinesesimplified.StartupEnableCommandFailed=开机启动配置脚本执行失�
 chinesesimplified.ToastRegisterLaunchFailed=无法运行通知注册脚本。
 chinesesimplified.ToastRegisterCommandFailed=通知注册脚本执行失败（退出码 %d）。
 chinesesimplified.TaskUpdatePathFailed=无法更新 sunpack 的 PATH 条目。
-chinesesimplified.TaskContextMenuFailed=无法注册 sunpack 文件夹右键菜单。
+chinesesimplified.TaskContextMenuFailed=无法注册 sunpack 右键菜单。
 chinesesimplified.TaskContextMenuRemoveFailed=无法清理现有 sunpack 右键菜单。
 chinesesimplified.PrepareRuntimeRunning=sunpack 运行时进程仍在运行。请先停止这些进程，然后重新运行安装程序。
 chinesesimplified.PrepareBrokerRemoveFailed=无法删除现有 sunpack Watch Broker 服务。请重启 Windows，然后重新运行安装程序。
@@ -121,7 +121,7 @@ chinesesimplified.EditableConfigCreateFailed=无法创建初始可编辑配置�
 chinesesimplified.ConfigLanguageInitializationFailed=无法初始化 SunPack 配置语言。
 chinesetraditional.ConfigLanguage=zh-TW
 chinesetraditional.TaskAddToPath=將 sunpack 加入目前使用者的 PATH
-chinesetraditional.TaskContextMenu=註冊 sunpack 資料夾右鍵選單
+chinesetraditional.TaskContextMenu=新增 sunpack 右鍵選單
 chinesetraditional.TaskAutostart=Windows 啟動時執行 sunpack 監控
 chinesetraditional.GroupShellIntegration=檔案總管整合：
 chinesetraditional.GroupBackgroundWatch=背景監控：
@@ -136,7 +136,7 @@ chinesetraditional.StartupEnableCommandFailed=開機啟動設定指令碼執行�
 chinesetraditional.ToastRegisterLaunchFailed=無法執行通知註冊指令碼。
 chinesetraditional.ToastRegisterCommandFailed=通知註冊指令碼執行失敗（結束代碼 %d）。
 chinesetraditional.TaskUpdatePathFailed=無法更新 sunpack 的 PATH 項目。
-chinesetraditional.TaskContextMenuFailed=無法註冊 sunpack 資料夾右鍵選單。
+chinesetraditional.TaskContextMenuFailed=無法註冊 sunpack 右鍵選單。
 chinesetraditional.TaskContextMenuRemoveFailed=無法移除現有的 sunpack 右鍵選單。
 chinesetraditional.PrepareRuntimeRunning=sunpack 執行階段程序仍在執行。請先停止這些程序，再重新執行安裝程式。
 chinesetraditional.PrepareBrokerRemoveFailed=無法移除現有的 sunpack Watch Broker 服務。請重新啟動 Windows，再重新執行安裝程式。
@@ -152,7 +152,7 @@ chinesetraditional.EditableConfigCreateFailed=無法建立初始的可編輯設�
 chinesetraditional.ConfigLanguageInitializationFailed=無法初始化 SunPack 的語言設定。
 japanese.ConfigLanguage=ja
 japanese.TaskAddToPath=現在のユーザーの PATH に sunpack を追加する
-japanese.TaskContextMenu=フォルダーの右クリックメニューに sunpack を登録する
+japanese.TaskContextMenu=右クリックメニューに sunpack を追加する
 japanese.TaskAutostart=Windows の起動時に sunpack の監視を開始する
 japanese.GroupShellIntegration=エクスプローラーとの統合：
 japanese.GroupBackgroundWatch=バックグラウンド監視：
@@ -167,7 +167,7 @@ japanese.StartupEnableCommandFailed=自動起動の設定に失敗しました�
 japanese.ToastRegisterLaunchFailed=通知を登録するスクリプトを実行できませんでした。
 japanese.ToastRegisterCommandFailed=通知の登録に失敗しました（終了コード %d）。
 japanese.TaskUpdatePathFailed=sunpack の PATH エントリを更新できませんでした。
-japanese.TaskContextMenuFailed=フォルダーの右クリックメニューに sunpack を登録できませんでした。
+japanese.TaskContextMenuFailed=右クリックメニューに sunpack を登録できませんでした。
 japanese.TaskContextMenuRemoveFailed=既存の sunpack の右クリックメニューを削除できませんでした。
 japanese.PrepareRuntimeRunning=sunpack のランタイムプロセスが実行中です。終了してから、インストーラーを再実行してください。
 japanese.PrepareBrokerRemoveFailed=既存の sunpack Watch Broker サービスを削除できませんでした。Windows を再起動してから、インストーラーを再実行してください。
@@ -183,7 +183,7 @@ japanese.EditableConfigCreateFailed=編集可能な初期設定ファイルを�
 japanese.ConfigLanguageInitializationFailed=SunPack の言語設定を初期化できませんでした。
 korean.ConfigLanguage=ko
 korean.TaskAddToPath=현재 사용자 PATH에 sunpack 추가
-korean.TaskContextMenu=폴더의 오른쪽 클릭 메뉴에 sunpack 등록
+korean.TaskContextMenu=오른쪽 클릭 메뉴에 sunpack 추가
 korean.TaskAutostart=Windows 시작 시 sunpack 모니터링 시작
 korean.GroupShellIntegration=파일 탐색기 통합:
 korean.GroupBackgroundWatch=백그라운드 모니터링:
@@ -198,7 +198,7 @@ korean.StartupEnableCommandFailed=자동 시작 설정에 실패했습니다(종
 korean.ToastRegisterLaunchFailed=알림 등록 스크립트를 실행할 수 없습니다.
 korean.ToastRegisterCommandFailed=알림을 등록하지 못했습니다(종료 코드 %d).
 korean.TaskUpdatePathFailed=sunpack의 PATH 항목을 업데이트할 수 없습니다.
-korean.TaskContextMenuFailed=폴더의 오른쪽 클릭 메뉴에 sunpack을 등록할 수 없습니다.
+korean.TaskContextMenuFailed=오른쪽 클릭 메뉴에 sunpack을 등록할 수 없습니다.
 korean.TaskContextMenuRemoveFailed=기존 sunpack 오른쪽 클릭 메뉴를 제거할 수 없습니다.
 korean.PrepareRuntimeRunning=sunpack 런타임 프로세스가 실행 중입니다. 프로세스를 종료한 후 설치 프로그램을 다시 실행하세요.
 korean.PrepareBrokerRemoveFailed=기존 sunpack Watch Broker 서비스를 제거할 수 없습니다. Windows를 다시 시작한 후 설치 프로그램을 다시 실행하세요.
@@ -246,7 +246,7 @@ Name: "{autoprograms}\SunPack\Uninstall SunPack"; Filename: "{uninstallexe}"
 
 [UninstallRun]
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\integration.ps1"" -Action DisableStartup"; RunOnceId: "SunPackStartup"; Flags: runhidden waituntilterminated
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\integration.ps1"" -Action DisableContextMenu"; RunOnceId: "SunPackContextMenu"; Flags: runhidden waituntilterminated
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\integration.ps1"" -Action UninstallContextMenu"; RunOnceId: "SunPackContextMenu"; Flags: runhidden waituntilterminated
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\integration.ps1"" -Action UninstallToast"; RunOnceId: "SunPackToast"; Flags: runhidden waituntilterminated
 Filename: "{app}\bin\sunpack.exe"; Parameters: "daemon stop"; RunOnceId: "SunPackFinalRuntimeShutdown"; Flags: runhidden waituntilterminated skipifdoesntexist
 Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\scripts\wait_sunpack_runtime_exit.ps1"" -CliAppPath ""{app}\bin\sunpack.exe"" -RuntimeAppPath ""{app}\sunpack-runtime.exe"" -TimeoutSeconds 20"; RunOnceId: "SunPackFinalRuntimeWait"; Flags: runhidden waituntilterminated
@@ -264,7 +264,7 @@ const
 var
   ShellTaskDefaultsApplied: Boolean;
   DesktopUser: string;
-  MigrateLegacyContextMenu: Boolean;
+  RestoreContextMenu: Boolean;
 
 function RunServiceControl(const Parameters: string; var ResultCode: Integer): Boolean;
 begin
@@ -534,7 +534,7 @@ begin
   end;
 end;
 
-function HasExplicitTaskSelection: Boolean;
+function HasExplicitTaskSelection(const Task: string): Boolean;
 var
   Index: Integer;
   Value: string;
@@ -543,8 +543,9 @@ begin
   for Index := 1 to ParamCount do
   begin
     Value := Uppercase(ParamStr(Index));
+    { /TASKS replaces the whole selection. /MERGETASKS only overrides named tasks. }
     if (Copy(Value, 1, 7) = '/TASKS=') or
-       (Copy(Value, 1, 12) = '/MERGETASKS=') then
+       ((Copy(Value, 1, 12) = '/MERGETASKS=') and (Pos(Uppercase(Task), Value) > 0)) then
     begin
       Result := True;
       Exit;
@@ -621,8 +622,6 @@ begin
   ResultCode := -1;
   Parameters := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File ' +
     AddQuotes(ExpandConstant('{app}\scripts\integration.ps1')) + ' -Action ' + Action;
-  if MigrateLegacyContextMenu and (Action = 'EnableContextMenu') then
-    Parameters := Parameters + ' -MigrateContextMenu';
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     Parameters, ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
@@ -633,14 +632,17 @@ var
   ResultCode: Integer;
 begin
   if WizardIsTaskSelected('contextmenu') then
-    Action := 'EnableContextMenu'
+  begin
+    if RestoreContextMenu then Action := 'EnableContextMenu'
+    else Action := 'InstallContextMenu';
+  end
   else
     Action := 'DisableContextMenu';
 
   if not RunInstallerIntegration(Action, ResultCode) or (ResultCode <> 0) then
   begin
     Log(Format('Current-user context menu helper (%s) failed with code %d.', [Action, ResultCode]));
-    if Action = 'EnableContextMenu' then
+    if Action <> 'DisableContextMenu' then
       RaiseException(CustomMessage('TaskContextMenuFailed'))
     else
       RaiseException(CustomMessage('TaskContextMenuRemoveFailed'));
@@ -791,50 +793,51 @@ begin
     RaiseException(Format(CustomMessage('StartupEnableCommandFailed'), [ResultCode]));
 end;
 
-function HasContextMenu(const Surface: string): Boolean;
+function HasContextMenu: Boolean;
 var
-  Key: string;
+  State: Cardinal;
+  Classes: string;
 begin
-  Key := 'Software\Classes\' + Surface + '\shell\SunPack';
-  Result := RegKeyExists(HKU, DesktopUser + '\' + Key) or (MigrateLegacyContextMenu and RegKeyExists(HKLM, Key));
+  { The master switch can be on even when every scope is empty. }
+  if RegQueryDWordValue(HKU, DesktopUser + '\Software\SunPack\GUI', 'ContextMenu', State) then
+  begin
+    Result := (State and 1) <> 0;
+    Exit;
+  end;
+  Classes := DesktopUser + '\Software\Classes\';
+  Result := RegKeyExists(HKU, Classes + 'Directory\shell\SunPack') or
+    RegKeyExists(HKU, Classes + 'Directory\Background\shell\SunPack') or
+    RegKeyExists(HKU, Classes + '*\shell\SunPack');
 end;
 
 procedure ApplyShellTaskDefaults;
 var
-  PreviousApp, PreviousVersion, UserPath, MachinePath: string;
-  Version: Int64;
-  ParsedVersion, HasLauncher: Boolean;
+  PreviousApp, UserPath, MachinePath: string;
+  HasLauncher: Boolean;
 begin
   if ShellTaskDefaultsApplied then Exit;
   ShellTaskDefaultsApplied := True;
-  PreviousVersion := Trim(InstalledVersion);
-  if Lowercase(Copy(PreviousVersion, 1, 1)) = 'v' then
-    Delete(PreviousVersion, 1, 1);
-  PreviousApp := AddBackslash(ExistingApplicationDirectory);
-  ParsedVersion := StrToVersion(PreviousVersion, Version);
-  if not ParsedVersion then
-    ParsedVersion := StrToVersion(PreviousVersion + '.0', Version);
-  if ParsedVersion then
-    MigrateLegacyContextMenu := ComparePackedVersion(Version, PackVersionComponents(1, 5, 1, 0)) < 0
-  else
-    MigrateLegacyContextMenu :=
-      FileExists(PreviousApp + 'scripts\register_context_menu.ps1') or
-      FileExists(PreviousApp + 'scripts\unregister_context_menu.ps1');
-  if HasExplicitTaskSelection then Exit;
   HasLauncher := FileExists(ExistingLauncherPath);
-  if (PreviousVersion = '') and not HasLauncher then Exit;
+  if (Trim(InstalledVersion) = '') and not HasLauncher then Exit;
   if not ResolveDesktopUser then Exit;
 
   { Preserve the command-line entry across upgrades, including moves from system PATH. }
-  RegQueryStringValue(HKU, DesktopUser + '\Environment', 'Path', UserPath);
-  RegQueryStringValue(HKLM, EnvironmentRegistryKey, 'Path', MachinePath);
-  if PathContains(UserPath, PreviousApp + 'bin') or PathContains(MachinePath, PreviousApp + 'bin') then
-    WizardSelectTasks('addtopath')
-  else WizardSelectTasks('!addtopath');
-  if HasContextMenu('Directory') or HasContextMenu('Directory\Background') or HasContextMenu('*') then
-    WizardSelectTasks('contextmenu')
-  else WizardSelectTasks('!contextmenu');
-  if HasLauncher then
+  PreviousApp := AddBackslash(ExistingApplicationDirectory);
+  if not HasExplicitTaskSelection('addtopath') then
+  begin
+    RegQueryStringValue(HKU, DesktopUser + '\Environment', 'Path', UserPath);
+    RegQueryStringValue(HKLM, EnvironmentRegistryKey, 'Path', MachinePath);
+    if PathContains(UserPath, PreviousApp + 'bin') or PathContains(MachinePath, PreviousApp + 'bin') then
+      WizardSelectTasks('addtopath')
+    else WizardSelectTasks('!addtopath');
+  end;
+  if not HasExplicitTaskSelection('contextmenu') then
+  begin
+    RestoreContextMenu := HasContextMenu;
+    if RestoreContextMenu then WizardSelectTasks('contextmenu')
+    else WizardSelectTasks('!contextmenu');
+  end;
+  if HasLauncher and not HasExplicitTaskSelection('autostart') then
   begin
     if RegValueExists(HKU, DesktopUser + '\' + StartupRegistryKey, StartupValueName) then
       WizardSelectTasks('autostart')
@@ -999,7 +1002,7 @@ begin
       Log('Failed to remove one or more SunPack PATH entries.');
     { InitializeUninstall already stopped the GUI. Run before deleting the
       helper, under the desktop user token even with cross-account elevation.
-      Upgrades never run this handler or write GUI preferences. }
+      Upgrades never run this handler. }
     if not RunInstallerIntegration('RemoveGuiPreferences', ResultCode) or (ResultCode <> 0) then
       Log(Format('Current-user GUI preference cleanup failed with code %d.', [ResultCode]));
   end;

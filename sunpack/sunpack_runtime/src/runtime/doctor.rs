@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
 
 #[derive(Serialize)]
 pub(super) struct Check {
@@ -78,7 +78,7 @@ pub(super) fn checks(settings: io::Result<Inspection>, language: Language) -> Ve
                 .unwrap_or_else(|error| check("user_path", "fail", error.to_string())),
         );
         checks.push(
-            context_menu(root, language)
+            context_menu(HKEY_CURRENT_USER, root, language)
                 .unwrap_or_else(|error| check("context_menu", "fail", error.to_string())),
         );
         checks.push(match windows::startup_status() {
@@ -226,38 +226,51 @@ fn user_path(root: &Path, language: Language) -> io::Result<Check> {
     Ok(check("user_path", "ok", launcher.display().to_string()))
 }
 
-// Match the three entry points published by gui/src/context_menu.cpp.
-// A leftover class or a parent without its link is a partial installation.
-fn context_menu(root: &Path, language: Language) -> io::Result<Check> {
+// gui/src/context_menu.cpp stores the master bit followed by a byte per scope.
+// Empty scopes must have neither an Explorer parent nor a command class.
+fn context_menu(user: HKEY, root: &Path, language: Language) -> io::Result<Check> {
+    let state = windows::registry_dword(user, r"Software\SunPack\GUI", "ContextMenu")?.unwrap_or(0);
+    let selected = if state & 1 != 0 { state >> 1 } else { 0 };
     let menus = [
-        (r"Directory", "SunPack.FolderContextMenu", r#""%1\.""#),
-        (r"Directory\Background", "SunPack.BackgroundContextMenu", r#""%V\.""#),
-        ("*", "SunPack.FileContextMenu", r#""%1""#),
+        (r"Directory", "SunPack.FolderContextMenu", r#""%1\.""#, selected & 0x3f),
+        (r"Directory\Background", "SunPack.BackgroundContextMenu", r#""%V\.""#, (selected >> 8) & 0x3f),
+        ("*", "SunPack.FileContextMenu", r#""%1""#, (selected >> 16) & 0x03),
     ];
-    let mut installed = 0;
-    for (surface, class, _) in menus {
+    let incomplete = || check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete"));
+    for (surface, class, _, items) in menus {
         let parent = format!(r"Software\Classes\{surface}\shell\SunPack");
-        match windows::registry_text(HKEY_CURRENT_USER, &parent, "ExtendedSubCommandsKey")? {
-            Some(link) if link.eq_ignore_ascii_case(class) => installed += 1,
-            None if !windows::registry_key_exists(HKEY_CURRENT_USER, &parent)?
-                && !windows::registry_key_exists(HKEY_CURRENT_USER, &format!(r"Software\Classes\{class}"))? => {}
-            _ => return Ok(check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete"))),
+        if items == 0 {
+            if windows::registry_key_exists(user, &parent)?
+                || windows::registry_key_exists(user, &format!(r"Software\Classes\{class}"))? {
+                return Ok(incomplete());
+            }
+            continue;
+        }
+        if !windows::registry_text(user, &parent, "ExtendedSubCommandsKey")?
+            .is_some_and(|link| link.eq_ignore_ascii_case(class)) {
+            return Ok(incomplete());
         }
     }
-    if installed == 0 {
+    if menus.iter().all(|menu| menu.3 == 0) {
         return Ok(check("context_menu", "skip", language.text("cli.doctor.detail.not_installed")));
     }
-    if installed != menus.len() {
-        return Ok(check("context_menu", "fail", language.text("cli.doctor.detail.menu_incomplete")));
-    }
-
     let cli = required_file(&root.join(r"bin\sunpack.exe"), language)?;
     let gui = required_file(&root.join("SunPackGUI.exe"), language)?;
     let watch = format!(r#""{gui}" --cli "{cli}" --app-root "{}" --shell-watch"#, root.display());
-    for (surface, class, target) in menus {
-        let verify = |verb: &str, expected: String| -> io::Result<()> {
-            let key = format!(r"Software\Classes\{class}\shell\{verb}\command");
-            let command = windows::registry_text(HKEY_CURRENT_USER, &key, "")?
+    for (surface, class, target, items) in menus {
+        if items == 0 {
+            continue;
+        }
+        let verify = |bit: u32, verb: &str, expected: String| -> io::Result<()> {
+            let key = format!(r"Software\Classes\{class}\shell\{verb}");
+            if items & bit == 0 {
+                if windows::registry_key_exists(user, &key)? {
+                    return Err(io::Error::other(language.text("cli.doctor.detail.menu_incomplete")));
+                }
+                return Ok(());
+            }
+            let key = format!(r"{key}\command");
+            let command = windows::registry_text(user, &key, "")?
                 .ok_or_else(|| io::Error::other(language.translate("cli.doctor.detail.command_missing", &[("key", &key)])))?;
             if !command_matches(&command, &expected) {
                 return Err(io::Error::other(language.translate(
@@ -268,16 +281,16 @@ fn context_menu(root: &Path, language: Language) -> io::Result<Check> {
         };
         let extract = format!(r#""{cli}" extract {target}"#);
         if surface == "*" {
-            verify("DirectExtract", format!("{extract} -d -pa"))?;
-            verify("PromptPassword", format!("{extract} -a -d -pa"))?;
+            verify(1, "DirectExtract", format!("{extract} -d -pa"))?;
+            verify(2, "PromptPassword", format!("{extract} -a -d -pa"))?;
         } else {
             let base = format!("{extract} -o {target}");
-            verify("DirectExtract", format!("{base} -pa"))?;
-            verify("PromptPassword", format!("{base} -a -pa"))?;
-            verify("RecursiveExtract", format!("{base} -R -pa"))?;
-            verify("WatchFolder", format!("{watch} add {target}"))?;
-            verify("WatchFolderRecursive", format!("{watch} add {target} -R"))?;
-            verify("UnwatchFolder", format!("{watch} remove {target}"))?;
+            verify(1, "DirectExtract", format!("{base} -pa"))?;
+            verify(2, "PromptPassword", format!("{base} -a -pa"))?;
+            verify(4, "RecursiveExtract", format!("{base} -R -pa"))?;
+            verify(8, "WatchFolder", format!("{watch} add {target}"))?;
+            verify(16, "WatchFolderRecursive", format!("{watch} add {target} -R"))?;
+            verify(32, "UnwatchFolder", format!("{watch} remove {target}"))?;
         }
     }
     Ok(check("context_menu", "ok", ""))

@@ -62,10 +62,11 @@ public:
     bool direct() const { return direct_; }
 };
 bool startup_enabled();
-bool context_menu_enabled();
 enum class UserPathAction { Query, Add, Remove };
 std::optional<bool> user_path(const fs::path& launcher,UserPathAction action);
 // Per-user GUI preference, independent of the shared CLI/watch configuration.
+inline constexpr wchar_t GuiPreferencesKey[] = L"Software\\SunPack\\GUI";
+void save_gui_preference(const wchar_t* name, DWORD value, const char* operation);
 enum class ThemeChoice : DWORD { System = 0, Light = 1, Dark = 2 };
 ThemeChoice load_theme_choice() noexcept;
 void save_theme_choice(ThemeChoice choice);
@@ -73,8 +74,14 @@ enum class PathDialog { Directory, SaveBackup, OpenBackup };
 fs::path choose_path(HWND owner,PathDialog kind,const fs::path& initial = {});
 std::wstring quote_arg(const std::wstring& arg);
 struct CliCommand { fs::path executable, cwd; std::vector<std::wstring> prefix; fs::path app_root; };
-enum class ContextMenuAction { Enable, Disable, Refresh };
-void change_context_menu(const CliCommand& cli, ContextMenuAction action, const std::string& language);
+enum class ContextMenuAction { Enable, Disable, Refresh, Install };
+inline constexpr DWORD ContextMenuMaster = 1;
+struct ContextMenuEdit {
+    ContextMenuAction action;
+    DWORD bit = ContextMenuMaster;
+};
+DWORD context_menu_state();
+DWORD change_context_menu(const CliCommand& cli, ContextMenuEdit edit, const std::string& language);
 // Read the captured subprocess output only when it fails.
 struct CliResult { DWORD code; std::string output; };
 CliResult run_cli(const CliCommand& cli, const std::vector<std::wstring>& args, HANDLE stop,const std::string* input=nullptr);

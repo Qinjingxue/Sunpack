@@ -73,15 +73,16 @@ void native_context_menu_entrypoint(Fixture& fixture) {
     const auto launcher=app/L"bin"/L"sunpack.exe";
     atomic_write(launcher,"");
     CliCommand cli{launcher,fixture.dir,{},app};
-    change_context_menu(cli,ContextMenuAction::Refresh,"zh");
-    assert(!context_menu_enabled());
-    change_context_menu(cli,ContextMenuAction::Enable,"zh");
-    assert(context_menu_enabled());
+    using Action=ContextMenuAction;
+    change_context_menu(cli,{Action::Refresh},"zh");
+    assert(!(context_menu_state() & ContextMenuMaster));
+    const auto full=change_context_menu(cli,{Action::Install},"zh");
+    assert(context_menu_state() & ContextMenuMaster);
     const auto chinese=menu_commands();
     assert(chinese["SunPack.FolderContextMenu"]["DirectExtract"]["label"]=="解压该目录下文件");
     assert(chinese["SunPack.BackgroundContextMenu"]["RecursiveExtract"]["label"]=="递归解压目录下文件");
     assert(chinese["SunPack.FileContextMenu"]["PromptPassword"]["label"]=="输入密码解压该文件");
-    change_context_menu(cli,ContextMenuAction::Refresh,"en");
+    change_context_menu(cli,{Action::Refresh},"en");
     const auto english=menu_commands();
     assert(english["SunPack.FolderContextMenu"]["DirectExtract"]["label"]=="Extract files in this folder");
     for(size_t surface=0;surface<std::size(menu_classes);++surface) {
@@ -115,14 +116,26 @@ void native_context_menu_entrypoint(Fixture& fixture) {
             }
         }
     }
-    change_context_menu(cli,ContextMenuAction::Disable,{});
-    change_context_menu(cli,ContextMenuAction::Disable,{});
-    assert(!context_menu_enabled());
-    for(const auto* name:menu_classes) {
-        HKEY key{};
-        assert(RegOpenKeyExW(HKEY_CURRENT_USER,(std::wstring(context_classes)+name).c_str(),
-            0,KEY_READ,&key)==ERROR_FILE_NOT_FOUND);
-    }
+    const auto scopes=context_menu_scopes("en");
+    // An upgrade must rebind only the selected commands to the new launcher.
+    const auto custom=change_context_menu(cli,{Action::Disable,scopes[2]["items"][3]["bit"]},"en");
+    cli.executable=app/L"moved"/L"sunpack.exe";
+    atomic_write(cli.executable,"");
+    assert(change_context_menu(cli,{Action::Enable},"en")==custom);
+    const auto background=std::wstring(context_classes)+menu_classes[1]+L"\\shell\\";
+    assert(registry_missing(background+L"WatchFolder"));
+    assert(registry_string(background+L"WatchFolderRecursive\\command").find(cli.executable.wstring())!=std::wstring::npos);
+    change_context_menu(cli,{Action::Disable},{});
+    change_context_menu(cli,{Action::Disable},{});
+    assert(context_menu_state()==(custom & ~ContextMenuMaster));
+    for(const auto& scope:scopes) for(const auto& item:scope["items"])
+        change_context_menu(cli,{Action::Disable,item["bit"]},"en");
+    assert(change_context_menu(cli,{Action::Enable},"en")==ContextMenuMaster);
+    change_context_menu(cli,{Action::Refresh},"en");
+    for(const auto* name:menu_classes) assert(registry_missing(std::wstring(context_classes)+name));
+    for(const auto* name:menu_parents) assert(registry_missing(std::wstring(context_classes)+name));
+    assert(change_context_menu(cli,{Action::Install},"en")==full);
+    menu_commands();
 }
 
 void save_config_field(const fs::path& path,const std::string& pointer,const std::string& original,
@@ -734,7 +747,7 @@ int wmain(int argc,wchar_t** argv) {
     if(argc==4 && std::wstring(argv[1])==L"--password-add") { save_password(fs::path(argv[2]).parent_path(),{utf8(argv[3])}); return 0; }
     if(argc==4 && std::wstring(argv[1])==L"--context-menu-commands") {
         RegistryFixture registry;
-        change_context_menu({argv[2],{}, {},argv[3]},ContextMenuAction::Enable,"en");
+        change_context_menu({argv[2],{}, {},argv[3]},{ContextMenuAction::Enable},"en");
         std::cout<<menu_commands().dump(-1,' ',true);
         return 0;
     }

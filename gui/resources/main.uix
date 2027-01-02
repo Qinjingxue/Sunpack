@@ -40,7 +40,8 @@ export default {
     tab:'tasks',theme:'system',themeChoice:0,appearance:'light',language:'en',texts:{},dispatch:false,requests:[],ready:false,cliBusy:false,contextMenuBusy:false,
     actionError:'',errors:{},cliAllowed:false,runtime:{known:false,running:false,enabled:false,syncError:false},
     taskCursors:[],taskPages:[],taskPending:null,taskRevision:0,tasks:{rows:[],hasMore:false,next:''},passwords:{rows:[]},fields:[],directories:[],
-    startupEnabled:false,contextMenuEnabled:false,userPathEnabled:null,userPathBusy:false,directoryQuery:'',directorySelection:'',
+    startupEnabled:false,contextMenuState:null,contextMenuScopes:[],contextMenuScope:0,
+    userPathEnabled:null,userPathBusy:false,directoryQuery:'',directorySelection:'',
     taskQuery:'',taskDirectoryDirty:false,taskStatus:0,
     statusNames:['','taskProcessing','taskWaiting','taskSucceeded','taskFailed'],
     rootChecked:{},passwordChecked:{},passwordSelectAllPending:false,collectionPending:false,rootRows:[],rootDrafts:{},rootNew:[],rootCell:'',rootPart:'',rootNext:0,rootQuery:'',cellPointer:null,
@@ -118,8 +119,9 @@ export default {
     },
     showStartupSetting() { return !this.configCategory&&this.matchesConfig([this.texts.startup,this.startupEnabled?this.texts.startupOff:this.texts.startupOn].join(' ')); },
     showThemeSetting() { return !this.configCategory&&this.matchesConfig([this.texts.theme,this.texts.system,this.texts.light,this.texts.dark].join(' ')); },
-    contextMenuAction() { return this.contextMenuEnabled?this.texts.contextMenuOff:this.texts.contextMenuOn; },
-    showContextMenuSetting() { return !this.configCategory&&this.matchesConfig([this.texts.contextMenu,this.contextMenuAction].join(' ')); },
+    contextMenuEnabled() { return !!(this.contextMenuState&1); },
+    canEditMenu() { return this.cliAllowed&&this.contextMenuState!==null&&!this.contextMenuBusy; },
+    contextMenuItems() { return this.contextMenuScopes[this.contextMenuScope]?.items||[]; },
     userPathAction() { return this.userPathEnabled?this.texts.delete:this.texts.add; },
     showUserPathSetting() { return !this.configCategory&&this.matchesConfig([this.texts.userPath,'PATH sunpack.exe',this.userPathAction].join(' ')); },
   },
@@ -149,7 +151,6 @@ export default {
           query=query.trim();
           if(this.showStartupSetting) {add(-1,'startup-title',this.texts.startup);add(-1,'startupToggle',this.startupEnabled?this.texts.startupOff:this.texts.startupOn);}
           if(this.showThemeSetting) {add(-1,'theme-title',this.texts.theme);add(-1,'themeSelector',[this.texts.system,this.texts.light,this.texts.dark][this.themeChoice]);}
-          if(this.showContextMenuSetting) {add(-1,'context-menu-title',this.texts.contextMenu);add(-1,'contextMenuToggle',this.contextMenuAction);}
           if(this.showUserPathSetting) {add(-1,'user-path-title',this.texts.userPath);add(-1,'userPathToggle',this.userPathAction);}
           let rows=this.matchingBlocks;
           rows.forEach((g,i)=>{
@@ -258,6 +259,15 @@ export default {
       this.requests=requests.concat([{op:op,payload:payload||{}}]); this.dispatch=true;
     },
     go(tab) { this.send('navigate',{tab:tab}); },
+    selectMenuScope(i) {
+      if(i===this.contextMenuScope) return;
+      this.contextMenuScope=i;
+      this.send('scrollTop',{id:'contextMenuItems'});
+    },
+    setMenuItem(bit,enabled) {
+      this.contextMenuState=enabled?this.contextMenuState|bit:this.contextMenuState&~bit;
+      this.send('contextMenu',{bit,enabled});
+    },
     selectCategory(category) { this.send('scrollTop',{id:'configBlocks',category:category}); },
     searchDirectory(value) { this.directoryQuery=value; this.send('scrollTop',{id:'directoryItems'}); },
     searchConfig(value) { this.configQuery=value; this.send('scrollTop',{id:'configBlocks'}); },
@@ -933,12 +943,12 @@ export default {
   .dark .on { background:#363636; color:var(--fg); }
   .nav-icon { width:18px; height:18px; color:var(--fg); }
   .nav-mark { width:3px; height:16px; }
-  /* Four 40 px entries and three gaps; the overlaid selection indicator
+  /* Five 40 px entries and four gaps; the overlaid selection indicator
      must not reserve an additional row below the navigation. */
-  .nav-items { height:172px; gap:4px; flex-shrink:0; }
+  .nav-items { height:216px; gap:4px; flex-shrink:0; }
   .nav-indicator { position:absolute; left:4px; top:12px; width:3px; height:16px; border-radius:2px; background:var(--accent-text); }
-  .light .nav-indicator, .light .password-tab-line { background:#0067c0; }
-  .dark .nav-indicator, .dark .password-tab-line { background:#60cdff; }
+  .light .nav-indicator, .light .tab-line { background:#0067c0; }
+  .dark .nav-indicator, .dark .tab-line { background:#60cdff; }
   .spacer { flex:1; }
   .body { flex:1; flex-direction:row; }
   .sidebar { flex:1; padding:20px 8px 0px; gap:8px; }
@@ -1008,9 +1018,9 @@ export default {
   toggle { flex-shrink:0; }
   .action-row { flex-direction:row; flex-wrap:wrap; align-items:center; gap:8px; }
   .password-toolbar { flex-direction:row; flex-wrap:wrap; align-items:center; gap:16px; }
-  .password-tabs > div { display:flex; height:32px; gap:0px; }
-  .password-tab-line { position:absolute; left:0px; bottom:0.5px; width:100%; height:1px; border-radius:1px; }
-  .password-tabs { flex-direction:row; flex-wrap:wrap; align-items:center; gap:8px; }
+  .tabs > div { display:flex; height:32px; gap:0px; }
+  .tab-line { position:absolute; left:0px; bottom:0.5px; width:100%; height:1px; border-radius:1px; }
+  .tabs { flex-direction:row; flex-wrap:wrap; align-items:center; gap:8px; }
   .management-search { width:220px; flex-shrink:0; }
   input, select { height:32px; }
   .content > input, .sidebar > input { display:block; width:100%; }
@@ -1127,11 +1137,15 @@ export default {
         </button>
         <button id="tabRoots" :class="tab==='roots'?'nav-item on':'nav-item'" @click="go('roots')">
           <div class="nav-mark"/>
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M3 6h7l2 2h9v11H3V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><label>{{ texts.rootManagement }}</label>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M3 6h7l2 2h9v11H3V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><label>{{ texts.roots }}</label>
         </button>
         <button id="tabPasswords" :class="tab==='passwords'?'nav-item on':'nav-item'" @click="go('passwords')">
           <div class="nav-mark"/>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M14 5a5 5 0 1 1-2 8l-7 7H2v-3l7-7a5 5 0 0 1 5-5Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><label>{{ texts.passwords }}</label>
+        </button>
+        <button id="tabContextMenu" :class="tab==='contextMenu'?'nav-item on':'nav-item'" @click="go('contextMenu')">
+          <div class="nav-mark"/>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M10 19H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v6M7 7h9M7 11h4M13 13l9 3-4 2-2 4-3-9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><label>{{ texts.contextMenu }}</label>
         </button>
         <div id="navIndicator" class="nav-indicator"/>
       </div>
@@ -1184,10 +1198,6 @@ export default {
           </div>
           <div id="themeSetting" v-show="showThemeSetting" class="card settings-row"><div class="setting-copy"><label id="theme-title" class="setting-title">{{ texts.theme }}</label></div><div id="themeHost" class="selector-host"/></div>
           <label id="theme-error" v-show="showThemeSetting &amp;&amp; saveErrors['@theme']" class="error">{{ errorText(saveErrors['@theme']) }}</label>
-          <div id="contextMenuSetting" v-show="showContextMenuSetting" class="card settings-row">
-            <div class="setting-copy"><label id="context-menu-title" class="setting-title">{{ texts.contextMenu }}</label></div>
-            <button id="contextMenuToggle" :enabled="cliAllowed &amp;&amp; !contextMenuBusy" @click="send('contextMenu',{enabled:!contextMenuEnabled})">{{ contextMenuAction }}</button>
-          </div>
           <div id="userPathSetting" v-show="showUserPathSetting" class="card settings-row">
             <div class="setting-copy"><label id="user-path-title" class="setting-title">{{ texts.userPath }}</label></div>
             <button id="userPathToggle" :enabled="cliAllowed &amp;&amp; userPathEnabled!==null &amp;&amp; !userPathBusy" @click="send('userPath',{enabled:!userPathEnabled})">{{ userPathAction }}</button>
@@ -1260,7 +1270,7 @@ export default {
         </div></ScrollView>
       </div>
       <div id="page-roots" v-show="tab==='roots'" class="content">
-        <div class="page-header"><label class="heading">{{ texts.rootManagement }}</label></div>
+        <div class="page-header"><label class="heading">{{ texts.roots }}</label></div>
         <div class="password-toolbar">
           <input id="rootSearch" type="search" class="management-search search-field" :placeholder="texts.searchDirectory" :value="rootQuery" @input="searchRoots"/>
           <button id="addRoot" @click="send('browseRoot',{part:'add'})">{{ texts.add }}</button>
@@ -1311,18 +1321,18 @@ export default {
           <button id="selectAllPasswords" @click="toggleAllPasswords()">{{ canDeselectAllPasswords?texts.deselectAll:texts.selectAll }}</button>
           <button id="openPasswordsRecord" @click="send('openRecord',{roots:false})">{{ texts.openRecord }}</button>
         </div>
-        <div class="password-tabs">
+        <div class="tabs">
           <div>
             <button id="savedPasswords" :class="passwordHistoryTarget?'on':''" @click="selectPasswordView('')">{{ texts.savedPasswords }}</button>
-            <div class="password-tab-line" v-show="!passwordHistoryTarget"/>
+            <div class="tab-line" v-show="!passwordHistoryTarget"/>
           </div>
           <div>
             <button id="clipboardHistory" :class="passwordHistoryTarget!=='@history'?'on':''" @click="selectPasswordView('@history')">{{ texts.history }}</button>
-            <div class="password-tab-line" v-show="passwordHistoryTarget==='@history'"/>
+            <div class="tab-line" v-show="passwordHistoryTarget==='@history'"/>
           </div>
           <div>
             <button id="recentSuccessHistory" :class="passwordHistoryTarget!=='@recent'?'on':''" @click="selectPasswordView('@recent')">{{ texts.recentSuccessHistory }}</button>
-            <div class="password-tab-line" v-show="passwordHistoryTarget==='@recent'"/>
+            <div class="tab-line" v-show="passwordHistoryTarget==='@recent'"/>
           </div>
         </div>
         <div class="password-table">
@@ -1350,6 +1360,22 @@ export default {
             </VirtualList>
           </div>
         </div></ScrollView></div>
+      </div>
+      <div id="page-contextMenu" v-show="tab==='contextMenu'" class="content">
+        <div class="page-header"><label class="heading">{{ texts.contextMenu }}</label></div>
+        <div class="tabs">
+          <div v-for="(scope,i) in contextMenuScopes" :key="scope.id">
+            <button :id="scope.id" :class="contextMenuScope!==i?'on':''" @click="selectMenuScope(i)">{{ scope.title }}</button>
+            <div class="tab-line" v-show="contextMenuScope===i"/>
+          </div>
+          <button id="contextMenuToggle" :enabled="canEditMenu" @click="send('contextMenu',{enabled:!contextMenuEnabled})">{{ contextMenuEnabled?texts.contextMenuOff:texts.contextMenuOn }}</button>
+        </div>
+        <ScrollView id="contextMenuScroll"><div id="contextMenuItems" class="column">
+          <div v-for="item in contextMenuItems" :key="item.bit" class="card settings-row">
+            <div class="setting-copy"><label class="setting-title">{{ item.label }}</label></div>
+            <toggle :id="'menu-'+item.id" :enabled="canEditMenu" :checked="!!(contextMenuState &amp; item.bit)" @change="v=>setMenuItem(item.bit,v)"/>
+          </div>
+        </div></ScrollView>
       </div>
       </div>
     </div>

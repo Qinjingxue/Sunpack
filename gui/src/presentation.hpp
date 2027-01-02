@@ -28,6 +28,7 @@ struct StartupFailure : std::runtime_error {
 };
 std::string translated_error(const std::exception& error, const std::string& language);
 Json interface_texts(const std::string& language);
+Json context_menu_scopes(const std::string& language);
 Json describe_setting(const std::string& pointer, const std::string& module,
     const std::string& language);
 void validate_setting(const std::string& pointer, const Json& value, const std::string& module = {});

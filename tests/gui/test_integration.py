@@ -280,7 +280,7 @@ def test_context_menu_watch_passes_literal_complex_paths_to_child(tmp_path, gui_
     assert stub.with_suffix(".console").read_text() == "False"
 
 
-def test_context_menu_installer_migrates_legacy_user_entries(tmp_path, repo_root, native_argument_recorder):
+def test_context_menu_setup_actions_and_uninstall(tmp_path, repo_root, native_argument_recorder):
     scripts = tmp_path / "scripts"
     scripts.mkdir()
     integration = scripts / "integration.ps1"
@@ -289,7 +289,7 @@ def test_context_menu_installer_migrates_legacy_user_entries(tmp_path, repo_root
     (tmp_path / "bin" / "sunpack.exe").touch()
     gui = tmp_path / "SunPackGUI.exe"
     shutil.copyfile(native_argument_recorder, gui)
-    harness = tmp_path / "migrate.ps1"
+    harness = tmp_path / "menu.ps1"
     harness.write_text(r"""
 param([string]$Integration)
 $ErrorActionPreference = 'Stop'
@@ -299,17 +299,24 @@ $null = New-Item -Path $isolated -Force
 try {
     Remove-PSDrive -Name HKCU
     $null = New-PSDrive -Name HKCU -PSProvider Registry -Root $root
-    $legacy = @(
-        'HKCU:\Software\Classes\Directory\shell\SunPack\shell\OldCommand',
-        'HKCU:\Software\Classes\SunPack.FolderContextMenu\shell\OldCommand'
-    )
+    $keys = @(
+        'Directory\shell\SunPack', 'Directory\Background\shell\SunPack', '*\shell\SunPack',
+        'SunPack.FolderContextMenu', 'SunPack.BackgroundContextMenu', 'SunPack.FileContextMenu'
+    ) | ForEach-Object { "HKCU:\Software\Classes\$_" }
     $unrelated = 'HKCU:\Software\Classes\Directory\shell\OtherApplication'
-    $null = New-Item -Path ($legacy + $unrelated) -Force
-    & $Integration -Action EnableContextMenu -ShellUser -MigrateContextMenu
-    if ($LASTEXITCODE -ne 0 -or @($legacy | Where-Object { Test-Path -LiteralPath $_ }).Count -ne 0 -or
-        -not (Test-Path -LiteralPath $unrelated)) { throw 'User context menu migration failed' }
-    & $Integration -Action DisableContextMenu -ShellUser
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    foreach ($action in 'InstallContextMenu', 'EnableContextMenu', 'DisableContextMenu') {
+        & $Integration -Action $action -ShellUser
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    # Uninstallation must remove the Explorer parents and even orphaned commands
+    # if the executable is already gone. Keep an adjacent non-SunPack verb.
+    Remove-Item -LiteralPath (Join-Path $PSScriptRoot 'SunPackGUI.exe')
+    $null = New-Item -Path $unrelated -Force
+    foreach ($key in $keys) { $null = New-Item -Path "$key\shell\Example\command" -Force }
+    foreach ($key in $keys) { if (-not (Test-Path -LiteralPath $key)) { throw "Missing fixture $key" } }
+    & $Integration -Action UninstallContextMenu -ShellUser
+    if ($LASTEXITCODE -ne 0 -or @($keys | Where-Object { Test-Path -LiteralPath $_ }).Count -ne 0 -or
+        -not (Test-Path -LiteralPath $unrelated)) { throw 'User context menu cleanup failed' }
 } finally {
     Remove-PSDrive -Name HKCU
     Remove-Item -LiteralPath $isolated -Recurse -Force
@@ -322,7 +329,7 @@ try {
     )
     assert completed.returncode == 0, (completed.stdout, completed.stderr)
     assert gui.with_suffix(".args").read_text().strip().split("\n\n") == [
-        "--context-menu\nenable", "--context-menu\ndisable",
+        "--context-menu\ninstall", "--context-menu\nenable", "--context-menu\ndisable",
     ]
 
 

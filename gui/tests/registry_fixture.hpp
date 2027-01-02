@@ -6,6 +6,14 @@
 #include <utility>
 #include <vector>
 
+inline bool registry_missing(const std::wstring& path) {
+    HKEY key{};
+    auto result=RegOpenKeyExW(HKEY_CURRENT_USER,path.c_str(),0,KEY_READ,&key);
+    if(result==ERROR_SUCCESS) RegCloseKey(key);
+    else assert(result==ERROR_FILE_NOT_FOUND || result==ERROR_PATH_NOT_FOUND);
+    return result!=ERROR_SUCCESS;
+}
+
 inline std::wstring registry_string(const std::wstring& path, const wchar_t* name = nullptr) {
     DWORD bytes=0;
     assert(RegGetValueW(HKEY_CURRENT_USER,path.c_str(),name,RRF_RT_REG_SZ,nullptr,nullptr,&bytes)==ERROR_SUCCESS);

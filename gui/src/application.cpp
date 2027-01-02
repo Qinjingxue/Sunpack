@@ -156,6 +156,7 @@ Options parse_options(const std::vector<std::wstring>& args) {
             const auto& action=args[++i];
             if(action==L"enable") result.context_menu=ContextMenuAction::Enable;
             else if(action==L"disable") result.context_menu=ContextMenuAction::Disable;
+            else if(action==L"install") result.context_menu=ContextMenuAction::Install;
             else throw std::runtime_error("guiArguments");
         }
         else if(args[i]==L"-R" && result.shell_watch.size()==3 && result.shell_watch[1]==L"add")
@@ -549,7 +550,7 @@ void Application::apply_pending() {
             if(apply_tasks) find_->Refresh("task");
             if(!password_snapshot.is_null()) find_->Refresh("password");
             if(patch.contains("startupEnabled") || patch.contains("themeChoice") ||
-               patch.contains("contextMenuEnabled") || patch.contains("userPathEnabled")) find_->Refresh("config");
+               patch.contains("userPathEnabled")) find_->Refresh("config");
         }
     }
 }
@@ -561,7 +562,9 @@ void Application::reveal() {
 }
 void Application::navigate(const std::string& tab) {
     date_popup_.reset();
-    if(tab!="tasks" && tab!="config" && tab!="roots" && tab!="passwords") return;
+    const char* target=tab=="tasks"?"tabTasks":tab=="config"?"tabConfig":tab=="roots"?"tabRoots":
+        tab=="passwords"?"tabPasswords":tab=="contextMenu"?"tabContextMenu":nullptr;
+    if(!target) return;
     if(page_value(page_,"tab")==tab) return;
     // Focus loss may publish its own input/blur repaint. Begin the visual
     // transaction first, so that repaint coalesces with the page switch.
@@ -576,9 +579,10 @@ void Application::navigate(const std::string& tab) {
     set_text(page_,"actionError","");
     // Tab targets retain fixed sidebar geometry; reactive tab visibility already
     // schedules layout. Avoid forcing an extra full-tree layout on every switch.
-    motion::select(window_,"navIndicator",tab=="tasks"?"tabTasks":tab=="config"?"tabConfig":tab=="roots"?"tabRoots":"tabPasswords");
+    motion::select(window_,"navIndicator",target);
     if(tab=="tasks") { changed(Log); schedule_task_range(); }
-    if(tab=="config") changed(ContextMenu|UserPath);
+    if(tab=="config") changed(UserPath);
+    if(tab=="contextMenu") changed(ContextMenu);
 }
 void Application::sync_toggles() {
     auto drafts=page_value(page_,"toggleDrafts");
@@ -811,7 +815,8 @@ void Application::handle_command(const std::string& op, Json& p) {
             ui_page_set_json(page_,"tagEdits","{}");
             set_text(page_,"configCategory",p.at("category").get<std::string>());
         }
-        const char* scroll=id=="configBlocks"?"configListScroll":id=="directoryItems"?"directoryListScroll":id=="rootItems"?"rootListScroll":nullptr;
+        const char* scroll=id=="configBlocks"?"configListScroll":id=="directoryItems"?"directoryListScroll":
+            id=="rootItems"?"rootListScroll":id=="contextMenuItems"?"contextMenuScroll":nullptr;
         if(scroll) scroll_top(window_,scroll);
         return;
     }
@@ -985,7 +990,8 @@ void Application::handle_command(const std::string& op, Json& p) {
     } else if(op=="taskPage") {
         command=TaskPage{p.at("window").get<std::vector<std::string>>(),p.value("cursor",std::string())};
     } else if(op=="contextMenu") {
-        command=p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable;
+        command=ContextMenuEdit{p.at("enabled").get<bool>()?ContextMenuAction::Enable:ContextMenuAction::Disable,
+            p.value("bit",ContextMenuMaster)};
     } else if(op=="userPath") {
         command=p.at("enabled").get<bool>()?UserPathAction::Add:UserPathAction::Remove;
     } else if(op=="cli") {
@@ -1253,7 +1259,8 @@ void Application::work() {
         PasswordHistorySpans password_spans;
         bool config_read=false,passwords_read=false,roots_read=false;
         bool first_update=true;
-        std::optional<bool> startup,context_menu,path_enabled;
+        std::optional<bool> startup,path_enabled;
+        std::optional<DWORD> context_menu;
         // Retry only after an observed publication race; no history cache.
         bool task_query_pending=true;
         std::vector<std::string> task_window{""};
@@ -1279,7 +1286,7 @@ void Application::work() {
             bool tasks_changed=false,passwords_changed=false,roots_changed=false;
             bool language_changed=first_update;
             bool task_page_requested=false;
-            bool refresh_context_menu=false;
+            std::optional<ContextMenuEdit> menu_edit;
             auto path_action=UserPathAction::Query;
             std::optional<SaveAck> ack;
             Json patch;
@@ -1318,7 +1325,6 @@ void Application::work() {
                             }
                             receipt.result=save_setting(dir,*config);
                             flags|=Config;
-                            refresh_context_menu|=options_.allow_cli && pointer=="/cli/language";
                             continue;
                         }
                         PasswordSaveSnapshot saved;
@@ -1337,7 +1343,6 @@ void Application::work() {
                                 flags&=~Config;
                                 errors.erase("sunpack_config.json");
                                 retries.erase(Config);
-                                refresh_context_menu=options_.allow_cli && settings.language!=language;
                             }
                         } else {
                             auto updated=save_roots(dir,std::get<RootEdits>(job),options_.root_base());
@@ -1391,12 +1396,10 @@ void Application::work() {
                             password_spans.select(last_passwords,passwords_view->scope,passwords);
                         password_filter=std::move(*passwords_view);
                         passwords_changed=true;
-                    } else if(auto* action=std::get_if<ContextMenuAction>(&command)) {
-                        flags|=ContextMenu;
+                    } else if(auto* edit=std::get_if<ContextMenuEdit>(&command)) {
                         patch["contextMenuBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
-                        change_context_menu(options_.cli,*action,*action==ContextMenuAction::Enable
-                            ?startup_language(dir):std::string{});
+                        menu_edit=*edit;
                     } else if(auto* action=std::get_if<UserPathAction>(&command)) {
                         patch["userPathBusy"]=false;
                         if(!options_.allow_cli) throw std::runtime_error("cliUnbound");
@@ -1452,7 +1455,11 @@ void Application::work() {
                 language=std::move(settings.language);
                 patch["fields"]=std::move(settings.fields);
             }
-            if(language_changed) { patch["language"]=language; patch["texts"]=interface_texts(language); }
+            if(language_changed) {
+                patch["language"]=language;
+                patch["texts"]=interface_texts(language);
+                patch["contextMenuScopes"]=context_menu_scopes(language);
+            }
             read(Passwords,"builtin_passwords.json",last_passwords,passwords_read,[&](const std::string& text){
                 if(password_spans.refresh(last_passwords,text,password_filter.scope,passwords)) {
                     passwords_changed=true;
@@ -1572,16 +1579,21 @@ void Application::work() {
                     errors.erase("startup");
                 } catch(const std::exception& e) { errors["startup"]=Diagnostic::from(e); }
             }
-            if(refresh_context_menu || flags&ContextMenu || !context_menu) {
-                if(refresh_context_menu) {
-                    try { change_context_menu(options_.cli,ContextMenuAction::Refresh,language); }
-                    catch(const std::exception& e) { patch["actionError"]=Diagnostic::from(e).display(language); }
+            const bool relabel=language_changed && !first_update && options_.allow_cli;
+            if(menu_edit || relabel || flags&ContextMenu || first_update) {
+                const auto previous=context_menu;
+                try {
+                    if(menu_edit) context_menu=change_context_menu(options_.cli,*menu_edit,language);
+                    if(relabel && (!menu_edit || menu_edit->bit!=ContextMenuMaster))
+                        context_menu=change_context_menu(options_.cli,{ContextMenuAction::Refresh},language);
+                    else if(!menu_edit) context_menu=context_menu_state();
+                    errors.erase("contextMenu");
+                } catch(const std::exception& e) {
+                    if(menu_edit || relabel) patch["actionError"]=Diagnostic::from(e).display(language);
+                    else errors["contextMenu"]=Diagnostic::from(e);
                 }
-                bool enabled=false;
-                try { enabled=context_menu_enabled(); errors.erase("contextMenu"); }
-                catch(const std::exception& e) { errors["contextMenu"]=Diagnostic::from(e); }
-                if(context_menu!=enabled) patch["contextMenuEnabled"]=enabled;
-                context_menu=enabled;
+                // A failed write must undo the switch's immediate visual change.
+                if(context_menu && (menu_edit || previous!=context_menu)) patch["contextMenuState"]=*context_menu;
             }
             if(options_.allow_cli && (first_update || flags&UserPath)) {
                 try {

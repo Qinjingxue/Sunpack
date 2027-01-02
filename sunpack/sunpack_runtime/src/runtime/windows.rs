@@ -29,7 +29,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_DWORD,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcessToken, SetEvent,
@@ -489,6 +489,22 @@ pub(super) fn registry_key_exists(hive: HKEY, path: &str) -> io::Result<bool> {
 
 pub(super) fn startup_status() -> io::Result<Option<String>> {
     registry_text(HKEY_CURRENT_USER, STARTUP_KEY, STARTUP_VALUE)
+}
+
+pub(super) fn registry_dword(hive: HKEY, path: &str, value: &str) -> io::Result<Option<u32>> {
+    let key = wide(OsStr::new(path));
+    let name = wide(OsStr::new(value));
+    let mut data = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(hive, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(),
+            (&raw mut data).cast(), &mut size)
+    };
+    if status == 2 {
+        return Ok(None);
+    }
+    registry_result(status)?;
+    Ok(Some(data))
 }
 
 pub(super) fn registry_text(hive: HKEY, path: &str, value: &str) -> io::Result<Option<String>> {

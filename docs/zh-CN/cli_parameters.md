@@ -284,7 +284,7 @@ sunpack.exe version
 
 ## Windows 右键菜单
 
-可在 SunPack GUI 设置中管理当前用户的资源管理器右键菜单，也可在程序目录中运行以下任一命令。
+在 SunPack GUI 左侧选择「右键菜单」，分别设置文件、文件夹和目录背景的菜单项。关闭某页的所有选项后，资源管理器会移除对应的 sunpack 入口。总开关保留各项选择，也可在程序目录中用以下命令切换。
 
 ```powershell
 .\SunPackGUI.exe --context-menu enable

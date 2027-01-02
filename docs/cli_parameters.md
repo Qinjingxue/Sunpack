@@ -284,7 +284,7 @@ sunpack.exe version
 
 ## Windows context menu
 
-Manage the current user's Explorer context menu from SunPack GUI settings or run either command from the application directory.
+Select **Context menu** in the SunPack sidebar to choose items for files, folders and folder backgrounds. Turning off every item on a tab removes the corresponding sunpack entry from Explorer. The main button and the following commands toggle the menu without changing your selections.
 
 ```powershell
 .\SunPackGUI.exe --context-menu enable

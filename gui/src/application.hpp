@@ -36,7 +36,7 @@ class Application {
     struct TaskWindow { std::vector<std::string> cursors; uint64_t revision; };
     struct TaskPage { std::vector<std::string> cursors; std::string cursor; };
     using CliArgs = std::vector<std::wstring>;
-    using Command = std::variant<Save, TaskFilter, PasswordFilter, TaskWindow, TaskPage, ContextMenuAction, UserPathAction, CliArgs>;
+    using Command = std::variant<Save, TaskFilter, PasswordFilter, TaskWindow, TaskPage, ContextMenuEdit, UserPathAction, CliArgs>;
     std::deque<Command> commands_;
     struct SaveAck {
         Json error, result, rebases;

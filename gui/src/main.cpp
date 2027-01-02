@@ -18,9 +18,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int) {
         // Dispatch before the GUI singleton so an open manager cannot swallow them.
         if(options.context_menu) {
             if(!options.allow_cli) throw std::runtime_error("cliUnbound");
-            auto language=*options.context_menu==spg::ContextMenuAction::Enable
+            auto language=*options.context_menu!=spg::ContextMenuAction::Disable
                 ?spg::startup_language(data_dir):std::string{};
-            spg::change_context_menu(options.cli,*options.context_menu,language);
+            spg::change_context_menu(options.cli,{*options.context_menu},language);
             if(SUCCEEDED(com)) CoUninitialize();
             return 0;
         }

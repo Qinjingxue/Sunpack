@@ -57,7 +57,7 @@ SunPack 支援 Windows 10 版本 1709 及更新版本和 Windows 11。支援的�
 2. 執行安裝程式並接受 UAC 提權。預設安裝到 `C:\Program Files\SunPack`；安裝 Watch Broker 服務需要管理員權限。
 3. 按需選擇安裝向導中的附加項：
    - 將安裝目錄下的 `bin` 加入目前使用者的 `PATH`。也可在「設定 → 環境變數」中新增或刪除，變更後請重新開啟 PowerShell。
-   - 註冊檔案總管中的資料夾、資料夾背景右鍵選單。
+   - 新增檔案總管右鍵選單。安裝後可在 GUI「右鍵選單」中分別設定檔案、資料夾和目錄背景的選單項目。
    - 隨 Windows 啟動 SunPack Watch（預設不啟用）。
 
 也可以透過 WinGet 安裝：
