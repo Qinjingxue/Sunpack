@@ -275,7 +275,7 @@ fn admission_rejects_capture_during_readiness_without_losing_deadline() {
         // readability returns. No timer or race-probability assertion.
         std::thread::spawn(move || {
             fs::write(&changed_path, b"second generation with more data").unwrap();
-            captured_tracker.capture(&changed_path, &hub.claims, &key(&changed_path)).unwrap().unwrap();
+            captured_tracker.capture(&changed_path, &hub.claims).unwrap().unwrap();
         }).join().unwrap();
     })));
     let prepared = scheduler.prepare_ready_blocking(Instant::now(), 1).unwrap();
@@ -1270,8 +1270,8 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         false, "", false,
     ))).unwrap();
     let [first, last] = candidates;
-    scheduler.active_paths.insert(key(&head), Arc::from("head-request"));
-    scheduler.active_paths.insert(key(&tail), Arc::from("tail-request"));
+    scheduler.active_paths.insert(key(&head).into(), Arc::from("head-request"));
+    scheduler.active_paths.insert(key(&tail).into(), Arc::from("tail-request"));
     let group = Arc::new(TaskGroup { multipart: true, path: head.to_string_lossy().into_owned(), members: vec![first.path.clone(), last.path.clone()] });
     let mut archive = super::tests::completion_archive(&first.path, 1, None);
     archive.source_paths.push(tail.clone());
@@ -1282,7 +1282,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), hub: Arc::clone(&scheduler.hub),
         batch: Arc::new(WatchBatch {
             groups: Mutex::new(SourceGroups {
-                owners: HashMap::from([(key(&tail), SourceOwner::from(last.path.as_str()))]), ..Default::default()
+                owners: HashMap::from([(key(&tail).into(), SourceOwner::from(last.path.as_str()))]), ..Default::default()
             }),
             ..tests::watch_batch("tail-request", &directory)
         }),
@@ -1308,7 +1308,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
         journal: Arc::clone(&scheduler.journal), outputs: Mutex::default(), hub: Arc::clone(&scheduler.hub),
         batch: Arc::new(WatchBatch {
             groups: Mutex::new(SourceGroups {
-                owners: HashMap::from([(key(&head), SourceOwner::from(first.path.as_str()))]), ..Default::default()
+                owners: HashMap::from([(key(&head).into(), SourceOwner::from(first.path.as_str()))]), ..Default::default()
             }),
             ..tests::watch_batch("head-request", &directory)
         }),
@@ -1415,7 +1415,7 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             let mut signals = Signals::default();
             let id = key(&path);
             let activity = scheduler.hub.activities.bind(&id, || None);
-            let observation = activity.capture(&path, &scheduler.hub.claims, &id).unwrap().unwrap();
+            let observation = activity.capture(&path, &scheduler.hub.claims).unwrap().unwrap();
             signals.changes.root_changed(&root_id, [(path.clone(), PathChange {
                 state: if kind == "modified" { PathState::ModifiedOnly } else { PathState::Named }, event: Some(event),
                 observation: Some(Box::new((activity, observation))),
@@ -1605,7 +1605,7 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
             operations.put_entry(Arc::clone(&blocker));
             Ok(operations)
         }).unwrap();
-        scheduler.active_paths.insert(id.clone(), Arc::from("follower"));
+        scheduler.active_paths.insert(id.as_str().into(), Arc::from("follower"));
         let release = Arc::new(crate::io::reply::Reply::default());
         let wait = Arc::clone(&release);
         let cancel = Cancellation::new();
@@ -1637,7 +1637,7 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         assert!(stopped && cancel.cancelled());
         assert!(Arc::ptr_eq(&blocker, &scheduler.journal.state().entry(&candidate.path).unwrap()));
         scheduler.complete("follower").unwrap();
-        assert!(!scheduler.active_paths.contains_key(&id));
+        assert!(!scheduler.active_paths.contains_key(id.as_str()));
         assert!(scheduler.journal.state().pending(&candidate.path).is_none());
         assert!(Arc::ptr_eq(&blocker, &scheduler.journal.state().entry(&candidate.path).unwrap()));
         return;
@@ -1700,7 +1700,7 @@ fn changed_volume_already_in_flight_retries_its_carriers_after_release() {
     let request = scheduler.engine.spawn_control(Origin::Watch, &cancel, async {
         Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }
     }).unwrap();
-    scheduler.active_paths.insert(key(&peer), "peer".into());
+    scheduler.active_paths.insert(key(&peer).into(), "peer".into());
     scheduler.active.insert("peer".into(), Active {
         batch: Arc::new(tests::watch_batch("peer", &watched)), inputs, dirty: HashMap::new(), cancel, request,
     });
@@ -1823,7 +1823,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     for path in [&head, &peer] {
         scheduler.enqueue(&root, path.to_string_lossy().into_owned(), CandidateAdmission::Retry).unwrap();
     }
-    scheduler.pending[&key(&peer)].quiet.retry_head(&key(&peer), &head);
+    scheduler.pending[&key(&peer)].quiet.retry_head(&head);
     let due = scheduler.due.last().unwrap().0;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();
     assert_eq!(ready.iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [key(&head), key(&peer)]);

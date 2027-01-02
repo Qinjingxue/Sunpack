@@ -2134,7 +2134,7 @@ impl RootObserver {
                     crate::path_keys::path_key_into(&path.to_string_lossy(), &mut scope_key);
                     if hub.claims.lock().unwrap().contains_key(&scope_key) { continue; }
                     let activity = hub.activities.bind(&scope_key, || catalog.observation_by_key(&scope_key));
-                    if let Ok(Some(observation)) = activity.capture(path, &hub.claims, &scope_key) {
+                    if let Ok(Some(observation)) = activity.capture(path, &hub.claims) {
                         change.observation = Some(Box::new((activity, observation)));
                     }
                 }
@@ -2748,7 +2748,7 @@ struct Completed {
 #[derive(Default)]
 struct SourceGroups {
     // Original admissions still needed for output ownership or failure reports.
-    owners: HashMap<String, SourceOwner>,
+    owners: HashMap<Arc<str>, SourceOwner>,
     planned: HashMap<String, Vec<String>>,
     roots: HashMap<String, Arc<TaskGroup>>,
     members: HashMap<String, usize>,
@@ -2779,7 +2779,7 @@ impl SourceGroups {
             // A retry can add a shared disk that wasn't in the initial plan.
             // Its aggregate outlives the first consumer to release the disk.
             if *count == 2 {
-                if let Some(owner) = self.owners.get_mut(member) { owner.shared = true; }
+                if let Some(owner) = self.owners.get_mut(member.as_str()) { owner.shared = true; }
             }
         }
     }
@@ -2804,7 +2804,7 @@ impl SourceGroups {
         let mut has_owner = false;
         for member in &group.members {
             let member = key(member);
-            if let Some(owner) = self.owners.get(&member) {
+            if let Some(owner) = self.owners.get(member.as_str()) {
                 if owner.shared || self.members.get(&member) != Some(&1) {
                     return false;
                 }
@@ -2911,7 +2911,7 @@ struct Scheduler {
     unpublished: HashSet<Arc<str>>,
     due: AdmissionDeadlines,
     active: HashMap<Arc<str>, Active>,
-    active_paths: HashMap<String, Arc<str>>,
+    active_paths: HashMap<Arc<str>, Arc<str>>,
     tray_enabled: bool,
     tray: Option<super::tray::Tray>,
     monitor: Option<(crate::core::clipboard_monitor::Monitor, bool, usize)>,
@@ -4127,8 +4127,8 @@ impl Scheduler {
                         self.checkpoint(None, false)?;
                         engine.run_watch_stage("catalog_maintenance", || {
                             self.commit_idle_catalog();
-                            let batches: Vec<_> = self.flatten_retries.keys().cloned().collect();
-                            batches.iter().try_for_each(|batch| self.retry_batch_flattens(batch, false))
+                            std::mem::take(&mut self.flatten_retries).into_iter()
+                                .try_for_each(|(batch, ids)| self.retry_batch_flattens(&batch, ids, false))
                         })?
                     })?;
                 }
@@ -5028,7 +5028,7 @@ impl Scheduler {
         for head in heads {
             if let Some(quiet) = arriving {
                 // An open writer gates the retry, including an embedded head.
-                quiet.retry_head(id, Path::new(head.as_ref()));
+                quiet.retry_head(Path::new(head.as_ref()));
             } else if !self.pending.contains_key(head.as_ref()) {
                 let Some((root, _)) = containing_root(&self.roots, &head) else { continue; };
                 self.observe_candidate_with_event(&root.clone(), head.to_string(), CandidateAdmission::VolumeRetry,
@@ -5075,7 +5075,7 @@ impl Scheduler {
         departed_admissions.extend(detached_admission.map(str::to_owned));
         if !departed_admissions.is_empty() {
             let claims = self.hub.claims.lock().unwrap();
-            departed_admissions.retain(|id| !self.active_paths.contains_key(id) && !claims.contains_key(id));
+            departed_admissions.retain(|id| !self.active_paths.contains_key(id.as_str()) && !claims.contains_key(id));
         }
         self.journal.event_log().shared().departed(path, recursive);
         self.catalog.forget_missing_observation(path, recursive);
@@ -5243,7 +5243,7 @@ impl Scheduler {
                         pending.quiet.accelerate(observed_now, now);
                         pending.due = now;
                         pending.busy_retry = BusyRetry::default();
-                        if !self.active_paths.contains_key(&id)
+                        if !self.active_paths.contains_key(id.as_str())
                             && !self.hub.claims.lock().unwrap().contains_key(&id)
                         {
                             self.due.insert(pending.deadline());
@@ -5622,7 +5622,7 @@ impl Scheduler {
                 let owner = key(&record.owner);
                 (state.pending_by_key(&owner).is_some_and(|record| roots.contains(&root_key(Path::new(record.source_input_root()))))
                     || containing_root(&self.roots, &owner).is_some_and(|(root, _)| roots.contains(root)))
-                    && !self.active_paths.contains_key(&owner)
+                    && !self.active_paths.contains_key(owner.as_str())
                     && !self
                         .hub
                         .claims
@@ -5646,7 +5646,7 @@ impl Scheduler {
             let id = key(&pending.path);
             if flatten_owners.contains(&id)
                 || self.pending.contains_key(&id)
-                || self.active_paths.contains_key(&id)
+                || self.active_paths.contains_key(id.as_str())
                 || self.hub.claims.lock().unwrap().contains_key(&id)
             {
                 continue;
@@ -5884,14 +5884,12 @@ impl Scheduler {
         Ok(())
     }
 
-    fn retry_batch_flattens(&mut self, batch: &str, after_join: bool) -> io::Result<()> {
-        let Some(ids) = self.flatten_retries.remove(batch) else { return Ok(()); };
+    fn retry_batch_flattens(&mut self, batch: &str, ids: HashSet<String>, after_join: bool) -> io::Result<()> {
         let journal = &self.journal;
         let settled = recover_flattens(journal, ids, |record| {
             if record.cleanup_batch.as_deref() != Some(batch) { return false; }
             let owner = key(&record.owner);
-            if self.active_paths.contains_key(&owner) || self.hub.claims.lock().unwrap().contains_key(&owner) { return false; }
-            true
+            !self.active_paths.contains_key(owner.as_str()) && !self.hub.claims.lock().unwrap().contains_key(&owner)
         }, |batch, id| {
             if after_join { self.flatten_retries.entry(batch.to_owned()).or_default().insert(id); }
         })?;
@@ -5913,7 +5911,7 @@ impl Scheduler {
                     })
                     && !record.sources.iter().any(|source| {
                         let key = key(&source.path);
-                        self.active_paths.contains_key(&key) || self.hub.claims.lock().unwrap().contains_key(&key)
+                        self.active_paths.contains_key(key.as_str()) || self.hub.claims.lock().unwrap().contains_key(&key)
                     })
             },
         )
@@ -6144,7 +6142,7 @@ impl Scheduler {
             // head around that writer's normal readiness checks.
             for head in retry_heads.as_deref().into_iter().flat_map(|heads| heads.iter()) {
                 let head_id = key(head);
-                if self.pending.contains_key(&head_id) || self.active_paths.contains_key(&head_id)
+                if self.pending.contains_key(&head_id) || self.active_paths.contains_key(head_id.as_str())
                     || self.hub.claims.lock().unwrap().contains_key(&head_id)
                 { continue; }
                 // Only a peer retry needs this lookup. Index the unseen prefix
@@ -6210,7 +6208,7 @@ impl Scheduler {
             // main's submit still checks output ownership and active claims;
             // these are not a second quiet/readiness decision.
             if self.retire_owned_admission(&id, &pending)? { continue; }
-            if self.active_paths.contains_key(&id) || self.hub.claims.lock().unwrap().contains_key(&id) {
+            if self.active_paths.contains_key(id.as_str()) || self.hub.claims.lock().unwrap().contains_key(&id) {
                 // A checkpoint event may already have queued a newer generation.
                 // Never replace that pending observation with this admitted one.
                 let pending = self.pending.entry(id).or_insert(pending);
@@ -6391,9 +6389,11 @@ impl Scheduler {
         let engine = Arc::clone(&self.engine);
         let journal = Arc::clone(&self.journal);
         let hub = Arc::clone(&self.hub);
+        // The activity already owns the normalized admission key. Both live
+        // indexes share it without extending the activity's lifetime.
         let owners = candidates
             .iter()
-            .map(|(key, input)| (key.clone(), SourceOwner::from(input.candidate.path.as_str())))
+            .map(|(_, input)| (input.quiet.key(), SourceOwner::from(input.candidate.path.as_str())))
             .collect();
 
         let toast = self
@@ -6443,12 +6443,10 @@ impl Scheduler {
                 let groups = observer.batch.groups.lock().unwrap();
                 let outputs = observer.outputs.lock().unwrap();
                 if result.is_err() {
-                    let mut reported = HashSet::new();
                     let sources = groups.owners.iter().filter_map(|(source_key, source)| {
-                        if claimed.finished.contains(source_key) { return None; }
-                        let source = groups.roots.get(source_key)
-                            .map_or(Path::new(source.path.as_ref()), |group| Path::new(&group.path));
-                        reported.insert(key(source)).then_some(source)
+                        if claimed.finished.contains(source_key.as_ref()) { return None; }
+                        Some(groups.roots.get(source_key.as_ref())
+                            .map_or(Path::new(source.path.as_ref()), |group| Path::new(&group.path)))
                     });
                     toast.record(sources, &result, cancelled,
                         |path| completion_owner(path, &outputs.paths, &groups.roots));
@@ -6472,8 +6470,8 @@ impl Scheduler {
         // children have joined. A root panic must not make Watch block in join
         // while another child still needs its durable completion reply.
         request_handle.on_ready(move || hub.batch_completed(batch_id));
-        for (key, _) in &candidates {
-            self.active_paths.insert(key.clone(), Arc::clone(&batch.id));
+        for (_, input) in &candidates {
+            self.active_paths.insert(input.quiet.key(), Arc::clone(&batch.id));
         }
         self.active.insert(
             Arc::clone(&batch.id),
@@ -6539,7 +6537,7 @@ impl Scheduler {
         let mut interrupted = crate::watch_store::NativeWatchOperations::empty();
         for (id, input) in active.inputs.iter().map(|(id, input)| (id, &input.candidate)).chain(siblings) {
             if claimed.finished.contains(id)
-                || self.active_paths.get(id).is_some_and(|owner| owner.as_ref() != batch)
+                || self.active_paths.get(id.as_str()).is_some_and(|owner| owner.as_ref() != batch)
                 || self.hub.claims.lock().unwrap().get(id).is_some_and(|owners| owners.iter().any(|owner| owner.as_ref() != batch))
                 || self.pending.get(id).is_some_and(|pending| input.baseline.content_changed(&pending.candidate))
                 || recorded_file_is_absent(&input.path)
@@ -6656,7 +6654,7 @@ impl Scheduler {
             claimed.revised.remove(member);
             claimed.deduplicated.remove(member);
             claimed.finished.remove(member);
-            groups.owners.remove(member);
+            groups.owners.remove(member.as_str());
         }
         crate::collections::trim_map(&mut claimed.candidates);
         crate::collections::trim_map(&mut claimed.revised);
@@ -6698,7 +6696,10 @@ impl Scheduler {
         result?;
         if batches.iter().any(|batch| self.flatten_retries.contains_key(batch.as_ref())) {
             engine.run_watch_stage("watch_flatten_recovery", || {
-                batches.iter().try_for_each(|batch| self.retry_batch_flattens(batch, true))
+                batches.iter().try_for_each(|batch| {
+                    let Some(ids) = self.flatten_retries.remove(batch.as_ref()) else { return Ok(()); };
+                    self.retry_batch_flattens(batch, ids, true)
+                })
             })??;
         }
         Ok(())
@@ -6755,7 +6756,7 @@ impl Scheduler {
         for (path, change) in dirty {
             if self.observe_released_member(&batch.root, &path, &batch.claimed, change)? {
                 if let Some(group) = active.groups.get(&path).filter(|_| !cancelled) {
-                    self.pending[&path].quiet.retry_head(&path, Path::new(&group.path));
+                    self.pending[&path].quiet.retry_head(Path::new(&group.path));
                 }
             } else {
                 if let Some(entry) = self.journal.state().entry_by_key(&path)
@@ -6799,7 +6800,7 @@ impl Scheduler {
                 .filter(|id| !groups.contains_key(*id)).map(|id| (id, None)));
         consume_claimed_pending(
             &mut self.pending, &mut self.due, &mut self.unpublished,
-            paths.filter(|(id, _)| self.active_paths.get(*id).is_none_or(|owner| owner == &request.id)),
+            paths.filter(|(id, _)| self.active_paths.get(id.as_str()).is_none_or(|owner| owner == &request.id)),
             selected_head, &request.claimed, &mut active.inputs, &self.hub.completed_families,
             |id, current| {
                 if dirty.get(id).is_some_and(|change| !change.removed && change.heads.is_empty()) {
@@ -6856,14 +6857,14 @@ impl Scheduler {
             for path in completion_claims(groups, claimed.as_deref()) {
                 if let Some(pending) = self.pending.get(path) {
                     if let Some(group) = groups.get(path).filter(|_| !completed.cancelled) {
-                        pending.quiet.retry_head(path, Path::new(&group.path));
+                        pending.quiet.retry_head(Path::new(&group.path));
                     }
                     self.due.insert(pending.deadline());
                 }
             }
         }
         for id in active.inputs.keys() {
-            self.active_paths.remove(id);
+            self.active_paths.remove(id.as_str());
             if let Some(pending) = self.pending.get(id) {
                 self.due.insert(pending.deadline());
             }
@@ -7041,7 +7042,7 @@ impl Scheduler {
             let sources = generated.get_or_init(|| outcome.generated_sources.iter()
                 .map(|source| (key(source.path()), source)).collect::<HashMap<_, _>>());
             if !sources.get(&id).is_some_and(|source| source.matches(&generation)) { continue; }
-            if self.active_paths.contains_key(&id) {
+            if self.active_paths.contains_key(id.as_str()) {
                 continue;
             }
             if is_only_blocked_layout(archive, by_path.get(&id).map_or(&[], ArchiveGroup::as_slice))
@@ -7160,8 +7161,12 @@ impl Scheduler {
             let canonical = group.map(|group| Path::new(&group.path)).or_else(|| {
                 selected_head(id).filter(|_| !error_paths.contains_key(id))
             }).map_or(Cow::Borrowed(candidate.path.as_str()), |path| path.to_string_lossy());
-            let canonical_key = (canonical.as_ref() != candidate.path).then(|| key(canonical.as_ref()));
-            let canonical_id = canonical_key.as_deref().unwrap_or(id);
+            let canonical_key = if canonical.as_ref() == candidate.path {
+                Cow::Borrowed(id.as_str())
+            } else {
+                Cow::Owned(key(canonical.as_ref()))
+            };
+            let canonical_id = canonical_key.as_ref();
             let alias = (canonical_id != id).then_some(id.as_str());
             let archives = by_path.get(canonical_id).or_else(|| alias.and_then(|id| by_path.get(id)))
                 .map(ArchiveGroup::as_slice);
@@ -7186,7 +7191,7 @@ impl Scheduler {
                     operations.complete_entry(&candidate.path, None, resumed.is_some(), true);
                 }
                 if self.pending.contains_key(canonical_id)
-                    || !projected_groups.insert(canonical_id.to_owned())
+                    || !projected_groups.insert(canonical_key.clone())
                 {
                     continue;
                 }
@@ -7237,7 +7242,7 @@ impl Scheduler {
                     let member_id = key(member);
                     let change = dirty.remove(&member_id).unwrap_or_default();
                     if self.observe_released_member(&request.root, &member_id, &request.claimed, change)? {
-                        self.pending[&member_id].quiet.retry_head(&member_id, Path::new(&group.unwrap().path));
+                        self.pending[&member_id].quiet.retry_head(Path::new(&group.unwrap().path));
                         changed = true;
                     }
                 }
@@ -7486,7 +7491,7 @@ impl Scheduler {
             if defer_output {
                 // Keep the failed generation for the next normal Watch startup. Repeated
                 // writes against the same failing device must not drive a live retry loop.
-                if admitted.is_some() || !self.active_paths.contains_key(&key(&candidate.path)) {
+                if admitted.is_some() || !self.active_paths.contains_key(key(&candidate.path).as_str()) {
                     let update = (candidate.path.clone(), candidate.baseline, self.roots[&request.root].1.root.clone(),
                         recovery.map(|r| Arc::new(r.record())));
                     operations.observe_pending(update, true, request.password_scope.to_string_lossy().into_owned(), recovery.is_some());
@@ -7502,7 +7507,7 @@ impl Scheduler {
             // retiring a peer request's pending observation or output owner.
             for (id, counts) in success_counts {
                 let (Some(group), Some(archives)) = (groups.get(&id), by_path.get(&id)) else { continue };
-                if projected_groups.contains(&id) || self.pending.contains_key(&id)
+                if projected_groups.contains(id.as_str()) || self.pending.contains_key(&id)
                     || error_paths.contains_key(&id) || parents.contains_key(&id) || resumed.is_some()
                 {
                     continue;
@@ -8133,7 +8138,7 @@ impl WatchObserver {
             let groups = self.batch.groups.lock().unwrap();
             std::iter::once(path)
                 .chain(sources.iter().map(PathBuf::as_path))
-                .find_map(|path| groups.owners.get(&key(path)).map(|owner| owner.path.to_string()))
+                .find_map(|path| groups.owners.get(key(path).as_str()).map(|owner| owner.path.to_string()))
         };
         owner.or_else(|| self.owner_for_path(path))
     }
@@ -8180,7 +8185,7 @@ impl WatchObserver {
                 let owner_key = key(&owner);
                 for path in &archive.source_paths {
                     let peer = key(path);
-                    if peer == owner_key || groups.owners.get(&peer).is_none_or(|owner| owner.shared)
+                    if peer == owner_key || groups.owners.get(peer.as_str()).is_none_or(|owner| owner.shared)
                         || groups.members.get(&peer) != Some(&1) { continue; }
                     if let Some(Some(row)) = claimed.candidates.get(&peer) {
                         if state.pending_by_key(&peer).is_some_and(|p| !p.has_output_work() && p.baseline == row.baseline) {
@@ -8386,6 +8391,12 @@ impl Observer for WatchObserver {
     fn notify(&self, event: Event) {
         if let Some(toast) = &self.batch.toast {
             toast.event(event);
+        }
+    }
+
+    fn task_finished(&self, id: crate::pipeline::TaskId, _: impl FnOnce() -> crate::pipeline::TaskCompletion) {
+        if let Some(toast) = &self.batch.toast {
+            toast.task_finished(id);
         }
     }
 

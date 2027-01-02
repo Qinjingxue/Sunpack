@@ -107,7 +107,7 @@ fn recovery_receipts_preserve_pre_cleanup_facts_and_relocate_only_outputs() {
     replaced.install_report(InputCheckpoint::report_state(&replacement, &success,
         Some(&output), None, 1, 1));
     let retained = checkpoint.result(1);
-    assert_eq!(super::super::TaskCompletion::from_group(&[success, retained]).status,
+    assert_eq!(super::super::TaskCompletion::from_group(&[success, retained], None).status,
         super::super::TaskStatus::Failed);
     let changed_id = InputRecovery::capture(&[checkpoint.clone(), replaced],
         &source, None, None, 1, true, true).unwrap();

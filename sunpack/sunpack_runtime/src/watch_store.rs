@@ -739,10 +739,16 @@ impl<T: Ord + ?Sized> MemberIndex<Arc<T>> {
         let mut owners: Vec<_> = self.owners(path).cloned().collect();
         if recursive {
             let range = descendant_key_range(path);
-            owners.extend(self.0.range::<str, _>((Included(range.start.as_str()), std::ops::Bound::Excluded(range.end.as_str())))
-                .flat_map(|(_, keys)| keys.iter().cloned()));
-            // All links for one owner share an allocation. Comparing the
-            // full layout for each alias would be quadratic on large sets.
+            let descendants = self.0.range::<str, _>((Included(range.start.as_str()), std::ops::Bound::Excluded(range.end.as_str())));
+            for (_, keys) in descendants {
+                // Adjacent volumes usually share one owner. Skip the run before
+                // cloning. Arbitrary names and shared tails can still interleave.
+                for owner in keys.iter() {
+                    if owners.last().is_none_or(|previous| !Arc::ptr_eq(previous, owner)) {
+                        owners.push(Arc::clone(owner));
+                    }
+                }
+            }
             owners.sort_unstable_by_key(|owner| Arc::as_ptr(owner).cast::<()>());
             owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
         }

@@ -205,7 +205,7 @@ impl Engine {
                                 &request.inputs, &request.cancel).await?))
                         } else { None };
                         Stage::Work.enter(&request.cancel).await?;
-                        let run = engine.prepare(request, ObserverRef::Owned(observer, std::marker::PhantomData), request_id)?;
+                        let run = engine.prepare(request, observer, request_id)?;
                         run.execute_request(spawner).await
                     }.await;
                     // Failure to create the executor is an error completion,
@@ -218,9 +218,9 @@ impl Engine {
             })
     }
 
-    fn prepare<'a, O: Observer>(
-        &self, mut request: Request, observer: ObserverRef<'a, O>, request_id: u64,
-    ) -> io::Result<Arc<Run<'a, O>>> {
+    fn prepare<P>(
+        &self, mut request: Request, observer: P, request_id: u64,
+    ) -> io::Result<Arc<Run<P>>> {
         // Watch supplies its own root mapping, including an empty mapping for
         // nested recovery. Only foreground requests inherit the saved root;
         // their CLI -o overrides root without replacing fixed_root.
@@ -431,23 +431,6 @@ impl Engine {
     }
 }
 
-enum ObserverRef<'a, O> {
-    #[cfg(test)]
-    Borrowed(&'a O),
-    Owned(Arc<O>, std::marker::PhantomData<&'a O>),
-}
-
-impl<O> std::ops::Deref for ObserverRef<'_, O> {
-    type Target = O;
-    fn deref(&self) -> &O {
-        match self {
-            #[cfg(test)]
-            Self::Borrowed(value) => value,
-            Self::Owned(value, _) => value,
-        }
-    }
-}
-
 type RecoveryCheckpointIndex = HashMap<Arc<str>, HashMap<CheckpointKey, usize>>;
 type RecoveryAnchor = (String, u64, Option<Arc<crate::io::view::ReadView>>);
 type RecoveryAnchorIndex = HashMap<String, HashMap<RecoveryAnchor, Vec<(Arc<str>, usize)>>>;
@@ -476,13 +459,13 @@ enum TaskAdmission {
     Changed(Vec<PathBuf>),
 }
 
-struct Run<'a, O> {
+struct Run<P> {
     engine: Engine,
     request: Arc<Request>,
     resolve_aliases: bool,
     options: OnceLock<io::Result<NativeDirectoryScanOptions>>,
     deep_options: Option<NativeDirectoryScanOptions>,
-    observer: ObserverRef<'a, O>,
+    observer: P,
     recursion: Mutex<HashMap<usize, Arc<RequestDecision>>>,
     output_names: OutputReservationGuard,
     created_outputs: Mutex<CreatedOutputs>,
@@ -1362,7 +1345,7 @@ impl Outcome {
     }
 }
 
-impl<'run, O: Observer> Run<'run, O> {
+impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'run> Run<P> {
     async fn execute_request(self: &Arc<Self>, spawner: Spawner<'run>) -> io::Result<PublicOutcome> {
         self.request.cancel.check_io()?;
         let options = self.options_at(1)?;
@@ -1714,10 +1697,7 @@ impl<'run, O: Observer> Run<'run, O> {
             let branch = match branch {
                 BatchTaskResult::Completed(branch) => branch,
                 BatchTaskResult::Cancelled(id, cancelled) => {
-                    self.notify(|| Event::Finished {
-                        id,
-                        result: super::TaskCompletion::from_result(&cancelled),
-                    });
+                    self.observer.task_finished(id, || super::TaskCompletion::from_result(&cancelled));
                     outcome.archives.push(cancelled);
                     continue;
                 }
@@ -1847,10 +1827,10 @@ impl<'run, O: Observer> Run<'run, O> {
         let retained = self.queue_task(previous.input(), Some(task_id),
             || Some(Segment::from_input(previous.input(), previous.report_position().unwrap_or(1))));
         if let Some(failure) = previous.failure() {
-            self.notify(|| {
+            self.observer.task_finished(retained, || {
                 let mut result = super::TaskCompletion::failed(failure);
                 result.output = previous.has_output().then(|| previous.output().to_path_buf());
-                Event::Finished { id: retained, result }
+                result
             });
         }
         self.notify(|| Event::Started { id: active });
@@ -1873,7 +1853,8 @@ impl<'run, O: Observer> Run<'run, O> {
         depth: usize,
         inherited_scope: Option<CandidateSet>,
         spawner: Spawner<'run>,
-    ) -> super::scheduling::Task<'task, io::Result<Outcome>> {
+    ) -> super::scheduling::Task<'task, io::Result<Outcome>>
+    where 'run: 'task {
         let this = self;
         Box::pin(async move {
             let cancel = &this.request.cancel;
@@ -1945,11 +1926,10 @@ impl<'run, O: Observer> Run<'run, O> {
                     if task.inputs.len() > 1 && this.observer.worker_updates() == super::WorkerUpdates::All {
                         for (index, id) in this.queue_inputs(&task, task_id, &[]).into_iter().enumerate() {
                             let logical = &task.inputs[index];
-                            this.notify(|| Event::Finished {
-                                id,
-                                result: logical.failure.as_ref().map_or_else(|| super::TaskCompletion {
+                            this.observer.task_finished(id, || {
+                                logical.failure.as_ref().map_or_else(|| super::TaskCompletion {
                                     status: super::TaskStatus::Skipped, failure: None, output: None,
-                                }, super::TaskCompletion::failed),
+                                }, super::TaskCompletion::failed)
                             });
                         }
                     }
@@ -1990,12 +1970,12 @@ impl<'run, O: Observer> Run<'run, O> {
                     outcome.generated_sources.extend(task.owned_paths.iter().filter_map(|path|
                         this.generated_source(path, &generations, watch_root, depth)));
                     drop(lease);
-                    this.notify(|| {
-                        let mut completion = if discovery_blocked {
-                            super::TaskCompletion::from_group(&completed)
+                    this.observer.task_finished(task_id, || {
+                        let mut completion = if discovery_blocked && completed.len() > 1 {
+                            super::TaskCompletion::from_group(&completed, None)
                         } else { super::TaskCompletion::from_result(&completed[0]) };
                         if admission && this.request.mode == Mode::Scan { completion.failure = Some(failure.clone()); }
-                        Event::Finished { id: task_id, result: completion }
+                        completion
                     });
                     if this.request.mode == Mode::Scan {
                         outcome.scan_failures.push(ScanTaskFailure {
@@ -2376,10 +2356,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     // input_finished does. Physical root completion still waits
                     // for every recursive subtree and the final source cleanup.
                     if replacement_rows.is_some() {
-                        this.notify(|| Event::Finished {
-                        id,
-                            result: super::TaskCompletion::from_result(&result),
-                        });
+                        this.observer.task_finished(id, || super::TaskCompletion::from_result(&result));
                     }
                     // All sibling workers have joined. Apply the output policy before
                     // capturing the final receipt, while the segment plan is still here.
@@ -2770,18 +2747,14 @@ impl<'run, O: Observer> Run<'run, O> {
                     // just as main's task_finished refreshes its input_results.
                     if multi && this.observer.worker_updates() == super::WorkerUpdates::All {
                         for ((id, _), result) in segment_outputs.into_iter().zip(&completed) {
-                            this.notify(|| Event::Finished {
-                                id,
-                                result: super::TaskCompletion::from_result(result),
-                            });
+                            this.observer.task_finished(id, || super::TaskCompletion::from_result(result));
                         }
                     }
                     if let Some((active, retained)) = replacement_rows {
                         // The execution result stays first and the retained first
                         // attempt is appended to the physical result group.
                         for (id, result) in [active, retained].into_iter().zip(&completed) {
-                            this.notify(|| Event::Finished { id,
-                                result: super::TaskCompletion::from_result(result) });
+                            this.observer.task_finished(id, || super::TaskCompletion::from_result(result));
                         }
                     }
                     if let Some(result) = completed.first() {
@@ -2792,17 +2765,19 @@ impl<'run, O: Observer> Run<'run, O> {
                                 preflight: None,
                             });
                         }
-                        this.notify(|| Event::Finished {
-                            id: task_id,
-                            result: {
-                                let mut completion = super::TaskCompletion::from_group(&completed);
-                                // A carrier's physical container is not derivable from
-                                // the surviving segment paths when only one succeeded.
-                                if multi && completion.output.is_some() {
-                                    completion.output = carrier.clone();
-                                }
-                                completion
-                            },
+                        this.observer.task_finished(task_id, || {
+                            if completed.len() == 1 {
+                                return super::TaskCompletion::from_result(result);
+                            }
+                            // The coordinator owns the final carrier path, even
+                            // after flattening. Only a replanned pair needs a
+                            // common ancestor computed from individual outputs.
+                            let output = if multi {
+                                carrier.as_ref().filter(|_| completed.iter().any(|r| r.output.is_some())).cloned()
+                            } else {
+                                common_ancestor(completed.iter().filter_map(|r| r.output.as_deref()))
+                            };
+                            super::TaskCompletion::from_group(&completed, output)
                         });
                     }
                     // Recovery is local to a physical carrier. Successful, committed
@@ -3268,7 +3243,7 @@ impl<'run, O: Observer> Run<'run, O> {
         };
         let mut subtree = SegmentState::Empty;
         if multi {
-            self.notify(|| Event::Finished { id, result: super::TaskCompletion::from_result(&executed.result) });
+            self.observer.task_finished(id, || super::TaskCompletion::from_result(&executed.result));
             if self.request.mode == Mode::Extract {
                 // Failed segments under Complete are discarded before publication.
                 let independent = executed.result.failure.is_none()
@@ -5218,7 +5193,8 @@ impl Leases {
             let owner = &active.request;
             // A configuration change can alter output, cleanup or password
             // candidates. Only share a result when it is valid for both runs.
-            request.deep == owner.deep && request.max_depth == owner.max_depth
+            request.deep == owner.deep && request.start_depth == owner.start_depth
+                && request.max_depth == owner.max_depth
                 && request.output_root == owner.output_root
                 && request.recursive == owner.recursive
                 && Arc::ptr_eq(&request.config, &owner.config)

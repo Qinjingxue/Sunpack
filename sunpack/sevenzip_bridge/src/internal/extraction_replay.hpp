@@ -158,6 +158,7 @@ struct ExtractionReplay : VolumeReadUncertainty {
     bool candidate_decoder_uncertain = false;
     void clear_output() noexcept {
         files.clear(); directories.reset(); handler.fill(0);
+        volume_output_started = false;
         root_was_empty = false;
         output = Output::Fresh;
     }

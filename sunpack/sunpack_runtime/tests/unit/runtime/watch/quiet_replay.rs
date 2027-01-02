@@ -223,7 +223,7 @@ fn replay(base: &Path, input: Replay) -> Value {
             if directory {
                 let id = key(path);
                 let tracker = scheduler.hub.activities.bind(&id, || scheduler.catalog.observation(path_text));
-                captured = tracker.capture(path, &scheduler.hub.claims, &id).unwrap()
+                captured = tracker.capture(path, &scheduler.hub.claims).unwrap()
                     .map(|observation| Box::new((tracker, observation)));
             }
             scheduler

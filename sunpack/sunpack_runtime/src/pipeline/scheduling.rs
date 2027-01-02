@@ -962,12 +962,11 @@ impl<'a> Spawner<'a> {
             for consumer in consumers {
                 consumer.wait().await;
             }
-            // Keep discovery-order aggregation and first-error behavior in
-            // linear time, without retaining a result vector for each worker.
-            // Every consumer has joined. Cancelled batches leave unclaimed
-            // slots empty; retain only dispatched results, in discovery order.
+            // Claims advance one iterator under the lock. After all consumers
+            // join, only an unclaimed suffix can be empty. Stop there and let
+            // Vec collect in place, even for large archive and segment results.
             let results = std::mem::take(&mut batch.1.lock().unwrap().1);
-            results.into_iter().flatten().collect()
+            results.into_iter().map_while(std::convert::identity).collect()
         })
     }
 

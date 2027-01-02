@@ -233,7 +233,7 @@ fn hard_death_replays_delete_receipt_without_reissuing_wal_or_deleting_replaceme
             hub: Arc::new(Hub::new()),
             batch: Arc::new(WatchBatch {
                 groups: Mutex::new(SourceGroups {
-                    owners: HashMap::from([(key(&source), path.into())]),
+                    owners: HashMap::from([(key(&source).into(), path.into())]),
                     ..SourceGroups::default()
                 }),
                 ..tests::watch_batch("crashed", source.parent().unwrap())

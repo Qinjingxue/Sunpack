@@ -385,7 +385,7 @@ fn carrier_final_and_scan_reports_keep_parent_status_and_detail_indentation() {
                     index, offset: archive.offset, end_offset: archive.end_offset, format: archive.format.clone(),
                 }) });
             progress.notify(Event::Finished { id,
-                result: if id == 1 { crate::pipeline::TaskCompletion::from_group(&archives[..2]) }
+                result: if id == 1 { crate::pipeline::TaskCompletion::from_group(&archives[..2], None) }
                     else { crate::pipeline::TaskCompletion::from_result(archive) } });
         }
         progress.finish_scope(1, &archives[..3]).unwrap();
@@ -442,8 +442,11 @@ fn summary_output_requires_an_accepted_root_input_but_verbose_keeps_failure_outp
         let mut nested = report_archive("nested.zip", 0);
         nested.depth = 2;
         archives.push(nested);
-        let mut completion = crate::pipeline::TaskCompletion::from_group(&archives[..archives.len() - 1]);
-        completion.output = Some(PathBuf::from("rescued-output"));
+        let completion = if accepted_sibling {
+            crate::pipeline::TaskCompletion::from_group(&archives[..2], Some(PathBuf::from("rescued-output")))
+        } else {
+            crate::pipeline::TaskCompletion::from_result(&archives[0])
+        };
         progress.notify(Event::Queued { id: 1, parent: None, path: "carrier.bin".into(), segment: None });
         progress.notify(Event::Finished { id: 1, result: completion });
         progress.finish_scope(1, &archives).unwrap();

@@ -639,8 +639,8 @@ impl TaskCompletion {
         }
     }
 
-    pub fn from_group(results: &[ArchiveResult]) -> Self {
-        if results.len() == 1 { return Self::from_result(&results[0]); }
+    pub fn from_group(results: &[ArchiveResult], output: Option<PathBuf>) -> Self {
+        debug_assert!(results.len() > 1);
         let status = if results.iter().any(|r| TaskStatus::of(r) == TaskStatus::Failed) {
             TaskStatus::Failed
         } else if results.iter().any(|r| r.partial) { TaskStatus::Partial }
@@ -650,7 +650,7 @@ impl TaskCompletion {
         let failure = results.iter().filter_map(|result| result.failure.as_ref())
             .find(|failure| failure.evidence.as_deref().is_some_and(|e| e.possible_missing_volume))
             .map(|failure| Self::display_failure(failure, false));
-        Self { status, failure, output: common_ancestor(results.iter().filter_map(|r| r.output.as_deref())) }
+        Self { status, failure, output }
     }
 }
 
@@ -724,6 +724,13 @@ pub(crate) trait Observer: Send + Sync {
     const PUBLISHES_ROOTS: bool = false;
 
     fn notify(&self, event: Event);
+
+    // Only a display that renders individual results needs their paths and failures.
+    fn task_finished(&self, id: TaskId, result: impl FnOnce() -> TaskCompletion) {
+        if self.worker_updates() == WorkerUpdates::All {
+            self.notify(Event::Finished { id, result: result() });
+        }
+    }
 
     fn worker_updates(&self) -> WorkerUpdates {
         WorkerUpdates::All

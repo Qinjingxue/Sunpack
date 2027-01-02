@@ -59,7 +59,7 @@ static bool compare(VolumeAttemptPlan plan) {
     while (cursor.next(plan)) {
         if (index == expected.size() || expected[index++] != Composition(cursor.layout, cursor.selected)) return false;
     }
-    return index == expected.size() && cursor.attempts == index;
+    return index == expected.size();
 }
 
 static VolumeAttemptSlot slot(std::size_t ordinal, std::size_t domain) {
@@ -100,7 +100,7 @@ int main() {
     plan.prepare();
     VolumeAttemptCursor insufficient;
     insufficient.reserve(plan);
-    if (insufficient.next(plan) || insufficient.attempts) return 4;
+    if (insufficient.next(plan)) return 4;
 
     // Global capacity passes only because a large source belongs to a later
     // layout. The first layout must be skipped without factorial backtracking.
@@ -124,7 +124,24 @@ int main() {
     VolumeAttemptCursor cursor;
     cursor.reserve(plan);
     if (!cursor.next(plan) || cursor.layout != 1 || cursor.selected != std::vector<std::size_t>{11}
-        || cursor.next(plan) || cursor.attempts != 1) return 2;
+        || cursor.next(plan)) return 2;
+
+    // The first unnamed choice is mandatory for the tail. Trying it in
+    // the prefix would enumerate 32! dead ends before the first result.
+    plan = {};
+    plan.sources.resize(33);
+    plan.domains = {{}, {0}, {1}};
+    plan.layouts.resize(2);
+    for (std::size_t i = 0; i < plan.sources.size(); ++i) plan.domains[0].push_back(i);
+    for (std::size_t i = 0; i < 32; ++i) plan.layouts[0].push_back(slot(i, 0));
+    plan.layouts[0].push_back(slot(32, 1));
+    plan.layouts[1] = {slot(0, 0), slot(1, 2)};
+    plan.prepare();
+    VolumeAttemptCursor anchored;
+    anchored.reserve(plan);
+    if (!anchored.next(plan) || anchored.selected.front() != 1 || anchored.selected.back() != 0) return 7;
+    anchored.skip_layout();
+    if (!anchored.next(plan) || anchored.selected != std::vector<std::size_t>{0, 1}) return 7;
 
     std::mt19937 random(0x51A2);
     const auto maximum = (std::numeric_limits<unsigned long long>::max)();

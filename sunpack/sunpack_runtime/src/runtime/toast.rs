@@ -494,6 +494,20 @@ impl Group {
         }
     }
 
+    fn remove_task(&mut self, request: &str, id: TaskId, finished: bool) -> bool {
+        let Some(request) = self.requests.get_mut(request) else { return false; };
+        let Some(task) = request.tasks.remove(&id) else { return false; };
+        self.totals.remove(task.progress, finished);
+        if finished && task.progress.visible {
+            let root = request.task_roots.get(&id).copied().unwrap_or(id);
+            request.roots.get_mut(&root).unwrap().done_bytes += u128::from(task.progress.planned);
+        }
+        if request.tasks.capacity() > 256 {
+            crate::collections::trim_map(&mut request.tasks);
+        }
+        request.visible
+    }
+
     fn event(&mut self, request: &str, event: Event) -> bool {
         let Some(request) = self.requests.get_mut(request) else {
             return false;
@@ -540,21 +554,6 @@ impl Group {
                     self.totals.remove(previous.progress, false);
                 }
                 return request.visible;
-            }
-            Event::Finished { id, .. } | Event::Skipped { id } => {
-                if let Some(task) = tasks.remove(&id) {
-                    let finished = matches!(event, Event::Finished { .. });
-                    self.totals.remove(task.progress, finished);
-                    if finished && task.progress.visible {
-                        let root = request.task_roots.get(&id).copied().unwrap_or(id);
-                        request.roots.get_mut(&root).unwrap().done_bytes += u128::from(task.progress.planned);
-                    }
-                    if tasks.capacity() > 256 {
-                        crate::collections::trim_map(tasks);
-                    }
-                    return request.visible;
-                }
-                return false;
             }
             Event::Working { id }
             | Event::Finalizing { id }
@@ -1062,6 +1061,21 @@ impl Publisher {
 
 impl Activity {
     pub(super) fn event(&self, event: Event) {
+        match event {
+            Event::Skipped { id } => self.update(|group| group.remove_task(&self.request, id, false)),
+            Event::Queued { .. } | Event::Replanned { .. } | Event::Working { .. }
+            | Event::Finalizing { .. } | Event::Progress { .. } | Event::ResourceWait { .. } => {
+                self.update(|group| group.event(&self.request, event));
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn task_finished(&self, id: TaskId) {
+        self.update(|group| group.remove_task(&self.request, id, true));
+    }
+
+    fn update(&self, change: impl FnOnce(&mut Group) -> bool) {
         let mut state = self.publisher.shared.state.lock().unwrap();
         if state.stopping {
             return;
@@ -1070,7 +1084,7 @@ impl Activity {
             self.publisher.shared.changed.notify_one();
         }
         if let Some(group) = state.group.as_mut() {
-            if group.event(&self.request, event) && group.visible {
+            if change(group) && group.visible {
                 self.publisher.mark_dirty(&mut state);
             }
         }

@@ -231,10 +231,10 @@ fn slow_ready_shares_waiters_cancellation_and_startup_mode_without_host_slots() 
     let mode_responsive = mode_finished.recv_timeout(timeout);
     release.send(()).unwrap();
     process.test_event(json!({"type":"process_mode_ack", "mode":"high", "applied":false}));
+    assert_eq!(process.shared.state.lock().unwrap().ready_waiters.capacity(), 0);
     assert_eq!(second.join().unwrap().unwrap(), 7);
     assert_eq!(third.join().unwrap().unwrap(), 7);
     assert!(!control.join().unwrap().unwrap());
-    assert!(process.shared.state.lock().unwrap().ready_waiters.is_empty());
     assert!(process.shared.state.lock().unwrap().startup_command.is_none());
     independent.join().unwrap();
     during_mode.join().unwrap();

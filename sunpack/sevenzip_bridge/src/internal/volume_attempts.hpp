@@ -186,10 +186,11 @@ struct VolumeAttemptPlan {
 // Iterative DFS keeps only one injective composition. No product, attempt
 // limit, recursion stack or archive/decoder object survives a retry.
 struct VolumeAttemptCursor {
-    std::size_t layout = 0, attempts = 0, slot_count = 0, depth = 0;
+    std::size_t layout = 0, slot_count = 0, depth = 0;
     std::vector<std::size_t> digits, selected;
     struct SourceState {
         unsigned char used : 1;
+        unsigned char fixed : 1;
         unsigned char references : 2;
     };
     std::vector<SourceState> sources;
@@ -199,6 +200,7 @@ struct VolumeAttemptCursor {
     // next composition separately from replaying an already yielded candidate.
     bool started = false, discard_pending = false, needs_next = true, searching = false;
 #ifdef SUP7Z_DEBUG
+    std::size_t attempts = 0;
     std::size_t previous_layout_checks = 0;
 #endif
     void reserve(const VolumeAttemptPlan& plan) {
@@ -232,7 +234,7 @@ struct VolumeAttemptCursor {
             // At most depth choices can have been consumed by the prefix.
             if (depth <= choices.size() - needed) continue;
             for (auto source : choices)
-                if (!sources[source].used && --needed == 0) break;
+                if (!sources[source].used && !sources[source].fixed && --needed == 0) break;
             if (needed) return false;
         }
         return true;
@@ -247,19 +249,24 @@ struct VolumeAttemptCursor {
         ++digits[depth];
         searching = true;
     }
-    void skip_layout() {
-        for (auto source : selected) sources[source].used = false;
-        ++layout;
-        slot_count = 0;
+    void clear_selection() {
+        for (auto source : selected) if (source < sources.size()) {
+            sources[source].used = false;
+            sources[source].fixed = false;
+        }
         searching = false;
         digits.clear();
         selected.clear();
     }
+    void skip_layout() {
+        ++layout;
+        slot_count = 0;
+        clear_selection();
+    }
     void advance(const VolumeAttemptPlan& plan) {
         if (slot_count > plan.minimum_slots_for(layout)) --slot_count;
         else { ++layout; slot_count = 0; }
-        searching = false;
-        digits.clear(); selected.clear();
+        clear_selection();
     }
     bool duplicate(const VolumeAttemptPlan& plan) {
         const auto& slots = plan.layouts[layout];
@@ -309,7 +316,6 @@ struct VolumeAttemptCursor {
                     const auto domain = plan.domain_for(layout, slot_count, i);
                     if (++domain_remaining[domain] == 2) shared_domains.push_back(domain);
                 }
-                if (!shared_domains_fit(plan, 0, plan.domains.size())) { advance(plan); continue; }
                 if (plan.minimum_size) {
                     suffix_capacity.assign(slot_count + 1, 0);
                     for (std::size_t i = slot_count; i-- > 0;)
@@ -325,6 +331,20 @@ struct VolumeAttemptCursor {
                 // Publish initialization last: an allocation failure must not
                 // leave a partial search looking like a yielded composition.
                 digits.assign(slot_count, 0);
+                // A singleton owns its source even when it is the final slot.
+                // Otherwise borrowing that tail for an early unnamed part can
+                // exhaust every permutation of the middle before backtracking.
+                std::size_t fixed = 0;
+                bool conflict = false;
+                for (std::size_t i = 0; i < slot_count; ++i) {
+                    const auto& choices = plan.domains[plan.domain_for(layout, slot_count, i)];
+                    if (choices.size() != 1) continue;
+                    const auto source = selected[i] = choices.front();
+                    if (sources[source].fixed) { conflict = true; break; }
+                    sources[source].fixed = true;
+                    ++fixed;
+                }
+                if (conflict || !shared_domains_fit(plan, fixed, plan.domains.size())) { advance(plan); continue; }
             } else if (!searching) {
                 depth = slot_count - 1;
                 unselect(plan, depth);
@@ -350,7 +370,7 @@ struct VolumeAttemptCursor {
                     continue;
                 }
                 const auto source = choices[digits[depth]];
-                if (sources[source].used) {
+                if (sources[source].used || (sources[source].fixed && choices.size() != 1)) {
                     if (digits[depth] == used_prefix) ++used_prefix;
                     ++digits[depth]; continue;
                 }
@@ -376,7 +396,13 @@ struct VolumeAttemptCursor {
                 }
                 // Overlapping evidence tiers can denote the same composition.
                 // Membership in an earlier layout avoids an ever-growing seen set.
-                if (!layout || !duplicate(plan)) { ++attempts; searching = needs_next = false; return true; }
+                if (!layout || !duplicate(plan)) {
+#ifdef SUP7Z_DEBUG
+                    ++attempts;
+#endif
+                    searching = needs_next = false;
+                    return true;
+                }
                 --depth; unselect(plan, depth); ++digits[depth];
             }
             advance(plan);

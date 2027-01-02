@@ -1599,7 +1599,6 @@ RequestExecution execute_request(
                         "no supplied volume composition completed the archive";
                     break;
                 }
-                cursor.discard_pending = cursor.attempts > 1;
                 result = ExtractArchiveResult{};
                 selected_probe.reset();
                 if (!prepared_attempts.empty() && prepared_attempts.back().layout == cursor.layout &&
@@ -1618,7 +1617,6 @@ RequestExecution execute_request(
                     break;
                 }
                 replay.clear_output();
-                replay.volume_output_started = false;
                 replay.uncertain_read.store(false, std::memory_order_relaxed);
                 replay.candidate_index = 0;
                 replay.confirmed_candidate_index = -1;
@@ -1913,6 +1911,9 @@ RequestExecution execute_request(
         // The wave holds just one witness for that layout. Slot 1 instead
         // denotes a candidate-dependent carrier trim failure.
         if (archive_input.missing_volume_number > 1) cursor.skip_layout();
+        // Keep this attempt's output until a successor actually exists.
+        // Read-only probe rejections have no extraction state to roll back.
+        cursor.discard_pending = true;
         cursor.needs_next = true;
     }
 

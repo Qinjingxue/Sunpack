@@ -673,6 +673,8 @@ struct ReadyWaiter<'a> {
 impl Drop for ReadyWaiter<'_> {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
+        // A completed or failed handshake has already detached all waiters.
+        if state.ready || state.closed.is_some() { return; }
         state.ready_waiters.remove(&self.id);
         if state.ready_waiters.capacity() > 256 {
             crate::collections::trim_map(&mut state.ready_waiters);
@@ -887,15 +889,11 @@ impl Shared {
             }
         }
         if matches!(kind, "worker_ready" | "process_mode_ack") {
-            let mut wakes = if state.ready {
-                state.ready_waiters.values_mut().filter_map(Option::take).collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            wakes.extend(state.mode_waiter.take());
+            let ready = if state.ready { std::mem::take(&mut state.ready_waiters) } else { HashMap::new() };
+            let mode = state.mode_waiter.take();
             drop(state);
             self.changed.notify_all();
-            for wake in wakes {
+            for wake in ready.into_values().flatten().chain(mode) {
                 wake.wake();
             }
             return;

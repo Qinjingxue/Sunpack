@@ -224,7 +224,9 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
     let mut records = Vec::new();
     let mut expected = HashSet::new();
     let mut parents = directory_parents([(11, 0)]);
-    for index in 0..600u16 {
+    // Revisit the first entry out of order so the page break also exercises
+    // rollback while the ordering links are live.
+    for index in (0..2u16).chain([0]).chain(2..600) {
         let id = u128::from(index) + 22;
         parents.insert(id.to_le_bytes(), index + 1);
         expected.insert((u32::from(index) + 1, String::new()));
@@ -281,7 +283,7 @@ fn directory_recovery_pages_preserve_names_and_resume_whole_records() {
             input = &input[8 + length..];
         }
         assert!(input.is_empty());
-        // Each directory and name occur together, then repeat immediately.
+        // Each directory and name occur together.
         // A full page must defer both even if the directory alone would fit.
         assert_eq!(distinct.len() % 2, 0);
         assert!(actual.is_disjoint(&distinct));
@@ -299,18 +301,26 @@ fn directory_page_keeps_distinct_names_with_the_same_hash() {
     let first = (2, "same-length.7z");
     let second = (2, "same-length.01");
     let other_parent = (3, second.1);
-    for usn in 0..2 {
-        for change in [first, second, other_parent] {
-            // Force the collision path without relying on the hash seed.
-            assert!(page.try_append(0, usn, change));
-        }
+    for change in [first, second, other_parent, second, first, first] {
+        // Two colliding names and a third whose initial slot is already
+        // occupied by the second. Exercise wraparound without a hash seed.
+        let hash = if change == other_parent { 0 } else { u64::MAX };
+        assert!(page.try_append(hash, change));
     }
-    assert_eq!(page.finish(2).count, 3);
+    let page = page.finish(2);
+    assert_eq!(page.count, 3);
+    let mut payload = page.payload.as_slice();
+    for (parent, name) in [other_parent, second, first] {
+        assert_eq!(payload[..4], parent.to_le_bytes());
+        assert_eq!(&payload[8..8 + name.len()], name.as_bytes());
+        payload = &payload[8 + name.len()..];
+    }
+    assert!(payload.is_empty());
 
     // Watch folds these spellings into one key and filters the last one.
     let mut renamed = DirectoryPageBuilder::default();
-    for (usn, name) in ["A.zip", "a.zip", "A.zip"].into_iter().enumerate() {
-        assert!(renamed.try_append(0, usn as i64, (2, name)));
+    for name in ["A.zip", "a.zip", "A.zip"] {
+        assert!(renamed.try_append(0, (2, name)));
     }
     let renamed = renamed.finish(3);
     assert_eq!(renamed.count, 2);

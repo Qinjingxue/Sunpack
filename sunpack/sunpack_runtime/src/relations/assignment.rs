@@ -1339,9 +1339,9 @@ fn resolve_buckets_inner(
                                     .get(i)
                                     .map(|f| filename::logical_name(rows[*i].name(), f, format))
                             })
-                            .unwrap_or_else(|| family.clone())
+                            .unwrap_or(family)
                     } else {
-                        family.clone()
+                        family
                     };
                     // A launcher belongs to the physical head, regardless of
                     // whether the continuation order needs further validation.

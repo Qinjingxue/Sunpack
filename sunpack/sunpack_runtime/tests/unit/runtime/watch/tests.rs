@@ -1918,7 +1918,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
             batch: Arc::new(WatchBatch {
                 root: String::new(),
                 groups: Mutex::new(SourceGroups {
-                    owners: names.iter().map(|path| (key(path), path.as_str().into())).collect(),
+                    owners: names.iter().map(|path| (key(path).into(), path.as_str().into())).collect(),
                     ..SourceGroups::default()
                 }),
                 ..watch_batch(name, &base)
@@ -1943,7 +1943,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
             .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
     };
     assert!(blocked(&scheduler.engine, &reserved[0]));
-    scheduler.active_paths.extend(names.iter().map(|path| (key(path), Arc::from("first"))));
+    scheduler.active_paths.extend(names.iter().map(|path| (key(path).into(), Arc::from("first"))));
     scheduler.active.insert("first".into(), batch(1, "first", names.clone(), false));
     assert_eq!(scheduler.admission_available(), 0, "one full batch occupies the whole candidate window");
     assert!(scheduler.next_admission().is_none());
@@ -1983,7 +1983,7 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     assert!(blocked(&scheduler.engine, &reserved[2]), "the other root is still active");
     scheduler.complete_root(root()).unwrap();
     assert_eq!(scheduler.admission_available(), 2, "repeated root notification cannot refund twice");
-    scheduler.active_paths.extend(names[..2].iter().map(|path| (key(path), Arc::from("second"))));
+    scheduler.active_paths.extend(names[..2].iter().map(|path| (key(path).into(), Arc::from("second"))));
     scheduler.active.insert("second".into(), batch(2, "second", vec![names[0].clone(), names[1].clone()], true));
     assert_eq!(scheduler.admission_available(), 0, "second batch consumes only the freed candidate slots");
     scheduler.complete_requests(vec!["first".into()]).unwrap();
@@ -1994,8 +1994,8 @@ fn admission_counts_unfinished_candidates_not_batches_or_claimed_members() {
     assert_eq!(scheduler.admission_available(), limit);
     // A persistence error in the first completion must not abandon the
     // following cancellation projection (which releases its physical claims).
-    scheduler.active_paths.insert(key(&names[0]), Arc::from("faulted"));
-    scheduler.active_paths.insert(key(&names[1]), Arc::from("cancelled"));
+    scheduler.active_paths.insert(key(&names[0]).into(), Arc::from("faulted"));
+    scheduler.active_paths.insert(key(&names[1]).into(), Arc::from("cancelled"));
     scheduler.active.insert("faulted".into(), batch(3, "faulted", vec![names[0].clone()], true));
     scheduler.active.insert("cancelled".into(), batch(4, "cancelled", vec![names[1].clone()], false));
     scheduler.journal.fail_for_test();
@@ -2076,7 +2076,7 @@ fn shared_tail_completion_preserves_other_logical_and_not_yet_claimed_owners() {
     assert!(groups.members.is_empty());
     // Discovery planned B alone. Its retry picked up A's admitted tail.
     // After A settles, B must still defer that owner's aggregate to the batch.
-    groups.owners.insert(key(tail), tail.to_str().unwrap().into());
+    groups.owners.insert(key(tail).into(), tail.to_str().unwrap().into());
     groups.plan(key(b), vec![key(b)]);
     groups.insert(group(a));
     groups.insert(group(b));
@@ -2124,7 +2124,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
         hub: Arc::clone(&hub),
         batch: Arc::new(WatchBatch {
             groups: Mutex::new({
-                let owners = HashMap::from([(key(alias), SourceOwner::from(alias.to_string_lossy().as_ref()))]);
+                let owners = HashMap::from([(key(alias).into(), SourceOwner::from(alias.to_string_lossy().as_ref()))]);
                 let mut groups = SourceGroups { owners, ..SourceGroups::default() };
                 groups.insert(Arc::clone(&group));
                 groups
@@ -2164,7 +2164,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     assert_eq!(observer.outputs.lock().unwrap().paths.len(), 2);
     assert!(observer.batch.claimed.lock().unwrap().finished.is_empty());
     // A directly admitted head can itself be a physical input of another root.
-    observer.batch.groups.lock().unwrap().owners.insert(key(head), head.to_str().unwrap().into());
+    observer.batch.groups.lock().unwrap().owners.insert(key(head).into(), head.to_str().unwrap().into());
     observer.roots_planned([("third", &[head.to_string_lossy().into_owned()][..])].into_iter());
     {
         let mut groups = observer.batch.groups.lock().unwrap();
@@ -2177,7 +2177,7 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
     // admitted and the unrelated root remains active.
     let mut unique = SourceGroups::default();
     unique.insert(Arc::clone(&group));
-    unique.owners.insert(key(alias), alias.to_string_lossy().as_ref().into());
+    unique.owners.insert(key(alias).into(), alias.to_string_lossy().as_ref().into());
     *observer.batch.groups.lock().unwrap() = unique;
     let mut early = Box::pin(observer.root_finished(2, head, outcome, 1));
     assert!(early.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
@@ -2194,8 +2194,8 @@ fn root_handoff_preserves_alias_aggregates_and_live_shared_tail_owners() {
 
     // Directly admitted roots still settle independently of their peers.
     observer.batch.groups.lock().unwrap().owners.extend([
-        (key(head), head.to_string_lossy().as_ref().into()),
-        (key(other), other.to_string_lossy().as_ref().into()),
+        (key(head).into(), head.to_string_lossy().as_ref().into()),
+        (key(other).into(), other.to_string_lossy().as_ref().into()),
     ]);
     observer.roots_planned([
         (head.to_str().unwrap(), &[][..]),
@@ -2348,7 +2348,7 @@ fn restored_checkpoint_routes_nested_outputs_to_the_durable_owner() {
             hub: Arc::new(Hub::new()),
             batch: Arc::new(WatchBatch {
                 groups: Mutex::new(SourceGroups {
-                    owners: HashMap::from([(key(&source), owner.into())]),
+                    owners: HashMap::from([(key(&source).into(), owner.into())]),
                     ..SourceGroups::default()
                 }),
                 ..watch_batch("restored", &directory)

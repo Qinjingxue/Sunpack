@@ -349,13 +349,13 @@ pub(super) fn discover_ready(
     ready: Option<&mut dyn FnMut(Vec<Task>)>,
 ) -> io::Result<Discovered> {
     let mut result = Discovered::default();
-    let mut prepared = HashSet::new();
+    let mut seen = HashSet::new();
     let mut prepared_tasks = Vec::new();
     for plan in &request.prepared_volumes {
         let plan = plan.0.lock().unwrap().take();
         if let Some(mut plan) = plan.filter(|plan| plan.generations.iter().all(|(path, before)|
             crate::io::reader::capture_file_generation(Path::new(path)).is_ok_and(|now| now == *before))) {
-            prepared.insert(plan.path);
+            seen.insert(plan.path);
             if !retain_task_context {
                 for task in &mut plan.tasks {
                     task.context = None;
@@ -364,7 +364,6 @@ pub(super) fn discover_ready(
             prepared_tasks.extend(plan.tasks);
         }
     }
-    let mut seen = HashSet::new();
     let mut paths = Vec::new();
     for input in request.inputs.iter() {
         let path = std::path::absolute(input)?.to_string_lossy().into_owned();
@@ -373,14 +372,12 @@ pub(super) fn discover_ready(
             .as_ref()
             .is_none_or(|scope| scope.contains(&path) || (request.watch_catalog.as_ref().is_some_and(|catalog| catalog.dependency_contains(scope, &path))))
         {
-            let key = path_key(&path);
-            if !prepared.contains(&key) && seen.insert(key) {
+            if seen.insert(path_key(&path)) {
                 paths.push(path);
             }
         }
     }
     drop(seen);
-    drop(prepared);
     let (kinds, errors) = classify_scan_targets(&paths);
     result.scan_errors = errors;
     let mut directories = Vec::new();
@@ -416,30 +413,27 @@ pub(super) fn discover_ready(
             seen_roots.insert(scope.key().to_owned()).then_some(scope)
         })
         .collect();
-    drop(seen_roots);
     // Enumeration may be covered by an ancestor target; main still retains
     // every explicitly selected boundary for missing-volume replacement.
     // Only covered targets lack a RetryScope of their own after enumeration.
     let mut logical_scopes = BTreeMap::new();
     if request.recursive && scopes.len() > 1 {
-        let roots: HashMap<_, _> = scopes.iter().map(|scope| (scope.key(), scope)).collect();
-        let covered: Vec<_> = scopes
-            .iter()
-            .map(|scope| {
-                path_ancestors(scope.key()).skip(1).any(|parent| {
-                    roots.get(parent).is_some_and(|root| {
-                        root.max_depth.is_none() && root.contains_key(scope.key())
-                    })
-                })
+        // Recursive directory targets are unrestricted except for a scope
+        // inherited from Watch. Reuse the root keys while moving covered rows.
+        let covered = |scope: &mut NativeDiscoveryScope| {
+            path_ancestors(scope.key()).skip(1).any(|parent| {
+                seen_roots.contains(parent) && request.discovery_scope.as_ref()
+                    .filter(|root| root.key() == parent)
+                    .is_none_or(|root| root.max_depth.is_none() && root.contains_key(scope.key()))
             })
-            .collect();
-        let mut covered = covered.into_iter();
-        for scope in scopes.extract_if(.., |_| covered.next().unwrap()) {
+        };
+        for scope in scopes.extract_if(.., covered) {
             if retain_task_context {
                 logical_scopes.insert(scope.key().to_owned(), scope);
             }
         }
     }
+    drop(seen_roots);
     let roots: HashMap<_, _> = if files.is_empty() {
         HashMap::new()
     } else {
@@ -516,8 +510,9 @@ pub(super) fn discover_ready(
             }
         }
     }
-    // Independent roots and Watch buckets build relation evidence together.
-    // A group shares its physical enumeration, then discovers each scope.
+    // build_scope_group already processes its scopes in parallel and preserves
+    // their order. All independent roots (including Watch buckets) can use one
+    // group with no shared snapshot. Only shared enumerations need other groups.
     use rayon::prelude::*;
     let work = scopes.into_iter().map(|scope| (scope, None)).chain(
         by_parent.into_iter().map(|((_, bucket), (parent, targets))| {
@@ -529,8 +524,7 @@ pub(super) fn discover_ready(
     let mut groups = Vec::<Vec<_>>::new();
     let mut owners = HashMap::new();
     for (position, (scope, targets)) in work.enumerate() {
-        let index = shared_roots.get(scope.key()).map_or(groups.len(), |root|
-            *owners.entry(root).or_insert(groups.len()));
+        let index = *owners.entry(shared_roots.get(scope.key())).or_insert(groups.len());
         if index == groups.len() { groups.push(Vec::new()); }
         groups[index].push((position, scope, targets));
     }

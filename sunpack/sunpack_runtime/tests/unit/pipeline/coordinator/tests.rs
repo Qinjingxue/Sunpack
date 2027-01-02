@@ -11,7 +11,7 @@ impl std::task::Wake for CountWake {
     fn wake(self: Arc<Self>) { self.0.fetch_add(1, Ordering::SeqCst); }
 }
 
-impl<'run, O: Observer> Run<'run, O> {
+impl<'run, O: Observer> Run<&'run O> {
     fn select_checkpoints(&self, carrier: &Path, inputs: &[LogicalInput]) -> Vec<Option<&InputCheckpoint>> {
         self.checkpoint_positions(carrier, inputs).into_iter()
             .map(|position| position.map(|p| &self.request.checkpoints[p])).collect()
@@ -920,8 +920,8 @@ fn test_run<'a, O: Observer>(
     engine: &'a Engine,
     request: &'a Request,
     observer: &'a O,
-) -> Arc<Run<'a, O>> {
-    engine.prepare(request.clone(), ObserverRef::Borrowed(observer), 1).unwrap()
+) -> Arc<Run<&'a O>> {
+    engine.prepare(request.clone(), observer, 1).unwrap()
 }
 
 #[test]
@@ -985,6 +985,7 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let leases = &engine.leases;
     let mut request = Request::new(vec![tail1.clone()], Mode::Extract);
+    request.max_depth = 1;
     let snapshot = Arc::default();
     request.candidates = CandidateSet::new(Arc::default(), Some(Arc::clone(&snapshot)), None);
     request.origin = Origin::Watch;
@@ -1008,11 +1009,16 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     let with_password = engine.prepare(Request {
         candidates: CandidateSet::new(Arc::from([Arc::from("another candidate")]), Some(snapshot), None),
         ..request.clone()
-    }, ObserverRef::Borrowed(&notify), 6).unwrap();
+    }, &notify, 6).unwrap();
     let WatchFamily::Owner(password_owner) = leases.claim_watch(6, &members, &layouts, &with_password.request) else {
         panic!("an explicit password can change extraction even with the same builtin snapshot");
     };
     drop(password_owner);
+    let nested = Arc::new(Request { start_depth: 2, ..request.clone() });
+    let WatchFamily::Owner(nested_owner) = leases.claim_watch(7, &members, &layouts, &nested) else {
+        panic!("a nested recovery has a different remaining recursion depth");
+    };
+    drop(nested_owner);
     let different_policy = Arc::new(Request { deep: true, ..request });
     let WatchFamily::Owner(other) = leases.claim_watch(2, &members, &layouts, &different_policy) else {
         panic!("different policy must execute independently");
@@ -1310,13 +1316,13 @@ fn carrier_completion_keeps_split_warning_but_suppresses_segment_aggregate_detai
     let mut results = vec![receipt(&input, DiscoverySource::Embedded, 1), receipt(&input, DiscoverySource::Embedded, 1)];
     results[0].failure = Some(Failure::new(FailureKind::Damaged, "segment damaged"));
     results[1].failure = Some(Failure::new(FailureKind::Unsupported, "segment unsupported"));
-    let completion = super::super::TaskCompletion::from_group(&results);
+    let completion = super::super::TaskCompletion::from_group(&results, None);
     assert_eq!(completion.status, super::super::TaskStatus::Failed);
     assert!(completion.failure.is_none());
     results[1].failure.as_mut().unwrap().evidence = Some(Box::new(super::super::FailureEvidence {
         possible_missing_volume: true, ..Default::default()
     }));
-    let completion = super::super::TaskCompletion::from_group(&results);
+    let completion = super::super::TaskCompletion::from_group(&results, None);
     assert!(completion.failure.as_ref().unwrap().evidence.as_ref().unwrap().possible_missing_volume);
 
 }

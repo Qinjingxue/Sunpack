@@ -113,7 +113,7 @@ impl Activity {
     // Probe and timestamp on the collection thread, before WAL/catalog work.
     // Serializing this small per-path operation also prevents an older probe
     // from replacing a newer sample collected by the scheduler.
-    pub(super) fn capture(&self, path: &std::path::Path, claims: &std::sync::Mutex<super::SourceClaims>, key: &str) -> std::io::Result<Option<Observation>> {
+    pub(super) fn capture(&self, path: &Path, claims: &std::sync::Mutex<super::SourceClaims>) -> std::io::Result<Option<Observation>> {
         let mut state = self.0.state.lock().unwrap();
         let since_usn = state.baseline.as_ref().map(|value| value.change_usn);
         let real_probe = || -> std::io::Result<_> {
@@ -129,7 +129,7 @@ impl Activity {
         };
         if let Some((candidate, now, at)) = snapshot {
             let claims = claims.lock().unwrap();
-            if claims.contains_key(key) { return Ok(None); }
+            if claims.contains_key(self.0.key.as_ref()) { return Ok(None); }
             state.record(&candidate, now, at, false, None);
             return Ok(Some(Observation { candidate, now, at, since_usn }));
         }
@@ -172,8 +172,8 @@ impl Activity {
         self.0.state.lock().unwrap().retry_cadence()
     }
 
-    pub(super) fn retry_head(&self, member_id: &str, head: &Path) {
-        if member_id != super::key(head) {
+    pub(super) fn retry_head(&self, head: &Path) {
+        if self.0.key.as_ref() != super::key(head) {
             self.0.state.lock().unwrap().retry_heads.insert(head);
         }
     }
