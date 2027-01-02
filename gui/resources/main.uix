@@ -1280,7 +1280,7 @@ export default {
                 <button class="root-browse" :id="'browse-root-input-'+r.id" @click="browseRoot(r,'input')"><svg viewBox="0 0 24 24" fill="none"><path d="M3 6h7l2 2h9v11H3V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
               </div></div>
               <div class="root-path-column"><div class="root-path-cell">
-                <button :id="'root-output-text-'+r.id" class="password-text" @mousedown="e=>rememberCellPointer(r.id,'output',e)" @click="beginRoot(r,'output')"><label :id="'root-output-value-'+r.id" :class="rootDraft(r).output?'password-text-value':'password-text-value muted'" :ellipsis-start="true">{{ rootDraft(r).output||texts.rootOutputHint }}</label><div class="password-hover-line"/></button>
+                <button :id="'root-output-text-'+r.id" class="password-text" @mousedown="e=>rememberCellPointer(r.id,'output',e)" @click="beginRoot(r,'output')"><label :id="'root-output-value-'+r.id" class="password-text-value" :ellipsis-start="true">{{ rootDraft(r).output||texts.rootOutputHint }}</label><div class="password-hover-line"/></button>
                 <button class="root-browse" :id="'browse-root-output-'+r.id" @click="browseRoot(r,'output')"><svg viewBox="0 0 24 24" fill="none"><path d="M3 6h7l2 2h9v11H3V6Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
               </div></div>
               <div class="root-toggle-column"><toggle :id="'root-deep-'+r.id" :checked="rootDraft(r).deep" @change="v=>toggleRoot(r,'deep',v)"/></div>
