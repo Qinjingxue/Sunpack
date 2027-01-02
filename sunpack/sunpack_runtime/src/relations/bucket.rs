@@ -9,6 +9,10 @@ pub(super) struct BucketIndex {
 impl BucketIndex {
     pub(super) fn has_seed(anchor: &VolumeAnchor) -> bool {
         anchor.is_volume_entry()
+            // Old RAR volumes may not carry FIRSTVOLUME. The existing
+            // structural pass checks the first and last split-file flags.
+            || (anchor.has_any(RAR_OLD_NUMBERING) && !anchor.needs_password
+                && !anchor.has_any(RAR_END_CHECKED))
             || (!anchor.standalone && anchor.needs_password
                 && !anchor.continuation_from_previous
                 && !anchor.has_any(MEMBER))

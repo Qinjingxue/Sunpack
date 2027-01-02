@@ -6,6 +6,7 @@ pub(crate) use coordinator::resolved_key as cleanup_boundary_key;
 mod coordinator;
 mod discovery;
 mod passwords;
+pub(crate) use passwords::CandidateSet;
 mod results;
 pub(crate) mod scheduling;
 mod shell_updates;
@@ -13,7 +14,7 @@ mod worker;
 #[cfg(test)]
 pub(crate) use worker::coalesced_wait_batches;
 
-use crate::core::{config::Config, passwords::{BuiltinStore, PasswordSnapshot}};
+use crate::core::{config::Config, passwords::BuiltinStore};
 use crate::io::archive_state::VolumeCompleteness;
 use crate::io::reader::PhysicalFileGeneration;
 use crate::scan::scope::ScopeRecord;
@@ -92,10 +93,8 @@ pub struct Request {
     pub(crate) start_depth: usize,
     pub recursive: bool,
     pub deep: bool,
-    pub passwords: Arc<[Arc<str>]>,
-    pub password_snapshot: Option<Arc<PasswordSnapshot>>,
+    pub(crate) candidates: CandidateSet,
     pub(crate) password_store: Option<Arc<BuiltinStore>>,
-    pub(crate) password_scope: Option<PathBuf>,
     pub config: Arc<Config>,
     pub checkpoints: Vec<InputCheckpoint>,
     // Only proven appends. Index the existing checkpoints without copying their ranges.
@@ -115,14 +114,15 @@ pub(crate) struct PreparedVolume(std::sync::Mutex<Option<discovery::PreparedVolu
 impl Request {
     #[cfg(test)]
     pub(crate) fn new(inputs: Vec<PathBuf>, mode: Mode) -> Self {
-        Self::with_config(inputs.into(), mode, Arc::new(Config::default()), Arc::default(), Cancellation::new())
+        Self::with_config(inputs.into(), mode, Arc::new(Config::default()),
+            CandidateSet::new(Arc::default(), None, None), Cancellation::new())
     }
 
     pub(crate) fn with_config(
         inputs: Arc<[PathBuf]>,
         mode: Mode,
         config: Arc<Config>,
-        passwords: Arc<[Arc<str>]>,
+        candidates: CandidateSet,
         cancel: Cancellation,
     ) -> Self {
         Self {
@@ -135,10 +135,8 @@ impl Request {
             start_depth: 1,
             recursive: false,
             deep: false,
-            passwords,
-            password_snapshot: None,
+            candidates,
             password_store: None,
-            password_scope: None,
             config,
             checkpoints: Vec::new(),
             delivered: HashMap::new(),

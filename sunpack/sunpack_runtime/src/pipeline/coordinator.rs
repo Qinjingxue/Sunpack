@@ -234,11 +234,6 @@ impl Engine {
             request.password_store = None;
         }
         let resolve_aliases = request.inputs.len() > 1 && self.leases.has_aliases(request_id);
-        let candidates = CandidateSet::new(
-            Arc::clone(&request.passwords),
-            request.password_snapshot.clone(),
-            request.password_scope.as_deref(),
-        );
         let options = OnceLock::new();
         let deep_options = request.deep.then(|| discovery::scan_options(&request.config, true)).transpose()?;
         if request.mode == Mode::Extract && request.origin == Origin::Foreground
@@ -273,7 +268,6 @@ impl Engine {
             engine: self.clone(),
             request: Arc::new(request),
             resolve_aliases,
-            candidates,
             options,
             deep_options,
             observer,
@@ -310,17 +304,14 @@ impl Engine {
             Box::pin(async move {
                 let result = async {
                     Stage::Work.enter(&request.cancel).await?;
-                    let candidates = CandidateSet::new(Arc::clone(&request.passwords),
-                        request.password_snapshot.clone(),
-                        request.password_scope.as_deref());
                     let options = discovery::scan_options(&request.config, request.deep)?;
                     // Keep only projected inputs and the first scan error while
                     // visitors process the batch, which can outlive the catalog.
                     let Discovered { mut tasks, scan_errors, .. } =
-                        discovery::discover(&request, &options, &candidates, false)?;
+                        discovery::discover(&request, &options, &request.candidates, false)?;
                     let scan_error = scan_errors.into_messages().into_iter().next();
                     let cancel = request.cancel.clone();
-                    drop((request, candidates, options));
+                    drop((request, options));
                     tasks.retain(|task|
                         !task.inputs.is_empty() && task.inputs.iter().all(|input| input.failure.is_none()));
                     let expected = tasks.len();
@@ -348,9 +339,7 @@ impl Engine {
     }
 
     pub(crate) fn find_watch_volume(&self, request: &Request, options: &NativeDirectoryScanOptions, retry_incomplete: bool) -> io::Result<Option<Arc<super::PreparedVolume>>> {
-        let candidates = CandidateSet::new(Arc::clone(&request.passwords), request.password_snapshot.clone(),
-            request.password_scope.as_deref());
-        discovery::find_watch_volume(request, options, &candidates, retry_incomplete)
+        discovery::find_watch_volume(request, options, &request.candidates, retry_incomplete)
     }
 
     pub(crate) async fn worker_ready(&self, config: &WorkerConfig, cancel: &Cancellation) -> io::Result<()> {
@@ -491,7 +480,6 @@ struct Run<'a, O> {
     engine: Engine,
     request: Arc<Request>,
     resolve_aliases: bool,
-    candidates: CandidateSet,
     options: OnceLock<io::Result<NativeDirectoryScanOptions>>,
     deep_options: Option<NativeDirectoryScanOptions>,
     observer: ObserverRef<'a, O>,
@@ -1386,9 +1374,7 @@ impl<'run, O: Observer> Run<'run, O> {
                 owner.engine.worker_ready(&owner.request.config.performance.worker, &owner.request.cancel).await
             }))
         });
-        let inherited_scope = self.request.password_scope.as_deref()
-            .filter(|_| self.request.start_depth > 1)
-            .map(|path| self.candidates.with_scope(Some(path)));
+        let inherited_scope = self.request.candidates.fixed_scope();
         let mut early = None;
         let mut registration = None;
         let mut dispatch = |tasks: Vec<Task>| {
@@ -1412,7 +1398,7 @@ impl<'run, O: Observer> Run<'run, O> {
         let stream = self.request.origin == Origin::Foreground && !self.resolve_aliases
             && (self.request.mode == Mode::Extract || self.request.inputs.len() == 1)
             && !self.request.deep && self.request.watch_catalog.is_none();
-        let discovered = discovery::discover_ready(&self.request, options, &self.candidates, true,
+        let discovered = discovery::discover_ready(&self.request, options, &self.request.candidates, true,
             stream.then_some(&mut dispatch as &mut dyn FnMut(_)));
         // Establish all remaining consumers before a worker can expand an early
         // task's cleanup ownership to one of their paths during volume recovery.
@@ -2024,7 +2010,7 @@ impl<'run, O: Observer> Run<'run, O> {
                     }
                     return Ok(ExecutedTask::Complete(outcome));
                 }
-                let candidates = inherited_scope.unwrap_or_else(|| this.candidates.with_scope(owner_path.parent()));
+                let candidates = inherited_scope.unwrap_or_else(|| this.request.candidates.with_scope(owner_path.parent()));
                 let multi = task.inputs.len() > 1;
                 // A writer can resume before cleanup. Watch decides which receipts
                 // to persist once cleanup has finished and the source is known.
@@ -5233,15 +5219,11 @@ impl Leases {
             // A configuration change can alter output, cleanup or password
             // candidates. Only share a result when it is valid for both runs.
             request.deep == owner.deep && request.max_depth == owner.max_depth
-                && request.output_root == owner.output_root && request.password_scope == owner.password_scope
+                && request.output_root == owner.output_root
                 && request.recursive == owner.recursive
                 && Arc::ptr_eq(&request.config, &owner.config)
-                && request.passwords == owner.passwords
-                && match (&request.password_snapshot, &owner.password_snapshot) {
-                    (Some(request), Some(owner)) => Arc::ptr_eq(request, owner),
-                    (None, None) => true,
-                    _ => false,
-                } && layouts == active.layouts && members == &active.members && !owner.cancel.cancelled()
+                && request.candidates.same_sources(&owner.candidates)
+                && layouts == active.layouts && members == &active.members && !owner.cancel.cancelled()
         });
         if let Some(active) = active {
             return WatchFamily::Follower(key, active.id, Arc::clone(&active.settlement));

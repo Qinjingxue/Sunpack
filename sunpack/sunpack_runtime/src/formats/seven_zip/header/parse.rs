@@ -23,12 +23,12 @@ type SevenZipExternalFolders<'a> =
 type SevenZipAdditionalFolders<'a> =
     dyn FnMut(&mut SevenZipStreams, usize, usize) -> Result<Blob, SevenZipMetadataError> + 'a;
 
-fn parse_seven_zip_header_with_data(
+fn parse_seven_zip_header_sections(
     raw: &[u8], streams: &mut SevenZipStreams, additional: &mut SevenZipStreams,
     retain_decode_data: bool,
     mut resolve: Option<&mut SevenZipAdditionalFolders<'_>>,
 ) -> Result<Option<(usize, u64)>, SevenZipMetadataError> {
-    let mut pos = 1;
+    let mut pos = 0;
     let mut external_names = None;
     loop {
         let nid = read_sz_vint(raw, &mut pos).ok_or("header_tree_truncated_before_end")?;
@@ -63,12 +63,11 @@ fn parse_seven_zip_streams_info(
 ) -> Result<Option<u32>, SevenZipMetadataError> {
     // A new StreamsInfo section supersedes the previous section, including
     // when the new section ends early with only partial facts.
-    streams.pack = None;
-    streams.folders = Vec::new();
+    *streams = SevenZipStreams::default();
     let mut header_crc = None;
     loop {
-        let nid = *data.get(*pos).ok_or("streams_info_truncated_before_end")?;
-        *pos += 1;
+        let nid = read_sz_vint(data, pos).ok_or("streams_info_truncated_before_end")?;
+        let nid = u8::try_from(nid).map_err(|_| "unsupported_streams_info_nid")?;
         match nid {
             SZ_END => return Ok(header_crc),
             SZ_PACK_INFO => {
@@ -80,13 +79,12 @@ fn parse_seven_zip_streams_info(
             SZ_UNPACK_INFO => {
                 let folders = parse_seven_zip_unpack_info(data, pos, retain_decode_data, external)?;
                 streams.folders = folders;
+                streams.has_encrypted_member_crc = false;
                 header_crc = None;
             }
             SZ_SUB_STREAMS_INFO => {
-                if streams.folders.is_empty() {
-                    return Err("substreams_info_requires_unpack_info".into());
-                }
-                header_crc = parse_seven_zip_substreams_info(data, pos, &streams.folders)?;
+                (header_crc, streams.has_encrypted_member_crc) =
+                    parse_seven_zip_substreams_info(data, pos, &streams.folders)?;
             }
             _ => return Err("unsupported_streams_info_nid".into()),
         }
@@ -101,6 +99,24 @@ fn seven_zip_vec<T>(count: usize) -> Result<Vec<T>, &'static str> {
     Ok(values)
 }
 
+// 7zIn.cpp's WaitId and property loops skip length-prefixed extensions.
+// Only these property lists permit skipping. Header/StreamsInfo sections
+// themselves have no length and must be recognized.
+#[inline]
+fn read_seven_zip_stream_property(
+    data: &[u8], pos: &mut usize, ids: &[u8],
+) -> Result<u8, &'static str> {
+    loop {
+        let nid = read_sz_vint(data, pos).ok_or("7z stream property ID is truncated")?;
+        if let Ok(id) = u8::try_from(nid) {
+            if id == SZ_END || ids.contains(&id) {
+                return Ok(id);
+            }
+        }
+        read_seven_zip_property_data(data, pos)?;
+    }
+}
+
 fn parse_seven_zip_pack_info(
     data: &[u8],
     pos: &mut usize,
@@ -111,47 +127,33 @@ fn parse_seven_zip_pack_info(
         read_sz_vint(data, pos).ok_or("7z PackInfo NumPackStreams is truncated")?;
     let num_streams =
         usize::try_from(num_streams_raw).map_err(|_| "7z PackInfo stream count is too large")?;
-    let mut sizes = Vec::new();
+    if read_seven_zip_stream_property(data, pos, &[SZ_SIZE])? != SZ_SIZE
+        || num_streams > data.len().saturating_sub(*pos)
+    {
+        return Err("7z PackInfo PackSizes is truncated");
+    }
+    let mut sizes = if retain_sizes { seven_zip_vec(num_streams)? } else { Vec::new() };
+    for _ in 0..num_streams {
+        let span = read_sz_vint(data, pos).ok_or("7z PackInfo PackSizes is truncated")?;
+        if retain_sizes {
+            sizes.push(span);
+        }
+    }
     let mut crcs = Vec::new();
-    loop {
-        let Some(nid) = data.get(*pos).copied() else {
-            return Err("7z PackInfo ended before End NID");
-        };
-        *pos += 1;
-        match nid {
-            SZ_END => break,
-            SZ_SIZE => {
-                if num_streams > data.len().saturating_sub(*pos) {
-                    return Err("7z PackInfo PackSizes is truncated");
-                }
-                if retain_sizes {
-                    sizes = seven_zip_vec(num_streams)?;
-                }
-                for _ in 0..num_streams {
-                    let span =
-                        read_sz_vint(data, pos).ok_or("7z PackInfo PackSizes is truncated")?;
-                    if retain_sizes {
-                        sizes.push(span);
-                    }
-                }
+    while read_seven_zip_stream_property(data, pos, &[SZ_CRC])? == SZ_CRC {
+        if retain_sizes {
+            let flags = parse_seven_zip_crc_flags(data, pos, num_streams)?;
+            crcs = seven_zip_vec(num_streams)?;
+            for index in 0..num_streams {
+                crcs.push(if flags.contains(index) {
+                    let bytes = data.get(*pos..pos.checked_add(4).ok_or("7z PackInfo CRC overflow")?)
+                        .ok_or("7z PackInfo CRC values are truncated")?;
+                    *pos += 4;
+                    Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+                } else { None });
             }
-            SZ_CRC => {
-                if retain_sizes {
-                    let flags = parse_seven_zip_crc_flags(data, pos, num_streams)?;
-                    crcs = seven_zip_vec(num_streams)?;
-                    for index in 0..num_streams {
-                        crcs.push(if flags.contains(index) {
-                            let bytes = data.get(*pos..pos.checked_add(4).ok_or("7z PackInfo CRC overflow")?)
-                                .ok_or("7z PackInfo CRC values are truncated")?;
-                            *pos += 4;
-                            Some(u32::from_le_bytes(bytes.try_into().unwrap()))
-                        } else { None });
-                    }
-                } else {
-                    skip_seven_zip_crcs(data, pos, num_streams, "7z PackInfo CRC values are truncated")?;
-                }
-            }
-            _ => return Err("unsupported 7z PackInfo NID"),
+        } else {
+            skip_seven_zip_crcs(data, pos, num_streams, "7z PackInfo CRC values are truncated")?;
         }
     }
     Ok(SevenZipPackInfoAst {
@@ -168,16 +170,12 @@ fn parse_seven_zip_unpack_info(
     retain_decode_data: bool,
     external: &mut Option<&mut SevenZipExternalFolders<'_>>,
 ) -> Result<Vec<SevenZipFolderAst>, SevenZipMetadataError> {
-    if data.get(*pos).copied() != Some(SZ_FOLDER) {
+    if read_seven_zip_stream_property(data, pos, &[SZ_FOLDER])? != SZ_FOLDER {
         return Err("unpack_info_folder_nid_missing".into());
     }
-    *pos += 1;
     let num_folders =
         usize::try_from(read_sz_vint(data, pos).ok_or("unpack_info_folder_count_truncated")?)
             .map_err(|_| "unpack_info_folder_count_too_large")?;
-    if num_folders == 0 {
-        return Err("unpack_info_folder_count_invalid".into());
-    }
     let external_flag = *data.get(*pos).ok_or("unpack_info_external_flag_missing")?;
     *pos += 1;
     let mut folders = if external_flag == 0 {
@@ -189,10 +187,9 @@ fn parse_seven_zip_unpack_info(
         let decoded = fetch(index, num_folders)?;
         parse_seven_zip_folders(&decoded, &mut 0, num_folders, retain_decode_data)?
     };
-    if data.get(*pos).copied() != Some(SZ_CODERS_UNPACK_SIZE) {
+    if read_seven_zip_stream_property(data, pos, &[SZ_CODERS_UNPACK_SIZE])? != SZ_CODERS_UNPACK_SIZE {
         return Err("unpack_info_coders_unpack_size_nid_missing".into());
     }
-    *pos += 1;
     for folder in &mut folders {
         let output_count = folder
             .coders
@@ -216,8 +213,7 @@ fn parse_seven_zip_unpack_info(
             folder.unpack_sizes = SevenZipUnpackSizes::All(sizes);
         }
     }
-    if data.get(*pos).copied() == Some(SZ_CRC) {
-        *pos += 1;
+    if read_seven_zip_stream_property(data, pos, &[SZ_CRC])? == SZ_CRC {
         let defined = parse_seven_zip_crc_flags(data, pos, folders.len())?;
         for (index, folder) in folders.iter_mut().enumerate() {
             if defined.contains(index) {
@@ -228,19 +224,18 @@ fn parse_seven_zip_unpack_info(
                 *pos += 4;
             }
         }
+        if read_seven_zip_stream_property(data, pos, &[SZ_CRC])? != SZ_END {
+            return Err("unpack_info_duplicate_crc".into());
+        }
     }
-    if data.get(*pos).copied() != Some(SZ_END) {
-        return Err("unpack_info_end_nid_missing".into());
-    }
-    *pos += 1;
     Ok(folders)
 }
 
 fn parse_seven_zip_folders(
     data: &[u8], pos: &mut usize, count: usize, retain_decode_data: bool,
 ) -> Result<Vec<SevenZipFolderAst>, &'static str> {
-    // Each Folder needs at least a coder count, flags and method ID.
-    if count > data.len().saturating_sub(*pos) / 3 {
+    // Each Folder needs at least a coder count and flags (Copy can omit the ID).
+    if count > data.len().saturating_sub(*pos) / 2 {
         return Err("unpack_info_folders_truncated");
     }
     let mut folders = seven_zip_vec(count)?;
@@ -269,7 +264,7 @@ fn parse_seven_zip_folder(
         *pos += 1;
         let id_size = usize::from(flags & 0x0f);
         let id_end = pos.checked_add(id_size).ok_or("folder_coder_id_overflow")?;
-        if id_size == 0 || id_end > data.len() {
+        if id_end > data.len() {
             return Err("folder_coder_id_truncated");
         }
         let method_id = SevenZipMethod::new(&data[*pos..id_end]);
@@ -435,64 +430,75 @@ fn parse_seven_zip_substreams_info(
     data: &[u8],
     pos: &mut usize,
     folders: &[SevenZipFolderAst],
-) -> Result<Option<u32>, &'static str> {
+) -> Result<(Option<u32>, bool), &'static str> {
     let mut counts = Vec::new();
-    let mut nid = *data.get(*pos).ok_or("substreams_info_truncated")?;
+    let read_nid = |pos: &mut usize| {
+        read_seven_zip_stream_property(data, pos, &[SZ_NUM_UNPACK_STREAM, SZ_SIZE, SZ_CRC])
+    };
+    let mut nid = read_nid(pos)?;
     if nid == SZ_NUM_UNPACK_STREAM {
-        *pos += 1;
         counts = seven_zip_vec(folders.len())?;
         for _ in folders {
             let count = read_sz_vint(data, pos).ok_or("substreams_info_count_truncated")?;
             counts.push(usize::try_from(count).map_err(|_| "substreams_info_count_too_large")?);
         }
-        nid = *data.get(*pos).ok_or("substreams_info_truncated_after_counts")?;
+        nid = read_nid(pos)?;
     }
-    let count_at = |index: usize| counts.get(index).copied().unwrap_or(1);
-    let total_streams = (0..folders.len()).try_fold(0usize, |sum, index| sum.checked_add(count_at(index)))
-        .ok_or("substreams_info_total_count_overflow")?;
-    let explicit_sizes = total_streams - (0..folders.len()).filter(|&index| count_at(index) != 0).count();
-    if nid == SZ_SIZE {
-        if explicit_sizes > data.len().saturating_sub(*pos + 1) {
-            return Err("substreams_info_size_truncated");
+    // The digest bitmap comes after the sizes. Keep only the cursor, so
+    // sparse masks can be matched to nonempty encrypted members without
+    // retaining a size or checksum per member.
+    let sizes_present = nid == SZ_SIZE;
+    let mut sizes_start = *pos;
+    let walk_sizes = |pos: &mut usize, defined: SevenZipCrcFlags<'_>| {
+        let mut digest = 0usize;
+        let mut has_crc = false;
+        for (index, folder) in folders.iter().enumerate() {
+            let count = counts.get(index).copied().unwrap_or(1);
+            if count == 0 || (count == 1 && folder.expected_crc.is_some()) { continue; }
+            if count > 1 {
+                if !sizes_present { return Err("substreams_info_sizes_missing_for_multiple_streams"); }
+                if count - 1 > data.len().saturating_sub(*pos) { return Err("substreams_info_size_truncated"); }
+            }
+            let mut remaining = folder.unpack_size(folder.main_output_stream);
+            let encrypted = !has_crc && remaining != 0 && folder.encrypted();
+            // All-defined only needs the folder's total. For a sparse mask
+            // the sizes are already validated, so stop at the first match.
+            let sparse = encrypted && matches!(defined, SevenZipCrcFlags::Mask(_));
+            for i in 0..count - 1 {
+                let size = read_sz_vint(data, pos).ok_or("substreams_info_size_truncated")?;
+                remaining = remaining.checked_sub(size).ok_or("substreams_info_sizes_exceed_folder_unpack_size")?;
+                if sparse && size != 0 && defined.contains(digest + i) { return Ok((digest, true)); }
+            }
+            // Each counted digest consumes a size byte or belongs to a
+            // distinct folder, both bounded by the same header.
+            digest += count;
+            if sparse && remaining != 0 && defined.contains(digest - 1) { return Ok((digest, true)); }
+            has_crc |= encrypted && !sparse;
         }
-        *pos += 1;
-    } else if explicit_sizes != 0 {
-        return Err("substreams_info_sizes_missing_for_multiple_streams");
-    }
-    for (index, folder) in folders.iter().enumerate() {
-        let count = count_at(index);
-        let mut sum = 0u64;
-        for _ in 0..count.saturating_sub(1) {
-            let size = read_sz_vint(data, pos).ok_or("substreams_info_size_truncated")?;
-            sum = sum.checked_add(size).ok_or("substreams_info_size_sum_overflow")?;
-        }
-        let total = folder.unpack_size(folder.main_output_stream);
-        if sum > total { return Err("substreams_info_sizes_exceed_folder_unpack_size"); }
-
-    }
-    if nid == SZ_SIZE {
-        nid = *data.get(*pos).ok_or("substreams_info_truncated_after_sizes")?;
+        Ok::<_, &'static str>((digest, has_crc))
+    };
+    let (crc_count, encrypted_data) = walk_sizes(pos, SevenZipCrcFlags::All)?;
+    if sizes_present {
+        nid = read_nid(pos)?;
     }
     let mut header_crc = None;
+    let mut has_member_crc = false;
     if nid == SZ_CRC {
-        *pos += 1;
-        let inherited = folders.iter().enumerate()
-            .filter(|(index, folder)| count_at(*index) == 1 && folder.expected_crc.is_some()).count();
-        let crc_count = total_streams - inherited;
         let defined = parse_seven_zip_crc_flags(data, pos, crc_count)?;
         let defined_count = defined.defined_count(crc_count);
         if defined_count > data.len().saturating_sub(*pos) / 4 {
             return Err("substreams_info_crc_truncated");
         }
-        if folders.len() == 1 && total_streams == 1 && defined_count == 1 {
+        has_member_crc = encrypted_data && defined_count != 0
+            && (defined_count == crc_count || walk_sizes(&mut sizes_start, defined)?.1);
+        if folders.len() == 1 && crc_count == 1 && defined_count == 1 {
             header_crc = Some(u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap()));
         }
         *pos += defined_count * 4;
-        nid = *data.get(*pos).ok_or("substreams_info_truncated_after_crc")?;
+        nid = read_nid(pos)?;
     }
     if nid != SZ_END { return Err("unsupported_substreams_info_nid"); }
-    *pos += 1;
-    Ok(header_crc)
+    Ok((header_crc, has_member_crc))
 }
 
 enum SevenZipCrcFlags<'a> {
@@ -530,9 +536,7 @@ fn parse_seven_zip_crc_flags<'a>(
     pos: &mut usize,
     count: usize,
 ) -> Result<SevenZipCrcFlags<'a>, &'static str> {
-    if count == 0 {
-        return Ok(SevenZipCrcFlags::All);
-    }
+    // ReadBoolVector2 consumes AllAreDefined even with no explicit digests.
     let all_defined = *data.get(*pos).ok_or("7z boolean vector is truncated")?;
     *pos += 1;
     if all_defined != 0 {
@@ -594,12 +598,18 @@ fn read_seven_zip_property<'a>(
     if nid == u64::from(SZ_END) {
         return Ok(None);
     }
+    Ok(Some((nid, read_seven_zip_property_data(data, pos)?)))
+}
+
+fn read_seven_zip_property_data<'a>(
+    data: &'a [u8], pos: &mut usize,
+) -> Result<&'a [u8], &'static str> {
     let size = read_sz_vint(data, pos).ok_or("7z property size is truncated")?;
     let size = usize::try_from(size).map_err(|_| "7z property size is too large")?;
     let end = pos.checked_add(size).ok_or("7z property range overflowed")?;
     let property = data.get(*pos..end).ok_or("7z property is truncated")?;
     *pos = end;
-    Ok(Some((nid, property)))
+    Ok(property)
 }
 
 #[cfg(test)]

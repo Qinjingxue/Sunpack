@@ -23,6 +23,27 @@ from tests.real.plan7_watch_downloads.plan7_support import (
 WATCH = pytest.param("watch", marks=pytest.mark.requires_watch_broker)
 
 
+def test_pre_endarc_rar_split_does_not_request_a_phantom_volume(package, tmp_path):
+    # Stored RAR 2.x, no FIRSTVOLUME bit or ENDARC. The last member's
+    # split-after flag distinguishes a complete set from its isolated head.
+    main = bytes.fromhex("526172211a0700f1fb7301000d00000000000000")
+    head = main + bytes.fromhex(
+        "92047402802800050000000a0000000286a610366e03633d1430080020000000746573742e747874"
+    ) + b"hello"
+    tail = main + bytes.fromhex(
+        "e0b67401802800050000000a00000002e11f7bbc6e03633d1430080020000000746573742e747874"
+    ) + b" RAR\n"
+    volumes = tmp_path / "volumes"
+    volumes.mkdir()
+    (volumes / "full.rar").write_bytes(head)
+    (volumes / "full.r00").write_bytes(tail)
+    (volumes / "missing.rar").write_bytes(head)
+    output = tmp_path / "out"
+    report = extract_report(package, volumes, output, code=1, deep=False)
+    assert report["summary"]["success_count"] == report["summary"]["failed_count"] == 1, report
+    assert [p.read_bytes() for p in output.rglob("test.txt")] == [b"hello RAR\n"]
+
+
 @pytest.mark.parametrize("entry_mode", ["cli", WATCH])
 def test_rar4_old_numbering_recovers_with_disguised_head(package, tmp_path, entry_mode):
     require_generator("rar")

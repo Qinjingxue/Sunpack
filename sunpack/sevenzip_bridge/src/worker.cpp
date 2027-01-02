@@ -1344,7 +1344,10 @@ RequestOutcome scan_request(WorkerRequest& request, const std::atomic<bool>* can
                     wire::key("password_candidates_all_rejected") + wire::boolean(probe.status == PasswordTestStatus::WrongPassword);
                 if (probe.missing_volume)
                     fields += wire::key("missing_volume_suspected") + wire::boolean(true);
-                if (probe.status == PasswordTestStatus::Error && probe.encrypted)
+                if (probe.encrypted && !verified && candidates.empty() && !probe.missing_volume &&
+                    probe.status == PasswordTestStatus::Unsupported)
+                    failure_kind = "wrong_password";
+                else if (probe.status == PasswordTestStatus::Error && probe.encrypted)
                     failure_kind = "password_or_volume_inconclusive";
             }
             if (probe.status == PasswordTestStatus::Ok && !candidates.empty())
@@ -1465,8 +1468,6 @@ RequestExecution execute_request(
 
     const std::wstring& archive_path = request.archive_input.archive_path;
     const std::wstring& output_dir = request.output_dir;
-    const std::wstring empty_password;
-    const std::wstring& password = request.verified_password ? *request.verified_password : empty_password;
     const std::wstring& format_hint = request.archive_input.format_hint;
     const std::wstring& codepage = request.codepage;
     const std::vector<std::wstring>& password_candidates = request.password_candidates;
@@ -1548,7 +1549,7 @@ RequestExecution execute_request(
     const bool measure_resolution = pipeline_timing_enabled();
     unsigned int extract_calls = 0;
 #endif
-    auto extract_with_password = [&](const std::wstring& selected_password) {
+    auto extract_with_password = [&](const wchar_t* selected_password) {
 #ifdef SUP7Z_DEBUG
         if (measure_resolution) ++extract_calls;
 #endif
@@ -1739,10 +1740,10 @@ RequestExecution execute_request(
             result.failure_kind = "missing_volume";
             result.message = "structured volume " + std::to_string(archive_input.missing_volume_number) + " is missing";
         } else if (password_candidates.empty()) {
-            result = extract_with_password(password);
+            result = extract_with_password(request.verified_password ? request.verified_password->c_str() : nullptr);
         } else if (replay.confirmed_candidate_index >= 0) {
             const auto index = replay.confirmed_candidate_index;
-            result = extract_with_password(password_candidates[index]);
+            result = extract_with_password(password_candidates[index].c_str());
             result.matched_index = index;
         } else {
             // Existing outputs belong to a continuation/user. Keep the read-only
@@ -1773,7 +1774,7 @@ RequestExecution execute_request(
 #endif
                     if (probe.encrypted && !memory.revoked.load(std::memory_order_acquire))
                         replay.confirmed_candidate_index = probe.matched_index;
-                    result = extract_with_password(password_candidates[probe.matched_index]);
+                    result = extract_with_password(password_candidates[probe.matched_index].c_str());
                     result.matched_index = probe.matched_index;
                 }
             } else {
@@ -1813,7 +1814,7 @@ RequestExecution execute_request(
                     }
                     // Confirmation uses the real extraction and its CRC receipts.
                     replay.candidate_index = index;
-                    result = extract_with_password(password_candidates[index]);
+                    result = extract_with_password(password_candidates[index].c_str());
                     const bool direct_ok = result.status == PasswordTestStatus::Ok;
                     const bool interrupted = user_cancelled.load(std::memory_order_acquire) ||
                         (replay.can_replay() && (memory.revoked.load(std::memory_order_acquire) ||
@@ -2164,16 +2165,19 @@ public:
                 rejected_for_capacity = true;
             } else {
                 auto control = std::make_shared<JobControl>();
-                enqueue_locked({std::move(request), control}, false);
+                auto& queue = queue_for(request);
+                const auto entry = queue.insert(queue.end(), {std::move(request), control});
+                control->queued = entry;
                 if (!job_id.empty()) {
                     try {
                         std::lock_guard<std::mutex> cancel_lock(cancel_mutex_);
                         cancel_tokens_.insert_or_assign(job_id, control);
                     } catch (...) {
-                        withdraw_locked(*control);
+                        queue.erase(entry);
                         throw;
                     }
                 }
+                dispatch_locked();
             }
         }
 
@@ -2205,7 +2209,7 @@ public:
             writer_to_wake = control->writer.lock();
         }
         // Withdraw a queued job immediately, even while all CPU credits are in use.
-        std::optional<Job> withdrawn;
+        std::optional<JobQueue::iterator> withdrawn;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (control->queued) {
@@ -2238,7 +2242,7 @@ public:
             // Keep the monitor sampling so jobs blocked on a full disk can finish draining.
             std::unique_lock<std::mutex> lock(mutex_);
             drain_condition_.wait(lock, [this] {
-                return g_output.failed() || (queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0);
+                return g_output.failed() || drained_locked();
             });
             cancel_pending_jobs = g_output.failed();
         }
@@ -2280,9 +2284,7 @@ public:
 private:
     struct JobExecution {
         struct InputStamp {
-            // Vector elements keep their addresses when the request moves
-            // between the executor and its queues. The inline entry path
-            // moves with the request object and is read from it on replay.
+            // Input paths belong to the same queue node across all attempts.
             const std::wstring* part_path = nullptr;
             // Ordinary attempts only need the inexpensive attributes. At
             // withdrawal replace them with the same generation used by read views.
@@ -2383,24 +2385,15 @@ private:
         }
     };
 
-    JobQueue& queue_for(const Job& job) noexcept {
-        return job.request.from_watch ? background_queue_ : foreground_queue_;
+    JobQueue& queue_for(const WorkerRequest& request) noexcept {
+        return request.from_watch ? background_queue_ : foreground_queue_;
     }
 
-    void enqueue_locked(Job&& job, bool replay) {
-        auto& queue = queue_for(job);
-        const auto entry = queue.insert(replay ? queue.begin() : queue.end(), std::move(job));
-        entry->control->queued = entry;
-        dispatch_locked();
-    }
-
-    Job withdraw_locked(JobControl& control) noexcept {
+    JobQueue::iterator withdraw_locked(JobControl& control) noexcept {
         const auto entry = *control.queued;
-        auto& queue = queue_for(*entry);
         control.queued.reset();
-        Job job = std::move(*entry);
-        queue.erase(entry);
-        return job;
+        in_flight_.splice(in_flight_.end(), queue_for(entry->request), entry);
+        return entry;
     }
 
     void erase_cancel_token(const std::string& job_id, const JobControl& control) noexcept {
@@ -2426,8 +2419,16 @@ private:
         return foreground_queue_.empty() && background_queue_.empty();
     }
 
+    bool drained_locked() const noexcept {
+        return queues_empty_locked() && in_flight_.empty();
+    }
+
+    std::size_t parked_locked() const noexcept {
+        return in_flight_.size() - active_jobs_;
+    }
+
     std::size_t queued_job_count_locked() const noexcept {
-        return foreground_queue_.size() + background_queue_.size() + parked_jobs_;
+        return foreground_queue_.size() + background_queue_.size() + parked_locked();
     }
 
     const Job& next_job_locked() const noexcept {
@@ -2547,8 +2548,7 @@ private:
                 if (idle_cleanup_deadline_ && (!deadline || *idle_cleanup_deadline_ < *deadline)) {
                     deadline = idle_cleanup_deadline_;
                 }
-                compact_heap = reclaimed && !deadline && !stopping_ && active_jobs_ == 0 &&
-                    parked_jobs_ == 0 && queues_empty_locked();
+                compact_heap = reclaimed && !deadline && !stopping_ && drained_locked();
             }
             if (!retired.empty()) {
                 // Retire only scheduler waiters. Joining must leave both
@@ -2589,20 +2589,25 @@ private:
 
     // Withdrawn jobs never acquired a CPU for this attempt. They can return
     // any memory reservation and acknowledge cancellation directly.
-    void finish_job(Job& job, RequestOutcome* outcome = nullptr) noexcept {
-        bool drained = true;
+    void finish_job(JobQueue::iterator entry, RequestOutcome* outcome = nullptr) noexcept {
+        if (!outcome && entry->execution) memory_.end(entry->execution->memory);
+        const auto finished_job_id = std::move(entry->request.job_id);
+        if (!finished_job_id.empty()) erase_cancel_token(finished_job_id, *entry->control);
+        // Release request buffers and replay state outside the scheduler lock.
+        *entry = {};
+        bool drained;
         bool idle_cleanup_armed = false;
-        if (outcome) {
+        {
             std::lock_guard<std::mutex> lock(mutex_);
-            idle_cleanup_armed = finish_attempt_locked();
-            drained = queues_empty_locked() && active_jobs_ == 0 && parked_jobs_ == 0;
-            any_job_failed_ = any_job_failed_ || outcome->code != 0;
-        } else if (job.execution) {
-            memory_.end(job.execution->memory);
+            in_flight_.erase(entry);
+            if (outcome) {
+                idle_cleanup_armed = finish_attempt_locked();
+                any_job_failed_ = any_job_failed_ || outcome->code != 0;
+            } else if (stopping_ && queues_empty_locked() && !parked_locked()) {
+                condition_.notify_all();
+            }
+            drained = drained_locked();
         }
-        const auto finished_job_id = std::move(job.request.job_id);
-        if (!finished_job_id.empty()) erase_cancel_token(finished_job_id, *job.control);
-        job = {};
         if (idle_cleanup_armed) space_monitor_.wake();
         if (drained) drain_condition_.notify_all();
 
@@ -2627,7 +2632,7 @@ private:
     void worker_loop(std::optional<std::size_t> spare_generation = std::nullopt) noexcept {
         const bool spare = spare_generation.has_value();
         for (;;) {
-            Job job;
+            JobQueue::iterator entry;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 if (spare) {
@@ -2643,30 +2648,31 @@ private:
                     if (spare && (stopping_ || *spare_generation != spare_generation_)) return true;
                     const bool empty = queues_empty_locked();
                     return (!empty && cpu_budget_.can_acquire_base()) ||
-                        (stopping_ && empty && parked_jobs_ == 0);
+                        (stopping_ && empty && !parked_locked());
                 });
                 if (spare) {
                     if (*spare_generation != spare_generation_) break;
                     --spare_waiters_;
                 }
-                if (stopping_ && (spare || (queues_empty_locked() && parked_jobs_ == 0))) {
+                if (stopping_ && (spare || (queues_empty_locked() && !parked_locked()))) {
                     break;
                 }
                 if (!cpu_budget_.try_acquire_base()) {
                     continue;
                 }
 
-                job = withdraw_locked(*next_job_locked().control);
+                entry = withdraw_locked(*next_job_locked().control);
                 if (active_jobs_++ == 0) idle_cleanup_deadline_.reset();
                 if (queues_empty_locked()) {
                     // On canceling shutdown the first broadcast can reach
                     // idle workers before a parked job is requeued. Removing
                     // that last job makes the exit predicate true for all.
-                    if (stopping_ && parked_jobs_ == 0) condition_.notify_all();
+                    if (stopping_ && !parked_locked()) condition_.notify_all();
                 } else {
                     dispatch_locked();
                 }
             }
+            auto& job = *entry;
             const bool replaying = job.execution != nullptr;
             RequestOutcome outcome{-100, {}};
             try {
@@ -2680,7 +2686,7 @@ private:
                 // a replay is possible. Release this job's admission normally.
                 if (job.execution) memory_.end(job.execution->memory);
                 cpu_budget_.release(1);
-                finish_job(job, &outcome);
+                finish_job(entry, &outcome);
                 continue;
             }
             const std::string& job_id = job.request.job_id;
@@ -2816,22 +2822,20 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     idle_cleanup_armed = finish_attempt_locked();
-                    ++parked_jobs_;
                 }
                 if (idle_cleanup_armed) space_monitor_.wake();
 #ifdef SUP7Z_DEBUG
                 print_frame((wire::object() + wire::key("type") + wire::text("native_memory") + wire::key("job_id")) + wire::text(job_id) +
                     (wire::key("event") + wire::text("memory_reclaimed") + wire::key("required_bytes")) + wire::number(memory_job.required) + wire::end());
 #endif
-                auto parked = std::make_shared<Job>(std::move(job));
-                const auto notice = [parked](bool blocked
+                const auto notice = [entry](bool blocked
 #ifdef SUP7Z_DEBUG
                                              , std::int64_t headroom, std::uint64_t needed
 #endif
                 ) {
-                    auto &episode = parked->execution->memory_episode;
+                    auto &episode = entry->execution->memory_episode;
                     if (blocked) ++episode;
-                    print_frame((wire::object() + wire::key("type") + wire::text("native_memory") + wire::key("job_id")) + wire::text(parked->request.job_id) +
+                    print_frame((wire::object() + wire::key("type") + wire::text("native_memory") + wire::key("job_id")) + wire::text(entry->request.job_id) +
                         wire::key("event") + wire::text((blocked ? "memory_blocked" : "memory_resumed")) +
                         wire::key("episode_id") + wire::number(episode)
 #ifdef SUP7Z_DEBUG
@@ -2840,24 +2844,25 @@ private:
 #endif
                         + wire::end());
                 };
-                memory_.park(memory_job, control.cancelled, [this, parked](bool ready) {
+                memory_.park(memory_job, control.cancelled, [this, entry](bool ready) {
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
-                        --parked_jobs_;
                         // Race cancellation against admission under the same
                         // lock used by cancel() to withdraw an enqueued job.
-                        if (ready && !parked->control->cancelled.load(std::memory_order_acquire)) {
-                            enqueue_locked(std::move(*parked), true);
+                        if (ready && !entry->control->cancelled.load(std::memory_order_acquire)) {
+                            auto& queue = queue_for(entry->request);
+                            queue.splice(queue.begin(), in_flight_, entry);
+                            entry->control->queued = entry;
+                            dispatch_locked();
                             return;
                         }
-                        if (stopping_ && parked_jobs_ == 0 && queues_empty_locked()) condition_.notify_all();
                     }
-                    finish_job(*parked);
+                    finish_job(entry);
                 }, notice);
                 continue;
             }
 
-            finish_job(job, &outcome);
+            finish_job(entry, &outcome);
         }
     }
 
@@ -2873,6 +2878,9 @@ private:
     // foreground-first policy without an O(n) scan or middle erase.
     JobQueue foreground_queue_;
     JobQueue background_queue_;
+    // Splice the original node back on replay. Allocating a fresh node
+    // while recovering from commitment pressure can itself fail.
+    JobQueue in_flight_;
     std::mutex mutex_;
     std::condition_variable condition_;
     std::condition_variable drain_condition_;
@@ -2890,7 +2898,6 @@ private:
     std::size_t active_jobs_ = 0;
     // Shared idle deadline for decoder caches and borrowed execution threads.
     std::optional<std::chrono::steady_clock::time_point> idle_cleanup_deadline_;
-    std::size_t parked_jobs_ = 0;
     bool any_job_failed_ = false;
     bool stopping_ = false;
 };

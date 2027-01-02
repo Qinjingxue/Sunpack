@@ -660,7 +660,7 @@ fn preflight_damage_keeps_a_proven_password_in_scan_and_extract() {
             failure: Some(Failure::new(FailureKind::Damaged, "missing ENDARC")) };
         let mut outcome = Outcome::default();
         let mut future = Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, None, &run.candidates, &mut outcome));
+            1, None, None, None, &run.request.candidates, &mut outcome));
         let waker = Waker::from(Arc::new(NoWake));
         let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) else {
             panic!("preflight failure started worker execution");
@@ -678,7 +678,7 @@ fn verified_scan_finishes_without_starting_worker() {
     let source = crate::test_support::temp_file("verified_scan", &encrypted_rar_fixture());
     let engine = Engine::new(source.with_extension("missing-worker.exe"));
     let mut request = Request::new(vec![source.clone()], Mode::Scan);
-    request.passwords = Arc::from([Arc::from("secret")]);
+    request.candidates = CandidateSet::new(Arc::from([Arc::from("secret")]), None, None);
     let observer = |_: Event| {};
     let run = test_run(&engine, &request, &observer);
     for projected in [false, true] {
@@ -708,7 +708,7 @@ fn verified_scan_finishes_without_starting_worker() {
         let mut outcome = Outcome::default();
         let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Detection,
-                1, None, None, None, &run.candidates, &mut outcome))
+                1, None, None, None, &run.request.candidates, &mut outcome))
         }).unwrap();
         assert!(executed.result.failure.is_none(), "{:?}", executed.result.failure);
         assert_eq!(executed.result.encrypted, Some(true));
@@ -740,7 +740,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let mut request = Request::new(Vec::new(), Mode::Extract);
         let output = source.with_extension("output");
         request.output_root = Some(output.clone());
-        request.passwords = Arc::from([Arc::from("secret")]);
+        request.candidates = CandidateSet::new(Arc::from([Arc::from("secret")]), None, None);
         let observer = |_: Event| {};
         let run = test_run(&engine, &request, &observer);
         let (sent, received) = mpsc::channel();
@@ -765,7 +765,7 @@ fn worker_failure_preserves_only_noncontradicted_strong_password() {
         let mut outcome = Outcome::default();
         let result = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
             Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-                1, None, None, None, &run.candidates, &mut outcome))
+                1, None, None, None, &run.request.candidates, &mut outcome))
         }).unwrap().result;
         let submitted = responder.join().unwrap();
         assert_eq!(submitted["password"], "secret");
@@ -861,7 +861,7 @@ fn password_failure_keeps_real_planned_output_after_cleanup() {
     let mut outcome = Outcome::default();
     let executed = Scheduler::new().run(1, Origin::Foreground, &request.cancel, |_| {
         Box::pin(run.execute_input(logical, 1, DiscoverySource::Embedded,
-            1, None, None, None, &run.candidates, &mut outcome))
+            1, None, None, None, &run.request.candidates, &mut outcome))
     }).unwrap();
     assert!(matches!(executed.result.failure.as_ref().unwrap().context.as_deref(),
         Some(super::super::FailureContext::PasswordResolution)));
@@ -946,7 +946,7 @@ fn replacement_worker_spawn_failure_preserves_start_classification() {
             let started = engine.worker(&request.config.performance.worker, &request.cancel).await.unwrap();
             assert!(Arc::ptr_eq(&started, &initial));
             run.execute_input(logical, 1, DiscoverySource::Embedded, 1, None, None, None,
-                &run.candidates, &mut outcome).await
+                &run.request.candidates, &mut outcome).await
         })
     }).unwrap().result;
     let failure = result.failure.unwrap();
@@ -985,6 +985,8 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let leases = &engine.leases;
     let mut request = Request::new(vec![tail1.clone()], Mode::Extract);
+    let snapshot = Arc::default();
+    request.candidates = CandidateSet::new(Arc::default(), Some(Arc::clone(&snapshot)), None);
     request.origin = Origin::Watch;
     let leader = Arc::new(request.clone());
     let follower = Arc::new(Request {
@@ -1004,7 +1006,8 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
         panic!("first request owns extraction");
     };
     let with_password = engine.prepare(Request {
-        passwords: Arc::from([Arc::<str>::from("another candidate")]), ..request.clone()
+        candidates: CandidateSet::new(Arc::from([Arc::from("another candidate")]), Some(snapshot), None),
+        ..request.clone()
     }, ObserverRef::Borrowed(&notify), 6).unwrap();
     let WatchFamily::Owner(password_owner) = leases.claim_watch(6, &members, &layouts, &with_password.request) else {
         panic!("an explicit password can change extraction even with the same builtin snapshot");
@@ -1623,10 +1626,10 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
             let observer = |_: Event| {};
             let run = test_run(&engine, &request, &observer);
             let kept = &run.request.checkpoints[0];
-            assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.candidates, None));
+            assert!(run.retain_checkpoint(&inputs[0], kept, &generations, &container, 1, &run.request.candidates, None));
             assert_eq!(kept.retained_container(), Some(container.as_path()));
             let previous = &run.request.checkpoints[1];
-            assert!(!run.retain_checkpoint(&changed, previous, &generations, &container, 1, &run.candidates, None));
+            assert!(!run.retain_checkpoint(&changed, previous, &generations, &container, 1, &run.request.candidates, None));
             assert!(run.retain_retry_slot(&changed, previous, &container));
             assert_eq!(previous.output(), slot);
             assert!(!run.retain_retry_slot(&changed, previous, &source.with_extension("unrelated")));
@@ -1807,7 +1810,7 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
         config.filesystem.scan_filters_enabled = false;
         config.embedded_scan.enabled = true;
         config.embedded_scan.recursive_candidate_ratio = 0.0;
-        request.passwords = Arc::from([Arc::from("secret")]);
+        request.candidates = CandidateSet::new(Arc::from([Arc::from("secret")]), None, None);
         let observer = RecursiveAnswer { answer, prompts: Mutex::default() };
         let run = test_run(&engine, &request, &observer);
         let mut inventories = Vec::new();
@@ -1823,7 +1826,7 @@ fn recursive_many_outputs_preserve_parent_index_and_prompt_boundary() {
             spawner.bounded_map(inventories.into_iter(), move |(index, inventory)| {
                 let run = Arc::clone(&run);
                 Box::pin(async move {
-                    let (nested, scanned) = run.discover_children(inventory, 1, &run.candidates).await.unwrap();
+                    let (nested, scanned) = run.discover_children(inventory, 1, &run.request.candidates).await.unwrap();
                     (index, nested, scanned)
                 })
             })
@@ -1909,7 +1912,7 @@ fn recursive_prompt_uses_filtered_outputs_before_candidate_authorization() {
         let run = test_run(&engine, &request, &observer);
         let scheduler = Scheduler::new();
         let (nested, scanned) = scheduler.run(1, Origin::Foreground, &request.cancel, |_| {
-            Box::pin(run.discover_children(inventory, 1, &run.candidates))
+            Box::pin(run.discover_children(inventory, 1, &run.request.candidates))
         }).unwrap();
         assert_eq!(!observer.prompts.lock().unwrap().is_empty(), expected_prompt, "{case}");
         assert_eq!(scanned, expected_scan, "{case}");
@@ -4152,7 +4155,7 @@ fn streaming_discovery_retry_waits_for_all_initial_cleanup_owners() {
             }
         };
         let run = test_run(&engine, &request, &observer);
-        let mut discovery = discovery::discover(&request, run.options_at(1).unwrap(), &run.candidates, true).unwrap();
+        let mut discovery = discovery::discover(&request, run.options_at(1).unwrap(), &run.request.candidates, true).unwrap();
         let task = discovery.tasks.pop().unwrap();
         assert_eq!(task.inputs[0].failure.as_ref().unwrap().kind, FailureKind::MissingVolume);
         let signal = run.initial_owners.get_or_init(Arc::default);

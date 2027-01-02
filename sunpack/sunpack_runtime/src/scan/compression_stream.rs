@@ -1883,16 +1883,13 @@ fn walk_zstd_frames(
     let mut end = bytes.position();
     while bytes.limit.saturating_sub(end) >= 4 {
         let magic = u32::from_le_bytes(bytes.read_array()?);
-        if (0x184d2a50..=0x184d2a5f).contains(&magic) {
+        if crate::formats::lz4::skippable(magic) {
             visit(end)?;
             let size = u32::from_le_bytes(bytes.read_array()?);
             bytes.skip(u64::from(size))?;
         } else if magic == ZSTD_MAGIC {
             visit(end)?;
             let descriptor = bytes.read_byte()?;
-            if descriptor & 0x18 != 0 {
-                return invalid("zstd_reserved_or_unused_bit_set");
-            }
             let size = frame_header_size(descriptor);
             let mut header = [0; MAX_FRAME_HEADER_SIZE];
             header[0] = descriptor;

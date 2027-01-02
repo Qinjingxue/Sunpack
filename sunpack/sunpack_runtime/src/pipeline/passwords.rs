@@ -12,13 +12,15 @@ use std::sync::{Arc, OnceLock};
 const BATCH_SIZE: usize = password::VERIFICATION_BATCH_SIZE;
 pub(super) const SHARED_ZIP_HEADER: &str = "zipcrypto_shared_header_byte";
 #[derive(Clone)]
-pub(super) struct CandidateSet {
+pub(crate) struct CandidateSet {
     sources: Arc<CandidateSources>,
     inherited_scope: Option<Arc<Path>>,
 }
 
 struct CandidateSources {
-    explicit: Arc<[Arc<str>]>,
+    explicit: Box<[Arc<str>]>,
+    // Joined once per request. Only the prefix is user-supplied.
+    user_count: usize,
     snapshot: Arc<PasswordSnapshot>,
     explicit_signature: OnceLock<[u8; 32]>,
 }
@@ -60,19 +62,47 @@ impl CandidateSet {
         self.sources.explicit.iter().position(|candidate| candidate.as_ref() == password)
     }
 
+    pub(crate) fn for_watch(snapshot: Arc<PasswordSnapshot>, scope: &Path) -> Self {
+        Self::from_sources(&[], &[], snapshot, Some(scope))
+    }
+
+    #[cfg(test)]
     pub(super) fn new(
         explicit: Arc<[Arc<str>]>,
         snapshot: Option<Arc<PasswordSnapshot>>,
         inherited_scope: Option<&Path>,
     ) -> Self {
+        Self::from_sources(&explicit, &[], snapshot.unwrap_or_default(), inherited_scope)
+    }
+
+    pub(crate) fn from_sources(
+        user: &[Arc<str>],
+        clipboard: &[Arc<str>],
+        snapshot: Arc<PasswordSnapshot>,
+        inherited_scope: Option<&Path>,
+    ) -> Self {
         Self {
             sources: Arc::new(CandidateSources {
-                explicit,
-                snapshot: snapshot.unwrap_or_default(),
+                explicit: user.iter().chain(clipboard).cloned().collect(),
+                user_count: user.len(),
+                snapshot,
                 explicit_signature: OnceLock::new(),
             }),
             inherited_scope: inherited_scope.map(Arc::from),
         }
+    }
+
+    pub(super) fn same_sources(&self, other: &Self) -> bool {
+        self.inherited_scope == other.inherited_scope
+            && Arc::ptr_eq(&self.sources.snapshot, &other.sources.snapshot)
+            && self.sources.user_count == other.sources.user_count
+            && self.sources.explicit == other.sources.explicit
+    }
+
+    // Only CLI batches with directory rules need to pin the original parent
+    // of each archive. Watch already supplies its scope at request creation.
+    pub(super) fn fixed_scope(&self) -> Option<Self> {
+        (self.inherited_scope.is_some() || !self.sources.snapshot.has_scopes()).then(|| self.clone())
     }
 
     pub(super) fn with_scope(&self, scope: Option<&Path>) -> CandidateSet {
@@ -96,6 +126,8 @@ impl CandidateSet {
         }
         let explicit = self.sources.explicit_signature.get_or_init(|| {
             let mut hash = crate::fast_hash_core::Hash128::new();
+            // The same text supplied manually can resolve an ambiguous clipboard guess.
+            hash.update(&(self.sources.user_count as u64).to_le_bytes());
             hash_passwords(&mut hash, self.sources.explicit.len(), self.sources.explicit.iter());
             hash.hex_digest()
         });
@@ -110,6 +142,21 @@ impl CandidateSet {
 
     fn scope_buckets(&self, path: &str) -> Vec<&Bucket> {
         self.sources.snapshot.scoped_buckets(self.scope(path)).collect()
+    }
+
+    fn supplied_password<'a>(&'a self, scope: &'a ScopedCandidates<'_>) -> Option<&'a Arc<str>> {
+        // Clipboard and successful-password history are guesses. Only use
+        // them on a path with evidence that can reject a wrong candidate.
+        match &self.sources.explicit[..self.sources.user_count] {
+            [password] => Some(password),
+            [] => {
+                let manual = self.sources.snapshot.manual().iter().filter(|value| scope.allows(value));
+                let mut configured = scope.enabled().chain(manual).filter(|value| !value.is_empty());
+                let first = configured.next()?;
+                configured.all(|value| value == first).then_some(first)
+            }
+            _ => None,
+        }
     }
 
     fn configured<'b>(
@@ -261,9 +308,9 @@ impl CandidateSet {
         let single_enc_can_defer = mode == Mode::Extract && stream.is_some_and(|format| format.can_require_password()) && input.volume_attempts.is_none();
         let needs_password = input.analysis.password_required || stream.is_some_and(|format| format.can_require_password());
         let scope = ScopedCandidates::new(self.scope_buckets(&input.entry_path));
-        // Discovery already identifies inputs that require a password. For the
-        // rest, an empty candidate can be confirmed by the ordinary worker
-        // open. With no other candidates, a Rust probe only repeats that I/O.
+        // With no candidates, let the ordinary worker open handle a password
+        // request. An implicit empty password is unsafe for 7z Copy without
+        // a digest, but remains a real candidate for formats such as ZIP.
         if known.is_none()
             && input.volume_attempts.is_none()
             && self.configured(&scope).next().is_none()
@@ -271,7 +318,7 @@ impl CandidateSet {
             return Ok(if needs_password {
                 Err(Failure::password())
             } else {
-                Ok(PasswordPlan::empty_fallback())
+                Ok(PasswordPlan::empty_fallback(input.format_hint != "7z"))
             });
         }
         let borrowed = sessions.is_some();
@@ -424,6 +471,17 @@ impl CandidateSet {
             }
             let offset = pending.len();
             let (tested, cache_rejections) = match result.status {
+                "password_inconclusive" => {
+                    // Never guess from an ordered list when every candidate
+                    // decodes. A single explicit password takes precedence.
+                    if let Some(password) = self.supplied_password(&scope).filter(|_| mode == Mode::Extract) {
+                        pending.push(Arc::clone(password));
+                        break;
+                    }
+                    let mut failure = Failure::new(FailureKind::PasswordInconclusive, result.message);
+                    failure.password_retry = true;
+                    return Ok(Err(failure));
+                }
                 "not_required" => {
                     if let Some((key, cache)) = attempts
                         .as_ref()
@@ -646,13 +704,13 @@ impl PasswordPlan {
         self.candidates.as_deref().map_or(&[], Vec::as_slice)
     }
 
-    fn empty_fallback() -> Self {
+    fn empty_fallback(allow_empty: bool) -> Self {
         Self {
             layout_passwords: Default::default(),
             verified_password: None,
-            candidates: Some(Arc::new(vec![Arc::from("")])),
+            candidates: allow_empty.then(|| Arc::new(vec![Arc::from("")])),
             encrypted: None,
-            evidence: Some("empty_password_direct"),
+            evidence: allow_empty.then_some("empty_password_direct"),
         }
     }
 

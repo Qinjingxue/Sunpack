@@ -1261,6 +1261,16 @@ HRESULT CHandler::Open2(IInStream *stream,
           break;
         nextVol_is_Required = true;
       }
+      else if (openVolumeCallback && !archive.ArcInfo.HaveNewVolumeName()
+          && !_errorFlags && !_items.IsEmpty() && !_items.Back().IsSplitAfter())
+      {
+        // SunPack supplies the selected volume set. Without ENDARC, probing
+        // past a complete final member is optional and would report a gap.
+        NCOM::CPropVariant count;
+        if (openVolumeCallback->GetProperty(kpidNumVolumes, &count) == S_OK
+            && count.vt == VT_UI4 && count.ulVal == _arcs.Size())
+          break;
+      }
     }
   }
 

@@ -98,7 +98,7 @@ impl SevenZipPasswordContext {
         let (header, payload) = match self {
             Self::Header(probe) => (Some(probe), None),
             Self::Prefix { probe, .. } => (None, Some(probe)),
-            Self::MemberOnly => (None, None),
+            Self::MemberOnly | Self::UncheckedCopy => (None, None),
         };
         header
             .into_iter()
@@ -118,6 +118,11 @@ impl SevenZipPasswordContext {
         cache: Option<&SevenZipKeyCache<'a>>,
         volume_scope: SevenZipVolumeScope,
     ) -> std::io::Result<PasswordVerification> {
+        if matches!(self, Self::UncheckedCopy) {
+            return Ok(PasswordVerification::status(
+                "password_inconclusive", "7z Copy data has no member or folder checksum",
+            ));
+        }
         if matches!(self, Self::MemberOnly) {
             return Ok(PasswordVerification::status(
                 "unknown_needs_final_verifier", "7z payload requires member verification",

@@ -6,7 +6,7 @@ use crate::analysis_native::volume_anchor::{
     SEVEN_ZIP_CARRIER_INTERRUPTED, ZIP_CARRIER_CHECKED, ZIP_LOCAL_HEADER, ZIP_LOCAL_INTERIOR, ZIP_SPLIT_START,
     ZIP_TAIL_CHECKED,
 };
-use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, zip64, CD_SIG};
+use crate::formats::zip::{read_zip_local_member, zip_local_fixed_plausible, zip64, RelationDirectory, CD_SIG};
 use crate::io::iocp;
 use crate::io::reader::{
     capture_file_generation, CachedBytes, ManagedReader, PhysicalFileGeneration,
@@ -32,7 +32,7 @@ use rayon::prelude::*;
 mod hit_storage;
 use hit_storage::{Builder as HitBuilder, HitBuffer, HitView};
 
-use crate::formats::seven_zip::{NextHeaderCheck, RelationNextHeader};
+use crate::formats::seven_zip::{NextHeaderCheck, RelationNextHeader, SEVEN_Z_MAGIC};
 use crate::formats::signatures::{PATTERNS, TAR_USTAR, XZ, ZIP_EOCD, ZIP_LOCAL};
 #[cfg(test)]
 use crate::formats::signatures::{GZIP, ZSTD};
@@ -431,10 +431,10 @@ pub(crate) fn scan_view_root(reader: &ManagedReader, head: &[u8], relation: Opti
         let kind = PATTERNS.iter()
             .find(|(magic, _, kind)| !matches!(*kind, "tar" | "lz4_skippable") && head.starts_with(magic))
             .map(|(_, _, kind)| *kind)
-            .or_else(|| crate::formats::lz4::leading(head).then_some("lz4"));
+            .or_else(|| crate::formats::lz4::starts_with_skippable(head).then_some("lz4_skippable"));
         match kind {
             Some(kind) => bounded_candidate(reader, kind, 0, size)?,
-            None if head.get(257..262) == Some(TAR_USTAR) || crate::formats::tar::possible_legacy_header(head, size) =>
+            None if crate::formats::tar::possible_header(head, size) =>
                 bounded_candidate(reader, "tar", 0, size)?,
             None => None,
         }
@@ -685,6 +685,11 @@ fn scan_embedded_chunks(
     let scan_generation = generation.or_else(|| {
         full_buffer.as_ref().and(reader.physical_generation())
     });
+    // A physical disk shorter than the magic cannot enter the signature
+    // scanner. Only a numbered first part can nominate this tiny prefix.
+    let split_magic = file_size < SEVEN_Z_MAGIC.len() as u64
+        && full_buffer.as_ref().is_some_and(|b| !b.is_empty() && SEVEN_Z_MAGIC.starts_with(b))
+        && path.and_then(Path::to_str).is_some_and(crate::relations::is_numbered_first_part);
     let mut candidates = {
         let probe_reader = match full_buffer {
             Some(data) => ManagedReader::from_bytes(data),
@@ -699,6 +704,9 @@ fn scan_embedded_chunks(
             leading_legacy_tar.into_inner(), delivered, &mut suffixes,
         )?
     };
+    if split_magic {
+        candidates.push(seven_zip_volume_candidate(file_size, 0, None, 0));
+    }
     candidates.sort_by_key(|candidate| {
         (
             candidate.offset,
@@ -818,17 +826,8 @@ fn validate_raw_hits(
         };
         reader.hint_probe_window(hit.offset());
         let fixed = read_at(reader, hit.offset(), 56)?;
-        if let Some(record) = zip64::parse_record(&fixed) {
-            if let Some(end) = hit
-                .offset()
-                .checked_add(12 + record.record_size)
-                .filter(|end| *end <= file_size)
-            {
-                zip64_records
-                    .entry(end)
-                    .or_insert_with(Vec::new)
-                    .push((hit.offset(), record));
-            }
+        if let Some((end, directory)) = zip64::parse_record(&fixed, hit.offset()).filter(|(end, _)| *end <= file_size) {
+            zip64_records.entry(end).or_insert_with(Vec::new).push(directory);
         }
     }
     let mut eocds = raw_hits.iter_mask(1 << Signature::ZipEocd as u8);
@@ -1392,7 +1391,7 @@ fn fixed_header_invalid(pattern: usize, bytes: &[u8]) -> bool {
             .is_some_and(|header| !zip_local_fixed_plausible(header)),
         Signature::ZipEocd => bytes
             .get(..22)
-            .is_some_and(|header| zip_eocd_fixed(header).is_none()),
+            .is_some_and(|header| zip_eocd_fixed(header, 0).is_none()),
         Signature::SevenZip => bytes
             .get(..32)
             .is_some_and(|header| RelationNextHeader::parse(header).is_none()),
@@ -1425,19 +1424,14 @@ fn zip_eocd_disks(header: &[u8], allow_zip64: bool) -> bool {
     })
 }
 
-fn zip_eocd_fixed(header: &[u8]) -> Option<(u64, bool)> {
-    if header.len() < 22 || !header.starts_with(ZIP_EOCD) || !zip_eocd_disks(header, true) {
+fn zip_eocd_fixed(header: &[u8], offset: u64) -> Option<(u64, RelationDirectory)> {
+    let header = header.first_chunk::<22>()?;
+    if !header.starts_with(ZIP_EOCD) || !zip_eocd_disks(header, true) {
         return None;
     }
-    let entries_on_disk = u16::from_le_bytes([header[8], header[9]]);
-    let entries_total = u16::from_le_bytes([header[10], header[11]]);
-    let needs_zip64 = header[4..8] != [0; 4]
-        || u32::from_le_bytes(header[12..16].try_into().unwrap()) == u32::MAX
-        || u32::from_le_bytes(header[16..20].try_into().unwrap()) == u32::MAX
-        || entries_on_disk == u16::MAX
-        || entries_total == u16::MAX;
-    (needs_zip64 || entries_on_disk == entries_total)
-        .then(|| (22 + u16::from_le_bytes([header[20], header[21]]) as u64, needs_zip64))
+    let directory = RelationDirectory::from_eocd(header, offset);
+    (directory.disk_entries == directory.entries || directory.needs_zip64())
+        .then(|| (22 + u16::from_le_bytes([header[20], header[21]]) as u64, directory))
 }
 
 fn validate_extended_candidate(
@@ -1455,24 +1449,30 @@ fn validate_extended_candidate(
     Ok(None)
 }
 
-fn signature_stream(kind: &str) -> Option<StreamFormat> {
-    if kind == "lz4_skippable" { Some(StreamFormat::Lz4) } else { StreamFormat::from_name(kind) }
-}
-
 fn validate_candidate(
     file: &ManagedReader, file_size: u64, kind: &str, offset: u64,
     suffixes: Option<&mut [FailedSuffixEvidence; StreamFormat::COUNT]>,
 ) -> io::Result<Option<EmbeddedCandidate>> {
-    let Some(stream) = signature_stream(kind) else {
+    if kind == "lz4_skippable" {
+        // The scanner matches the common three-byte suffix. Validate the
+        // preceding byte before following declared lengths, never payload hits.
+        let prefix = read_at(file, offset, 8)?;
+        if !crate::formats::lz4::starts_with_skippable(&prefix) { return Ok(None); }
+        let evidence = suffixes.map(|rows| &mut rows[StreamFormat::Lz4 as usize]);
+        return FailedSuffixEvidence::validate(evidence, offset, true, |visit| {
+            let (stream, start) = StreamFormat::after_skippable(
+                &prefix, file_size - offset, |at, n| read_at(file, offset + at, n),
+                |at| visit(offset + at), |kind, at, _, _| Ok((kind, offset + at)),
+            )?;
+            let StreamValidation::Frames(walk) = stream.validation() else { unreachable!() };
+            let end = walk(file, start..start, file_size, visit)?;
+            Ok(EmbeddedCandidate::bounded_archive(stream.name(), offset, end))
+        });
+    }
+    let Some(stream) = StreamFormat::from_name(kind) else {
         return validate_archive_candidate(file, file_size, kind, offset);
     };
     let evidence = suffixes.map(|rows| &mut rows[stream as usize]);
-    if kind == "lz4_skippable" {
-        let magic = read_at(file, offset, 4)?;
-        if !magic.first_chunk().is_some_and(|&m| crate::formats::lz4::skippable(u32::from_le_bytes(m))) {
-            return Ok(None);
-        }
-    }
     match stream.validation() {
         StreamValidation::Xz => Ok(super::compression_stream::xz_streams_fill(file, offset, file_size)?
             .then(|| EmbeddedCandidate::bounded_archive(stream.name(), offset, file_size))),
@@ -1711,7 +1711,7 @@ fn zip_directory_cut(file: &ManagedReader, base: u64, start: u64, entries: usize
     if tail.len() < 22 {
         return Ok(prefix(&tail, ZIP_EOCD) && zip_eocd_disks(&tail, has_zip64));
     }
-    Ok(zip_eocd_fixed(&tail).is_some_and(|(len, wide)| (!wide || has_zip64) && len > file.len() - at))
+    Ok(zip_eocd_fixed(&tail, at).is_some_and(|(len, dir)| (has_zip64 || !dir.needs_zip64()) && len > file.len() - at))
 }
 
 fn validate_root_zip(reader: &ManagedReader, relation: Option<&mut VolumeAnchor>) -> io::Result<Option<EmbeddedCandidate>> {
@@ -1743,7 +1743,7 @@ pub(crate) fn root_zip_in_tail(
     Ok(None)
 }
 
-type Zip64Records = BTreeMap<u64, Vec<(u64, zip64::EndRecord)>>;
+type Zip64Records = BTreeMap<u64, Vec<RelationDirectory>>;
 
 enum ZipEnd<'a> {
     Indexed(&'a Zip64Records),
@@ -1765,25 +1765,26 @@ fn validate_zip_eocd(
         }
         ZipEnd::Root { header, .. } => (header, None),
     };
-    let Some((len, needs_zip64)) = zip_eocd_fixed(header) else {
+    let Some((len, classic)) = zip_eocd_fixed(header, eocd_offset) else {
         return Ok(None);
     };
     let Some(end) = eocd_offset.checked_add(len).filter(|&end| end <= size) else {
         return Ok(None);
     };
-    let records = parse_zip64_end_records(file, eocd_offset, zip64_records);
-    let (directory_end, cd_size, recorded_cd_offset, entries_total) = match records {
-        Ok(Some((offset, record))) => (offset, record.cd_size, record.cd_offset, record.total_entries),
-        Ok(None) if needs_zip64 => return Ok(None),
-        Ok(None) => (
-            eocd_offset,
-            u32::from_le_bytes(header[12..16].try_into().unwrap()) as u64,
-            u32::from_le_bytes(header[16..20].try_into().unwrap()) as u64,
-            u16::from_le_bytes(header[10..12].try_into().unwrap()) as u64,
-        ),
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
-        Err(error) => return Err(error),
+    let required = classic.needs_zip64();
+    let directory = if !required && classic.ends_at_eocd(0) {
+        classic
+    } else {
+        match parse_zip64_end_records(file, eocd_offset, zip64_records)? {
+            Some(record) => {
+                let Some(wide) = classic.with_zip64(record) else { return Ok(None); };
+                wide
+            }
+            None if required => return Ok(None),
+            None => classic,
+        }
     };
+    let RelationDirectory { end: directory_end, size: cd_size, offset: recorded_cd_offset, entries: entries_total, .. } = directory;
     // Even an empty central-directory entry occupies 46 bytes.
     if entries_total > cd_size / 46 {
         return Ok(None);
@@ -1820,35 +1821,32 @@ fn parse_zip64_end_records(
     file: &ManagedReader,
     eocd_offset: u64,
     records: Option<&Zip64Records>,
-) -> io::Result<Option<(u64, zip64::EndRecord)>> {
-    if eocd_offset < 20 {
-        return Ok(None);
-    }
-    let locator = read_at(file, eocd_offset - 20, 20)?;
-    if locator.len() != 20 || &locator[..4] != b"PK\x06\x07" {
-        return Ok(None);
-    }
-    let locator_fields = zip64::parse_locator(&locator)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+) -> io::Result<Option<RelationDirectory>> {
+    let Some(locator_offset) = eocd_offset.checked_sub(20).filter(|at| *at >= 56) else { return Ok(None); };
+    // Deep has already indexed all possible records by their physical end.
+    // A miss excludes ZIP64 without fetching the preceding locator.
+    let indexed = if let Some(records) = records {
+        let Some(items) = records.get(&locator_offset) else { return Ok(None); };
+        Some(items)
+    } else { None };
+    let locator = read_at(file, locator_offset, 20)?;
+    // A directory comment or extra field can end in the locator magic.
+    // Fall back only through the ordinary directory and local-link checks.
+    let Ok(locator_fields) = zip64::parse_locator(&locator) else { return Ok(None); };
     let recorded_record_offset = locator_fields.record_offset;
-    if locator_fields.last_disk() != 0 || eocd_offset < 32 {
+    if locator_fields.last_disk() != 0 {
         return Ok(None);
     }
-
-    let locator_offset = eocd_offset - 20;
-    let valid = |offset: u64, record: &zip64::EndRecord| {
-        offset >= recorded_record_offset && record.single_disk_at(recorded_record_offset)
+    let valid = |directory: &RelationDirectory| {
+        directory.end >= recorded_record_offset && directory.single_disk_at(recorded_record_offset)
     };
-    let located = if let Some(records) = records {
-        records.get(&locator_offset).and_then(|items| {
-            items.iter().find(|(offset, record)| valid(*offset, record)).copied()
-        })
+    let located = if let Some(items) = indexed {
+        items.iter().copied().find(valid)
     } else if recorded_record_offset.checked_add(56).is_some_and(|end| end <= locator_offset) {
         let fixed = read_at(file, recorded_record_offset, 56)?;
-        zip64::parse_record(&fixed)
-            .filter(|record| recorded_record_offset.checked_add(12 + record.record_size) == Some(locator_offset)
-                && valid(recorded_record_offset, record))
-            .map(|record| (recorded_record_offset, record))
+        zip64::parse_record(&fixed, recorded_record_offset)
+            .filter(|(end, record)| *end == locator_offset && valid(record))
+            .map(|(_, record)| record)
     } else { None };
     Ok(located)
 }
@@ -1946,34 +1944,38 @@ pub(crate) fn validate_seven_zip(
     offset: u64,
 ) -> std::io::Result<Option<EmbeddedCandidate>> {
     let header = read_at(file, offset, 32)?;
-    let Some(next) = RelationNextHeader::parse(&header) else { return Ok(None) };
-    // An absent next header cannot authorize an intervening payload range.
-    if next.size == 0 && next.offset != 32 { return Ok(None); }
-    let Some(end) = offset.checked_add(next.end()) else { return Ok(None) };
-    if end <= size {
-        let mut check = NextHeaderCheck::default();
-        if check.append(file, offset + next.offset, next.size)? && check.matches(&next) {
-            return Ok(Some(candidate("7z", offset, Some(end), CandidateKind::Archive)));
+    let next = RelationNextHeader::parse(&header);
+    let mut flags = 0;
+    if let Some(next) = next {
+        // An absent next header cannot authorize an intervening payload range.
+        if next.size == 0 && next.offset != 32 { return Ok(None); }
+        let Some(end) = offset.checked_add(next.end()) else { return Ok(None) };
+        if end <= size {
+            let mut check = NextHeaderCheck::default();
+            if check.append(file, offset + next.offset, next.size)? && check.matches(&next) {
+                return Ok(Some(candidate("7z", offset, Some(end), CandidateKind::Archive)));
+            }
+            flags |= SEVEN_ZIP_CARRIER_INTERRUPTED;
         }
+        if next.size == 0 { return Ok(None); }
+    } else if !RelationNextHeader::split_start(&header, size.saturating_sub(offset)) {
+        return Ok(None);
     }
-    if next.size > 0 {
-        let mut item = candidate("7z", offset, None, CandidateKind::Archive);
-        item.volume_anchor = Some(Box::new(VolumeAnchor {
-            size,
-            format: "7z",
-            strong: true,
-            multivolume: true,
-            internal_volume_number: Some(1),
-            structure_offset: Some(offset),
-            expected_logical_size: Some(end),
-            seven_zip_next_header: Some(std::sync::Arc::new(next)),
-            continuation_to_next: true,
-            flags: FIRST | if end <= size { SEVEN_ZIP_CARRIER_INTERRUPTED } else { 0 },
-            ..VolumeAnchor::default()
-        }));
-        return Ok(Some(item));
-    }
-    Ok(None)
+    Ok(Some(seven_zip_volume_candidate(size, offset, next, flags)))
+}
+
+fn seven_zip_volume_candidate(
+    size: u64, offset: u64, next: Option<RelationNextHeader>, flags: u32,
+) -> EmbeddedCandidate {
+    let mut anchor = Box::new(VolumeAnchor {
+        size, flags, multivolume: true, continuation_to_next: true,
+        ..VolumeAnchor::default()
+    });
+    anchor.set_seven_zip_start(offset, next);
+    let kind = if size < SEVEN_Z_MAGIC.len() as u64 { CandidateKind::Anchor } else { CandidateKind::Archive };
+    let mut item = candidate("7z", offset, None, kind);
+    item.volume_anchor = Some(anchor);
+    item
 }
 
 pub(crate) fn validate_rar(

@@ -28,7 +28,8 @@ struct NativeMemoryJob final {
     std::uint64_t committed = 0, peak = 0, admission = 0;
     std::uint64_t required = 0; // observed failed workspace, retained across early replay withdrawals
     std::uint64_t retry_floor = 0; // denied mandatory allocation, excluding other live workspace
-    std::int64_t failed_headroom = -1;
+    // Only a rejected OS commitment needs evidence of a real capacity change.
+    std::uint64_t peer_commit_at_failure = UINT64_MAX;
     std::int64_t retry_headroom = INT64_MAX;
     std::size_t manager_index = SIZE_MAX; // index of a running job or its pending admission
     bool running = false;

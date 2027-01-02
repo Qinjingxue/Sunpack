@@ -381,10 +381,13 @@ pub(crate) fn seven_zip_successor_prefix<E>(
 fn seven_zip_plain_header_prefix(prefix: &[u8], plaintext_size: u64) -> SevenZipPrefixCheck {
     use SevenZipPrefixCheck::{Reject, Weak};
 
-    if prefix.first() != Some(&SZ_HEADER) {
+    let mut pos = 0;
+    let Some(nid) = read_sz_vint(prefix, &mut pos) else {
+        return if (prefix.len() as u64) < plaintext_size { Weak } else { Reject };
+    };
+    if nid != u64::from(SZ_HEADER) {
         return Reject;
     }
-    let mut pos = 1;
     let Some(section) = read_sz_vint(prefix, &mut pos) else {
         return if (prefix.len() as u64) < plaintext_size { Weak } else { Reject };
     };
@@ -540,6 +543,7 @@ mod seven_zip_prefix_tests {
     #[test]
     fn plain_header_prefix_preserves_varints_and_short_reads() {
         assert_eq!(seven_zip_plain_header_prefix(&[1, 0], 2), Weak);
+        assert_eq!(seven_zip_plain_header_prefix(&[0x80, 1, 0], 3), Weak);
         assert_eq!(seven_zip_plain_header_prefix(&[1, 2], 100), Weak);
         assert_eq!(seven_zip_plain_header_prefix(&[1, 3, 0x80, 6], 4), Weak);
         assert_eq!(seven_zip_plain_header_prefix(&[1, 4, 0x80], 100), Weak);

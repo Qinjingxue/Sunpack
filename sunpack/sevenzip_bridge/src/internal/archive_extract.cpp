@@ -214,7 +214,7 @@ namespace sunpack::sevenzip
         const std::vector<std::wstring> &part_paths,
         const std::vector<ExtractInputRange> &input_ranges,
         const std::wstring &format_hint,
-        const std::wstring &password,
+        const wchar_t *password,
         const std::wstring &output_dir,
         const std::wstring &codepage,
         const std::shared_ptr<AsyncFileWriter> &shared_writer,
@@ -389,7 +389,7 @@ namespace sunpack::sevenzip
                 PipelinePrepareScope scope(pipeline_timing.get(), PipelinePreparePhase::CallbackSetup);
 #endif
                 return new OpenCallback(
-                    password.c_str(), handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
+                    password, handler_callback_path(archive_path, canonical_names, format.Data4[5] == 0x01, mode),
                     part_paths, canonical_names, prefetch_config, cancel_token, input_ranges);
             }();
             CMyComPtr<IArchiveOpenCallback> open_callback(raw_open_callback);
@@ -505,7 +505,7 @@ namespace sunpack::sevenzip
 #endif
                 raw_extract_callback = new ExtractToDiskCallback(
                     archive.Interface(),
-                    password.c_str(),
+                    password,
                     output_root,
                     progress,
                     result.output_trace,
@@ -616,9 +616,11 @@ namespace sunpack::sevenzip
             if (looks_wrong_password(hr, last_op_res, last_encryption_evidence))
             {
 
-                const bool damage = password.empty() ? damaged_without_password(last_op_res)
+                // A declined password callback can surface as a decoder data
+                // error. No key was tried, so it cannot establish damage.
+                const bool damage = password && (!*password ? damaged_without_password(last_op_res)
                     : (last_op_res == kOpDataError || last_op_res == kOpCrcError) &&
-                        (result.files_written > 0 || raw_extract_callback->failed_item_had_data());
+                        (result.files_written > 0 || raw_extract_callback->failed_item_had_data()));
                 if (damage)
                 {
                     set_damage_failure(result, "item_extract", kind_for_operation_result(last_op_res), hr);

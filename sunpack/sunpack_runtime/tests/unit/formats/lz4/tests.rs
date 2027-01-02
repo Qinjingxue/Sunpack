@@ -52,11 +52,9 @@ fn long_streams_end_on_structure_instead_of_record_quotas() {
     bytes.extend(empty.repeat(65_537));
     let source = ManagedReader::from_bytes(bytes);
     let head = source.read_direct_at(0, 512).unwrap();
-    assert_eq!(
-        first_frame(&head, source.len(), |at, len| source.read_direct_at(at, len))
-            .map(|first| first.map(|first| first.offset)),
-        Ok(Some(65_537 * 8))
-    );
+    let (kind, _) = crate::formats::StreamFormat::root_readiness(&head, source.len(),
+        |at, len| source.read_direct_at(at, len)).unwrap();
+    assert_eq!(kind, crate::formats::StreamFormat::Lz4);
     let parsed = walk(&source, 0, source.len());
     assert!(parsed.complete);
     assert_eq!((parsed.skips, parsed.frames), (65_537, 65_537));
@@ -94,11 +92,7 @@ fn all_header_layouts_preserve_known_zero_and_descriptor_length() {
             let dict = (flags & 1 != 0).then_some(123);
             let bytes = frame(b"", flags, block << 4, size, dict);
             let header = parse_header(&bytes).unwrap();
-            assert_eq!(
-                first_frame(&bytes, bytes.len() as u64, |_, _| unreachable!())
-                    .map(|first| first.map(|first| first.offset)),
-                Ok(Some(0))
-            );
+            assert!(probe_ambiguous_end(&bytes).is_some());
             assert_eq!(header.content_size, size);
             assert_eq!(
                 header.len,
@@ -226,7 +220,7 @@ fn standalone_probe_disambiguates_payload_and_partial_header_zero_words() {
 fn header_corruption_truncation_and_size_limits_fail_closed() {
     let original = frame(b"hello", 0x7c, 0x40, Some(5), None);
     let header_len = parse_header(&original).unwrap().len;
-    assert!(first_frame(&original, header_len as u64, |_, _| unreachable!()).is_err());
+    assert!(probe_ambiguous_end(&original[..header_len]).is_none());
     for length in 4..original.len() {
         assert!(!index(original[..length].to_vec(), 0).complete);
     }
@@ -243,12 +237,8 @@ fn header_corruption_truncation_and_size_limits_fail_closed() {
 #[test]
 fn legacy_inputs_and_dictionary_descriptors_preserve_structure_identity() {
     let legacy = b"\x02\x21\x4c\x18\x06\0\0\0\x50hello";
-    assert!(!leading(legacy));
-    assert_eq!(
-        first_frame(legacy, legacy.len() as u64, |_, _| unreachable!())
-            .map(|first| first.map(|first| first.offset)),
-        Ok(None)
-    );
+    assert!(crate::formats::StreamFormat::root_readiness(
+        legacy, legacy.len() as u64, |_, _| unreachable!()).is_none());
     assert_eq!(index(legacy.to_vec(), 0).error, "lz4_magic_not_found");
     for id in [0, 123, u32::MAX] {
         let bytes = frame(b"hello", 0x61, 0x40, None, Some(id));

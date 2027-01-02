@@ -1,5 +1,10 @@
 use super::PasswordVerification;
-use crate::formats::rar::{rar4_end_volume, rar5_common_fields, rar5_header_len, read_vint};
+use crate::formats::rar::{
+    rar4_block_crc_matches, rar4_data_size, rar4_end_volume, rar4_header_crc_matches,
+    rar4_main_header, rar4_main_header_size, rar5_archive_header, rar5_common_fields,
+    rar5_header_span, read_vint, Rar5ArchiveHeader, Rar5Volume, RAR4_MAIN_HEADER_PASSWORD,
+};
+use crate::formats::signatures::{RAR4 as RAR4_SIGNATURE, RAR5 as RAR5_SIGNATURE};
 use crate::io::archive_state::{InputExtent, InputPart, VolumeAttemptPlan};
 use crate::io::cancellation::{is_cancellation, Cancellation};
 use crate::io::read_fault::{FieldLocation, ReadFault};
@@ -28,15 +33,12 @@ use std::sync::Arc;
 pub(super) mod native_volumes;
 use native_volumes::VolumeFacts;
 
-const RAR4_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x00";
-const RAR5_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 const RAR_INITIAL_PREFIX_SCAN: usize = 16 * 1024;
 const RAR3_KDF_ITERATIONS: u32 = 0x40000;
 const RAR4_MIN_HEADER_SIZE: usize = 7;
 const RAR4_HEADER_TYPES: std::ops::RangeInclusive<u8> = 0x72..=0x7b;
 const PARALLEL_PASSWORD_THRESHOLD: usize = 4;
 const RAR5_MAX_KDF_LOG: u8 = 24;
-const RAR4_MAIN_HEADER_PASSWORD: u16 = 0x0080;
 const RAR4_FILE_PASSWORD: u16 = 0x0004;
 const RAR4_FILE_SOLID: u16 = 0x0010;
 const RAR4_FILE_SALT: u16 = 0x0400;
@@ -58,7 +60,7 @@ type HmacSha256 = Hmac<Sha256>;
 pub(crate) struct RarTerminalProof {
     password_matched: bool,
     pub(crate) terminal: Option<RarTerminal>,
-    pub(crate) main_volume: Option<(u64, Option<u32>)>,
+    pub(crate) main_volume: Option<Rar5Volume>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,9 +256,8 @@ fn prepare_rar_volume(
     let data = read_at(0, prefix_size, "rar.header_prefix")?;
     let main_offset = RAR4_SIGNATURE.len() as u64;
     let header_hint = if matches!(ranges, RarRanges::Fixed(..)) { RAR4_HEADER_READ_HINT } else { RAR4_MIN_HEADER_SIZE };
-    let main = read_rar4_header_at(&data, main_offset, &mut read_at, header_hint)?
-        .and_then(|header| parse_rar4_block(&header, 0))
-        .filter(|block| block.header_type == 0x73)
+    let (flags, main_size) = read_rar4_header_at(&data, main_offset, &mut read_at, header_hint)?
+        .and_then(|header| rar4_main_header(&header))
         .ok_or_else(|| {
             PreparedStatus::new(
                 "unknown_needs_final_verifier",
@@ -265,12 +266,12 @@ fn prepare_rar_volume(
         })?;
     if let Some(facts) = facts.as_deref_mut() {
         facts.version = Some(4);
-        facts.native = main.flags & 1 != 0;
-        facts.header_encrypted = main.flags & RAR4_MAIN_HEADER_PASSWORD != 0;
-        if main.flags & 0x100 != 0 { facts.number = Some(1); }
+        facts.native = flags & 1 != 0;
+        facts.header_encrypted = flags & RAR4_MAIN_HEADER_PASSWORD != 0;
+        if flags & 0x100 != 0 { facts.number = Some(1); }
     }
-    let next = main_offset + main.next_offset as u64;
-    if main.flags & RAR4_MAIN_HEADER_PASSWORD == 0 {
+    let next = main_offset + main_size as u64;
+    if flags & RAR4_MAIN_HEADER_PASSWORD == 0 {
         return prepare_rar4_members(&data, next, &mut read_at, facts, ranges, header_hint);
     }
     let known_prefix = usize::try_from(next).ok().and_then(|at| data.get(at..at.checked_add(24)?));
@@ -345,19 +346,14 @@ where
     let scanned = (|| loop {
         let read_hint = if matches!(ranges, RarRanges::Fixed(..)) { 64 } else { 7 };
         let fixed = read_at(offset, read_hint, "rar5.block_header")?;
-        let (size, after_size) = read_vint(&fixed, 4).ok_or_else(unknown)?;
-        if after_size - 4 > 3 {
-            return Err(unknown());
-        } // RAR5 header-size field width.
-        let length = after_size
-            .checked_add(usize::try_from(size).map_err(|_| unknown())?)
-            .ok_or_else(unknown)?;
+        let span = rar5_header_span(&fixed).ok_or_else(unknown)?;
+        let length = span.end;
         let mut header = if fixed.len() >= length {
             fixed
         } else {
             read_at(offset, length, "rar5.block_header")?
         };
-        if header.len() < length || length < after_size {
+        if header.len() < length {
             return Err(unknown());
         }
         header.truncate(length);
@@ -365,7 +361,7 @@ where
             if let Some(facts) = facts.as_deref_mut() { facts.invalid = true; }
             return Err(PreparedStatus::new("damaged", "RAR5 header CRC mismatch"));
         }
-        let fields = rar5_common_fields(&header, after_size).ok_or_else(unknown)?;
+        let fields = rar5_common_fields(&header, span.start).ok_or_else(unknown)?;
         let file = if matches!(fields.kind, 2 | 3) && (fields.extra_size != 0 || facts.is_some()) {
             rar5_file_fields(&header, fields.body, length)
         } else { None };
@@ -395,9 +391,9 @@ where
         if let Some(facts) = facts.as_deref_mut() {
             facts.version = Some(5);
             if fields.kind == 4 { facts.header_encrypted = true; }
-            if let Some((flags, number)) = fields.main_volume(&header) {
-                facts.native = flags & 1 != 0;
-                if facts.native { facts.number = Some(number.unwrap_or(0) + 1); }
+            if let Some(volume) = fields.main_volume(&header) {
+                facts.native = volume.number.is_some();
+                facts.number = volume.number;
             }
             if fields.kind == 2 {
                 if let Some(file) = &file {
@@ -559,35 +555,40 @@ fn prepare_rar4_members(
         let Some(header) = read_rar4_header_at(prefix, offset, read_at, header_hint)? else {
             return Err(unknown());
         };
-        let Some(block) = parse_rar4_block(&header, 0) else {
-            if let Some(facts) = facts.as_deref_mut() {
-                facts.invalid = !rar4_header_crc_matches(&header);
+        let data_offset = offset.checked_add(header.len() as u64).ok_or_else(unknown)?;
+        if !rar4_block_crc_matches(&header, |size| {
+            if let Some(names) = prefix.get(data_offset as usize..).and_then(|tail| tail.get(..size)) {
+                return Ok(Cow::Borrowed(names));
             }
+            read_at(data_offset, size, "rar4.unix_owner").map(Cow::Owned)
+        })? {
+            if let Some(facts) = facts.as_deref_mut() { facts.invalid = true; }
             return Err(unknown());
-        };
-        let data_size = (block.next_offset - block.header_end) as u64;
-        let data_offset = offset.checked_add(block.header_end as u64).ok_or_else(unknown)?;
-        match block.header_type {
+        }
+        if !RAR4_HEADER_TYPES.contains(&header[2]) { return Err(unknown()); }
+        let data_size = rar4_data_size(&header).ok_or_else(unknown)?;
+        let flags = u16::from_le_bytes([header[3], header[4]]);
+        match header[2] {
             0x74 => {
-                let protected = block.flags & RAR4_FILE_PASSWORD != 0;
+                let protected = flags & RAR4_FILE_PASSWORD != 0;
                 encrypted |= protected;
                 if let Some(facts) = facts.as_deref_mut() {
-                    let start = if block.flags & 0x100 != 0 { 40 } else { 32 };
+                    let start = if flags & 0x100 != 0 { 40 } else { 32 };
                     if let Some(size) = header.get(26..28) {
                         let size = u16::from_le_bytes(size.try_into().unwrap()) as usize;
                         if let Some(name) = header.get(start..start + size) {
-                            let file = block.flags & 0xe0 != 0xe0;
-                            facts.file(file && block.flags & 1 != 0, file && block.flags & 2 != 0, name, data_offset, data_size);
+                            let file = flags & 0xe0 != 0xe0;
+                            facts.file(file && flags & 1 != 0, file && flags & 2 != 0, name, data_offset, data_size);
                         }
                     }
-                    if block.flags & 2 != 0 && header.get(24).is_some_and(|&version| version >= 29) {
+                    if flags & 2 != 0 && header.get(24).is_some_and(|&version| version >= 29) {
                         if let Some(crc) = le_u32(&header, 16).filter(|&crc| crc != u32::MAX) {
                             facts.packed(data_offset, data_size, native_volumes::PackedDigest::Crc32(crc));
                         }
                     }
                 }
-                if protected && saved.is_none() && (data_size >= 16 || (ranges.native() && block.flags & 2 != 0)) {
-                    if let Some(salt) = rar4_file_salt(&header, block.flags) {
+                if protected && saved.is_none() && (data_size >= 16 || (ranges.native() && flags & 2 != 0)) {
+                    if let Some(salt) = rar4_file_salt(&header, flags) {
                         let encrypted = (data_size >= 16).then(|| {
                             let known = usize::try_from(data_offset).ok().and_then(|at|
                                 prefix.get(at..at.checked_add(16)?)).and_then(|bytes| bytes.try_into().ok());
@@ -599,10 +600,10 @@ fn prepare_rar4_members(
                                 let next = data_offset.checked_add(16).ok_or_else(unknown)?;
                                 let source = ranges.tail_source(next, data_size.saturating_sub(16).min((RAR3_TABLE_WINDOW - 16) as u64));
                                 let material = RarPasswordMaterial::Rar4Block(Rar4BlockProbe {
-                                    salt, encrypted, next, data_size, split_after: block.flags & 2 != 0, source,
+                                    salt, encrypted, next, data_size, split_after: flags & 2 != 0, source,
                                 });
                                 if facts.as_ref().is_none_or(|facts|
-                                    facts.stop_at_proof && block.flags & 2 == 0) {
+                                    facts.stop_at_proof && flags & 2 == 0) {
                                     return Ok(RarPasswordContext { material });
                                 }
                                 saved = Some(material);
@@ -615,9 +616,9 @@ fn prepare_rar4_members(
             0x7b => {
                 if let Some(facts) = facts.as_deref_mut() {
                     facts.number = rar4_end_volume(&header).or(facts.number);
-                    facts.has_next = Some(block.flags & RAR4_END_NEXT_VOLUME != 0);
+                    facts.has_next = Some(flags & RAR4_END_NEXT_VOLUME != 0);
                 }
-                return Err(if !encrypted && block.flags & RAR4_END_NEXT_VOLUME == 0 {
+                return Err(if !encrypted && flags & RAR4_END_NEXT_VOLUME == 0 {
                     PreparedStatus::new("not_required", "RAR4 file headers contain no encrypted entries")
                 } else { unknown() });
             }
@@ -1414,8 +1415,8 @@ impl Rar5HeaderTail {
         let mut previous = prefix[..16].try_into().unwrap();
         let first = decrypt_cbc_block(&cipher, &mut previous, &prefix[16..]);
         let reject = || Ok(RarProof::Reject.into());
-        let Some(size) = rar5_header_len(&first).filter(|&size| size >= 7) else { return reject(); };
-        let Some((_, body)) = read_vint(&first, 4) else { return reject(); };
+        let Some(span) = rar5_header_span(&first) else { return reject(); };
+        let (body, size) = (span.start, span.end);
         if read_vint(&first, body).is_none_or(|(kind, _)| kind != 1) { return reject(); }
         let expected = u32::from_le_bytes(first[..4].try_into().unwrap());
         let rest = size.next_multiple_of(16) - 16;
@@ -1686,78 +1687,6 @@ fn verify_rar_structural_candidates(
     })
 }
 
-#[derive(Clone, Copy)]
-struct Rar4Block {
-    header_type: u8,
-    flags: u16,
-    header_end: usize,
-    next_offset: usize,
-}
-
-fn parse_rar4_block(data: &[u8], offset: usize) -> Option<Rar4Block> {
-    let header_end = offset.checked_add(RAR4_MIN_HEADER_SIZE)?;
-    if header_end > data.len() {
-        return None;
-    }
-    let header_type = data[offset + 2];
-    if !RAR4_HEADER_TYPES.contains(&header_type) {
-        return None;
-    }
-    let flags = u16::from_le_bytes([data[offset + 3], data[offset + 4]]);
-    let header_size = u16::from_le_bytes([data[offset + 5], data[offset + 6]]) as usize;
-    let header_end = offset.checked_add(header_size)?;
-    if header_size < RAR4_MIN_HEADER_SIZE || header_end > data.len() {
-        return None;
-    }
-    if !rar4_header_crc_matches(&data[offset..header_end]) {
-        return None;
-    }
-    let data_size = usize::try_from(crate::formats::rar::rar4_data_size(
-        &data[offset..header_end],
-    )?)
-    .ok()?;
-    let next_offset = header_end.checked_add(data_size)?;
-    Some(Rar4Block {
-        header_type,
-        flags,
-        header_end,
-        next_offset,
-    })
-}
-
-fn rar4_header_crc_matches(header: &[u8]) -> bool {
-    let stored = u16::from_le_bytes([header[0], header[1]]);
-    let matches_crc = |end| header.get(2..end).is_some_and(|data| crc32(data) as u16 == stored);
-    if matches_crc(header.len()) { return true; }
-    // Older blocks can keep their comment outside the CRC. Main headers
-    // cover only their fixed fields; file headers cover the name, optional
-    // high sizes, salt and extended times in the native reader's order.
-    let end = match header[2] {
-        0x73 => Some(13),
-        0x74 => rar4_file_header_crc_end(header),
-        _ => None,
-    };
-    end.is_some_and(|end| end != header.len() && matches_crc(end))
-}
-
-fn rar4_file_header_crc_end(header: &[u8]) -> Option<usize> {
-    let flags = u16::from_le_bytes(header[3..5].try_into().unwrap());
-    let name_size = usize::from(u16::from_le_bytes(header.get(26..28)?.try_into().unwrap()));
-    let mut end = 32 + name_size + usize::from(flags & 0x100 != 0) * 8 + usize::from(flags & 0x400 != 0) * 8;
-    if flags & 0x1000 != 0 {
-        if let Some(times) = header.get(end..end + 2) {
-            end += 2;
-            let masks = [times[1] >> 4, times[1] & 15, times[0] >> 4];
-            for (index, mask) in masks.into_iter().enumerate() {
-                if mask & 8 != 0 {
-                    end += usize::from(mask & 3) + usize::from(index != 0) * 4;
-                }
-            }
-        }
-    }
-    Some(end)
-}
-
 // Embedded boundary discovery shares its ciphertext across candidate lanes.
 fn find_rar4_header(
     candidates: &[Arc<str>],
@@ -2020,21 +1949,8 @@ pub(crate) enum RarProvenKey {
     Rar4 { salt: [u8; 8], key: [u8; 16], iv: [u8; 16] },
 }
 
-// The header remains recognizable even when its encryption parameters are
-// unsupported. Both discovery and password parsing use these same bounds.
-pub(crate) fn rar5_archive_encryption_header(data: &[u8]) -> Option<(usize, usize)> {
-    let offset = RAR5_SIGNATURE.len();
-    let end = offset.checked_add(rar5_header_len(data.get(offset..)?)?)?;
-    let header = data.get(..end)?;
-    if crc32(&header[offset + 4..]) != le_u32(header, offset)? { return None; }
-    let (_, start) = read_vint(header, offset + 4)?;
-    let fields = rar5_common_fields(header, start)?;
-    let extra = usize::try_from(fields.extra_size).ok()?;
-    (fields.kind == 4 && fields.body <= end.checked_sub(extra)?).then_some((fields.body, end))
-}
-
-pub(crate) fn rar5_encryption_identity(data: &[u8], body: usize, end: usize) -> Option<Rar5EncryptionIdentity> {
-    parse_rar5_encryption_body(data, body, end, false, false)
+pub(crate) fn rar5_encryption_identity(body: &[u8]) -> Option<Rar5EncryptionIdentity> {
+    parse_rar5_encryption_body(body, 0, body.len(), false, false)
 }
 
 struct Rar5FileFields<'a> {
@@ -2194,9 +2110,9 @@ pub(crate) enum HeaderPassword {
     Inconclusive,
 }
 
-/// Parse each logical input's public headers once and reuse the winning
-/// password plan's key for the decrypted-header walk.
-pub(crate) fn probe_header_passwords(
+/// Embedded offsets without a volume anchor have only the signature. Read
+/// the signature and size together, then fetch just the missing header bytes.
+fn probe_header_passwords(
     reader: &ManagedReader,
     start_offset: u64,
     passwords: &[Arc<str>],
@@ -2206,14 +2122,62 @@ pub(crate) fn probe_header_passwords(
     if passwords.is_empty() {
         return Ok(HeaderPassword::Inconclusive);
     }
-    Cancellation::check_current_io()?;
-    let signature = reader.read_at(start_offset, 8)?;
-    let max_blocks = usize::try_from(reader.len().saturating_sub(start_offset) / 8)
-        .unwrap_or(usize::MAX);
-    if signature.starts_with(RAR5_SIGNATURE) {
-        let Some((offset, header)) = prepare_rar5_encrypted_headers(reader, start_offset)? else {
+    let mut prefix = [0; RAR5_SIGNATURE.len() + 7];
+    if reader.read_into_at(start_offset, &mut prefix)? != prefix.len() {
+        return Ok(HeaderPassword::Inconclusive);
+    }
+    let rar5 = prefix.starts_with(RAR5_SIGNATURE);
+    let (fixed, size) = if rar5 {
+        let fixed = &prefix[RAR5_SIGNATURE.len()..];
+        (fixed, rar5_header_span(fixed).map(|span| span.end))
+    } else if let Some(fixed) = prefix.strip_prefix(RAR4_SIGNATURE) {
+        (fixed, rar4_main_header_size(fixed))
+    } else {
+        return Ok(HeaderPassword::Inconclusive);
+    };
+    let offset = start_offset + prefix.len() as u64;
+    let Some(size) = size.filter(|&n| (n - fixed.len()) as u64 <= reader.len() - offset) else {
+        return Ok(HeaderPassword::Inconclusive);
+    };
+    let mut full = crate::io::resource_error::zeroed_bytes(size)?;
+    full[..fixed.len()].copy_from_slice(fixed);
+    if reader.read_into_at(offset, &mut full[fixed.len()..])? != size - fixed.len() {
+        return Ok(HeaderPassword::Inconclusive);
+    }
+    let identity = if rar5 {
+        let Some((_, Rar5ArchiveHeader::Encryption(body))) = rar5_archive_header(&full) else {
             return Ok(HeaderPassword::Inconclusive);
         };
+        let Some(identity) = rar5_encryption_identity(body) else {
+            return Ok(HeaderPassword::Inconclusive);
+        };
+        Some(identity)
+    } else {
+        if !rar4_main_header(&full).is_some_and(|(flags, _)| flags & RAR4_MAIN_HEADER_PASSWORD != 0) {
+            return Ok(HeaderPassword::Inconclusive);
+        }
+        None
+    };
+    drop(full);
+    probe_encrypted_headers(reader, offset + (size - fixed.len()) as u64, identity.as_ref(),
+        passwords, require_terminal, proven_key)
+}
+
+/// `offset` is the first encrypted record, immediately after the checked
+/// public header. RAR4 stores its salt on the record itself.
+pub(crate) fn probe_encrypted_headers(
+    reader: &ManagedReader,
+    offset: u64,
+    rar5: Option<&Rar5EncryptionIdentity>,
+    passwords: &[Arc<str>],
+    require_terminal: bool,
+    proven_key: Option<&RarProvenKey>,
+) -> io::Result<HeaderPassword> {
+    if passwords.is_empty() { return Ok(HeaderPassword::Inconclusive); }
+    Cancellation::check_current_io()?;
+    let max_blocks = usize::try_from(reader.len().saturating_sub(offset) / 8)
+        .unwrap_or(usize::MAX);
+    if let Some(&header) = rar5 {
         let walk = |key: [u8; 32]| {
             walk_rar5_encrypted_headers(
                 reader, offset, &Aes256::new(&key.into()), max_blocks,
@@ -2246,11 +2210,7 @@ pub(crate) fn probe_header_passwords(
         if let (Some(index), Some(RarProvenKey::Rar5 { key, .. })) = (result.matched_index, matched_key) {
             return Ok(HeaderPassword::Matched(index, walk(key)?));
         }
-    }
-    if signature.starts_with(RAR4_SIGNATURE) {
-        let Some(offset) = prepare_rar4_encrypted_headers(reader, start_offset)? else {
-            return Ok(HeaderPassword::Inconclusive);
-        };
+    } else {
         let matched = if let [password] = passwords {
             // A single candidate only needs the actual header extent.
             read_rar4_encrypted_header(offset, |at, size| reader.read_at(at, size), |actual| {
@@ -2338,31 +2298,6 @@ pub(crate) fn resolve_embedded_rar_boundaries(
     Ok(outcomes)
 }
 
-fn prepare_rar5_encrypted_headers(
-    reader: &ManagedReader,
-    start_offset: u64,
-) -> io::Result<Option<(u64, Rar5EncryptionIdentity)>> {
-    let block_offset = start_offset
-        .checked_add(RAR5_SIGNATURE.len() as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RAR5 offset overflow"))?;
-    let prefix = reader.read_at(block_offset, 7)?;
-    let Some(total_size) = rar5_header_len(&prefix).filter(|size| *size >= 7) else {
-        return Ok(None);
-    };
-    // Use the same CRC-checked common-header cursor as discovery and fast verification.
-    let full = reader.read_at(start_offset, RAR5_SIGNATURE.len() + total_size)?;
-    let Some((body, end)) = rar5_archive_encryption_header(&full) else {
-        return Ok(None);
-    };
-    let Some(header) = rar5_encryption_identity(&full, body, end) else {
-        return Ok(None);
-    };
-    let encrypted_header_offset = block_offset
-        .checked_add(total_size as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RAR5 IV offset overflow"))?;
-    Ok(Some((encrypted_header_offset, header)))
-}
-
 fn walk_rar5_encrypted_headers(
     reader: &ManagedReader,
     mut block_offset: u64,
@@ -2402,7 +2337,7 @@ fn walk_rar5_encrypted_headers(
             };
             proof.main_volume = Some(main);
             proof.password_matched = true;
-            if !require_terminal && main.0 & 1 == 0 {
+            if !require_terminal && main.number.is_none() {
                 return Ok(proof);
             }
         }
@@ -2439,7 +2374,7 @@ fn read_rar5_encrypted_header<E>(
     if header.len() != 32 { return Ok(None); }
     let mut previous = header[..16].try_into().unwrap();
     let first_plaintext = decrypt_cbc_block(cipher, &mut previous, &header[16..]);
-    let Some(total_size) = rar5_header_len(&first_plaintext).filter(|size| *size >= 7) else {
+    let Some(total_size) = rar5_header_span(&first_plaintext).map(|span| span.end) else {
         return Ok(None);
     };
     if !accept_prefix(&first_plaintext[..total_size.min(16)]) { return Ok(None); }
@@ -2456,37 +2391,6 @@ fn read_rar5_encrypted_header<E>(
     }
     header.truncate(total_size);
     Ok(Some((header, end)))
-}
-
-fn prepare_rar4_encrypted_headers(
-    reader: &ManagedReader,
-    start_offset: u64,
-) -> io::Result<Option<u64>> {
-    let block_offset = start_offset
-        .checked_add(RAR4_SIGNATURE.len() as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RAR4 offset overflow"))?;
-    let prefix = reader.read_at(block_offset, RAR4_MIN_HEADER_SIZE)?;
-    let Some(header_size) = prefix
-        .get(5..7)
-        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]) as usize)
-        .filter(|size| *size >= RAR4_MIN_HEADER_SIZE)
-    else {
-        return Ok(None);
-    };
-    let main_full = reader.read_at(block_offset, header_size)?;
-    if main_full.len() != header_size {
-        return Ok(None);
-    }
-    let Some(main) = parse_rar4_block(&main_full, 0) else {
-        return Ok(None);
-    };
-    if main.header_type != 0x73 || main.flags & RAR4_MAIN_HEADER_PASSWORD == 0 {
-        return Ok(None);
-    }
-    let encrypted_header_offset = block_offset
-        .checked_add(main.next_offset as u64)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "RAR4 salt offset overflow"))?;
-    Ok(Some(encrypted_header_offset))
 }
 
 fn walk_rar4_encrypted_headers(

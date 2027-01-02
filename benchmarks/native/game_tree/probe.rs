@@ -19,14 +19,14 @@ fn scan() -> Result<(), Box<dyn std::error::Error>> {
     if !policy.enabled {
         return Err("recursive authorization must be enabled for this benchmark".into());
     }
-    let mut request = Request::with_config(roots, Mode::Extract, config, Arc::default(), Default::default());
+    let mut request = Request::with_config(roots, Mode::Extract, config,
+        CandidateSet::new(Arc::default(), None, None), Default::default());
     request.recursive = true;
     request.max_depth = 2;
 
     let before = process_memory()?;
     let start = Instant::now();
     let options = scan_options(&request.config, request.deep)?;
-    let candidates = CandidateSet::new(Arc::from([]), None, None);
     let mut file_count = 0;
     let mut file_bytes = 0;
     let mut directory_errors = Vec::new();
@@ -44,7 +44,7 @@ fn scan() -> Result<(), Box<dyn std::error::Error>> {
     }
     let active_roots = outputs.len();
     let preparation = start.elapsed();
-    let results = outputs.into_par_iter().map(|output| output.discover(&candidates, &request))
+    let results = outputs.into_par_iter().map(|output| output.discover(&request.candidates, &request))
         .collect::<io::Result<Vec<_>>>()?;
     let elapsed = start.elapsed();
     let after = process_memory()?;

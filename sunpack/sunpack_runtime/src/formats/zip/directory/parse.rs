@@ -2,9 +2,31 @@
 pub(crate) struct EocdInfo {
     pub(crate) offset: usize,
     pub(crate) end: usize,
-    total_entries: u16,
-    cd_size: u32,
-    cd_offset: u32,
+}
+
+impl EocdInfo {
+    pub(crate) fn directory(self, tail: &[u8], tail_start: u64) -> RelationDirectory {
+        let record = tail[self.offset..].first_chunk::<22>().unwrap();
+        RelationDirectory::from_eocd(record, tail_start + self.offset as u64)
+    }
+}
+
+/// The common EOCD search already owns some or all of the ZIP64 tail.
+pub(crate) fn read_from_tail(
+    tail: &[u8],
+    tail_start: u64,
+    at: u64,
+    size: usize,
+    read: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<std::borrow::Cow<'_, [u8]>> {
+    use std::borrow::Cow;
+    match at.checked_sub(tail_start)
+        .and_then(|start| tail.get(start as usize..))
+        .and_then(|data| data.get(..size))
+    {
+        Some(bytes) => Ok(Cow::Borrowed(bytes)),
+        None => read().map(Cow::Owned),
+    }
 }
 
 pub(crate) fn find_eocd_record(data: &[u8], allow_trailing_junk: bool) -> Option<EocdInfo> {
@@ -27,13 +49,7 @@ pub(crate) fn eocd_records(data: &[u8]) -> impl Iterator<Item = EocdInfo> + '_ {
             return None;
         }
         let end = fixed_end + usize::from(u16_le(data, pos + 20));
-        (end <= data.len()).then(|| EocdInfo {
-            offset: pos,
-            end,
-            total_entries: u16_le(data, pos + 10),
-            cd_size: u32_le(data, pos + 12),
-            cd_offset: u32_le(data, pos + 16),
-        })
+        (end <= data.len()).then_some(EocdInfo { offset: pos, end })
     })
 }
 

@@ -85,8 +85,7 @@ fn standalone_xz_and_zstd_detect_open_ends() {
             ..VolumeAnchor::default()
         };
         let prefix = &data[..data.len().min(512)];
-        let kind = crate::formats::StreamFormat::from_header(prefix).unwrap();
-        probe_standalone_stream(kind, prefix, &mut anchor, |offset, count| {
+        probe_standalone_stream(prefix, &mut anchor, |offset, count| {
             let offset = offset as usize;
             Ok(data[offset..offset + count].to_vec())
         });
@@ -115,6 +114,10 @@ fn standalone_xz_and_zstd_detect_open_ends() {
     }
     classify(&zstd[..zstd.len() - 1], "zstd", true);
     classify(&zstd, "zstd", false);
+    let mut skipped = [0x5f, 0x2a, 0x4d, 0x18, 0, 0, 0, 0].repeat(65_537);
+    skipped.extend(&zstd);
+    classify(&skipped, "zstd", false);
+    classify(&skipped[..skipped.len() - 1], "zstd", true);
     let mut concatenated = zstd.clone();
     concatenated.extend(b"\x5f\x2a\x4d\x18\x04\x00\x00\x00meta");
     classify(&concatenated, "zstd", false);
@@ -135,8 +138,7 @@ fn standalone_gzip_and_bzip2_prove_incomplete_extents() {
             ..VolumeAnchor::default()
         };
         let prefix = &data[..data.len().min(512)];
-        let kind = crate::formats::StreamFormat::from_header(prefix).unwrap();
-        probe_standalone_stream(kind, prefix, &mut anchor, |offset, count| {
+        probe_standalone_stream(prefix, &mut anchor, |offset, count| {
             let offset = offset as usize;
             extra_bytes += count;
             Ok(data[offset..offset + count].to_vec())
@@ -319,6 +321,46 @@ fn rar_terminal_walk_is_bounded_by_file_spans_not_entry_count() {
 }
 
 #[test]
+fn nameless_split_zip_accepts_optional_variable_zip64_before_padding() {
+    let mut first = b"PK\x07\x08PK\x03\x04".to_vec();
+    first.resize(34, 0);
+    first[8] = 45;
+    first[22] = 1;
+    first[26] = 1;
+    assert_eq!(zip_local_head(&first), Some(ZIP_SPLIT_START));
+
+    let mut tail = b"xPK\x01\x02".to_vec();
+    tail.resize(47, 0);
+    tail[7] = 45;
+    tail[21] = 1;
+    tail[25] = 1;
+    tail[43] = 4;
+    let directory_end = tail.len() as u64;
+    tail.extend(b"PK\x06\x06");
+    tail.extend(48u64.to_le_bytes());
+    tail.extend([45, 0, 45, 0]);
+    tail.extend(1u32.to_le_bytes().repeat(2));
+    for field in [1u64, 1, 46, 1] {
+        tail.extend(field.to_le_bytes());
+    }
+    tail.extend(b"abcdPK\x06\x07");
+    tail.extend(1u32.to_le_bytes());
+    tail.extend(directory_end.to_le_bytes());
+    tail.extend(2u32.to_le_bytes());
+    tail.extend(b"PK\x05\x06");
+    tail.extend(1u16.to_le_bytes().repeat(4));
+    tail.extend(46u32.to_le_bytes());
+    tail.extend(1u32.to_le_bytes());
+    tail.extend(b"\0\0padding");
+    let reader = ManagedReader::from_bytes(tail.clone());
+    let mut out = VolumeAnchor::default();
+    assert!(probe_zip_reader(&[], &tail, 0, &mut out, &reader, 0));
+    assert_eq!(out.bytes_read, 0);
+    assert_eq!(out.internal_volume_number, Some(2));
+    assert_eq!(out.zip_directory.unwrap().end, directory_end);
+}
+
+#[test]
 fn zip64_disk_identity_upgrades_only_overflowed_classic_fields() {
     let mut tail = b"PK\x06\x06".to_vec();
     tail.extend(44u64.to_le_bytes());
@@ -354,13 +396,18 @@ fn zip64_disk_identity_upgrades_only_overflowed_classic_fields() {
     assert_eq!(embedded.zip_directory.unwrap().end, 128);
     assert_eq!(embedded.internal_volume_number, Some(70001));
 
-    // Invalid ZIP64 bytes must not matter when classic identity is valid.
+    // A classic directory split across disks can have exactly 65,535 entries
+    // in total while only the last few are present on this disk.
     let mut classic = b"PK\x05\x06".to_vec();
     classic.extend(4u16.to_le_bytes());
     classic.extend(3u16.to_le_bytes());
-    classic.extend([0; 14]);
+    classic.extend(17u16.to_le_bytes());
+    classic.extend(u16::MAX.to_le_bytes());
+    classic.extend((46 * u32::from(u16::MAX)).to_le_bytes());
+    classic.extend([0; 6]);
     let mut out = VolumeAnchor::default();
-    assert!(probe_zip(&[], &classic, 0, &mut out));
+    let reader = ManagedReader::from_bytes(classic.clone());
+    assert!(probe_zip_reader(&[], &classic, 0, &mut out, &reader, 0));
     assert_eq!(out.internal_volume_number, Some(5));
 }
 
@@ -380,6 +427,44 @@ fn rar4_main_header_requires_its_stored_crc() {
     assert_eq!(rar4_main_header(&header), None);
 }
 
+#[test]
+fn rar4_legacy_comment_and_owner_crc_ranges_allow_only_complete_members_at_eof() {
+    let probe = |bytes: Vec<u8>| {
+        let reader = ManagedReader::from_bytes(bytes);
+        let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
+        upgrade_relation_rar_end_reader(&anchor, &reader).unwrap()
+    };
+    // Both parent CRCs exclude the comment. The Unix owner CRC includes
+    // the two strings that follow its declared header.
+    let comment = "3d3f7500001e0011000f30ccac54686973206973206120636f6d6d656e74";
+    let mut archive = RAR4.to_vec();
+    archive.extend(hex_bytes("232b7302002b00000000000000"));
+    archive.extend(hex_bytes(comment));
+    // The file still has PACK_SIZE without an explicit LONG_BLOCK flag.
+    archive.extend(hex_bytes("e83074080046000a0000000a00000002e11f7bbc6e03633d1430080020000000746573742e747874"));
+    archive.extend(hex_bytes(comment));
+    archive.extend(b"hello RAR\n");
+    assert_eq!(probe(archive.clone()).relation_has_next, Some(false));
+    assert_eq!(probe(archive[..archive.len() - 1].to_vec()).relation_has_next, None);
+    archive.extend(hex_bytes("c31f77008012000800000001010004000400726f6f74726f6f74"));
+    let owner_end = archive.len();
+    archive.extend(rar4_block(0x7b, 0, &[]));
+    assert_eq!(probe(archive.clone()).relation_has_next, Some(false));
+    archive[owner_end - 1] ^= 1;
+    assert!(probe(archive).probe_failed());
+}
+
+#[test]
+fn rar5_three_byte_body_size_and_explicit_first_volume() {
+    assert_eq!(rar5_header_span(&[0, 0, 0, 0, 255, 255, 127]), Some(7..2_097_158));
+    assert_eq!(rar5_header_span(&[0, 0, 0, 0, 255, 255, 255, 0]), None);
+    let mut bytes = RAR5.to_vec();
+    bytes.extend(hex_bytes("7b6533a00401000300"));
+    let reader = ManagedReader::from_bytes(bytes);
+    let anchor = probe_volume_anchor_reader_at_offset(&reader, "", 0, "rar").unwrap();
+    assert!(anchor.multivolume && anchor.has_any(FIRST));
+    assert_eq!(anchor.internal_volume_number, Some(1));
+}
 
 fn probe_encrypted_rar(prefix: &[u8], password: Option<&str>) -> VolumeAnchor {
     let reader = ManagedReader::from_bytes(prefix.to_vec());

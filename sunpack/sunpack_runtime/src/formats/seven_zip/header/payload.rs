@@ -500,6 +500,7 @@ struct SevenZipPayloadPlan {
 pub(crate) enum SevenZipPasswordContext {
     Header(SevenZipPasswordProbe),
     MemberOnly,
+    UncheckedCopy,
     Prefix {
         probe: SevenZipPayloadProbes,
         header: bool,
@@ -512,7 +513,7 @@ impl SevenZipPasswordContext {
         let Self::Prefix { probe, .. } = self else {
             return match self {
                 Self::Header(_) => "7z_encrypted_header",
-                Self::MemberOnly => "7z_member_only",
+                Self::MemberOnly | Self::UncheckedCopy => "7z_member_only",
                 Self::Prefix { .. } => unreachable!(),
             };
         };
@@ -626,14 +627,12 @@ impl SevenZipPasswordContext {
         if !enabled && !evidence.checks_public_packs() {
             return Err("7z password probe is disabled".into());
         }
-        let raw = if raw.first() == Some(&SZ_ENCODED_HEADER) {
-            let (pack, folder) = parse_seven_zip_encoded_header_descriptor(&raw)?;
+        let mut pos = 0;
+        let mut nid = read_sz_vint(&raw, &mut pos);
+        let raw = if nid == Some(u64::from(SZ_ENCODED_HEADER)) {
+            let (pack, folder) = parse_seven_zip_encoded_header_descriptor(&raw[pos..])?;
             drop(raw);
-            if folder
-                .coders
-                .iter()
-                .any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
-            {
+            if folder.encrypted() {
                 if !enabled {
                     check_public_packs(reader, next.offset, [&pack], evidence)?;
                     return Err("7z password probe is disabled".into());
@@ -656,6 +655,7 @@ impl SevenZipPasswordContext {
                 let streams = SevenZipStreams {
                     pack: Some(pack),
                     folders: vec![folder],
+                    ..Default::default()
                 };
                 return Self::from_streams(
                     reader, next.offset, streams, Some(SevenZipMetadata::Header), evidence,
@@ -671,11 +671,13 @@ impl SevenZipPasswordContext {
             {
                 return Err("7z payload probe decoded header crc is invalid".into());
             }
+            pos = 0;
+            nid = read_sz_vint(&decoded, &mut pos);
             decoded
         } else {
             raw
         };
-        if raw.first() != Some(&SZ_HEADER) {
+        if nid != Some(u64::from(SZ_HEADER)) {
             return Err("7z payload probe header tree is unsupported".into());
         }
         let mut streams = SevenZipStreams::default();
@@ -685,7 +687,7 @@ impl SevenZipPasswordContext {
             let folder = streams.folders.get(index).ok_or("7z external folder stream index is invalid")?;
             let pack = streams.pack.as_ref().ok_or("7z external folder PackInfo is missing")?;
             let first: usize = streams.folders[..index].iter().map(|folder| folder.packed_streams.len()).sum();
-            let encrypted = folder.coders.iter().any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256);
+            let encrypted = folder.encrypted();
             if encrypted && !enabled {
                 return Err("7z password probe is disabled".into());
             }
@@ -711,8 +713,8 @@ impl SevenZipPasswordContext {
             }
             Ok(decoded)
         };
-        let parsed = parse_seven_zip_header_with_data(
-            &raw, &mut streams, &mut additional_streams, true, Some(&mut additional),
+        let parsed = parse_seven_zip_header_sections(
+            &raw[pos..], &mut streams, &mut additional_streams, true, Some(&mut additional),
         );
         if parsed.is_ok() || encrypted_metadata.is_some()
             || parsed.as_ref().is_err_and(|error| error == "7z password probe is disabled") {
@@ -735,7 +737,7 @@ impl SevenZipPasswordContext {
         }
         let mut additional_error = None;
         let mut additional_member_only = false;
-        if seven_zip_streams_encrypted(&additional_streams) {
+        if additional_streams.folders.iter().any(SevenZipFolderAst::encrypted) {
             // The archive reader decodes these header streams even when the
             // member graph and its Folder definitions are themselves clear.
             let names = parsed.as_ref().ok().copied().flatten();
@@ -831,7 +833,11 @@ impl SevenZipPasswordContext {
             .checked_add(pack.pack_pos)
             .ok_or("7z payload pack offset overflow")?;
         let mut plans = Vec::new();
+        let mut encrypted = false;
+        let mut unchecked_copy = metadata.is_none() && !streams.has_encrypted_member_crc;
         for folder in &streams.folders {
+            let needs_password = folder.encrypted();
+            encrypted |= needs_password;
             for &input in folder.packed_streams.iter() {
                 let size = *pack
                     .sizes
@@ -843,19 +849,31 @@ impl SevenZipPasswordContext {
                 if end > before {
                     return Err("7z payload pack range is unavailable".into());
                 }
-                let plain_header = matches!(metadata, Some(SevenZipMetadata::Header));
-                if let Some(plan) = seven_zip_payload_plan(folder, input, offset, size, plain_header) {
-                    let ambiguous = evidence.range_is_ambiguous(reader, plan.offset, 16);
-                    plans.push((ambiguous, plan));
+                if needs_password {
+                    let header = matches!(metadata, Some(SevenZipMetadata::Header));
+                    if let Some(plan) = seven_zip_payload_plan(folder, input, offset, size, header) {
+                        let ambiguous = evidence.range_is_ambiguous(reader, plan.offset, 16);
+                        plans.push((ambiguous, plan));
+                    }
                 }
                 offset = end;
                 pack_index += 1;
+            }
+            // Reversible filters on Copy do not provide a password check.
+            if needs_password && unchecked_copy && plans.is_empty() && folder.unpack_size(folder.main_output_stream) != 0 {
+                unchecked_copy = folder.expected_crc.is_none() && folder.coders.iter().all(|c| {
+                    matches!(c.method_id.as_slice(), EncoderMethod::ID_COPY | EncoderMethod::ID_AES256_SHA256
+                        | EncoderMethod::ID_DELTA) || seven_zip_bcj_start_pos(c).is_ok()
+                });
             }
         }
         if pack_index != pack.sizes.len() {
             return Err("7z payload pack stream count mismatch".into());
         }
-        let encrypted = seven_zip_streams_encrypted(&streams);
+        if !encrypted { return Ok(None); }
+        if plans.is_empty() {
+            return Ok(Some(if unchecked_copy { Self::UncheckedCopy } else { Self::MemberOnly }));
+        }
         drop(streams);
         plans.sort_by_key(|(ambiguous, plan)| (!ambiguous, plan.cost));
         let mut first_error = None;
@@ -882,17 +900,8 @@ impl SevenZipPasswordContext {
                 header: metadata.is_some(),
             }));
         }
-        if !encrypted {
-            return Ok(None);
-        }
         first_error.map_or(Ok(Some(Self::MemberOnly)), Err)
     }
-}
-
-fn seven_zip_streams_encrypted(streams: &SevenZipStreams) -> bool {
-    streams.folders.iter().any(|folder| {
-        folder.coders.iter().any(|coder| coder.method_id.as_slice() == EncoderMethod::ID_AES256_SHA256)
-    })
 }
 
 impl SevenZipPayloadProbe {

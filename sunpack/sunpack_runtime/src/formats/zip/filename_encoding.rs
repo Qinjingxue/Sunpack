@@ -160,37 +160,15 @@ fn scan_zip_names(
         return Ok(None);
     };
 
-    let mut central_disk = super::u16_le(&tail, eocd.offset + 6) as usize;
-    let mut total_entries = eocd.total_entries as u64;
-    let mut central_size_u64 = eocd.cd_size as u64;
-    let mut central_offset = eocd.cd_offset as u64;
-    let eocd_logical_offset = tail_start + eocd.offset as u64;
-    let mut directory_end = eocd_logical_offset;
-    let mut read_tail = |at: u64, size: usize| {
-        if let Some(bytes) = at.checked_sub(tail_start)
-            .and_then(|start| tail.get(start as usize..))
-            .and_then(|data| data.get(..size))
-        {
-            Ok(std::borrow::Cow::Borrowed(bytes))
-        } else {
-            reader.read_at(at, size).map(std::borrow::Cow::Owned)
-        }
+    let mut read_tail = |at, size| super::read_from_tail(&tail, tail_start, at, size, || reader.read_at(at, size));
+    let Some(directory) = eocd.directory(&tail, tail_start).resolve_tail(disk_starts, &mut read_tail) else {
+        return Ok(None);
     };
-    match super::zip64::locate_end_record(eocd_logical_offset, disk_starts, &mut read_tail) {
-        Ok(Some(found)) => {
-            central_disk = found.record.cd_disk as usize;
-            total_entries = found.record.total_entries;
-            central_size_u64 = found.record.cd_size;
-            central_offset = found.record.cd_offset;
-            directory_end = found.offset;
-        }
-        Ok(None) => {
-            if eocd.cd_offset == u32::MAX || eocd.cd_size == u32::MAX {
-                return Ok(None);
-            }
-        }
-        Err(_) => return Ok(None),
-    }
+    let central_disk = directory.cd_disk as usize;
+    let total_entries = directory.entries;
+    let central_size_u64 = directory.size;
+    let central_offset = directory.offset;
+    let directory_end = directory.end;
     if total_entries == 0 || total_entries > central_size_u64 / 46 {
         return Ok(None);
     }

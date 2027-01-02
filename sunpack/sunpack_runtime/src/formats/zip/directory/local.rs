@@ -1,14 +1,17 @@
+fn local_fixed(data: &[u8]) -> Option<&[u8; LOCAL_HEADER_LEN]> {
+    let fixed = data.first_chunk::<LOCAL_HEADER_LEN>()?;
+    // APPNOTE 4.4.17.1 permits an empty name for standard input. Exclude
+    // bare signatures in zero padding without treating names as mandatory.
+    (fixed.starts_with(LFH_SIG) && (fixed[4] != 0 || fixed[5..] != [0; LOCAL_HEADER_LEN - 5])).then_some(fixed)
+}
+
 /// Cheap fixed-header validation before a relation probe commits variable I/O.
 pub(crate) fn relation_local_header_len(data: &[u8], offset: usize) -> Option<usize> {
-    let fixed = data.get(offset..offset.checked_add(30)?)?;
-    if !fixed.starts_with(LFH_SIG)
-        || u16_le(fixed, 4) > 1000
-        || u16_le(fixed, 8) > 99
-        || u16_le(fixed, 26) == 0
-    {
+    let fixed = local_fixed(data.get(offset..)?)?;
+    if u16_le(fixed, 4) > 1000 || u16_le(fixed, 8) > 99 {
         return None;
     }
-    Some(30 + usize::from(u16_le(fixed, 26)) + usize::from(u16_le(fixed, 28)))
+    Some(LOCAL_HEADER_LEN + usize::from(u16_le(fixed, 26)) + usize::from(u16_le(fixed, 28)))
 }
 
 /// A local-header prefix at a validated older EOCD end is a reason to
@@ -18,7 +21,6 @@ pub(crate) fn zip_continuation_prefix(bytes: &[u8]) -> bool {
         && bytes.starts_with(LFH_SIG)
         && (10..=100).contains(&u16_le(bytes, 4))
         && u16_le(bytes, 6) & 0xc000 == 0
-        && (bytes.len() < LOCAL_HEADER_LEN || u16_le(bytes, 26) != 0)
 }
 
 /// Local geometry only. The declared payload can extend past the visible file.
@@ -30,11 +32,7 @@ pub(crate) struct ZipLocalMember {
 }
 
 pub(crate) fn zip_local_fixed_plausible(fixed: &[u8]) -> bool {
-    fixed.len() >= LOCAL_HEADER_LEN
-        && fixed.starts_with(LFH_SIG)
-        && u16_le(fixed, 4) <= 100
-        && u16_le(fixed, 6) & 0xc000 == 0
-        && u16_le(fixed, 26) != 0
+    local_fixed(fixed).is_some_and(|header| u16_le(header, 4) <= 100 && u16_le(header, 6) & 0xc000 == 0)
 }
 
 pub(crate) fn read_zip_local_member<E, B: AsRef<[u8]>>(
@@ -58,10 +56,10 @@ pub(crate) fn read_zip_local_member<E, B: AsRef<[u8]>>(
     let uncompressed_32 = u32_le(fixed, 22);
     let compressed_size = if compressed_32 == u32::MAX || uncompressed_32 == u32::MAX {
         let extra = read(extra_start, extra_len)?;
-        let Some((size, _)) = zip64::local_sizes(compressed_32, uncompressed_32, extra.as_ref()) else {
+        let Some(values) = zip64::local_entry_values(fixed, extra.as_ref()) else {
             return Ok(None);
         };
-        size
+        values.compressed
     } else {
         u64::from(compressed_32)
     };
@@ -74,26 +72,6 @@ pub(crate) fn read_zip_local_member<E, B: AsRef<[u8]>>(
         flags: u16_le(fixed, 6),
         method: u16_le(fixed, 8),
     }))
-}
-
-/// Relation probes read a tail window rather than a whole-file slice. Keep
-/// the same validated extent and check its physical locator before using IDs.
-pub(crate) fn zip64_relation_disk_numbers(
-    data: &[u8],
-    eocd: usize,
-    tail_start: u64,
-) -> Option<(u32, u32)> {
-    let found = zip64::locate_end_record(eocd as u64, None, |offset, size| {
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        Ok(data.get(start..start.saturating_add(size)).unwrap_or_default())
-    })
-    .ok()??;
-    if found.locator.record_offset != tail_start.checked_add(found.offset)?
-        || found.locator.record_disk != found.record.disk
-    {
-        return None;
-    }
-    Some((found.record.disk, found.record.cd_disk))
 }
 
 struct LocalHeader<'a> {

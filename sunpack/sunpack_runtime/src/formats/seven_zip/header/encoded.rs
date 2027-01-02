@@ -187,8 +187,9 @@ impl SevenZipPasswordProbe {
             Err(error) if error.starts_with("resource_unavailable:") => return Err(error),
             Err(_) => return Ok(Reject),
         };
+        let mut pos = 0;
         if matches!(self.metadata, SevenZipMetadata::Header)
-            && decoded.first().copied() != Some(SZ_HEADER)
+            && read_sz_vint(&decoded, &mut pos) != Some(u64::from(SZ_HEADER))
         {
             return Ok(Reject);
         }
@@ -196,8 +197,8 @@ impl SevenZipPasswordProbe {
             return Ok(if crc32(&decoded) == expected { Confirmed } else { Reject });
         }
         let syntax = match self.metadata {
-            SevenZipMetadata::Header => parse_seven_zip_header_with_data(
-                &decoded, &mut SevenZipStreams::default(), &mut SevenZipStreams::default(),
+            SevenZipMetadata::Header => parse_seven_zip_header_sections(
+                &decoded[pos..], &mut SevenZipStreams::default(), &mut SevenZipStreams::default(),
                 false, None,
             ).map(|_| ()),
             SevenZipMetadata::Folders(count) => parse_seven_zip_folders(&decoded, &mut 0, count, false)
@@ -454,10 +455,7 @@ fn read_seven_zip_blob<E>(
 fn parse_seven_zip_encoded_header_descriptor(
     raw: &[u8],
 ) -> Result<(SevenZipPackInfoAst, SevenZipFolderAst), SevenZipMetadataError> {
-    if raw.first() != Some(&SZ_ENCODED_HEADER) {
-        return Err("encoded_header_nid_missing".into());
-    }
-    let mut pos = 1;
+    let mut pos = 0;
     let mut streams = SevenZipStreams::default();
     let substream_crc = parse_seven_zip_streams_info(raw, &mut pos, &mut streams, true, &mut None)?;
     if streams.folders.len() != 1 {

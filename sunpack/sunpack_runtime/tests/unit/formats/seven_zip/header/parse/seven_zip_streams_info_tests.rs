@@ -108,21 +108,45 @@ fn folder_graph_tracks_reversed_streams_and_rejects_invalid_connections() {
 fn parses_folder_graph_and_inherited_single_substream_crc() {
     let expected_crc = 0x4433_2211;
     let mut raw = vec![
-        SZ_HEADER, SZ_ARCHIVE_PROPERTIES, 0x80, 0x31, 1, 0x02, SZ_END,
+        SZ_ARCHIVE_PROPERTIES, 0x80, 0x31, 1, 0x02, SZ_END,
         SZ_ADDITIONAL_STREAMS_INFO, SZ_UNPACK_INFO,
     ];
     raw.extend(one_copy_folder(10, None));
     raw.extend([SZ_END, SZ_MAIN_STREAMS_INFO, SZ_PACK_INFO, 0, 1, SZ_SIZE, 10, SZ_END, SZ_UNPACK_INFO]);
     raw.extend(one_copy_folder(20, Some(expected_crc)));
-    // The inherited folder CRC leaves no explicit CRC flags or values.
-    raw.extend([SZ_SUB_STREAMS_INFO, SZ_CRC, SZ_END, SZ_END, SZ_END]);
+    // The inherited folder CRC leaves just AllAreDefined, no explicit values.
+    raw.extend([SZ_SUB_STREAMS_INFO, SZ_CRC, 1, SZ_END, SZ_END, SZ_END]);
     let mut streams = SevenZipStreams::default();
-    parse_seven_zip_header_with_data(&raw, &mut streams, &mut SevenZipStreams::default(), true, None).unwrap();
+    parse_seven_zip_header_sections(&raw, &mut streams, &mut SevenZipStreams::default(), true, None).unwrap();
     assert_eq!(streams.folders.len(), 1);
     assert_eq!(streams.folders[0].unpack_size(0), 20);
     assert_eq!(streams.folders[0].coders[0].method_id.as_slice(), [0]);
     assert_eq!(streams.folders[0].expected_crc.unwrap(), expected_crc);
     assert_eq!(streams.pack.unwrap().sizes, [10]);
+}
+
+#[test]
+fn optional_stream_lists_and_numeric_coder_ids_preserve_the_payload_graph() {
+    // A decoded header with no Folder digest needs a successful syntax
+    // check before member verification. Preserve both optional empty forms.
+    let mut sections = vec![
+        SZ_ADDITIONAL_STREAMS_INFO, SZ_UNPACK_INFO, SZ_FOLDER, 0, 0,
+        SZ_CODERS_UNPACK_SIZE, SZ_END, SZ_SUB_STREAMS_INFO, SZ_END, SZ_END,
+        SZ_MAIN_STREAMS_INFO, 0x80, SZ_UNPACK_INFO, 0x19, 1, 0, // Dummy
+        0x80, SZ_FOLDER, 2, 0,
+        1, 0, // Copy, zero bytes of method ID
+        1, 5, 0, // zero-padded 7zAES
+    ];
+    sections.extend_from_slice(EncoderMethod::ID_AES256_SHA256);
+    sections.extend([SZ_CODERS_UNPACK_SIZE, 10, 16, 0x19, 0, SZ_END, SZ_END, SZ_END]);
+    let mut streams = SevenZipStreams::default();
+    parse_seven_zip_header_sections(&sections, &mut streams, &mut SevenZipStreams::default(), false, None).unwrap();
+    assert_eq!(streams.folders[0].coders[0].method_id.as_slice(), EncoderMethod::ID_COPY);
+    assert!(streams.folders[1].encrypted());
+    // An extension is skippable only when its declared payload fits.
+    sections.truncate(sections.len() - 4);
+    sections.extend([9, 0]);
+    assert!(parse_seven_zip_header_sections(&sections, &mut streams, &mut SevenZipStreams::default(), false, None).is_err());
 }
 
 #[test]

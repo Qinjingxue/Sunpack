@@ -52,6 +52,7 @@ namespace sunpack::sevenzip
         if (!out) return E_POINTER;
         requested = true;
         if (cancelled) return E_ABORT;
+        if (!value) { *out = nullptr; return S_FALSE; }
         *out = SysAllocString(value);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
@@ -113,6 +114,10 @@ namespace sunpack::sevenzip
                 value->bstrVal = SysAllocString(archive_path_->c_str());
 
                 return value->bstrVal ? S_OK : E_OUTOFMEMORY;
+            }
+            if (propID == kpidNumVolumes && canonical_names_) {
+                value->vt = VT_UI4;
+                value->ulVal = static_cast<UInt32>(canonical_names_->size());
             }
             if (propID == kpidSunpackBoundedPasswordProbe && bounded_password_probe_) {
                 value->vt = VT_BOOL;

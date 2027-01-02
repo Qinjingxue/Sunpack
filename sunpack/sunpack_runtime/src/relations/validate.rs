@@ -78,7 +78,10 @@ fn declared_cuts(validation: &ProposalValidation) -> Option<impl Iterator<Item =
 }
 
 fn set_end(validation: &mut ProposalValidation, key: &str, end: Option<u64>) {
-    let anchor = Arc::make_mut(&mut validation.facts).anchors.get_mut(key).unwrap();
+    let anchor = match &mut validation.head_override {
+        Some((path, head)) if path == key => head,
+        _ => Arc::make_mut(&mut validation.facts).anchors.get_mut(key).unwrap(),
+    };
     Arc::make_mut(anchor).payload_end = end;
 }
 
@@ -105,6 +108,13 @@ pub(super) fn validate(validation: &mut ProposalValidation) {
     }
     let format = validation.proposal.format;
     let spanned = validation.proposal.style == "zip_spanned";
+    if format == "7z" && validation.proposal.volumes.len() > 1 {
+        if let Err(reason) = complete_seven_zip_start(validation) {
+            validation.status = ProposalStatus::Reject;
+            validation.reason = Some(reason);
+            return;
+        }
+    }
     if let Some(cuts) = declared_cuts(validation) {
         for (head_end, tail_end) in cuts {
             let head = path_key(&validation.proposal.volumes[0].0);
@@ -257,10 +267,36 @@ pub(super) fn split_zip_end(rows: &[RelationInput], assignment: &assignment::Vol
     Some((slots[&(i as u32 + 1)], a.extent_end() - (limit - offset)))
 }
 
+fn complete_seven_zip_start(validation: &mut ProposalValidation) -> Result<(), RelationFailureReason> {
+    use crate::formats::seven_zip::{RelationNextHeader, SEVEN_Z_HEADER_SIZE};
+    let Some((1, Some(head))) = validation.volume_anchors().next() else { return Ok(()) };
+    if head.strong || head.format != "7z" || head.payload_size() >= SEVEN_Z_HEADER_SIZE as u64 {
+        return Ok(());
+    }
+    let mut header = [0; SEVEN_Z_HEADER_SIZE];
+    let mut filled = 0;
+    let complete = visit_seven_zip_range(validation.volume_anchors(), 0, SEVEN_Z_HEADER_SIZE as u64,
+        |reader, offset, len| {
+            let part = &mut header[filled..filled + len as usize];
+            filled += part.len();
+            Ok(reader.read_direct_into_at(offset, part)? == part.len())
+        }).map_err(|_| RelationFailureReason::CorruptArchive)?;
+    if !complete { return Ok(()); }
+    let next = RelationNextHeader::parse(&header)
+        .filter(|n| n.size != 0 || n.offset == SEVEN_Z_HEADER_SIZE as u64)
+        .ok_or(RelationFailureReason::StructuralConflict)?;
+    // The completed header belongs to this mapping. Keep the shared bucket
+    // intact even if several candidate sets use the same physical first disk.
+    let mut completed = head.clone();
+    completed.set_seven_zip_start(head.structure_offset.unwrap_or(0), Some(next));
+    validation.head_override = Some((path_key(&validation.proposal.volumes[0].0), Arc::new(completed)));
+    Ok(())
+}
+
 fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<Option<bool>> {
     use crate::formats::seven_zip::NextHeaderCheck;
-    let mut parts = validation.volume_anchors().map(|(_, anchor)| anchor);
-    let Some(first) = parts.next().flatten() else {
+    let mut parts = validation.volume_anchors();
+    let Some((1, Some(first))) = parts.next() else {
         return Ok(None);
     };
     let Some(next) = first.seven_zip_next_header.as_ref() else {
@@ -270,34 +306,45 @@ fn verify_seven_zip_mapping(validation: &ProposalValidation) -> std::io::Result<
     let Some(end) = start.checked_add(next.size) else {
         return Ok(Some(false));
     };
-    let last = validation.volume_anchors().next_back().and_then(|(_, anchor)| anchor);
+    let last = parts.next_back();
     // The structure-only pass has already checked this exact terminal range.
-    if let Some(tail) = last.filter(|a| a.has_any(TERMINAL) && !a.has_any(FIRST) && a.size >= next.size)
+    if let Some(tail) = last.and_then(|(_, anchor)| anchor)
+        .filter(|a| a.has_any(TERMINAL) && !a.has_any(FIRST) && a.size >= next.size)
         .and_then(|a| a.seven_zip_next_header.as_ref()).filter(|tail| tail.size == next.size) {
         return Ok(Some(tail.crc == next.crc));
     }
     let mut check = NextHeaderCheck::default();
+    let parts = std::iter::once((1, Some(first))).chain(parts).chain(last);
+    let visited = visit_seven_zip_range(parts, start, end,
+        |reader, offset, len| check.append(reader, offset, len))?;
+    Ok(Some(visited && check.matches(next)))
+}
+
+fn visit_seven_zip_range<'a>(
+    parts: impl Iterator<Item = (u32, Option<&'a VolumeAnchor>)>, start: u64, end: u64,
+    mut visit: impl FnMut(&ManagedReader, u64, u64) -> std::io::Result<bool>,
+) -> std::io::Result<bool> {
     let mut logical = 0u64;
-    for part in std::iter::once(Some(first)).chain(parts) {
-        let Some(anchor) = part else {
-            return Ok(None);
+    for (index, (number, part)) in parts.enumerate() {
+        let Some(anchor) = part.filter(|_| index + 1 == number as usize) else {
+            return Ok(false);
         };
         let base = anchor.structure_offset.unwrap_or(0);
         let Some(stop) = logical.checked_add(anchor.payload_size()) else {
-            return Ok(Some(false));
+            return Ok(false);
         };
         let begin = start.max(logical);
         let finish = end.min(stop);
         if begin < finish {
             let reader = anchor.open()?.probe_reader();
-            if !check.append(&reader, base + (begin - logical), finish - begin)? {
-                return Ok(Some(false));
+            if !visit(&reader, base + (begin - logical), finish - begin)? {
+                return Ok(false);
             }
         }
-        if stop >= end { break; }
+        if stop >= end { return Ok(true); }
         logical = stop;
     }
-    Ok(Some(check.matches(next)))
+    Ok(false)
 }
 
 pub(super) fn raw_zip_directory_heads(

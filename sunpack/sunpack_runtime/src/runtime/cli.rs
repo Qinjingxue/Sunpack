@@ -8,7 +8,7 @@ use crate::io::cancellation::is_cancellation;
 use crate::watch_store::watch_path_key as path_key;
 use crate::pipeline::{
     ArchiveResult, Cancellation, Engine, Event, FailureKind, InputError,
-    InputErrorKind, Mode, Observer, Outcome, Request, TaskId, TaskStatus,
+    CandidateSet, InputErrorKind, Mode, Observer, Outcome, Request, TaskId, TaskStatus,
 };
 use serde::Serialize;
 use json::{Inputs, Items, Summary};
@@ -1629,7 +1629,7 @@ async fn archives(
             std::mem::take(&mut candidate_paths),
             if scan { Mode::Scan } else { Mode::Extract },
             Arc::clone(&settings),
-            user.iter().chain(&clipboard).cloned().collect(),
+            CandidateSet::from_sources(&user, &clipboard, Arc::clone(&builtin), None),
             cancel.clone(),
         );
         request.output_root = output.clone();
@@ -1637,7 +1637,6 @@ async fn archives(
         request.max_depth = max_depth;
         request.recursive = options.recursive;
         request.deep = options.deep;
-        request.password_snapshot = Some(Arc::clone(&builtin));
         if !scan {
             request.password_store = Some(Arc::clone(&store));
         }

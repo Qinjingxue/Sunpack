@@ -615,6 +615,11 @@ pub(crate) fn resolve_embedded_volumes(
     // Only a real candidate proposal replaces those individual failures.
     groups.retain(|group| {
         let Some(head) = group.entry_anchor() else { return true };
+        // A numbered fragment of the signature is only a search hint.
+        // Ordinary short text such as "7" must never become an archive.
+        if head.format == "7z" && !head.strong && head.size < crate::formats::seven_zip::SEVEN_Z_MAGIC.len() as u64 {
+            return false;
+        }
         if head.needs_password && !head.multivolume && head.rar5_encryption.is_some() {
             return group.unresolved_password_group();
         }
@@ -1467,6 +1472,14 @@ pub(crate) fn get_logical_name(filename: &str, is_archive: bool) -> String {
 
 fn logical_name_from_parsed(parsed: &ParsedVolume) -> String {
     clean_logical_name(&parsed.prefix)
+}
+
+pub(crate) fn is_numbered_first_part(path: &str) -> bool {
+    // The signature fragment still needs a checked logical header, so a
+    // decorated name (e.g. .part0001.jpg) can nominate a candidate here.
+    let name = basename(path);
+    has_numbered_suffix(name) && volume_candidates(name, &regex_cache().acquire())
+        .next().is_some_and(|part| part.number == 1)
 }
 
 fn parse_relation_numbered_volume(path: &str) -> Option<ParsedVolume> {

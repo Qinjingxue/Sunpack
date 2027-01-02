@@ -11,6 +11,82 @@ pub(crate) struct RelationDirectory {
 }
 
 impl RelationDirectory {
+    pub(crate) fn from_eocd(record: &[u8; 22], end: u64) -> Self {
+        use super::{u16_le, u32_le};
+        Self {
+            disk: u16_le(record, 4).into(),
+            cd_disk: u16_le(record, 6).into(),
+            disk_entries: u16_le(record, 8).into(),
+            entries: u16_le(record, 10).into(),
+            size: u32_le(record, 12).into(),
+            offset: u32_le(record, 16).into(),
+            end,
+        }
+    }
+
+    pub(crate) fn needs_zip64(&self) -> bool {
+        // A classic ZIP can have exactly 65,535 entries. Both counts agree
+        // unless the directory starts on an earlier disk.
+        let max = u64::from(u16::MAX);
+        self.disk == u32::from(u16::MAX)
+            || self.cd_disk == u32::from(u16::MAX)
+            || self.size == u64::from(u32::MAX)
+            || self.offset == u64::from(u32::MAX)
+            || (self.entries != self.disk_entries
+                && (self.disk_entries == max || (self.entries == max && self.cd_disk == self.disk)))
+    }
+
+    pub(crate) fn ends_at_eocd(&self, disk_start: u64) -> bool {
+        self.disk == self.cd_disk
+            && disk_start.checked_add(self.offset).and_then(|at| at.checked_add(self.size)) == Some(self.end)
+    }
+
+    pub(crate) fn single_disk_at(&self, offset: u64) -> bool {
+        self.disk == 0 && self.cd_disk == 0 && self.disk_entries == self.entries
+            && self.offset.checked_add(self.size) == Some(offset)
+    }
+
+    /// A wide record can supply missing fields or just the physical end
+    /// of the directory. It cannot override a concrete classic field.
+    pub(crate) fn with_zip64(self, wide: Self) -> Option<Self> {
+        let matches = |field, max, value| field == max || field == value;
+        let max = u64::from(u16::MAX);
+        (matches(u64::from(self.disk), max, u64::from(wide.disk))
+            && matches(u64::from(self.cd_disk), max, u64::from(wide.cd_disk))
+            && matches(self.disk_entries, max, wide.disk_entries)
+            && matches(self.entries, max, wide.entries)
+            && matches(self.size, u64::from(u32::MAX), wide.size)
+            && matches(self.offset, u64::from(u32::MAX), wide.offset))
+            .then_some(wide)
+    }
+
+    pub(crate) fn resolve_tail<B: AsRef<[u8]>>(
+        self,
+        disk_starts: Option<&[u64]>,
+        mut read: impl FnMut(u64, usize) -> std::io::Result<B>,
+    ) -> Option<Self> {
+        use super::zip64;
+        let required = self.needs_zip64();
+        // No gap on this disk leaves no space for an optional ZIP64 EOCD.
+        // Avoid even a locator read on the ordinary comment-free fast path.
+        let base = |disk: u32| disk_starts.map_or(Some(0), |starts| starts.get(disk as usize).copied());
+        if !required && base(self.disk).is_some_and(|start| self.ends_at_eocd(start)) {
+            return Some(self);
+        }
+        let wide = self.end.checked_sub(20).and_then(|at| {
+            let locator = zip64::parse_locator(read(at, 20).ok()?.as_ref()).ok()?;
+            if locator.record_disk != locator.last_disk()
+                || (self.disk != u32::from(u16::MAX) && self.disk != locator.record_disk)
+            {
+                return None;
+            }
+            let directory = zip64::locate_record_before(at, base(locator.record_disk)?, locator, &self,
+                |offset, size| read(offset, size).map_err(drop)).ok()?;
+            self.with_zip64(directory)
+        });
+        wide.or_else(|| (!required).then_some(self))
+    }
+
     /// A raw ZIP tail stores an offset in the concatenated archive. The walk
     /// of its directory opens only the terminal file.
     pub(crate) fn in_raw_tail(mut self) -> Option<Self> {
@@ -155,9 +231,7 @@ pub(crate) fn relation_local_key(
     let Some(extra) = bytes.get(super::LOCAL_HEADER_LEN + local.name.len()..local.len) else {
         return Ok(None);
     };
-    let Some((compressed, uncompressed)) = super::zip64::local_sizes(
-        super::u32_le(&bytes, 18), super::u32_le(&bytes, 22), extra,
-    ) else {
+    let Some(values) = super::zip64::local_entry_values(&bytes, extra) else {
         return Ok(None);
     };
     Ok(Some(RelationLocalKey {
@@ -166,8 +240,8 @@ pub(crate) fn relation_local_key(
             local.method,
             local.flags,
             local.crc32,
-            compressed,
-            uncompressed,
+            values.compressed,
+            values.uncompressed,
         ),
     }))
 }

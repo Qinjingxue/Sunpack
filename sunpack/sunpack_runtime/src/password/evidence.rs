@@ -374,13 +374,17 @@ impl EvidenceContext {
                 )
             });
         }
+        use super::seven_zip::SevenZipPasswordContext::{MemberOnly, UncheckedCopy};
         if !self.alternatives.is_empty() && self.alternatives.iter().all(|(context, _)| matches!(
-            context, PasswordContext::SevenZip(super::seven_zip::SevenZipPasswordContext::MemberOnly)
+            context, PasswordContext::SevenZip(MemberOnly | UncheckedCopy)
         )) {
-            let mut result = self.unresolved.as_ref().map_or_else(
-                || PasswordVerification::status("unknown_needs_final_verifier", "7z payload requires member verification"),
-                PreparedStatus::verification,
-            );
+            let mut result = match &self.unresolved {
+                Some(status) => status.verification(),
+                None if self.alternatives.iter().any(|(context, _)| matches!(
+                    context, PasswordContext::SevenZip(UncheckedCopy)
+                )) => UncheckedCopy.verify(candidates)?,
+                None => MemberOnly.verify(candidates)?,
+            };
             result.volume_attempts = self.public_plan()?;
             return Ok(result);
         }

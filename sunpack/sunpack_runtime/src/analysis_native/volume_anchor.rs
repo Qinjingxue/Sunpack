@@ -4,19 +4,20 @@ use std::sync::{Arc, Mutex};
 use crc32fast::hash as crc32;
 use memchr::memmem;
 
-use crate::formats::rar::{rar4_end_volume, rar5_header_len, rar5_main_header, read_vint};
+use crate::formats::rar::{
+    rar4_block_crc_matches, rar4_data_size, rar4_end_volume, rar4_main_header, rar4_main_header_size,
+    RAR4_MAIN_HEADER_PASSWORD,
+    rar5_archive_header, rar5_common_fields, rar5_header_span, read_vint, Rar5ArchiveHeader, Rar5Volume,
+};
 use crate::io::reader::{capture_file_generation, ManagedReader, PhysicalFileGeneration};
 use crate::io::resource_lifecycle::{IdleRayonPool, NativeReadScope, TrackedFile};
-use crate::password::rar::{
-    rar5_archive_encryption_header, rar5_encryption_identity, Rar5EncryptionIdentity,
-};
+use crate::password::rar::{rar5_encryption_identity, Rar5EncryptionIdentity};
 use crate::scan::compression_stream::StreamReadiness;
 use crate::scan::pe_overlay::{probe_pe_prefix, PeState};
 use std::borrow::Cow;
 
 use crate::formats::signatures::{RAR4, RAR5, ZIP_EOCD};
 const ZIP_SPLIT_MARKER: &[u8] = b"PK\x07\x08";
-const RAR4_MAIN_HEADER_PASSWORD: u16 = 0x0080;
 const CHEAP_FAST_PROBE_THREADS: usize = 8;
 
 pub(crate) const FIRST: u32 = 1 << 0;
@@ -565,9 +566,7 @@ fn probe_cheap_prefix(
     let pe = probe_pe_prefix(&head, result.size);
     result.pe_state = pe.state();
     result.pe_image_end = pe.image_end();
-    if let Some(stream) = crate::formats::StreamFormat::from_header(&head) {
-        probe_standalone_stream(stream, &head, &mut result, read);
-    }
+    probe_standalone_stream(&head, &mut result, read);
     if result.format.is_empty() && result.pe_state == PeState::None && result.size >= 512
         && prefix.get(..512).is_some_and(crate::formats::tar::valid_header)
     {
@@ -591,9 +590,9 @@ fn complete_anchor_prefix<'a>(
     read: impl FnOnce(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> Cow<'a, [u8]> {
     let required = if let Some(main) = prefix.strip_prefix(RAR5) {
-        rar5_header_len(main).and_then(|n| RAR5.len().checked_add(n))
+        rar5_header_span(main).map(|span| RAR5.len() + span.end)
     } else if let Some(main) = prefix.strip_prefix(RAR4) {
-        u16_le(main, 5).filter(|&n| n >= 13).map(|n| RAR4.len() + n as usize)
+        rar4_main_header_size(main).map(|size| RAR4.len() + size)
     } else {
         zip_local_extent(prefix).map(|(end, _)| end)
     };
@@ -663,29 +662,33 @@ fn probe_zip_head(prefix: &[u8], out: &mut VolumeAnchor) -> bool {
     true
 }
 
+fn apply_rar5_volume(out: &mut VolumeAnchor, volume: Rar5Volume) {
+    out.internal_volume_number = volume.number;
+    out.multivolume = volume.number.is_some();
+    out.standalone = !out.multivolume;
+    if let Some(number) = volume.number {
+        out.flags |= RAR_PART_NUMBERING | if number == 1 { FIRST } else { MEMBER };
+    }
+}
+
 fn probe_rar(prefix: &[u8], size: u64, out: &mut VolumeAnchor) -> bool {
-    if prefix.starts_with(RAR5) {
-        let Some(main) = rar5_main_header(prefix, RAR5.len()) else {
-            let Some((body, end)) = rar5_archive_encryption_header(prefix) else { return false; };
-            initialize_rar_anchor(out);
-            out.encrypted = true;
-            out.flags |= RAR_VERSION_5;
-            out.rar5_encryption = rar5_encryption_identity(prefix, body, end).map(Arc::new);
-            out.needs_password = true;
-            return true;
-        };
+    if let Some(start) = prefix.strip_prefix(RAR5) {
+        let Some((end, header)) = rar5_archive_header(start) else { return false; };
         initialize_rar_anchor(out);
         out.flags |= RAR_VERSION_5;
-        out.rar_next_header_offset = Some(main.end as u64);
-        out.multivolume = main.archive_flags & 0x01 != 0;
-        if out.multivolume {
-            out.internal_volume_number = Some(main.volume_number.unwrap_or(0) + 1);
-            out.flags |= RAR_PART_NUMBERING | if main.volume_number.is_none() { FIRST } else { MEMBER };
-        } else {
-            out.standalone = true;
-            let available = size.saturating_sub(RAR5.len() as u64);
-            if main.service_offset.is_some_and(|offset| offset >= available) {
-                out.flags |= STANDALONE_TRUNCATED;
+        out.rar_next_header_offset = Some((RAR5.len() + end) as u64);
+        match header {
+            Rar5ArchiveHeader::Encryption(body) => {
+                out.encrypted = true;
+                out.rar5_encryption = rar5_encryption_identity(body).map(Arc::new);
+                out.needs_password = true;
+            }
+            Rar5ArchiveHeader::Main { volume, service_offset } => {
+                apply_rar5_volume(out, volume);
+                let available = size.saturating_sub(RAR5.len() as u64);
+                if out.standalone && service_offset.is_some_and(|offset| offset >= available) {
+                    out.flags |= STANDALONE_TRUNCATED;
+                }
             }
         }
     } else if let Some(main) = prefix.strip_prefix(RAR4) {
@@ -725,33 +728,32 @@ fn rar4_numbering(flags: u16) -> u32 {
     }
 }
 
-fn rar4_main_header(data: &[u8]) -> Option<(u16, usize)> {
-    let size = usize::from(u16_le(data, 5)?);
-    if data[2] != 0x73 || size < 13 || (crc32(data.get(2..size)?) & 0xffff) as u16 != u16_le(data, 0)? {
-        return None;
+impl VolumeAnchor {
+    // A short physical first disk can only seed a mapping. Promote it with
+    // the same descriptor after reading the complete logical Start Header.
+    pub(crate) fn set_seven_zip_start(
+        &mut self, start: u64, next: Option<crate::formats::seven_zip::RelationNextHeader>,
+    ) {
+        self.format = "7z";
+        self.structure_offset = Some(start);
+        self.flags |= FIRST;
+        self.internal_volume_number = Some(1);
+        self.expected_logical_size = next.and_then(|h| start.checked_add(h.end()));
+        self.seven_zip_next_header = next.map(Arc::new);
+        self.strong = next.is_some();
     }
-    Some((u16_le(data, 3)?, size))
 }
 
 fn probe_seven_zip(prefix: &[u8], size: u64, out: &mut VolumeAnchor) -> bool {
-    let Some(next) = crate::formats::seven_zip::RelationNextHeader::parse(prefix) else {
+    use crate::formats::seven_zip::RelationNextHeader;
+    let next = RelationNextHeader::parse(prefix);
+    if next.is_none() && !RelationNextHeader::split_start(prefix, size) {
         return false;
-    };
-    out.format = "7z";
-    out.structure_offset = Some(0);
-    out.flags |= FIRST;
-    out.internal_volume_number = Some(1);
-    let logical_size = next.end();
-    out.seven_zip_next_header = Some(Arc::new(next));
-    out.expected_logical_size = Some(logical_size);
-    out.strong = true;
-
-    if logical_size <= size {
-        out.standalone = true;
-    } else {
-        out.multivolume = true;
-        out.continuation_to_next = true;
     }
+    out.set_seven_zip_start(0, next);
+    out.standalone = next.is_some_and(|h| h.end() <= size);
+    out.multivolume = !out.standalone;
+    out.continuation_to_next = out.multivolume;
     true
 }
 
@@ -764,67 +766,72 @@ fn probe_zip_reader(
     base: u64,
 ) -> bool {
     let eocd = crate::formats::zip::find_eocd_record(tail, true);
-    let trailing = eocd.is_some_and(|e| e.end < tail.len());
-    let original = trailing.then(|| out.clone());
-    if let Some(eocd) = eocd {
-        let record = &tail[eocd.offset..eocd.offset + 22];
-        let disk = u16_le(record, 4).unwrap();
-        let cd_disk = u16_le(record, 6).unwrap();
-        let needs64 = disk == u16::MAX
-            || cd_disk == u16::MAX
-            || u16_le(record, 8) == Some(u16::MAX)
-            || u16_le(record, 10) == Some(u16::MAX)
-            || u32_le(record, 12) == Some(u32::MAX)
-            || u32_le(record, 16) == Some(u32::MAX);
-        if needs64 {
-            let at = tail_start + eocd.offset as u64;
-            let found = crate::formats::zip::zip64::locate_end_record(at, None, |offset, len| {
-                out.read_counted_at(reader, base + offset, len)
-            });
-            if let Ok(Some(found)) = found {
-                let r = found.record;
-                // ZIP64 fills sentinel fields only. Contradictory identities
-                // are not a license to overwrite a classic volume number.
-                if found.locator.record_disk == r.disk
-                    && (disk == u16::MAX || u32::from(disk) == r.disk)
-                    && (cd_disk == u16::MAX || u32::from(cd_disk) == r.cd_disk)
-                {
-                    out.zip_directory = Some(Arc::new(crate::formats::zip::RelationDirectory {
-                        disk: r.disk,
-                        cd_disk: r.cd_disk,
-                        offset: r.cd_offset,
-                        size: r.cd_size,
-                        entries: r.total_entries,
-                        disk_entries: r.disk_entries,
-                        end: found.offset,
-                    }));
-                }
-            }
-        }
-    }
-    let recognized = probe_zip_eocd(prefix, tail, tail_start, out, eocd);
-    if trailing
-        && out.zip_directory.as_ref().is_none_or(|directory| {
-            !valid_zip_tail_directory(reader, **directory, base, out.has_any(ZIP_TAIL_WITHOUT_HEAD))
-        })
-    {
-        #[cfg(test)]
-        let bytes_read = out.bytes_read;
-        *out = original.unwrap();
-        #[cfg(test)]
-        {
-            out.bytes_read = bytes_read;
-        }
+    let local = zip_local_head(prefix);
+    let empty_eocd_start = prefix.first_chunk::<22>()
+        .is_some_and(|record| record.starts_with(ZIP_EOCD) && record[4..20] == [0; 16]);
+    let head = local.is_some() || empty_eocd_start;
+    if !head && eocd.is_none() {
         return false;
     }
-    if trailing && out.has_any(ZIP_SINGLE_DISK) {
-        if let Some(record) = eocd {
-            if crate::formats::zip::zip_continuation_prefix(&tail[record.end..]) {
-                out.flags |= ZIP_AWAITING_TAIL;
-            }
-        }
+    let directory = eocd.and_then(|record| {
+        record.directory(tail, tail_start).resolve_tail(None, |at, len| {
+            crate::formats::zip::read_from_tail(tail, tail_start, at, len, || {
+                out.read_counted_at(reader, base + at, len)
+            })
+        })
+    }).filter(|dir| dir.cd_disk <= dir.disk);
+    // Verify a possible carrier before mutating its existing head evidence.
+    if eocd.is_some_and(|record| record.end < tail.len())
+        && directory.is_none_or(|dir| !valid_zip_tail_directory(reader, dir, base, !head && dir.disk == 0))
+    {
+        return false;
     }
-    recognized
+    out.format = "zip";
+    out.strong = true;
+    if head {
+        out.structure_offset = Some(0);
+        out.flags |= FIRST | local.unwrap_or_default();
+        out.internal_volume_number = (local == Some(ZIP_SPLIT_START)).then_some(1);
+    }
+    let mut split_terminal = false;
+    if let Some(record) = eocd {
+        out.zip_eocd_offset = Some(tail_start + record.offset as u64);
+        out.flags |= TERMINAL;
+        let Some(directory) = directory else {
+            out.flags |= PROBE_FAILED;
+            out.strong = false;
+            return true;
+        };
+        out.zip_directory = Some(Arc::new(directory));
+        split_terminal = directory.disk != 0;
+        out.flags |= if split_terminal { ZIP_SPLIT_END } else { ZIP_SINGLE_DISK };
+        if split_terminal {
+            out.internal_volume_number = directory.disk.checked_add(1);
+            out.flags &= !FIRST;
+            if empty_eocd_start {
+                out.structure_offset = None;
+                out.continuation_to_next = false;
+            }
+        } else if crate::formats::zip::zip_continuation_prefix(&tail[record.end..]) {
+            out.flags |= ZIP_AWAITING_TAIL;
+        }
+        out.expected_logical_size = Some(tail_start + record.end as u64);
+    }
+    if eocd.is_some() && !split_terminal {
+        if head {
+            out.standalone = true;
+        } else {
+            // A single-disk tail without its head may belong to a carrier or
+            // to a raw split. Keep both interpretations open to Relations.
+            out.flags |= ZIP_TAIL_WITHOUT_HEAD;
+        }
+    } else {
+        out.multivolume = true;
+        out.continuation_from_previous = eocd.is_some();
+        out.continuation_to_next = head && !(split_terminal && empty_eocd_start);
+    }
+    out.discard_zip_continuation_head();
+    true
 }
 
 fn valid_zip_tail_directory(
@@ -836,119 +843,6 @@ fn valid_zip_tail_directory(
         directory = relative;
     }
     matches!(crate::formats::zip::visit_relation_directory(reader, directory, |_, _| {}), Ok(true))
-}
-
-#[cfg(test)]
-fn probe_zip(prefix: &[u8], tail: &[u8], tail_start: u64, out: &mut VolumeAnchor) -> bool {
-    probe_zip_eocd(
-        prefix,
-        tail,
-        tail_start,
-        out,
-        crate::formats::zip::find_eocd_record(tail, true),
-    )
-}
-
-fn probe_zip_eocd(
-    prefix: &[u8],
-    tail: &[u8],
-    tail_start: u64,
-    out: &mut VolumeAnchor,
-    eocd: Option<crate::formats::zip::EocdInfo>,
-) -> bool {
-    let local = zip_local_head(prefix);
-    let empty_eocd_start = prefix.first_chunk::<22>()
-        .is_some_and(|record| record.starts_with(ZIP_EOCD) && record[4..20] == [0; 16]);
-    let head = local.is_some() || empty_eocd_start;
-    let eocd_index = eocd.map(|record| record.offset);
-    if !head && eocd_index.is_none() {
-        return false;
-    }
-    out.format = "zip";
-    out.strong = true;
-    if head {
-        out.structure_offset = Some(0);
-        out.flags |= FIRST | local.unwrap_or_default();
-        out.internal_volume_number = (local == Some(ZIP_SPLIT_START)).then_some(1);
-    }
-    let mut split_terminal = false;
-    if let Some(index) = eocd_index {
-        out.zip_eocd_offset = Some(tail_start + index as u64);
-        if let Some(record) = tail.get(index..index + 22) {
-            let mut disk = u32::from(u16::from_le_bytes([record[4], record[5]]));
-            let mut cd_disk = u32::from(u16::from_le_bytes([record[6], record[7]]));
-            if disk == 0xffff || cd_disk == 0xffff {
-                // ZIP64 is only needed when the classic disk fields overflow.
-                let Some((zip64_disk, zip64_cd_disk)) = out
-                    .zip_directory
-                    .as_ref()
-                    .map(|d| (d.disk, d.cd_disk))
-                    .or_else(|| {
-                        crate::formats::zip::zip64_relation_disk_numbers(tail, index, tail_start)
-                    })
-                else {
-                    out.flags |= PROBE_FAILED;
-                    out.strong = false;
-                    out.flags |= TERMINAL;
-                    return true;
-                };
-                if disk == 0xffff {
-                    disk = zip64_disk;
-                }
-                if cd_disk == 0xffff {
-                    cd_disk = zip64_cd_disk;
-                }
-            }
-            if cd_disk > disk {
-                out.flags |= PROBE_FAILED;
-                out.strong = false;
-                return true;
-            }
-            if out.zip_directory.is_none() {
-                out.zip_directory = Some(Arc::new(crate::formats::zip::RelationDirectory {
-                    disk,
-                    cd_disk,
-                    offset: u64::from(u32_le(record, 16).unwrap()),
-                    size: u64::from(u32_le(record, 12).unwrap()),
-                    entries: u64::from(u16_le(record, 10).unwrap()),
-                    disk_entries: u64::from(u16_le(record, 8).unwrap()),
-                    end: tail_start + index as u64,
-                }));
-            }
-            split_terminal = disk != 0 || cd_disk != 0;
-            out.flags |= TERMINAL;
-            out.flags |= if split_terminal { ZIP_SPLIT_END } else { ZIP_SINGLE_DISK };
-            if split_terminal {
-                out.internal_volume_number = disk.checked_add(1);
-                out.flags &= !FIRST;
-                if empty_eocd_start {
-                    out.structure_offset = None;
-                    out.continuation_to_next = false;
-                }
-            }
-            out.expected_logical_size = Some(
-                tail_start
-                    + index as u64
-                    + 22
-                    + u16::from_le_bytes([record[20], record[21]]) as u64,
-            );
-        }
-    }
-    if eocd_index.is_some() && !split_terminal {
-        if head {
-            out.standalone = true;
-        } else {
-            // A single-disk tail without its head may belong to a carrier or
-            // to a raw split. Keep both interpretations open to Relations.
-            out.flags |= ZIP_TAIL_WITHOUT_HEAD;
-        }
-    } else {
-        out.multivolume = true;
-        out.continuation_from_previous = eocd_index.is_some();
-        out.continuation_to_next = head && !(split_terminal && empty_eocd_start);
-    }
-    out.discard_zip_continuation_head();
-    true
 }
 
 /// Upgrade only the missing tail facts; preserve the already parsed head.
@@ -1191,13 +1085,21 @@ pub(crate) fn resolve_encrypted_relation_anchor(
     require_terminal: bool,
     proven_key: Option<&crate::password::rar::RarProvenKey>,
 ) -> std::io::Result<(VolumeAnchor, Option<usize>)> {
-    use crate::password::rar::{probe_header_passwords, HeaderPassword};
+    use crate::password::rar::{probe_encrypted_headers, HeaderPassword};
 
     let rar5 = anchor.has_any(RAR_VERSION_5);
-    let reader = reader.windowed_probe_reader();
     let mut out = anchor.clone();
-    let password = probe_header_passwords(
-        &reader, anchor.structure_offset.unwrap_or(0), passwords, require_terminal, proven_key,
+    // This anchor already owns the checked public header for this volume.
+    // Only the encrypted records following it remain to be read.
+    let Some(offset) = anchor.rar_next_header_offset.filter(|_| anchor.encrypted) else {
+        return Ok((out, None));
+    };
+    if rar5 && anchor.rar5_encryption.is_none() {
+        return Ok((out, None));
+    }
+    let password = probe_encrypted_headers(
+        &reader.windowed_probe_reader(), offset, anchor.rar5_encryption.as_deref(),
+        passwords, require_terminal, proven_key,
     )?;
     if let HeaderPassword::Matched(index, proof) = password {
         if rar5 && proof.main_volume.is_none() {
@@ -1206,13 +1108,8 @@ pub(crate) fn resolve_encrypted_relation_anchor(
         }
         out.needs_password = false;
         out.wrong_password = false;
-        if let Some((flags, number)) = proof.main_volume {
-            out.multivolume = flags & 1 != 0;
-            out.standalone = !out.multivolume;
-            if out.multivolume {
-                out.internal_volume_number = Some(number.unwrap_or(0) + 1);
-                out.flags |= RAR_PART_NUMBERING | if number.is_none() { FIRST } else { MEMBER };
-            }
+        if let Some(volume) = proof.main_volume {
+            apply_rar5_volume(&mut out, volume);
         }
         apply_rar_terminal_proof(&mut out, proof);
         return Ok((out, Some(index)));
@@ -1258,6 +1155,8 @@ pub(crate) fn upgrade_relation_rar_end_reader(
     if let Some(mut cursor) = out.rar_next_header_offset {
         let rar5 = out.has_any(RAR_VERSION_5);
         let mut first_file = true;
+        let mut legacy_volume = out.has_any(RAR_OLD_NUMBERING);
+        let mut header = Vec::new();
         // Walk header spans only; data is skipped, never buffered. Start after
         // the main header whose CRC/identity the cheap probe already verified.
         loop {
@@ -1265,22 +1164,16 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                 break;
             }
             reader.hint_probe_window(cursor);
-            let mut header = reader.read_at(cursor, 7)?;
-            if header.len() != 7 {
+            header.resize(7, 0);
+            if reader.read_into_at(cursor, &mut header)? != 7 {
                 break;
             }
             out.count_read(7);
             let (header_len, body_start) = if rar5 {
-                let Some((size, start)) = read_vint(&header, 4) else {
+                let Some(span) = rar5_header_span(&header) else {
                     break;
                 };
-                let Some(end) = start
-                    .checked_add(size as usize)
-                    .filter(|n| *n <= 2 * 1024 * 1024)
-                else {
-                    break;
-                };
-                (end, start)
+                (span.end, span.start)
             } else {
                 (usize::from(u16_le(&header, 5).unwrap()), 7)
             };
@@ -1292,12 +1185,11 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                 break;
             }
             if header_len > 7 {
-                let rest = reader.read_at(cursor + 7, header_len - 7)?;
-                if rest.len() != header_len - 7 {
+                header.resize(header_len, 0);
+                if reader.read_into_at(cursor + 7, &mut header[7..])? != header_len - 7 {
                     break;
                 }
-                out.count_read(rest.len());
-                header.extend(rest);
+                out.count_read(header_len - 7);
             }
             let data_size;
             if rar5 {
@@ -1305,34 +1197,17 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                     out.flags |= PROBE_FAILED;
                     break;
                 }
-                let Some((kind, pos)) = read_vint(&header, body_start) else {
+                let Some(fields) = rar5_common_fields(&header, body_start) else {
                     break;
                 };
-                let Some((flags, mut pos)) = read_vint(&header, pos) else {
-                    break;
-                };
-                if flags & 1 != 0 {
-                    let Some((_, next)) = read_vint(&header, pos) else {
-                        break;
-                    };
-                    pos = next;
-                }
-                if flags & 2 != 0 {
-                    let Some((size, next)) = read_vint(&header, pos) else {
-                        break;
-                    };
-                    data_size = size;
-                    pos = next;
-                } else {
-                    data_size = 0;
-                }
-                if kind == 2 && first_file {
-                    out.continuation_from_previous |= flags & 8 != 0;
-                    out.continuation_to_next |= flags & 16 != 0;
+                data_size = fields.data_size;
+                if fields.kind == 2 {
+                    if first_file { out.continuation_from_previous |= fields.flags & 8 != 0; }
+                    out.continuation_to_next = fields.flags & 16 != 0;
                     first_file = false;
                 }
-                if kind == 5 {
-                    let Some((end_flags, _)) = read_vint(&header, pos) else {
+                if fields.kind == 5 {
+                    let Some((end_flags, _)) = read_vint(&header, fields.body) else {
                         break;
                     };
                     out.relation_has_next = Some(end_flags & 1 != 0);
@@ -1340,19 +1215,25 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                     break;
                 }
             } else {
-                if u16_le(&header, 0) != Some((crc32(&header[2..]) & 0xffff) as u16) {
+                if !rar4_block_crc_matches(&header, |size| {
+                    let names = reader.read_cached_at(cursor + header_len as u64, size)?;
+                    out.count_read(names.len());
+                    Ok::<_, std::io::Error>(names)
+                })? {
                     out.flags |= PROBE_FAILED;
                     break;
                 }
                 let flags = u16_le(&header, 3).unwrap();
                 let kind = header[2];
-                let Some(size) = crate::formats::rar::rar4_data_size(&header) else {
+                let Some(size) = rar4_data_size(&header) else {
                     break;
                 };
                 data_size = size;
-                if kind == 0x74 && first_file {
-                    out.continuation_from_previous |= flags & 1 != 0;
-                    out.continuation_to_next |= flags & 2 != 0;
+                if kind == 0x74 {
+                    if header.len() < 32 { break; }
+                    if first_file { out.continuation_from_previous |= flags & 1 != 0; }
+                    out.continuation_to_next = flags & 2 != 0;
+                    legacy_volume &= header[24] < 29;
                     first_file = false;
                 }
                 if kind == 0x7b {
@@ -1372,6 +1253,25 @@ pub(crate) fn upgrade_relation_rar_end_reader(
                 break;
             }
             cursor = next;
+            // RAR 2.x can end directly after the last member. A partial
+            // header, a short payload or trailing carrier bytes never qualify.
+            if !rar5 && next == reader.len() && !first_file
+                && matches!(header[2], 0x74 | 0x77 | 0x78)
+                && (legacy_volume || (out.standalone && !out.continuation_from_previous && !out.continuation_to_next))
+            {
+                out.expected_logical_size = Some(next);
+                out.relation_has_next = Some(out.continuation_to_next);
+                break;
+            }
+        }
+        // Early volumes have no FIRSTVOLUME bit. Infer a head only with
+        // matching split evidence, never from the absence of that bit alone.
+        if legacy_volume && !first_file && !out.continuation_from_previous
+            && (out.internal_volume_number == Some(1)
+                || (out.internal_volume_number.is_none() && out.continuation_to_next))
+        {
+            out.flags = (out.flags & !MEMBER) | FIRST;
+            out.internal_volume_number = Some(1);
         }
     }
     // An unchanged plain file cannot acquire ENDARC without a new generation.
@@ -1481,9 +1381,7 @@ fn probe_anchor_reader_prefix(
         return Ok(true);
     }
     if format.is_empty() && offset == 0 {
-        if let Some(stream) = crate::formats::StreamFormat::from_header(prefix) {
-            probe_standalone_stream(stream, prefix, result, |offset, len| reader.read_direct_at(offset, len));
-        }
+        probe_standalone_stream(prefix, result, |offset, len| reader.read_direct_at(offset, len));
         if !result.format.is_empty() {
             return Ok(true);
         }
@@ -1503,14 +1401,13 @@ fn probe_anchor_reader_prefix(
 }
 
 fn probe_standalone_stream(
-    kind: crate::formats::StreamFormat,
     prefix: &[u8],
     out: &mut VolumeAnchor,
     mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) {
     // Confirm the prefix before ruling this file out as a possible volume.
     // Continuation bytes can coincide with a leading stream signature.
-    let Some(readiness) = kind.root_readiness(prefix, out.size, |offset, count| {
+    let Some((kind, readiness)) = crate::formats::StreamFormat::root_readiness(prefix, out.size, |offset, count| {
         let bytes = read(offset, count)?;
         out.count_read(bytes.len());
         Ok(bytes)

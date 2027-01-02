@@ -851,6 +851,54 @@ fn exact_7z_range_suppresses_valid_inner_stream_before_validation() {
 }
 
 #[test]
+fn classic_zip_at_count_limit_can_end_in_locator_magic() {
+    // One shared empty member keeps the test in memory. Only the final
+    // directory entry has a comment; its bytes resemble an invalid locator.
+    let mut bytes = b"prefix".to_vec();
+    let start = bytes.len();
+    bytes.extend_from_slice(ZIP_LOCAL);
+    bytes.extend_from_slice(&20u16.to_le_bytes());
+    bytes.resize(start + 30, 0);
+    let directory = bytes.len();
+    let mut entry = [0u8; 46];
+    entry[..4].copy_from_slice(CD_SIG);
+    entry[6] = 20;
+    bytes.reserve(46 * u16::MAX as usize + 42);
+    for _ in 0..u16::MAX {
+        bytes.extend_from_slice(&entry);
+    }
+    let last = bytes.len() - entry.len();
+    bytes[last + 32] = 20;
+    bytes.extend_from_slice(b"PK\x06\x07aaaaaaaaaaaaaaaa");
+    let eocd = bytes.len();
+    bytes.extend_from_slice(ZIP_EOCD);
+    bytes.extend_from_slice(&[0; 4]);
+    bytes.extend_from_slice(&[0xff; 4]);
+    bytes.extend_from_slice(&((eocd - directory) as u32).to_le_bytes());
+    bytes.extend_from_slice(&30u32.to_le_bytes());
+    bytes.extend_from_slice(&[0; 2]);
+    let scan = |data| {
+        let reader = ManagedReader::from_bytes(data);
+        validate_zip_eocd(&reader, reader.len(), eocd as u64, ZipEnd::Indexed(&Zip64Records::new()), None)
+            .unwrap().map(|candidate| candidate.offset)
+    };
+    assert_eq!(scan(bytes.clone()), Some(start as u64));
+    // A syntactically valid locator can also be comment data. The two
+    // relative offsets disagree, so a shifted carrier needs no reverse walk.
+    bytes[eocd - 16..eocd].fill(0);
+    let classic = crate::formats::zip::find_eocd_record(&bytes, false).unwrap().directory(&bytes, 0);
+    let mut read = 0;
+    let directory = classic.resolve_tail(None, |at, len| {
+        read += len;
+        Ok(&bytes[at as usize..][..len])
+    });
+    assert_eq!(directory, Some(classic));
+    assert!(read < eocd, "unexpected full scan for a contradictory locator");
+    bytes[last + 32] -= 1; // The comment no longer closes the directory.
+    assert_eq!(scan(bytes), None);
+}
+
+#[test]
 fn zip64_zero_disk_count_requires_a_complete_single_disk_directory() {
     let mut data = Vec::new();
     append_zip64_archive(&mut data, b"track");
@@ -859,8 +907,10 @@ fn zip64_zero_disk_count_requires_a_complete_single_disk_directory() {
     let record = locator - 56;
     data[locator + 16] = 0;
     let check = |bytes: &[u8], valid: bool| {
-        let disks = crate::formats::zip::zip64_relation_disk_numbers(bytes, eocd, 0);
-        assert_eq!(disks, valid.then_some((0, 0)));
+        let directory = crate::formats::zip::find_eocd_record(bytes, false).unwrap()
+            .directory(bytes, 0)
+            .resolve_tail(None, |at, len| Ok(&bytes[at as usize..][..len]));
+        assert_eq!(directory.map(|dir| dir.end), valid.then_some(record as u64));
         let reader = ManagedReader::from_bytes(bytes.to_vec());
         assert_eq!(root_zip_in_tail(&reader, bytes, 0, None).unwrap().is_some(), valid);
     };
@@ -909,6 +959,18 @@ fn aggregates_many_tar_member_anchors_into_one_logical_archive() {
     let mut data = b"carrier-prefix".to_vec();
     let start = data.len() as u64;
     append_tar_member(&mut data, "one.txt", b"one");
+    // A capacity is not a payload. Exercise the historical signed checksum
+    // and GNU timestamp at the same boundary, before another valid root.
+    let at = data.len();
+    append_tar_member(&mut data, "dir/", b"");
+    let dir = &mut data[at..];
+    dir[124..136].copy_from_slice(b"00000010000\0");
+    dir[136..148].fill(0xff);
+    dir[148..156].fill(b' ');
+    dir[156] = b'5';
+    let signed = dir.iter().map(|&b| b as i8 as i32).sum::<i32>();
+    dir[148..156].copy_from_slice(format!("{signed:06o}\0 ").as_bytes());
+    assert!(crate::formats::tar::header_identity(dir, 512));
     append_tar_member(&mut data, "two.txt", b"two");
     data.extend_from_slice(&[0u8; 1024]);
     let end = data.len() as u64;
@@ -1173,6 +1235,23 @@ fn validates_supported_stream_headers_in_one_pass() {
     let formats: Vec<_> = scan.candidates().iter().map(|row| row.format).collect();
     assert_eq!(formats, ["bzip2", "xz", "zstd"]);
     let _ = fs::remove_file(path);
+}
+
+#[test]
+fn skippable_metadata_cannot_become_the_first_zstd_member() {
+    let frame = [0x28, 0xb5, 0x2f, 0xfd, 0x20, 1, 9, 0, 0, b'x'];
+    let mut data = vec![0x54, 0x2a, 0x4d, 0x18, frame.len() as u8, 0, 0, 0];
+    data.extend(frame);
+    let start = data.len();
+    data.extend(frame);
+    data[start + 4] |= 0x10; // unused bit is ignored by decoders
+    let reader = ManagedReader::from_bytes(data.clone());
+    let scan = scan_embedded_view(&reader, None, None, None).unwrap();
+    let [item] = scan.candidates() else { panic!("expected exactly one Zstd stream") };
+    assert_eq!((item.format, item.offset, item.end_offset), ("zstd", 0, Some(reader.len())));
+    data[start + 4] |= 0x08;
+    let reader = ManagedReader::from_bytes(data);
+    assert!(bounded_candidate(&reader, "lz4_skippable", 0, reader.len()).unwrap().is_none());
 }
 
 #[test]

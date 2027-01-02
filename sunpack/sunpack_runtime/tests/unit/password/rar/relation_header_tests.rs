@@ -67,7 +67,7 @@ fn encrypted_relation_headers_keep_volume_identity_at_declared_extents() {
         HeaderPassword::Inconclusive));
     assert!(matches!(probe_header_passwords(&reader, 37, &[], true, None).unwrap(),
         HeaderPassword::Inconclusive));
-    let offset = prepare_rar4_encrypted_headers(&reader, 37).unwrap().unwrap();
+    let offset = anchor.rar_next_header_offset.unwrap();
     let path = crate::test_support::temp_file("rar4_hp_carrier", &data);
     let range = InputExtent { unconfirmed_volume: false,
         view: None,

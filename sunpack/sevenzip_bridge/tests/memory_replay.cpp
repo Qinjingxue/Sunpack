@@ -335,6 +335,28 @@ void restart_working_set() {
     require(dictionary, "lower-memory execution could not consume its admission");
     sunpack_memory_free(dictionary);
     manager.end(job);
+
+    // Reproduce an OS denial with a constant external sample. Committing
+    // beyond one reservation fails independently of machine-wide pressure.
+    capacity = 128 * MiB;
+    manager.changed();
+    NativeMemoryJob peer(manager);
+    manager.begin(peer);
+    dictionary = manager.allocate(peer, 32 * MiB);
+    auto *region = VirtualAlloc(nullptr, MiB, MEM_RESERVE, PAGE_NOACCESS);
+    require(dictionary && region, "peer workspace setup failed");
+    manager.begin(job);
+    require(!manager.allocate(job, 32 * MiB, false, region) && job.denied, "OS denial not observed");
+    VirtualFree(region, 0, MEM_RELEASE);
+    manager.retry(job);
+    manager.end(job);
+    sunpack_memory_free(dictionary);
+    manager.end(peer);
+    std::promise<bool> refunded;
+    auto admitted = refunded.get_future();
+    manager.park(job, cancel, [&](bool value) { refunded.set_value(value); });
+    require(ready(admitted), "peer refund did not unblock a denied commitment");
+    manager.end(job);
     manager.stop();
 }
 

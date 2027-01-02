@@ -251,24 +251,7 @@ fn password_directory(
         .with_field("zip.eocd", FieldLocation::Tail)
         .into());
     }
-    Ok(RelationDirectory {
-        disk: u32::from(le_u16(record, 4).unwrap()),
-        cd_disk: u32::from(le_u16(record, 6).unwrap()),
-        disk_entries: u64::from(le_u16(record, 8).unwrap()),
-        entries: u64::from(le_u16(record, 10).unwrap()),
-        size: u64::from(le_u32(record, 12).unwrap()),
-        offset: u64::from(le_u32(record, 16).unwrap()),
-        end: offset,
-    })
-}
-
-fn password_directory_needs_zip64(directory: &RelationDirectory) -> bool {
-    directory.disk == u32::from(u16::MAX)
-        || directory.cd_disk == u32::from(u16::MAX)
-        || directory.disk_entries == u64::from(u16::MAX)
-        || directory.entries == u64::from(u16::MAX)
-        || directory.size == u64::from(u32::MAX)
-        || directory.offset == u64::from(u32::MAX)
+    Ok(RelationDirectory::from_eocd(record, offset))
 }
 
 fn resolve_password_zip64(
@@ -297,54 +280,17 @@ fn resolve_password_zip64(
             .ok_or_else(invalid_password_directory)?;
     }
     let mut fault = None;
-    let found = zip64::locate_record_before(locator_offset, 0, locator, |offset, size| {
+    let found = zip64::locate_record_before(locator_offset, 0, locator, &classic, |offset, size| {
         let (disk, local) = volumes.advance_disk_offset(first, 0, offset).ok_or(())?;
         volumes.read_disk_spanning_field(disk, local, size, "zip.zip64_end_record", FieldLocation::Tail).map_err(|error| {
             fault = Some(error);
         })
     }).map_err(|()| fault.map_or_else(invalid_password_directory, PreparedStatus::from))?;
-    let boundary = volumes.advance_disk_offset(first, 0, found.offset).ok_or_else(invalid_password_directory)?;
-    let record = found.record;
-    if ![
-        (
-            u64::from(classic.disk),
-            u64::from(u16::MAX),
-            u64::from(record.disk),
-        ),
-        (
-            u64::from(classic.cd_disk),
-            u64::from(u16::MAX),
-            u64::from(record.cd_disk),
-        ),
-        (
-            classic.disk_entries,
-            u64::from(u16::MAX),
-            record.disk_entries,
-        ),
-        (classic.entries, u64::from(u16::MAX), record.total_entries),
-        (classic.size, u64::from(u32::MAX), record.cd_size),
-        (classic.offset, u64::from(u32::MAX), record.cd_offset),
-    ]
-    .into_iter()
-    .all(|(field, sentinel, wide)| field == sentinel || field == wide)
-    {
-        return Err(PreparedStatus::new(
-            "damaged",
-            "ZIP64 end record contradicts the classic EOCD",
-        ));
-    }
-    Ok(Some((
-        RelationDirectory {
-            disk: record.disk,
-            cd_disk: record.cd_disk,
-            disk_entries: record.disk_entries,
-            entries: record.total_entries,
-            size: record.cd_size,
-            offset: record.cd_offset,
-            end: found.offset,
-        },
-        boundary,
-    )))
+    let boundary = volumes.advance_disk_offset(first, 0, found.end).ok_or_else(invalid_password_directory)?;
+    let directory = classic.with_zip64(found).ok_or_else(|| {
+        PreparedStatus::new("damaged", "ZIP64 end record contradicts the classic EOCD")
+    })?;
+    Ok(Some((directory, boundary)))
 }
 
 fn check_password_directory(
@@ -391,23 +337,24 @@ fn compare_zip_entry(
     let central_name = &central_variable[..le_u16(central, 28).unwrap() as usize];
     let local_name_len = le_u16(local, 26).unwrap() as usize;
     let local_name = &local_variable[..local_name_len];
-    let mut local_sizes = [0; 46];
-    if flags & 8 == 0 { local_sizes[20..28].copy_from_slice(&local[18..26]); }
-    let lf = zip64::central_entry_values(&local_sizes, &local_variable[local_name_len..]).ok_or_else(invalid_password_directory)?;
+    let (compressed, uncompressed) = if flags & 8 == 0 {
+        let lf = zip64::local_entry_values(local, &local_variable[local_name_len..]).ok_or_else(invalid_password_directory)?;
+        (lf.compressed, lf.uncompressed)
+    } else { (0, 0) };
     let method = le_u16(local, 8).unwrap();
     let central_method = le_u16(central, 10).unwrap();
     let crc = le_u32(local, 14).unwrap();
     let central_crc = le_u32(central, 16).unwrap();
     let expected = RelationLocalFields::new(central_method, central_flags, central_crc, sizes.compressed, sizes.uncompressed);
-    let actual = RelationLocalFields::new(method, flags, crc, lf.compressed, lf.uncompressed);
+    let actual = RelationLocalFields::new(method, flags, crc, compressed, uncompressed);
     if central_name == local_name && expected == actual {
         return Ok(());
     }
     // Some writers differ in encoding, slashes, nonessential flags or omit
     // the central CRC. Those differences alone cannot rule out a layout.
     let required_fields_conflict = method != central_method || (flags ^ central_flags) & 0x0041 != 0
-        || ((flags | central_flags) & 8 == 0 && (lf.compressed != sizes.compressed
-            || lf.uncompressed != sizes.uncompressed || (central_crc != 0 && central_crc != crc)));
+        || ((flags | central_flags) & 8 == 0 && (compressed != sizes.compressed
+            || uncompressed != sizes.uncompressed || (central_crc != 0 && central_crc != crc)));
     let names_conflict = || {
         let legacy_name_encoding = central[5] == 0 && (25..=40).contains(&central[4]);
         let normalized = |byte| if byte == b'\\' { b'/' } else { byte };
@@ -615,8 +562,8 @@ fn find_zip_directory_entry<T>(
     let mut directory =
         password_directory(&record, local_eocd, tail_len)?;
     let mut boundary = (last_disk, local_eocd);
-    let mut missing_zip64 = password_directory_needs_zip64(&directory);
-    if missing_zip64 {
+    let mut missing_zip64 = directory.needs_zip64();
+    if missing_zip64 || (directory.entries == u64::from(u16::MAX) && !directory.ends_at_eocd(0)) {
         if let Some((resolved, end)) = resolve_password_zip64(directory, volumes, last_disk, local_eocd)? {
             boundary = end;
             directory = resolved;
@@ -995,10 +942,7 @@ fn local_zip_sizes(fixed: &[u8], extra: &[u8]) -> Option<zip64::CentralValues> {
     if le_u16(fixed, 6)? & 8 != 0 {
         return None;
     }
-    // ZIP64 sizes occur in the same order as in the central record.
-    let mut central = [0; 46];
-    central[20..28].copy_from_slice(&fixed[18..26]);
-    zip64::central_entry_values(&central, extra)
+    zip64::local_entry_values(fixed, extra)
 }
 
 // A known logical anchor can provide password evidence without a tail or

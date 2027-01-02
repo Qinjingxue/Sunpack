@@ -190,7 +190,7 @@ ExtractArchiveResult extract_archive(
     const std::vector<std::wstring>& part_paths,
     const std::vector<ExtractInputRange>& input_ranges,
     const std::wstring& format_hint,
-    const std::wstring& password,
+    const wchar_t* password,  // nullptr means no candidate, L"" is an empty password
     const std::wstring& output_dir,
     const std::wstring& codepage,
     const std::shared_ptr<AsyncFileWriter>& shared_writer,

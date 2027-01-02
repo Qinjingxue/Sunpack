@@ -59,7 +59,7 @@ def create_payload_case(root, case_id, methods, solid, random_only, *, split=Fal
     archive = archive_dir / "payload.7z"
     run_cmd([str(tool), "a", str(archive), str(source), "-y", "-mx=1", "-mhe=off",
              f"-p{PASSWORD}", f"-ms={'on' if solid else 'off'}", *methods,
-             *(["-v16k"] if split else [])], archive_dir)
+             *(["-v31b", "-v16k"] if split else [])], archive_dir)
     if split:
         archive = archive.with_name(archive.name + ".001")
     return ArchiveCase(case_id, archive_dir, archive, payload["marker_name"],
@@ -82,9 +82,11 @@ def test_payload_only_passwords(package, tmp_path, case_id, methods, solid, rand
 
 
 def test_payload_only_disguised_volumes(package, tmp_path):
+    # The 32-byte Start Header itself crosses the first disk boundary.
     # Prefix material and the public header reside in different physical parts.
     # Reuse the real split-name mapping instead of assuming a .7z suffix.
     case = create_payload_case(tmp_path, "split", ("-m0=LZMA2",), True, False, split=True)
+    assert case.entry_path.stat().st_size == 31
     naming = next(item for item in SPLIT_NAMING_CASES if item.case_id == "7z-format-before-part-marker")
     rename_split_parts(case, naming)
     item = assert_archive_round_trip(package, case, tmp_path / "output", passwords=[*WRONG, PASSWORD])
@@ -157,18 +159,29 @@ def test_solid_folder_checksum_without_file_checksums(package, tmp_path):
     # the key, including when final extraction starts with a single candidate.
     packed = bytes.fromhex("8081813f1e61d9e3c0ba3ad5d5f7e9cf")
     checksum = zlib.crc32(b"AAAABBBBB")
-    for valid in (True, False):
-        header = (bytes.fromhex("0104060001091000070b0100012406f10701013f0c090a01")
-                  + struct.pack("<I", checksum if valid else checksum ^ 1)
+    for name, crc in (("unchecked", None), ("valid", checksum), ("invalid", checksum ^ 1)):
+        digest = b"" if crc is None else struct.pack("<BBI", 10, 1, crc)
+        header = (bytes.fromhex("0104060001091000070b0100012406f10701013f0c09") + digest
                   + bytes.fromhex("00080d0209040000050211090061000000620000000000"))
         start = struct.pack("<QQI", len(packed), len(header), zlib.crc32(header))
-        archive = tmp_path / ("valid.7z" if valid else "invalid.7z")
+        archive = tmp_path / f"{name}.7z"
         archive.write_bytes(bytes.fromhex("377abcaf271c0004") +
                             struct.pack("<I", zlib.crc32(start)) + start + packed + header)
-        if valid:
+        if crc is None:
+            # No digest, no codec framing. Neither an implicit empty password
+            # nor an arbitrary choice from a list can be validated.
+            scan = package.json("scan", "-d", "-npa", archive, code=1)
+            assert scan["items"][0]["error_kind"] == "wrong_password", scan
+            for passwords in ([], ["wrong", "secret"]):
+                target = tmp_path / f"ambiguous-{len(passwords)}"
+                report = extract_report(package, archive, target, passwords=passwords, code=1)
+                assert report["summary"]["failed_count"] == 1, report
+                assert not any(file.is_file() for file in target.rglob("*"))
+        elif crc == checksum:
             scan = package.json("scan", "-d", "-npa", "-p", "wrong", "-p", "secret", archive)
             assert scan["items"][0]["password_used"] == "secret", scan
         output = tmp_path / archive.stem
+        valid = crc is None or crc == checksum
         report = extract_report(package, archive, output, passwords=["secret"], code=0 if valid else 1)
         assert report["summary"]["success_count"] == int(valid), report
         if valid:

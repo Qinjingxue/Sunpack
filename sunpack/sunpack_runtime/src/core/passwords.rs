@@ -318,14 +318,22 @@ impl PasswordSnapshot {
         PasswordList([&self.manual, &self.history])
     }
 
+    pub(crate) fn manual(&self) -> &[Arc<str>] {
+        &self.manual
+    }
+
     pub(crate) fn recent_success(&self) -> &[Arc<str>] {
         &self.recent_success
+    }
+
+    pub(crate) fn has_scopes(&self) -> bool {
+        !self.scoped.is_empty()
     }
 
     pub(crate) fn scoped_buckets(&self, path: &Path) -> impl Iterator<Item = &Bucket> + '_ {
         // Take one normalized path key per candidate scope. Ancestors are
         // borrowed from that key and share it through the rest of this lookup.
-        let key = (!self.scoped.is_empty()).then(|| absolute_path_key(path));
+        let key = self.has_scopes().then(|| absolute_path_key(path));
         let mut ancestors = key.as_deref().map(str::len);
         std::iter::from_fn(move || {
             let key = key.as_deref()?;

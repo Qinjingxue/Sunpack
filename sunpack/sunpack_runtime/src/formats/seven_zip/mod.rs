@@ -39,6 +39,11 @@ pub(crate) struct RelationNextHeader {
 }
 
 impl RelationNextHeader {
+    pub(crate) fn split_start(prefix: &[u8], available: u64) -> bool {
+        prefix.len() < SEVEN_Z_HEADER_SIZE && prefix.len() as u64 == available
+            && prefix.starts_with(SEVEN_Z_MAGIC) && prefix.get(6).is_none_or(|&major| major == 0)
+    }
+
     pub(crate) fn parse(header: &[u8]) -> Option<Self> {
         let header = header.first_chunk::<SEVEN_Z_HEADER_SIZE>()?;
         if !header.starts_with(SEVEN_Z_MAGIC) || header[6] != 0 || !Self::start_crc_matches(header) {
@@ -71,15 +76,29 @@ impl RelationNextHeader {
     }
 }
 
-// A split Next Header can cross physical inputs. Check the tag only on
-// the first byte and accumulate exactly the same proof for a local range.
+// A split Next Header can cross physical inputs, even within its initial NID.
 #[derive(Default)]
 pub(crate) struct NextHeaderCheck {
     crc: crc32fast::Hasher,
     size: u64,
+    partial_nid: [u8; 9],
 }
 
 impl NextHeaderCheck {
+    fn accepts_nid(&mut self, bytes: &[u8]) -> bool {
+        if self.size == 0 && bytes[0] < 0x80 {
+            return matches!(bytes[0], SZ_HEADER | SZ_ENCODED_HEADER);
+        }
+        let start = self.size as usize;
+        let end = (start + bytes.len()).min(self.partial_nid.len());
+        self.partial_nid[start..end].copy_from_slice(&bytes[..end - start]);
+        let Some(nid) = read_sz_vint(&self.partial_nid[..end], &mut 0) else {
+            return true; // first byte stays nonzero until the NID is complete
+        };
+        self.partial_nid[0] = 0;
+        matches!(u8::try_from(nid), Ok(SZ_HEADER | SZ_ENCODED_HEADER))
+    }
+
     pub(crate) fn append(
         &mut self,
         reader: &crate::io::reader::ManagedReader,
@@ -88,7 +107,9 @@ impl NextHeaderCheck {
     ) -> std::io::Result<bool> {
         while remaining != 0 {
             let bytes = reader.read_cached_at(offset, remaining.min(64 * 1024) as usize)?;
-            if bytes.is_empty() || self.size == 0 && !matches!(bytes[0], 1 | 0x17) {
+            if bytes.is_empty()
+                || (self.size == 0 || self.partial_nid[0] != 0) && !self.accepts_nid(&bytes)
+            {
                 return Ok(false);
             }
             self.crc.update(&bytes);
@@ -99,8 +120,12 @@ impl NextHeaderCheck {
         Ok(true)
     }
 
+    fn finish(self) -> Option<u32> {
+        (self.partial_nid[0] == 0).then(|| self.crc.finalize())
+    }
+
     pub(crate) fn matches(self, next: &RelationNextHeader) -> bool {
-        self.size == next.size && self.crc.finalize() == next.crc
+        self.size == next.size && self.finish() == Some(next.crc)
     }
 }
 
@@ -121,5 +146,5 @@ pub(crate) fn relation_header_crc(
     {
         return Ok(None);
     }
-    Ok(Some(check.crc.finalize()))
+    Ok(check.finish())
 }

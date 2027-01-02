@@ -138,7 +138,7 @@ void NativeMemoryManager::begin(NativeMemoryJob &job) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool was_idle = jobs_.empty() && waiters_.empty();
     job.running = true;
-    job.failed_headroom = -1;
+    job.peer_commit_at_failure = UINT64_MAX;
     job.retry_headroom = INT64_MAX;
     if (!job.revoked.load(std::memory_order_acquire)) {
         job.workspace = Workspace::Normal;
@@ -161,7 +161,7 @@ void NativeMemoryManager::end(NativeMemoryJob &job) {
         // A subsequent failure in this mode retains the full recovery gates.
         job.workspace = Workspace::Compact;
         job.required = job.retry_floor;
-        job.failed_headroom = -1;
+        job.peer_commit_at_failure = UINT64_MAX;
     }
     set_admission_locked(job, 0);
     job.wake = {};
@@ -255,7 +255,12 @@ void *NativeMemoryManager::allocate(NativeMemoryJob &job, std::size_t size, bool
             // Its old optimistic value must not become a permanent retry gate.
             headroom = sample_locked(true);
             if (!optional) {
-                job.failed_headroom = headroom + static_cast<std::int64_t>(job.committed + job.admission);
+                // A process tree can exhaust its Job limit even when the OS
+                // sample shows ample space. A peer dictionary refund can then
+                // fund a replay without any increase in system headroom.
+                job.peer_commit_at_failure = 0;
+                for (const auto *peer : jobs_)
+                    if (peer != &job) job.peer_commit_at_failure += peer->committed;
                 failed_locked(job, total, headroom, wanted);
                 job.denied.store(true, std::memory_order_release);
             }
@@ -348,7 +353,6 @@ void NativeMemoryManager::park(NativeMemoryJob &job, const std::atomic<bool> &ca
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!stopping_) {
-            if (job.failed_headroom >= 0) job.failed_headroom -= static_cast<std::int64_t>(job.committed);
             if (job.retry_headroom != INT64_MAX) job.retry_headroom -= static_cast<std::int64_t>(job.committed);
             waiters_.push_back({&job, &cancel, std::move(ready), std::move(notice)});
             changed();
@@ -411,7 +415,9 @@ void NativeMemoryManager::monitor() {
                 }
             }
             bool progressing = false;
+            std::uint64_t live_commit = 0;
             for (auto *job : jobs_) {
+                live_commit += job->committed;
                 progressing |= job->running || job->admission != 0;
                 if (job->wake && job->revoked.load(std::memory_order_relaxed)) {
                     // The monitor owns this wake now. Run it outside the
@@ -447,12 +453,14 @@ void NativeMemoryManager::monitor() {
                 const bool fits = can_fit(available, job.retry_floor) &&
                     (can_fit(available, reservation) ||
                     (!progressing && can_fit(available, needed)) || growth) &&
-                    (job.failed_headroom < 0 || available > job.failed_headroom);
+                    (job.peer_commit_at_failure == UINT64_MAX || available > job.retry_headroom ||
+                     live_commit + reserved_bytes_ < job.peer_commit_at_failure);
                 if (canceled || fits) {
                     if (!canceled) {
                         set_admission_locked(job, (std::min)(reservation, static_cast<std::uint64_t>(available)));
                         progressing |= job.admission != 0;
                         add_job_locked(job);
+                        live_commit += job.committed;
                     }
                     callbacks.push_back([waiter = std::move(waiter), canceled
 #ifdef SUP7Z_DEBUG

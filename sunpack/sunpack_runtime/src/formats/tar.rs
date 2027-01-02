@@ -64,8 +64,23 @@ pub(crate) fn checksum(header: &[u8]) -> u64 {
         + header[156..512].iter().map(|b| *b as u64).sum::<u64>()
 }
 
+fn checksum_matches(header: &[u8], stored: u64) -> bool {
+    let sum = checksum(header);
+    if stored == sum { return true; }
+    // Some historic writers summed signed chars. Only revisit the block if
+    // the difference could be exactly the sign extension of high bytes.
+    // No high bytes are possible in an otherwise empty block.
+    if sum == 8 * 32 || stored > sum || (sum - stored) % 256 != 0 { return false; }
+    let high = header[..148].iter().chain(&header[156..512]).filter(|&&b| b >= 128).count();
+    sum - stored == high as u64 * 256
+}
+
 pub(crate) fn valid_header(header: &[u8]) -> bool {
     header_size(header).is_ok()
+}
+
+fn has_no_payload(kind: u8) -> bool {
+    matches!(kind, b'3'..=b'6')
 }
 
 pub(crate) fn header_size(header: &[u8]) -> Result<u64, &'static str> {
@@ -74,10 +89,12 @@ pub(crate) fn header_size(header: &[u8]) -> Result<u64, &'static str> {
     }
     let stored = number(&header[148..156]).ok_or("invalid_checksum_field")?;
     let size = number(&header[124..136]).ok_or("invalid_size_field")?;
-    if stored != checksum(header) {
+    if !checksum_matches(header, stored) {
         return Err("checksum_mismatch");
     }
-    Ok(size)
+    // A USTAR directory can describe a capacity. Neither it nor a special
+    // device/FIFO occupies file data. PAX may give a hard link its own data.
+    Ok(if header[156] == b'1' || has_no_payload(header[156]) { 0 } else { size })
 }
 
 pub(crate) fn padding(size: u64) -> u64 {
@@ -129,7 +146,7 @@ impl TarState {
             .and_then(|n| n.checked_add(sparse_span))
             .ok_or_else(truncated)?;
         let metadata = matches!(kind, b'x' | b'g' | b'L' | b'K');
-        let physical_size = if metadata {
+        let physical_size = if metadata || has_no_payload(kind) {
             raw_size
         } else {
             match self.local_size.or(self.global_size) {
@@ -307,8 +324,16 @@ pub(crate) fn header_identity(header: &[u8], file_size: u64) -> bool {
 pub(crate) fn header_identity_fields(header: &[u8]) -> bool {
     header[..100].iter().any(|byte| *byte != 0)
         && (header[156] == 0 || (0x20..0x7f).contains(&header[156]))
-        && [100..108, 108..116, 116..124, 136..148].into_iter()
-            .all(|field| number(&header[field]).is_some())
+        && number(&header[100..108]).is_some()
+        // GNU base-256 signed owner IDs and pre-epoch mtimes are metadata.
+        // Sizes, offsets and checksums still require non-negative numbers.
+        && [108..116, 116..124, 136..148].into_iter()
+            .all(|field| header[field.start] == 0xff || number(&header[field]).is_some())
+}
+
+pub(crate) fn possible_header(prefix: &[u8], file_size: u64) -> bool {
+    prefix.get(257..262) == Some(super::signatures::TAR_USTAR)
+        || possible_legacy_header(prefix, file_size)
 }
 
 pub(crate) fn possible_legacy_header(prefix: &[u8], file_size: u64) -> bool {

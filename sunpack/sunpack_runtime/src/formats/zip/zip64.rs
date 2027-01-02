@@ -1,28 +1,8 @@
 // Shared, allocation-free ZIP64 field parsing. Callers supply already-read
 // bytes so all analysis views retain their existing read budgets and layouts.
-use super::{extra_fields, u16_le, u32_le, u64_le};
+use super::{extra_fields, u16_le, u32_le, u64_le, RelationDirectory, LOCAL_HEADER_LEN};
 
 const OFFSET_LIMIT: u64 = 1 << 63;
-
-#[derive(Clone, Copy)]
-pub(crate) struct EndRecord {
-    pub record_size: u64,
-    pub disk: u32,
-    pub cd_disk: u32,
-    pub disk_entries: u64,
-    pub total_entries: u64,
-    pub cd_size: u64,
-    pub cd_offset: u64,
-}
-
-impl EndRecord {
-    pub(crate) fn single_disk_at(&self, offset: u64) -> bool {
-        self.disk == 0
-            && self.cd_disk == 0
-            && self.disk_entries == self.total_entries
-            && self.cd_offset.checked_add(self.cd_size) == Some(offset)
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Locator {
@@ -47,29 +27,21 @@ pub(crate) fn record_size(bytes: &[u8]) -> Option<u64> {
     (44..1 << 62).contains(&size).then_some(size)
 }
 
-pub(crate) fn parse_record(bytes: &[u8]) -> Option<EndRecord> {
-    if bytes.len() < 56 {
-        return None;
-    }
-    let record = EndRecord {
-        record_size: record_size(bytes)?,
+/// The declared extent gives the adjacent locator's physical offset. The
+/// directory ends at this record, exactly as for the classic EOCD.
+pub(crate) fn parse_record(bytes: &[u8], at: u64) -> Option<(u64, RelationDirectory)> {
+    let bytes = bytes.first_chunk::<56>()?;
+    let locator = at.checked_add(12 + record_size(bytes)?)?;
+    let directory = RelationDirectory {
         disk: u32_le(bytes, 16),
         cd_disk: u32_le(bytes, 20),
         disk_entries: u64_le(bytes, 24),
-        total_entries: u64_le(bytes, 32),
-        cd_size: u64_le(bytes, 40),
-        cd_offset: u64_le(bytes, 48),
+        entries: u64_le(bytes, 32),
+        size: u64_le(bytes, 40),
+        offset: u64_le(bytes, 48),
+        end: at,
     };
-    if record.cd_size >= OFFSET_LIMIT
-        || record.cd_offset >= OFFSET_LIMIT
-        || record
-            .cd_offset
-            .checked_add(record.cd_size)
-            .is_none_or(|end| end >= OFFSET_LIMIT)
-    {
-        return None;
-    }
-    Some(record)
+    (directory.offset.checked_add(directory.size)? < OFFSET_LIMIT).then_some((locator, directory))
 }
 
 pub(crate) fn parse_locator(bytes: &[u8]) -> Result<Locator, &'static str> {
@@ -90,49 +62,19 @@ pub(crate) fn parse_locator(bytes: &[u8]) -> Result<Locator, &'static str> {
     Ok(locator)
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct LocatedEndRecord {
-    pub offset: u64,
-    pub record: EndRecord,
-    pub locator: Locator,
-}
-
 /// One locator/extent model for byte slices, files and logical volume views.
 /// Try the disk-relative locator first. SFX/carriers can shift that offset;
 /// recover by scanning backwards in bounded windows, accepting only a record
 /// whose declared variable extent ends exactly at the adjacent locator.
-/// An absent locator is `Ok(None)`; invalid declarations and failed reads
-/// abort this probe with `Err(())`.
-pub(crate) fn locate_end_record<B: AsRef<[u8]>>(
-    eocd: u64,
-    disk_starts: Option<&[u64]>,
-    mut read: impl FnMut(u64, usize) -> std::io::Result<B>,
-) -> Result<Option<LocatedEndRecord>, ()> {
-    let Some(locator_offset) = eocd.checked_sub(20) else {
-        return Ok(None);
-    };
-    let mut read = |offset, size| read(offset, size).map_err(drop);
-    let bytes = read(locator_offset, 20)?;
-    let bytes = bytes.as_ref();
-    if !bytes.starts_with(b"PK\x06\x07") {
-        return Ok(None);
-    }
-    let locator = parse_locator(bytes).map_err(drop)?;
-    let base = match disk_starts {
-        Some(starts) => *starts.get(locator.record_disk as usize).ok_or(())?,
-        None => 0,
-    };
-    locate_record_before(locator_offset, base, locator, read).map(Some)
-}
-
 pub(crate) fn locate_record_before<B: AsRef<[u8]>>(
     locator_offset: u64,
     base: u64,
     locator: Locator,
+    classic: &RelationDirectory,
     mut read: impl FnMut(u64, usize) -> Result<B, ()>,
-) -> Result<LocatedEndRecord, ()> {
+) -> Result<RelationDirectory, ()> {
     let declared = base.checked_add(locator.record_offset).ok_or(())?;
-    let check = |offset: u64, fixed: &[u8]| -> Result<Option<LocatedEndRecord>, ()> {
+    let check = |offset: u64, fixed: &[u8]| -> Result<Option<RelationDirectory>, ()> {
         if fixed.len() < 56 || !fixed.starts_with(b"PK\x06\x06") {
             return Ok(None);
         }
@@ -146,19 +88,15 @@ pub(crate) fn locate_record_before<B: AsRef<[u8]>>(
         // The extent proves this is the actual record, rather than a magic
         // string inside its extension. Reject invalid fields immediately;
         // a malformed directory declaration must not trigger a file scan.
-        let record = parse_record(fixed).ok_or(())?;
+        let (_, record) = parse_record(fixed, offset).ok_or(())?;
         if record.disk != locator.last_disk()
             || (locator.total_disks == 0 && !record.single_disk_at(locator.record_offset))
         {
             return Err(());
         }
-        Ok(Some(LocatedEndRecord {
-            offset,
-            record,
-            locator,
-        }))
+        Ok(Some(record))
     };
-    let fixed_start = locator_offset.checked_sub(56).filter(|&start| start != declared);
+    let fixed_start = locator_offset.checked_sub(56).filter(|&start| start >= base && start != declared);
     for offset in [Some(declared), fixed_start].into_iter().flatten() {
         if offset
             .checked_add(56)
@@ -168,6 +106,14 @@ pub(crate) fn locate_record_before<B: AsRef<[u8]>>(
                 return Ok(found);
             }
         }
+    }
+    // A shifted archive moves both disk-relative offsets by the same amount.
+    // A locator-like field inside a classic comment cannot justify a full
+    // reverse scan if even that relative geometry is contradictory.
+    if classic.cd_disk == locator.record_disk && !classic.needs_zip64()
+        && classic.offset.checked_add(classic.size) != Some(locator.record_offset)
+    {
+        return Err(());
     }
     // 55 bytes of overlap retain fixed headers crossing a window boundary.
     // Extension bytes are never allocated as one object or decoded.
@@ -196,14 +142,14 @@ pub(crate) struct CentralValues {
     pub disk: u64,
 }
 
-pub(super) fn local_sizes(compressed: u32, uncompressed: u32, extra: &[u8]) -> Option<(u64, u64)> {
-    let values = expand_entry_values(CentralValues {
-        compressed: compressed.into(),
-        uncompressed: uncompressed.into(),
+pub(crate) fn local_entry_values(header: &[u8], extra: &[u8]) -> Option<CentralValues> {
+    let header = header.first_chunk::<LOCAL_HEADER_LEN>()?;
+    expand_entry_values(CentralValues {
+        compressed: u32_le(header, 18).into(),
+        uncompressed: u32_le(header, 22).into(),
         local_offset: 0,
         disk: 0,
-    }, extra)?;
-    Some((values.compressed, values.uncompressed))
+    }, extra)
 }
 
 pub(crate) fn central_entry_values(header: &[u8], extra: &[u8]) -> Option<CentralValues> {

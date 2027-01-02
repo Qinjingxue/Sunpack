@@ -15,7 +15,7 @@ use crate::io::reader::PhysicalFileGeneration;
 use crate::pipeline::cleanup::{CleanupReceipt, CleanupSource};
 use crate::pipeline::{
     ArchiveGroup, ArchiveResult, Cancellation, Engine, Event, Failure, FailureKind, Mode, Observer, Origin, Outcome,
-    GeneratedSource, Request, InputFailure, StoredCheckpoints,
+    CandidateSet, GeneratedSource, Request, InputFailure, StoredCheckpoints,
 };
 use crate::postprocess::{watch_candidate_for_path, FileBaseline, WatchCandidateRow};
 use crate::scan::directory::{CatalogUpdate, GeneratedBaseline, NativeDirectoryScanOptions, NativeWatchCatalog, OutputOrigin, PathFilterScratch};
@@ -3008,13 +3008,11 @@ impl Scheduler {
         };
         let mut request = Request::with_config(
             Arc::from([root.path.clone()]), Mode::Scan, Arc::clone(&self.settings),
-            Arc::default(), job.cancel.clone(),
+            CandidateSet::for_watch(self.passwords.snapshot(), &root.path), job.cancel.clone(),
         );
         request.origin = Origin::Watch;
         request.recursive = root.recursive;
         request.deep = root.deep;
-        request.password_snapshot = Some(self.passwords.snapshot());
-        request.password_scope = Some(root.path);
         request.discovery_scope = Some(scope.clone());
         request.watch_catalog = Some(Arc::clone(&self.catalog));
         let index = Arc::clone(&self.dedup);
@@ -5543,14 +5541,13 @@ impl Scheduler {
         self.invalidate_recovery(std::iter::once(entry.path.as_str()))?;
         if self.journal.state().entry_by_key(&id).is_none() || self.defer_claimed_path(&id, false) { return Ok(()); }
         let policy = &self.roots[&root].0;
+        let password_scope = candidate_password_scope(self.journal.state(), &id, &entry.path, recovery.as_deref());
         let mut request = Request::with_config(
             Arc::from([PathBuf::from(&entry.path)]), Mode::Extract, Arc::clone(&self.settings),
-            Arc::default(), Cancellation::default(),
+            CandidateSet::for_watch(self.passwords.snapshot(), &password_scope), Cancellation::default(),
         );
         request.origin = Origin::Watch;
         request.deep = policy.deep;
-        request.password_snapshot = Some(self.passwords.snapshot());
-        request.password_scope = Some(candidate_password_scope(self.journal.state(), &id, &entry.path, recovery.as_deref()));
         request.discovery_scope = Some(scope);
         if catalog_visible { request.watch_catalog = Some(Arc::clone(&self.catalog)); }
         let engine = Arc::clone(&self.engine);
@@ -6354,11 +6351,13 @@ impl Scheduler {
         token[0] &= 0x7f;
         let batch_id: Arc<str> = super::hex(&token).into();
         let cancel = Cancellation::new();
+        let passwords = self.passwords.snapshot();
+        let password_signature = passwords.scope_signature(&password_scope);
         let mut request = Request::with_config(
             candidates.iter().map(|(_, input)| PathBuf::from(&input.candidate.path)).collect(),
             Mode::Extract,
             Arc::clone(&self.settings),
-            Arc::default(),
+            CandidateSet::for_watch(passwords, &password_scope),
             cancel.clone(),
         );
         request.origin = Origin::Watch;
@@ -6376,11 +6375,7 @@ impl Scheduler {
         request.max_depth = cli::depth(self.settings.recursive_extract).min(recovery.as_ref().and_then(|r| r.max_depth).unwrap_or(usize::MAX));
         request.start_depth = recovery.as_deref().map_or(1, Recovery::start_depth);
         request.deep = root.deep;
-        let passwords = self.passwords.snapshot();
-        let password_signature = passwords.scope_signature(&password_scope);
-        request.password_snapshot = Some(passwords);
         request.password_store = Some(Arc::clone(&self.passwords));
-        request.password_scope = Some(password_scope.clone());
         if let Some(recovery) = local_recovery {
             request.discovery_scope = Some(recovery.scope.clone());
         } else {

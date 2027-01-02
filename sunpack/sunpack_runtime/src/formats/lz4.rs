@@ -26,61 +26,15 @@ pub(crate) fn xxh32(bytes: &[u8]) -> u32 {
 pub(crate) fn skippable(magic: u32) -> bool {
     magic & 0xfffffff0 == 0x184d2a50
 }
-pub(crate) fn leading(bytes: &[u8]) -> bool {
-    bytes.starts_with(MAGIC)
-        || bytes
-            .get(..4)
-            .is_some_and(|p| skippable(u32::from_le_bytes(p.try_into().unwrap())))
+pub(crate) fn starts_with_skippable(bytes: &[u8]) -> bool {
+    bytes.first_chunk().is_some_and(|&m| skippable(u32::from_le_bytes(m)))
 }
 
-struct FirstFrame {
-    offset: u64,
-    probe_ambiguous_end: bool,
-}
-
-fn first_frame(
-    prefix: &[u8],
-    limit: u64,
-    mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
-) -> Result<Option<FirstFrame>, &'static str> {
-    // A maximal frame header and its first block word fit in 23 bytes.
-    // Reuse the filesystem's prefix unless a skippable frame jumps past it.
-    let mut window;
-    let mut head = &prefix[..limit.min(prefix.len() as u64) as usize];
-    let mut offset = 0;
-    loop {
-        let needed = (limit - offset).min(MAX_FRAME_HEADER as u64 + 4) as usize;
-        if head.len() < needed {
-            // Batch runs of short skippable headers as well as isolated ones.
-            let size = (limit - offset).min(4096) as usize;
-            window = read(offset, size).map_err(|_| "os_error")?;
-            head = &window;
-        }
-        let word = |at: usize| {
-            head.get(at..at + 4)
-                .map(|p| u32::from_le_bytes(p.try_into().unwrap()))
-                .ok_or("lz4_stream_truncated")
-        };
-        let magic = word(0)?;
-        if skippable(magic) {
-            let span = 8 + u64::from(word(4)?);
-            advance(&mut offset, span, limit)?;
-            head = usize::try_from(span)
-                .ok()
-                .and_then(|span| head.get(span..))
-                .unwrap_or_default();
-            continue;
-        }
-        if magic != 0x184d2204 {
-            return Ok(None);
-        }
-        let header = parse_header(head)?;
-        let block = word(header.len)?;
-        return Ok(header.block_span(block).ok().map(|span| FirstFrame {
-            offset,
-            probe_ambiguous_end: header.content_checksum && span >= SPARSE_READ_BYTES as u64,
-        }));
-    }
+fn probe_ambiguous_end(head: &[u8]) -> Option<bool> {
+    let header = parse_header(head).ok()?;
+    let block = u32::from_le_bytes(*head[header.len..].first_chunk()?);
+    let span = header.block_span(block).ok()?;
+    Some(header.content_checksum && span >= SPARSE_READ_BYTES as u64)
 }
 
 fn possible_frame_end(tail: &[u8]) -> bool {
@@ -105,13 +59,18 @@ pub(crate) fn standalone_truncated(
     size: u64,
     mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
 ) -> Option<bool> {
-    let first = first_frame(prefix, size, &mut read).ok()??;
+    let needed = size.min(MAX_FRAME_HEADER as u64 + 4) as usize;
+    let data;
+    let head = if let Some(head) = prefix.get(..needed) { head } else {
+        data = read(0, needed).ok()?;
+        &data
+    };
     // The last frame may include a content checksum. A possible end mark
     // leaves validation to the decoder, so normal complete inputs avoid
     // another traversal. The mark alone does not establish completeness.
     // The largest partial next header needs 18 bytes. Keep the short read for
     // dense first blocks, where an ambiguous ending can require many reads.
-    let tail_window = if first.probe_ambiguous_end {
+    let tail_window = if probe_ambiguous_end(head)? {
         MAX_FRAME_HEADER - 1
     } else {
         8
@@ -141,7 +100,7 @@ pub(crate) fn standalone_truncated(
         Ok(())
     };
     let mut input = StructureReader::new(size, prefix, &mut refill);
-    let index = inspect(&mut input, first.offset..first.offset, &mut |_| Ok(()));
+    let index = inspect(&mut input, 0..0, &mut |_| Ok(()));
     Some(matches!(index.error, "lz4_stream_truncated" | "lz4_header_truncated"))
 }
 

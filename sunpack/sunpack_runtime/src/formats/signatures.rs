@@ -48,7 +48,7 @@ macro_rules! signatures {
             pub(crate) const fn name(self) -> &'static str {
                 match self { $($( Self::$stream => $kind, )?)+ }
             }
-            pub(crate) fn root_readiness(self, prefix: &[u8], size: u64,
+            fn readiness(self, prefix: &[u8], size: u64,
                 read: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
             ) -> Option<StreamReadiness> {
                 match self { $($( Self::$stream => $root(prefix, size, read), )?)+ }
@@ -59,14 +59,13 @@ macro_rules! signatures {
             pub(crate) fn known_suffix(suffix: &str) -> bool {
                 false $($( || suffix.eq_ignore_ascii_case($kind) $(|| suffix.eq_ignore_ascii_case($alias))* )?)+
             }
-            pub(crate) fn from_header(head: &[u8]) -> Option<Self> {
+            fn from_header(head: &[u8], size: u64) -> Option<Self> {
                 // Gzip readiness also recognises a short or damaged fixed header.
                 if head.starts_with(&GZIP[..2]) { return Some(Self::Gzip); }
                 $($( if Self::$stream != Self::Tar && head.starts_with($magic) {
                     return Some(Self::$stream);
                 } )?)+
-                if super::lz4::leading(head) { return Some(Self::Lz4); }
-                (head.get(257..262) == Some(TAR_USTAR)).then_some(Self::Tar)
+                super::tar::possible_header(head, size).then_some(Self::Tar)
             }
         }
 
@@ -110,6 +109,50 @@ signatures! {
 }
 
 impl StreamFormat {
+    // LZ4 and Zstandard share all sixteen skippable magics. Only a data frame
+    // identifies the codec. Reuse the prefix/window at the end of the chain.
+    pub(crate) fn after_skippable<B: AsRef<[u8]>, T, R: FnMut(u64, usize) -> io::Result<B>>(
+        prefix: &[u8], size: u64, mut read: R, mut visit: impl FnMut(u64) -> ValidationResult<()>,
+        inspect: impl FnOnce(Self, u64, &[u8], R) -> ValidationResult<T>,
+    ) -> ValidationResult<T> {
+        let mut window;
+        let mut head = prefix;
+        let mut offset = 0;
+        loop {
+            let remaining = size - offset;
+            if head.len() < remaining.min(8) as usize {
+                window = read(offset, remaining.min(4096) as usize)?;
+                head = window.as_ref();
+            }
+            if super::lz4::starts_with_skippable(head) {
+                visit(offset)?;
+                let len = head.get(4..8).ok_or(stream::ValidationError::Invalid("skippable_header_truncated"))?;
+                let span = 8 + u64::from(u32::from_le_bytes(len.try_into().unwrap()));
+                if span > remaining { return Err(stream::ValidationError::Invalid("skippable_frame_truncated")); }
+                offset += span;
+                head = head.get(span as usize..).unwrap_or_default();
+                continue;
+            }
+            let kind = if head.starts_with(ZSTD) { Self::Zstd }
+                else if head.starts_with(super::lz4::MAGIC) { Self::Lz4 }
+                else { return Err(stream::ValidationError::Invalid("data_frame_missing")); };
+            return inspect(kind, offset, head, read);
+        }
+    }
+
+    pub(crate) fn root_readiness(
+        prefix: &[u8], size: u64,
+        read: impl FnMut(u64, usize) -> io::Result<Vec<u8>>,
+    ) -> Option<(Self, StreamReadiness)> {
+        if !super::lz4::starts_with_skippable(prefix) {
+            let kind = Self::from_header(prefix, size)?;
+            return kind.readiness(prefix, size, read).map(|state| (kind, state));
+        }
+        Self::after_skippable(prefix, size, read, |_| Ok(()), |kind, start, head, mut read| {
+            Ok(kind.readiness(head, size - start, |at, n| read(start + at, n)).map(|state| (kind, state)))
+        }).ok()?
+    }
+
     pub(crate) fn uses_external_end(self) -> bool { self == Self::Enc }
     pub(crate) fn can_require_password(self) -> bool { self == Self::Enc }
 }
