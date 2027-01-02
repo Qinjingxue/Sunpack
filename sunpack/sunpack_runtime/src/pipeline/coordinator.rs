@@ -1495,7 +1495,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
         }.await;
         let publication = self.observer.outputs_finished(|| {
             self.output_names.registry.lock().unwrap().owners
-                .get(&self.output_names.owner).into_iter().flatten().map(ToString::to_string).collect()
+                .get(&self.output_names.owner).into_iter().flatten().cloned().collect()
         });
         rollback?;
         publication?;
@@ -2106,7 +2106,6 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                 let mut replacement_rows = None;
                 let mut volume_receipt = completed_family.is_some() && this.ordinary_volume_plan(&task);
                 let mut physical_sources = task.owned_paths;
-                drop(task.primary);
                 let mut superseded_candidates = HashSet::new();
                 let source = task.source;
                 let mut slots = planned_slots.into_iter();
@@ -4207,7 +4206,7 @@ fn receipt(input: &ArchiveInput, source: DiscoverySource, depth: usize) -> Archi
         retained: false,
         recovered_complete_files: 0,
 
-        scan_layout: super::ScanLayout::default(),
+        scan_layout: None,
     };
     record_selected_layout(input, &mut result);
     dedup_paths(&mut result.source_paths);
@@ -4792,7 +4791,7 @@ fn dedup_resolved_plans(tasks: &mut Vec<Task>) -> HashMap<String, Arc<str>> {
     drop(plans);
     let mut keep = keep.into_iter();
     tasks.retain_mut(|task| {
-        task.inputs.retain(|_| keep.next().unwrap());
+        task.retain_inputs(|_| keep.next().unwrap());
         !task.inputs.is_empty()
     });
     paths
@@ -4989,13 +4988,13 @@ impl RequestClaim {
                 if let Some(identity) = input.object {
                     *self.objects.entry(identity).or_default() += 1;
                 }
-                entry.insert(ClaimPath { path: input.path, watch_aliases: BTreeMap::new(), object: input.object });
+                entry.insert(ClaimPath { path: input.path, watch_aliases: None, object: input.object });
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 if self.origin == Origin::Watch && entry.get().path != input.path {
                     let spelling = path_key(&input.path.to_string_lossy());
                     if spelling != path_key(&entry.get().path.to_string_lossy()) {
-                        entry.get_mut().watch_aliases.insert(spelling, input.path);
+                        entry.get_mut().watch_aliases.get_or_insert_default().insert(spelling, input.path);
                     }
                 }
             }
@@ -5042,7 +5041,8 @@ impl RequestClaim {
 
 struct ClaimPath {
     path: PathBuf,
-    watch_aliases: BTreeMap<String, PathBuf>,
+    // Only Watch selections with multiple spellings need an alias tree.
+    watch_aliases: Option<Box<BTreeMap<String, PathBuf>>>,
     object: Option<crate::filesystem::ObjectId>,
 }
 
@@ -5125,12 +5125,15 @@ impl Engine {
                 // A canonical name may retire before its selected aliases.
                 // Visit only this claim, never the rest of the Watch batch.
                 let Some(input) = claim.paths.get_mut(key) else { continue };
-                if input.watch_aliases.remove(path).is_some() { continue; }
-                if path_key(&input.path.to_string_lossy()) != *path { continue; }
-                if let Some((_, next)) = input.watch_aliases.pop_first() {
-                    input.path = next;
+                if let Some(aliases) = &mut input.watch_aliases {
+                    if aliases.remove(path).is_none() {
+                        if path_key(&input.path.to_string_lossy()) != *path { continue; }
+                        input.path = aliases.pop_first().expect("multiple selected spellings").1;
+                    }
+                    if aliases.is_empty() { input.watch_aliases = None; }
                     continue;
                 }
+                if path_key(&input.path.to_string_lossy()) != *path { continue; }
             }
             let Some(input) = claim.paths.remove(key) else { continue };
             changed = true;

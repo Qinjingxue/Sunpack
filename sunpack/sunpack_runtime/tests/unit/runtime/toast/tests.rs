@@ -511,6 +511,23 @@ fn batched_top_level_tasks_keep_independent_completion_and_reports() {
     let summary = Summary::for_result(&Ok(outcome), false, false, true, &|_| None, None);
     assert_eq!((summary.succeeded, summary.failed), (2, 0));
 
+    // A nested worker can be the only visible one. By request failure its
+    // directory may have moved and no longer resolve to the original root.
+    let isolated = publisher.register(Arc::from("32"), Language::En);
+    isolated.event(queued(1, "old.002", None, 0));
+    isolated.event(Event::Replanned { id: 1, path: "main.001".into() });
+    for id in [2, 3] {
+        isolated.event(queued(id, &format!("gone/{id}.zip"), Some(1), id as usize));
+        progress(&isolated, id, 1, 2);
+        isolated.task_finished(id);
+    }
+    isolated.finish(&Err(io::Error::other("failed after flatten")), false, false, |path| {
+        assert_eq!(path, Path::new("main.001"));
+        None
+    });
+    finish_debounce(&publisher);
+    assert_eq!(take_completed(&publisher).summary.failed, 1);
+
     // Cancellation can precede receipts or Working events entirely.
     let activity = publisher.register(Arc::from("31"), Language::En);
     activity.event(queued(1, "a.zip", None, 0));

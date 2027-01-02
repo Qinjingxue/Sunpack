@@ -36,7 +36,7 @@ pub(super) struct LogicalInput {
 pub(super) struct Task {
     pub inputs: Vec<LogicalInput>,
     // Physical ownership is independent of logical execution order.
-    pub primary: Option<Box<ArchiveInput>>,
+    pub primary: usize,
     pub owned_paths: Vec<String>,
     pub source: DiscoverySource,
     pub context: Option<TaskContext>,
@@ -61,7 +61,7 @@ impl Task {
                 password: None,
                 failure,
             }],
-            primary: None,
+            primary: 0,
             owned_paths,
             source,
             context: None,
@@ -76,7 +76,21 @@ impl Task {
     }
 
     pub(super) fn entry(&self) -> &ArchiveInput {
-        self.primary.as_deref().unwrap_or(&self.inputs[0].input)
+        &self.inputs[self.primary].input
+    }
+
+    pub(super) fn retain_inputs(&mut self, mut keep: impl FnMut(&LogicalInput) -> bool) {
+        let mut retained = 0;
+        let mut position = 0;
+        self.inputs.retain(|input| {
+            let keep = keep(input);
+            if position == self.primary {
+                self.primary = if keep { retained } else { 0 };
+            }
+            position += 1;
+            retained += usize::from(keep);
+            keep
+        });
     }
 
     pub(super) fn visit_inputs<T>(&self, visit: impl FnOnce(&Path, &[&ArchiveInput]) -> T) -> T {
@@ -194,17 +208,6 @@ fn input_head_key(input: &ArchiveInput) -> InputHeadKey {
     (path_key(&input.entry_path), head.map_or(0, |e| e.start), head.and_then(|e| e.view.clone()))
 }
 
-fn scope_view(
-    snapshot: &NativeDirectorySnapshot,
-    scope: &NativeDiscoveryScope,
-) -> NativeDirectorySnapshot {
-    let mut key = String::new();
-    snapshot.view(snapshot.rows().filter(|&row| {
-        path_key_into(&snapshot.table.paths[row], &mut key);
-        scope.contains_key(&key)
-    }).collect())
-}
-
 struct ScopeDiscovery {
     table: NativeCandidateTable,
     passwords: VerifiedPasswords,
@@ -214,6 +217,47 @@ struct ScopeDiscovery {
 }
 
 type ScopedTargets = (usize, NativeDiscoveryScope, Option<(String, FileTargets)>);
+type ScopeViews = (NativeDirectorySnapshot, NativeDirectorySnapshot);
+
+// A shared walk has one unrestricted recursive scope per selected root. Route
+// each row to its selected ancestors once, preserving table order in both views.
+fn scope_views(
+    group: &[ScopedTargets], root: &str, root_views: ScopeViews,
+) -> Vec<ScopeViews> {
+    let mut children = HashMap::new();
+    for (_, scope, _) in group {
+        if scope.key() != root {
+            debug_assert!(scope.max_depth.is_none() && !scope.has_exclusions());
+            children.insert(scope.key(), (Vec::new(), Vec::new()));
+        }
+    }
+    if children.is_empty() { return vec![root_views; group.len()]; }
+    let (filtered, raw) = &root_views;
+    debug_assert!(Arc::ptr_eq(&filtered.table, &raw.table));
+    let unfiltered = filtered.same_view(raw);
+    let mut selected = filtered.rows().peekable();
+    let mut key = String::new();
+    for row in raw.rows() {
+        let include = !unfiltered && selected.next_if_eq(&row).is_some();
+        path_key_into(&raw.table.paths[row], &mut key);
+        for ancestor in path_ancestors(&key).take_while(|path| path.len() > root.len()) {
+            if let Some((matches, all)) = children.get_mut(ancestor) {
+                all.push(row);
+                if include { matches.push(row); }
+            }
+        }
+    }
+    let views: HashMap<_, _> = children.into_iter().map(|(key, (matches, all))| {
+        let child = raw.view(all);
+        let visible = if unfiltered || matches.len() == child.rows().len() {
+            child.clone()
+        } else {
+            raw.view(matches)
+        };
+        (key, (visible, child))
+    }).collect();
+    group.iter().map(|(_, scope, _)| views.get(scope.key()).unwrap_or(&root_views).clone()).collect()
+}
 
 fn build_scope_group(
     group: Vec<ScopedTargets>, shared_roots: &HashMap<String, String>,
@@ -225,21 +269,21 @@ fn build_scope_group(
         request.cancel.check_io()?;
         let shared = group.first().and_then(|(_, scope, selected)| {
             let root = NativeDiscoveryScope::new(shared_roots.get(scope.key())?.clone(), None, Vec::new());
-            Some(options.scan_scope(&root, None, selected.is_none()).map(|(filtered, raw)| (root, filtered, raw)))
+            Some(options.scan_scope(&root, None, selected.is_none()).map(|views| scope_views(&group, root.key(), views)))
         }).transpose()?;
-        let build = |(position, scope, selected)| request.cancel.run(|| {
+        let build = |(index, (position, scope, selected))| request.cancel.run(|| {
             build_scope(scope, selected, options, request, candidates,
-                shared.as_ref().map(|(root, filtered, raw)| (root, filtered, raw)), retain_task_context)
+                shared.as_ref().map(|views| &views[index]), retain_task_context)
                 .map(|built| (position, built))
         });
         let mut completed: Vec<_> = if group.len() <= 1 {
-            group.into_iter().map(build).collect::<io::Result<_>>()?
+            group.into_iter().enumerate().map(build).collect::<io::Result<_>>()?
         } else {
             // Keep the original scoped order, including which error wins.
-            group.into_par_iter().map(build).collect::<Vec<_>>().into_iter().collect::<io::Result<_>>()?
+            group.into_par_iter().enumerate().map(build).collect::<Vec<_>>().into_iter().collect::<io::Result<_>>()?
         };
-        if let (Some((_, last)), Some((_, filtered, _))) = (completed.last_mut(), shared) {
-            last.scan_errors.extend(filtered.scan_errors());
+        if let (Some((_, last)), Some(views)) = (completed.last_mut(), shared) {
+            last.scan_errors = views[0].0.scan_errors();
         }
         Ok(completed)
     })
@@ -248,7 +292,7 @@ fn build_scope_group(
 fn build_scope(
     scope: NativeDiscoveryScope, selected: Option<(String, FileTargets)>,
     options: &NativeDirectoryScanOptions, request: &Request, candidates: &CandidateSet,
-    shared: Option<(&NativeDiscoveryScope, &NativeDirectorySnapshot, &NativeDirectorySnapshot)>,
+    shared: Option<&ScopeViews>,
     retain_task_context: bool,
 ) -> io::Result<ScopeDiscovery> {
     request.cancel.check_io()?;
@@ -261,8 +305,7 @@ fn build_scope(
         (Some((_, targets)), None) if request.origin == Origin::Watch =>
             options.scan_scope(&scope, Some(&|key| targets.contains_key(key)), false)?,
         _ => match shared {
-            Some((root, filtered, raw)) if scope.key() == root.key() => (filtered.clone(), raw.clone()),
-            Some((_, filtered, raw)) => (scope_view(filtered, &scope), scope_view(raw, &scope)),
+            Some(views) => views.clone(),
             None => options.scan_scope(&scope, None, selected.is_none())?,
         },
     };
@@ -886,7 +929,7 @@ pub(super) fn retry_volume(
                     task.owned_paths.retain(|p| paths.contains(&path_key(p)));
                     task.inputs.clear();
                     task.inputs.push(selected);
-                    task.primary = None;
+                    task.primary = 0;
                     task.source = DiscoverySource::Relations;
                 }
                 return Ok(replacement(task));
@@ -1481,6 +1524,7 @@ fn project_segments(
         return Ok(None);
     }
     task.source = DiscoverySource::Embedded;
+    task.primary = 0;
     task.inputs = inputs;
     Ok(Some(task))
 }
@@ -1520,16 +1564,23 @@ fn merge_duplicate(previous: &mut LogicalInput, next: &mut LogicalInput) {
     if previous.password.is_none() { previous.password = next.password.take(); }
 }
 
-fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
+fn dedup_shared_inputs(task: &mut Task) {
+    let inputs = &mut task.inputs;
     let mapped = inputs.iter().any(|logical| logical.input.physical_extents().any(|e| e.view.is_some()));
     if !mapped {
+        let primary = task.primary;
+        let mut next_index = 0;
         inputs.dedup_by(|next, previous| {
+            next_index += 1;
             let left = &next.input;
             let right = &previous.input;
             let same = left.mode == right.mode && left.format_hint == right.format_hint
                 && left.parts == right.parts && left.volume_attempts == right.volume_attempts
                 && (left.entry_path == right.entry_path || path_key(&left.entry_path) == path_key(&right.entry_path));
-            if same { merge_duplicate(previous, next); }
+            if same {
+                merge_duplicate(previous, next);
+                if next_index <= primary { task.primary -= 1; }
+            }
             same
         });
         // Sorting groups equal paths and starts, but distinct ends or volume
@@ -1558,12 +1609,13 @@ fn dedup_shared_inputs(inputs: &mut Vec<LogicalInput>) {
     }
     drop(seen);
     for &(first, index) in &duplicates {
+        if task.primary == index { task.primary = first; }
         let (before, after) = inputs.split_at_mut(index);
         merge_duplicate(&mut before[first], &mut after[0]);
     }
     let mut remove = duplicates.into_iter().map(|(_, index)| index).peekable();
     let mut positions = 0..;
-    inputs.retain(|_| remove.next_if_eq(&positions.next().unwrap()).is_none());
+    task.retain_inputs(|_| remove.next_if_eq(&positions.next().unwrap()).is_none());
 }
 
 fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String>) {
@@ -1610,14 +1662,11 @@ fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String
         let combined = &mut previous[*first];
         let task = &mut current[0];
         if task.source == DiscoverySource::Relations && combined.source != DiscoverySource::Relations {
-            combined.primary = Some(task.primary.take().unwrap_or_else(|| Box::new(task.entry().clone())));
+            combined.primary = combined.inputs.len() + task.primary;
             combined.source = DiscoverySource::Relations;
-        } else if combined.primary.is_none() {
-            combined.primary = Some(Box::new(combined.entry().clone()));
         }
         combined.inputs.extend(std::mem::take(&mut task.inputs));
         combined.owned_paths.extend(std::mem::take(&mut task.owned_paths));
-        task.primary = None;
         task.context = None;
     }
     for (root, group) in groups.iter().enumerate() {
@@ -1632,6 +1681,10 @@ fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String
             blocked_paths.remove(&key);
             seen.insert(key)
         });
+        // Sorting moves the Strings, leaving each nonempty path's allocation
+        // in place. Track the exact owner even when several views tie on path
+        // and offset, without copying an entire volume plan.
+        let primary = task.entry().entry_path.as_ptr();
         task.inputs.sort_by_cached_key(|logical| {
             (
                 path_key(&logical.input.entry_path),
@@ -1642,11 +1695,10 @@ fn merge_shared_inputs(tasks: &mut Vec<Task>, blocked_paths: &mut HashSet<String
                     .map_or(0, |extent| extent.start),
             )
         });
-        dedup_shared_inputs(&mut task.inputs);
-        if task.primary.is_some() && task.inputs.len() > 1 {
+        task.primary = task.inputs.iter().position(|row| row.input.entry_path.as_ptr() == primary).unwrap();
+        dedup_shared_inputs(task);
+        if task.inputs.len() > 1 {
             task.source = DiscoverySource::Embedded;
-        } else if task.inputs.len() == 1 {
-            task.primary = None;
         }
     }
     let mut groups = groups.into_iter();

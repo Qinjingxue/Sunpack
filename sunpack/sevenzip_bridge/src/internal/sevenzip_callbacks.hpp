@@ -1061,21 +1061,19 @@ namespace sunpack::sevenzip
             item.expected_size = expected_size;
             item.has_expected_size = has_expected_size;
             item.password_proof = password_proof;
-            // Even a failed entry must shadow an earlier hard-link target of
-            // the same name. Drop the original once the output path can stand in.
-            const bool track_name = supports_hard_links_ && !is_dir;
-            if (track_name) original_names_.emplace_back(current_trace_index_, std::move(name));
-            const auto &member_name = track_name ? original_names_.back().second : name;
-
             // Like 7z's normal x mode, ignore entries denoting the output root.
-            if (is_dir && (member_name == L"." || member_name == L"./" || member_name == L".\\"))
+            if (is_dir && (name == L"." || name == L"./" || name == L".\\"))
             {
                 return emit("item_start");
             }
 
-            // Only hard-link capable handlers still need the original name.
-            auto safe_path = safe_relative_item_path(track_name ? std::filesystem::path(member_name)
-                                                               : std::filesystem::path(std::move(name)));
+            // Even a failed entry must shadow an earlier hard-link target of
+            // the same name. Reuse the stored path for validation so handlers
+            // supporting hard links don't copy every member name.
+            const bool track_name = supports_hard_links_ && !is_dir;
+            if (track_name) original_names_.emplace_back(current_trace_index_, std::move(name));
+            auto safe_path = track_name ? safe_relative_item_path(original_names_.back().second)
+                                        : safe_relative_item_path(std::filesystem::path(std::move(name)));
 
             if (!safe_path.has_value())
             {
@@ -1142,10 +1140,13 @@ namespace sunpack::sevenzip
                     if (directory_ready)
                     {
                         item.output_path = relative.generic_wstring();
-                        if (track_name && std::equal(member_name.begin(), member_name.end(),
+                        if (track_name) {
+                            const auto &member_name = original_names_.back().second.native();
+                            if (std::equal(member_name.begin(), member_name.end(),
                                 item.output_path.begin(), item.output_path.end(),
                                 [](wchar_t a, wchar_t b) { return a == b || (a == L'\\' && b == L'/'); }))
-                            original_names_.pop_back();
+                                original_names_.pop_back();
+                        }
                     }
                 }
 
@@ -1329,14 +1330,14 @@ namespace sunpack::sevenzip
             unsigned char state = 0;
         };
 
-        static std::wstring archive_path_key(const std::wstring &name)
+        static std::wstring archive_path_key(const std::filesystem::path &name)
         {
             // Archive identity is case sensitive; Windows output collisions
             // have already been resolved by OutputPathAllocator.
-            return std::filesystem::path(name).lexically_normal().generic_wstring();
+            return name.lexically_normal().generic_wstring();
         }
 
-        HRESULT defer_hard_link(std::wstring target)
+        HRESULT defer_hard_link(std::filesystem::path target)
         {
             if (!safe_relative_item_path(target))
             {
@@ -1861,7 +1862,7 @@ namespace sunpack::sevenzip
 
         ExtractOutputTrace &output_trace_;
         std::vector<HardLink> hard_links_;
-        std::vector<std::pair<std::size_t, std::wstring>> original_names_;
+        std::vector<std::pair<std::size_t, std::filesystem::path>> original_names_;
         bool supports_hard_links_ = false;
 
         std::shared_ptr<AsyncFileWriter> async_writer_;

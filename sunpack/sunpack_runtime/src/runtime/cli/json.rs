@@ -168,16 +168,18 @@ struct ScanItem<'a> {
 impl Serialize for ScanItem<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let entry = self.entry;
-        let (show_parts, completeness) = entry.scan_layout.volumes(entry);
+        let plain = crate::pipeline::ScanLayout::default();
+        let layout = entry.scan_layout.as_deref().unwrap_or(&plain);
+        let (show_parts, completeness) = layout.volumes(entry);
         let mut item = serializer.serialize_map(None)?;
-        if !entry.scan_layout.views.is_empty() {item.serialize_entry("views",&entry.scan_layout.views)?;}
+        if !layout.views.is_empty() { item.serialize_entry("views", &layout.views)?; }
         if show_parts {
             item.serialize_entry("all_parts", &entry.source_paths)?;
         }
         if self.verbose {
             item.serialize_entry("discovery_source", &entry.discovery_source)?;
         }
-        if entry.scan_layout.range {
+        if layout.range {
             item.serialize_entry("end_offset", &entry.end_offset)?;
         }
         if let Some(failure) = &entry.failure {
@@ -188,19 +190,19 @@ impl Serialize for ScanItem<'_> {
             item.serialize_entry("format", &entry.format)?;
         }
         item.serialize_entry("input_id", &crate::io::archive_state::logical_input_id(
-            self.key, &entry.format, entry.offset, entry.scan_layout.head_view.as_ref(),
-            entry.scan_layout.zip_directory_id.as_deref(),
-            entry.end_offset.filter(|_| entry.scan_layout.distinguish_end),
+            self.key, &entry.format, entry.offset, layout.head_view.as_ref(),
+            layout.zip_directory_id.as_deref(),
+            entry.end_offset.filter(|_| layout.distinguish_end),
         ))?;
         item.serialize_entry("main_path", &entry.path)?;
-        if entry.scan_layout.range {
+        if layout.range {
             item.serialize_entry("offset", &entry.offset)?;
         }
         if entry.encrypted == Some(true) || entry.password.is_some() || password_failure(entry) {
             item.serialize_entry("password_used", &entry.password)?;
         }
         if let Some(plan) = entry.volume_attempts.as_deref() {
-            if entry.scan_layout.views.is_empty() {
+            if layout.views.is_empty() {
                 item.serialize_entry("volume_attempts", plan)?;
             } else {
                 item.serialize_entry("volume_attempts", &crate::io::archive_state::AttemptReport(plan))?;

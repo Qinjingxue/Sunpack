@@ -412,7 +412,7 @@ pub enum CleanupStatus {
 
 #[derive(Debug, Default)]
 pub struct ArchiveResult {
-    pub(crate) scan_layout: ScanLayout,
+    pub(crate) scan_layout: Option<Box<ScanLayout>>,
     pub path: PathBuf,
     pub format: String,
     pub output: Option<PathBuf>,
@@ -433,11 +433,11 @@ pub struct ArchiveResult {
     pub recovered_complete_files: u64,
 }
 
-/// Sparse presentation facts retained while the canonical input is available.
-/// Extraction diagnostics keep their original completeness independently.
-#[derive(Debug, Default, Clone)]
+/// Scan-only presentation facts and the logical identity used by mapped Watch.
+/// In Watch, presence itself distinguishes a view-aware observation, even
+/// when its head was read without a transform.
+#[derive(Debug, Default)]
 pub(crate) struct ScanLayout {
-    pub(crate) observed: bool,
     pub(crate) views: Box<[crate::io::archive_state::ViewReport]>,
     pub(crate) zip_directory_id: Option<Arc<str>>,
     pub(crate) head_view: Option<crate::io::archive_state::ViewReport>,
@@ -447,12 +447,11 @@ pub(crate) struct ScanLayout {
 }
 
 impl ScanLayout {
-    pub(crate) fn from_input(input: &crate::io::archive_state::ArchiveInput, mode: Mode) -> Self {
+    pub(crate) fn from_input(input: &crate::io::archive_state::ArchiveInput, mode: Mode) -> Option<Box<Self>> {
         use crate::io::archive_state::{AnalysisOrigin, OpenMode};
         let extent = input.physical_extents().next();
         let scan = mode == Mode::Scan;
-        Self {
-            observed: true,
+        let layout = Self {
             views: if scan { input.view_tags().into() } else { Box::default() },
             zip_directory_id: input.analysis.zip_directory_id.clone(),
             head_view: extent.and_then(|e| e.view.as_deref()).map(Into::into),
@@ -461,7 +460,13 @@ impl ScanLayout {
                 || if let Some(view)=&extent.view { extent.end.is_some_and(|end|end < view.len()) }
                 else {input.mode == OpenMode::FileRange || extent.end.is_some() && input.analysis.origin == AnalysisOrigin::Embedded}),
             volumes: scan && (!input.volume_style.is_empty() || input.mode.structured()),
+        };
+        if scan && !layout.range && !layout.volumes && !layout.distinguish_end
+            && layout.views.is_empty() && layout.head_view.is_none() && layout.zip_directory_id.is_none()
+        {
+            return None;
         }
+        Some(Box::new(layout))
     }
 
     pub(crate) fn volumes(&self, result: &ArchiveResult) -> (bool, Option<&'static str>) {
@@ -810,9 +815,9 @@ pub(crate) trait Observer: Send + Sync {
         std::future::ready(Ok(()))
     }
 
-    /// All request writers and rollback have joined. Paths are existing output
-    /// reservations; observers may publish their final inventory before release.
-    fn outputs_finished(&self, _paths: impl FnOnce() -> Vec<String>) -> io::Result<()> { Ok(()) }
+    /// All request writers and rollback have joined. The physical keys are
+    /// already normalized and remain reserved until publication finishes.
+    fn outputs_finished(&self, _keys: impl FnOnce() -> Vec<Arc<str>>) -> io::Result<()> { Ok(()) }
 
     fn discard_output(&self, _archive: &Path, _sources: &[PathBuf], _output: &Path) -> io::Result<()> {
         Ok(())

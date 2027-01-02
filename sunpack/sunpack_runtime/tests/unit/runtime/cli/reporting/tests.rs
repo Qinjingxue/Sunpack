@@ -3,8 +3,14 @@ use crate::pipeline::{Cancellation, Origin, Scheduler};
 use std::sync::mpsc;
 
 #[test]
-fn replan_discards_pending_old_attempt_but_keeps_registration_and_new_progress() {
+fn reports_release_burst_storage_and_keep_only_current_progress_after_replan() {
     let reports = Reports::default();
+    for id in 0..512 {
+        reports.notify(Event::Working { id });
+    }
+    assert_eq!(reports.take_events().len(), 512);
+    assert!(reports.state.lock().unwrap().events.capacity() <= 256);
+
     reports.notify(Event::Queued { id: 7, parent: None, path: "old.002".into(), segment: None });
     reports.notify(Event::Working { id: 7 });
     reports.notify(Event::Progress { id: 7, completed_bytes: 9, total_bytes: 10 });
@@ -36,14 +42,4 @@ fn shared_progress_service_coalesces_events_and_wakes_without_a_private_thread()
     reports.close();
     output.join().unwrap();
     assert!(received.try_recv().is_err());
-}
-
-#[test]
-fn draining_a_burst_releases_the_large_buffer_before_the_next_update() {
-    let reports = Reports::default();
-    for id in 0..4_096 {
-        reports.notify(Event::Working { id });
-    }
-    assert_eq!(reports.take_events().len(), 4_096);
-    assert!(reports.state.lock().unwrap().events.capacity() < 1_024);
 }

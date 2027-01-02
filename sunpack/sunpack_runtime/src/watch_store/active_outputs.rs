@@ -121,16 +121,18 @@ pub(crate) fn owned_roots(state: &OutputReservations, under: &str) -> Vec<String
         }).collect()
 }
 
-pub(crate) fn records(state: &OutputReservations, paths: &[impl AsRef<Path>]) -> (ReservationMap, Arc<OutputRoots>) {
+pub(crate) fn keys(paths: impl Iterator<Item = impl AsRef<Path>>) -> Vec<String> {
     // Registration stores output_path_aliases, whose keys omit the verbatim prefix.
-    let keys: Vec<_> = paths.iter().map(|path| {
-        crate::path_keys::normalize_windows_extended_prefix(watch_path_key(path))
-    }).collect();
+    paths.map(|path| crate::path_keys::normalize_windows_extended_prefix(watch_path_key(&path))).collect()
+}
+
+pub(crate) fn records(state: &OutputReservations, keys: impl IntoIterator<Item = impl AsRef<str>>) -> (ReservationMap, Arc<OutputRoots>) {
     let data = state.lock().unwrap_or_else(|e| e.into_inner());
     let mut records = ReservationMap::new();
     for key in keys {
-        if records.contains_key(key.as_str()) { continue; }
-        if let Some(record) = data.records.get(key.as_str()) {
+        let key = key.as_ref();
+        if records.contains_key(key) { continue; }
+        if let Some(record) = data.records.get(key) {
             for alias in &record.aliases {
                 if data.records.get(&alias.key).is_some_and(|value| Arc::ptr_eq(value, record)) {
                     records.insert(Arc::clone(&alias.key), Arc::clone(record));
@@ -141,11 +143,28 @@ pub(crate) fn records(state: &OutputReservations, paths: &[impl AsRef<Path>]) ->
     (records, Arc::clone(&data.roots))
 }
 
+impl OutputIndex {
+    fn release_alias(&mut self, key: &Arc<str>, record: &Arc<OutputReservation>) {
+        if self.records.get(key).is_some_and(|value| Arc::ptr_eq(value, record)) {
+            self.records.remove(key);
+        }
+    }
+}
+
 pub(crate) fn release(state: &OutputReservations, records: &ReservationMap) {
     let mut data = state.lock().unwrap_or_else(|e| e.into_inner());
-    for (key, record) in records {
-        if data.records.get(key).is_some_and(|value| Arc::ptr_eq(value, record)) {
-            data.records.remove(key);
+    for (key, record) in records { data.release_alias(key, record); }
+}
+
+// The caller excludes Watch attachment. Without a catalog there is no I/O
+// between lookup and release, so no snapshot of the reservation tree is needed.
+pub(crate) fn release_unobserved(state: &OutputReservations, keys: &[Arc<str>]) {
+    let mut data = state.lock().unwrap_or_else(|e| e.into_inner());
+    for key in keys {
+        if let Some(record) = data.records.remove(key) {
+            for alias in &record.aliases {
+                if alias.key != *key { data.release_alias(&alias.key, &record); }
+            }
         }
     }
 }

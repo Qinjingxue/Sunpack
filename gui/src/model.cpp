@@ -462,14 +462,9 @@ PasswordSaveSnapshot save_password(const fs::path& dir,const PasswordEdit& edit,
     auto& records=saved.document.at("passwords");
     const auto count=records.size();
     constexpr size_t none=size_t(-1);
-    struct Scope { const Json* path; size_t row; };
-    struct Group {
-        std::vector<size_t> rows;
-        std::map<std::wstring,Scope> scopes;
-    };
     // Keys borrow the immutable edit. The first pasted line replaces the
     // edited row and all following lines append to this same transaction.
-    std::unordered_map<std::string_view,Group> groups;
+    std::unordered_map<std::string_view,std::vector<size_t>> groups;
     size_t edited=none;
     Json remaining;
     if(!edit.original.is_null()) {
@@ -523,22 +518,33 @@ PasswordSaveSnapshot save_password(const fs::path& dir,const PasswordEdit& edit,
     for(size_t i=0;i<records.size();++i) {
         if(records[i].is_null()) { discard(i); continue; }
         auto found=groups.find(records[i]["value"].get_ref<const std::string&>());
-        if(found==groups.end()) continue;
-        auto& group=found->second;
-        group.rows.push_back(i);
-        const auto claim=[&](std::wstring key,const Json* path) {
-            auto entry=group.scopes.try_emplace(std::move(key),Scope{path,i}).first;
-            if(priority(i)<priority(entry->second.row)) entry->second={path,i};
-        };
-        if(!records[i].contains("scopes")) claim({},nullptr);
-        else for(const auto& path:records[i]["scopes"]) claim(scope_key(wide(path.get_ref<const std::string&>())),&path);
+        if(found!=groups.end()) found->second.push_back(i);
     }
-    for(auto& [value,group]:groups) {
+    for(auto& [value,rows]:groups) {
+        const bool original=edited!=none && value==edit.original.at("value").get_ref<const std::string&>();
+        // A new, unique pasted line already has its final record. A previous
+        // value may still need a rebase receipt even if it was pasted again.
+        if(!original && rows.size()==1 && rows.front()>=existing_count) {
+            if(rows.front()==target) saved.record=records[target];
+            continue;
+        }
+        // Only this value's owners compete. Release their normalized paths
+        // before processing the next value in a large paste.
+        struct Scope { const Json* path; size_t row; };
+        std::map<std::wstring,Scope> scopes;
+        for(auto i:rows) {
+            const auto claim=[&](std::wstring key,const Json* path) {
+                auto entry=scopes.try_emplace(std::move(key),Scope{path,i}).first;
+                if(priority(i)<priority(entry->second.row)) entry->second={path,i};
+            };
+            if(!records[i].contains("scopes")) claim({},nullptr);
+            else for(const auto& path:records[i]["scopes"]) claim(scope_key(wide(path.get_ref<const std::string&>())),&path);
+        }
         std::array<Json,4> merged,previous;
         std::array<size_t,4> canonical;
         canonical.fill(none);
         size_t saved_part=none;
-        for(const auto& [key,scope]:group.scopes) {
+        for(const auto& [key,scope]:scopes) {
             const auto partition=password_partition(records[scope.row]);
             auto& row=canonical[partition];
             auto& record=merged[partition];
@@ -550,11 +556,11 @@ PasswordSaveSnapshot save_password(const fs::path& dir,const PasswordEdit& edit,
             if(scope.path) record["scopes"].push_back(*scope.path);
             if(scope.row==target) saved_part=partition;
         }
-        if(edited!=none && value==edit.original.at("value").get_ref<const std::string&>()) {
+        if(original) {
             const auto partition=password_partition(edit.original);
             if(edit.original!=merged[partition]) previous[partition].push_back(edit.original);
         }
-        for(auto row:group.rows) {
+        for(auto row:rows) {
             const auto partition=password_partition(records[row]);
             if(row<count && row!=edited && records[row]!=merged[partition])
                 previous[partition].push_back(std::move(records[row]));
@@ -570,6 +576,7 @@ PasswordSaveSnapshot save_password(const fs::path& dir,const PasswordEdit& edit,
             if(canonical[part]!=none) records[canonical[part]]=std::move(merged[part]);
         }
     }
+    decltype(groups)().swap(groups);
     if(!removed.empty()) {
         size_t out=0;
         for(size_t i=0;i<records.size();++i) if(!removed[i]) {

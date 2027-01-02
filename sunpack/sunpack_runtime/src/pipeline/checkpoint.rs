@@ -684,7 +684,7 @@ impl InputCheckpoint {
                 .as_ref()
                 .map_or(0, |receipt| receipt.complete_files),
 
-            scan_layout: super::ScanLayout::default(),
+            scan_layout: None,
         }
     }
 }

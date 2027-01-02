@@ -267,10 +267,9 @@ fn cpp_query_recovers_durable_blocker_after_writer_death() {
         journal.event_log().flush().unwrap_err();
         journal.commit(true, |_| {
             let mut operations = NativeWatchOperations::empty();
-            operations.put_entry(Arc::new(EntryRecord {
-                last_attempt_at: crate::io::display_store::utc_us() as f64 / 1_000_000.0,
-                ..EntryRecord::fixture(source.to_string_lossy(), EntryStatus::SuspendedMissingVolume, 1)
-            }));
+            let mut entry = EntryRecord::fixture(source.to_string_lossy(), EntryStatus::SuspendedMissingVolume, 1);
+            entry.payload_mut().last_attempt_at = crate::io::display_store::utc_us() as f64 / 1_000_000.0;
+            operations.put_entry(Arc::new(entry));
             Ok(operations)
         }).unwrap();
         wait_for_test_process_death();

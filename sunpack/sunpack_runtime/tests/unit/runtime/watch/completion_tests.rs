@@ -179,15 +179,18 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
         archive(&carrier, &tail, 100, Some(FailureKind::MissingVolume)),
         archive(&other, &carrier, 5, Some(FailureKind::Damaged)),
     ].into();
+    let candidate = watch_candidate_for_path(&primary, None).unwrap().unwrap();
     let segments = |outcome: &Outcome| {
         let failures = outcome.input_failures();
         let (projected, _) = completion_archives(outcome, &BTreeMap::new(), &groups, &failures);
         let (rows, blockers) = completion_segments(projected[&key(&primary)].as_slice(), 1, &failures,
             crate::core::i18n::Language::Zh).unwrap();
-        (rows, blockers.retryable())
+        let entry = blockers.retryable().then(||
+            make_blocker(&candidate, "missing volume", &blockers, "", Some(&group), None, &root.0));
+        (rows, entry)
     };
-    let (blocked, retryable) = segments(&outcome);
-    assert!(retryable);
+    let (blocked, entry) = segments(&outcome);
+    let mut entry = entry.expect("missing segment must remain retryable");
     let layouts = blocked.iter().map(|row| TaskSegment {
         group: row.group.clone(), ..Default::default()
     }).collect();
@@ -204,12 +207,9 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
     assert_eq!(query("second.002", "taskProcessing")[0]["parts"], json!(["carrier.bin", "second.002"]));
 
     let watch = NativeWatchState::new();
-    let candidate = watch_candidate_for_path(&primary, None).unwrap().unwrap();
-    let mut entry = observed_entry(&candidate, EntryStatus::SuspendedMissingVolume);
-    entry.payload_mut().source_group = Some(Arc::clone(&group));
-    entry.payload_mut().segments = Some(blocked);
+    Arc::make_mut(&mut entry).payload_mut().segments = Some(blocked);
     let mut changes = NativeWatchOperations::empty();
-    changes.put_entry(Arc::new(entry));
+    changes.put_entry(entry);
     watch.apply(&changes);
     log.recover(&watch);
     log.flush().unwrap();
@@ -233,8 +233,8 @@ fn carrier_segments_keep_individual_cards_and_volume_sets() {
         archive(&carrier, &tail, 100, None),
         archive(&other, &carrier, 5, Some(FailureKind::Damaged)),
     ].into();
-    let (finished, retryable) = segments(&outcome);
-    assert!(!retryable);
+    let (finished, entry) = segments(&outcome);
+    assert!(entry.is_none());
     log.shared().submit(TaskEvent {
         segments: Some(finished),
         ..TaskEvent::fixture(TaskKind::FailedTerminal, "", &primary)

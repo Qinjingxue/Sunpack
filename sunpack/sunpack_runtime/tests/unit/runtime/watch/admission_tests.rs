@@ -217,7 +217,7 @@ fn watch_replays_a_generated_file_change_after_output_promotion() {
     fs::write(&rewritten, b"old").unwrap();
     let outputs = [&slot, &sibling].map(|path| path.to_string_lossy().into_owned());
     scheduler.journal.state().register_output_paths(&outputs, &[]);
-    scheduler.catalog.publish_outputs(&outputs, std::slice::from_ref(&scope),
+    scheduler.catalog.publish_outputs(active_outputs::keys(outputs.iter()), std::slice::from_ref(&scope),
         &scheduler.deep_options, OutputOrigin::Watch(scope.key())).unwrap();
 
     assert!(scheduler.catalog.bucket_keys(&scope, "empty").is_empty());
@@ -1105,7 +1105,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         let failed = watch_candidate_for_path(&source, None).unwrap().unwrap();
         let password_failure = |row: &WatchCandidateRow| {
             let mut entry = observed_entry(row, EntryStatus::FailedPassword);
-            entry.failure_kind = Some(FailureKind::WrongPassword);
+            entry.payload_mut().failure_kind = Some(FailureKind::WrongPassword);
             entry.payload_mut().password_signature = Some("".into());
             let mut operations = crate::watch_store::NativeWatchOperations::empty();
             operations.put_entry(Arc::new(entry));

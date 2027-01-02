@@ -10,9 +10,9 @@ impl EntryRecord {
     pub(crate) fn fixture(path: impl Into<String>, status: EntryStatus, size: u64) -> Self {
         Self {
             path: path.into(), status, baseline: FileBaseline { size, mtime: 1.0, ..Default::default() },
-            last_error: String::new(), failure_kind: None, failure_payload: Default::default(),
+            failure_payload: matches!(status, EntryStatus::FailedPassword | EntryStatus::SuspendedMissingVolume)
+                .then(|| Box::new(FailurePayload { last_attempt_at: 1.0, ..Default::default() })),
             input_checkpoints: Default::default(),
-            layout_checked_at: 0, selections: Box::default(), last_attempt_at: 1.0,
         }
     }
 }
@@ -210,9 +210,19 @@ fn carrier_outputs_survive_snapshot_and_incremental_replay() {
     resumed.apply(&outputs(vec![finish(&peer, &first)]));
     assert_eq!(resumed.pending(&owner).unwrap().outputs().uncommitted().count(), 0);
     let mut operations = NativeWatchOperations::empty();
-    operations.finish_pending(&owner, None);
+    let blocker = Arc::new(EntryRecord::fixture(&owner, EntryStatus::FailedPassword, 42));
+    operations.finish_pending(&owner, Some(blocker));
+    operations.complete_entry(&peer, None, false, false);
+    append(6, operations);
+    resumed.replay_segment(&journal, 5, 6).unwrap();
+    assert!(resumed.pending(&owner).is_none() && resumed.entry(&owner).is_some());
+    assert!(resumed.pending(&peer).is_some());
+    let mut operations = NativeWatchOperations::empty();
+    operations.complete_entry(&owner, None, true, false);
     operations.finish_pending(&peer, None);
-    resumed.apply(&operations);
+    append(7, operations);
+    resumed.replay_segment(&journal, 6, 7).unwrap();
+    assert!(resumed.entry(&owner).is_none());
     assert_eq!(resumed.lock().pending.capacity(), 0);
     fs::remove_file(snapshot).unwrap();
     fs::remove_file(journal).unwrap();
@@ -227,11 +237,9 @@ fn recovery_publication_orders_concurrent_blocker_changes() {
     let state = Arc::new(NativeWatchState::new());
     let path = r"c:\input\opaque.001";
     let removed = r"c:\input\removed.zip";
-    let mut record = EntryRecord {
-        last_error: error.clone(),
-        failure_kind: Some(FailureKind::WrongPassword),
-        ..EntryRecord::fixture(path, EntryStatus::FailedPassword, 1)
-    };
+    let mut record = EntryRecord::fixture(path, EntryStatus::FailedPassword, 1);
+    record.payload_mut().last_error = error.clone().into();
+    record.payload_mut().failure_kind = Some(FailureKind::WrongPassword);
     let mut initial = NativeWatchOperations::empty();
     initial.put_entry(Arc::new(record.clone()));
     initial.put_entry(Arc::new(EntryRecord::fixture(removed, EntryStatus::FailedPassword, 1)));
@@ -295,7 +303,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     damaged.payload_mut().source_group = Some(Arc::new(crate::event_log::TaskGroup {
         multipart: true, ..Default::default()
     }));
-    damaged.layout_checked_at = 42;
+    damaged.payload_mut().layout_checked_at = 42;
     let mut operations = NativeWatchOperations::empty();
     operations.put_entry(Arc::new(damaged));
     state.apply(&operations);
@@ -327,7 +335,7 @@ fn missing_volume_retry_gate_follows_entry_replacement_removal_and_snapshot() {
     resumed.apply(&NativeWatchOperations::retire_entries([watch_path_key(path)]));
     let restored = resumed.entry(r"C:\input\multipart.bin").unwrap();
     assert!(restored.waits_for_volume());
-    assert_eq!(restored.layout_checked_at, 0);
+    assert_eq!(restored.failure_payload.as_ref().unwrap().layout_checked_at, 0);
     resumed.apply(&NativeWatchOperations::retire_entries([watch_path_key(&restored.path)]));
     state.apply(&NativeWatchOperations::retire_entries([watch_path_key(&restored.path)]));
     assert!(!resumed.has_volume_waiters());

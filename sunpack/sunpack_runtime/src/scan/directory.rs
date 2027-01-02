@@ -1507,10 +1507,10 @@ impl NativeWatchCatalog {
     /// The catalog lock also excludes concurrent scans until all aliases have
     /// baselines and the process-local reservations have been released.
     pub(crate) fn publish_outputs<'a>(
-        &self, paths: &[impl AsRef<Path>], scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
+        &self, keys: impl IntoIterator<Item = impl AsRef<str>>, scopes: impl IntoIterator<Item = &'a crate::scan::scope::NativeDiscoveryScope>,
         options: &NativeDirectoryScanOptions, origin: OutputOrigin<'_>,
     ) -> std::io::Result<Vec<(String, HashSet<Arc<str>>)>> {
-        let (records, roots) = crate::watch_store::active_outputs::records(&self.outputs, paths);
+        let (records, roots) = crate::watch_store::active_outputs::records(&self.outputs, keys);
         if records.is_empty() { return Ok(Vec::new()); }
         let mut tables = self.catalogs.lock().unwrap_or_else(|e| e.into_inner());
         let catalogs = tables.edit();

@@ -1,6 +1,5 @@
 use super::failure::report::{self, Report};
 use super::windows::ToastLibrary;
-use crate::collections::SmallOrderedSet;
 use crate::core::i18n::Language;
 use crate::failure_report::{append_failure_report, publish_failure_report, FailureRecord};
 use crate::pipeline::{
@@ -100,7 +99,7 @@ impl Snapshot {
                     .requests
                     .values()
                     .flat_map(|request| request.tasks.values())
-                    .find_map(|task| task.progress.wait.volume_error)
+                    .find_map(|task| task.wait.volume_error)
             };
             let status = if let Some(error) = volume_error {
                 language.translate(
@@ -374,7 +373,7 @@ impl Completion {
 #[derive(Default)]
 struct RequestProgress {
     stopping: bool,
-    tasks: HashMap<TaskId, ActiveTask>,
+    tasks: HashMap<TaskId, TaskProgress>,
     roots: HashMap<TaskId, RootProgress>,
     task_roots: HashMap<TaskId, TaskId>,
     settled: HashSet<String>,
@@ -383,16 +382,9 @@ struct RequestProgress {
 }
 
 #[derive(Default)]
-struct ActiveTask {
-    progress: TaskProgress,
-    path: Option<PathBuf>,
-}
-
-#[derive(Default)]
 struct RootProgress {
     path: Option<PathBuf>,
     descendants: Vec<TaskId>,
-    started: SmallOrderedSet<PathBuf>,
     visible: bool,
     settlement: RootSettlement,
     done_bytes: u128,
@@ -497,10 +489,10 @@ impl Group {
     fn remove_task(&mut self, request: &str, id: TaskId, finished: bool) -> bool {
         let Some(request) = self.requests.get_mut(request) else { return false; };
         let Some(task) = request.tasks.remove(&id) else { return false; };
-        self.totals.remove(task.progress, finished);
-        if finished && task.progress.visible {
+        self.totals.remove(task, finished);
+        if finished && task.visible {
             let root = request.task_roots.get(&id).copied().unwrap_or(id);
-            request.roots.get_mut(&root).unwrap().done_bytes += u128::from(task.progress.planned);
+            request.roots.get_mut(&root).unwrap().done_bytes += u128::from(task.planned);
         }
         if request.tasks.capacity() > 256 {
             crate::collections::trim_map(&mut request.tasks);
@@ -517,7 +509,7 @@ impl Group {
             Event::Queued { id, parent, segment, path, .. } => {
                 if segment.is_some() {
                     if let Some(task) = parent.and_then(|parent| tasks.remove(&parent)) {
-                        self.totals.remove(task.progress, false);
+                        self.totals.remove(task, false);
                     }
                 }
                 let root = parent.and_then(|parent| {
@@ -525,33 +517,30 @@ impl Group {
                         .or_else(|| request.roots.contains_key(&parent).then_some(parent))
                 }).unwrap_or(id);
                 let root_progress = request.roots.entry(root).or_default();
-                if parent.is_none() {
-                    root_progress.path = Some(path.clone());
+                if root == id {
                     if request.name.is_none() {
                         let name = path.file_name().unwrap_or(path.as_os_str())
                             .to_string_lossy().into_owned();
                         request.name = Some((id, name));
                     }
+                    root_progress.path = Some(path);
                 } else {
                     request.task_roots.insert(id, root);
                     root_progress.descendants.push(id);
                 }
-                tasks.entry(id).or_default().path = Some(path);
+                tasks.entry(id).or_default();
                 return request.visible;
             }
             Event::Replanned { id, path } => {
-                if let Some(root_path) = request.roots.get_mut(&id).and_then(|root| root.path.as_mut()) {
-                    *root_path = path.clone();
-                }
                 if request.name.as_ref().is_some_and(|(root, _)| *root == id) {
                     request.name = Some((id, path.file_name().unwrap_or(path.as_os_str())
                         .to_string_lossy().into_owned()));
                 }
-                if let Some(previous) = tasks.insert(id, ActiveTask {
-                    path: Some(path),
-                    ..ActiveTask::default()
-                }) {
-                    self.totals.remove(previous.progress, false);
+                if let Some(root) = request.roots.get_mut(&id) {
+                    root.path = Some(path);
+                }
+                if let Some(previous) = tasks.insert(id, TaskProgress::default()) {
+                    self.totals.remove(previous, false);
                 }
                 return request.visible;
             }
@@ -564,29 +553,26 @@ impl Group {
         let Some(task) = tasks.get_mut(&id) else {
             return false;
         };
-        let before = task.progress;
+        let before = *task;
         match event {
             Event::Working { .. } => {
-                task.progress = TaskProgress { visible: true, ..TaskProgress::default() };
+                *task = TaskProgress { visible: true, ..TaskProgress::default() };
             }
             Event::Progress { completed_bytes, total_bytes, .. } => {
-                task.progress.visible = true;
-                task.progress.written = completed_bytes;
-                task.progress.planned = total_bytes;
+                task.visible = true;
+                task.written = completed_bytes;
+                task.planned = total_bytes;
             }
             Event::ResourceWait { state, .. } => {
-                task.progress.visible |= state.disk || state.memory;
-                task.progress.wait = state;
+                task.visible |= state.disk || state.memory;
+                task.wait = state;
             }
-            Event::Finalizing { .. } => task.progress.wait = ResourceWait::default(),
+            Event::Finalizing { .. } => task.wait = ResourceWait::default(),
             _ => unreachable!(),
         }
-        if task.progress.visible && !before.visible {
+        if task.visible && !before.visible {
             let root = request.task_roots.get(&id).copied().unwrap_or(id);
             let root_progress = request.roots.get_mut(&root).unwrap();
-            if let Some(path) = task.path.take() {
-                root_progress.started.insert(path);
-            }
             if !root_progress.visible {
                 root_progress.visible = true;
                 if !request.visible {
@@ -609,9 +595,9 @@ impl Group {
                 }
             }
         }
-        if before != task.progress {
+        if before != *task {
             self.totals.remove(before, false);
-            self.totals.add(task.progress);
+            self.totals.add(*task);
             true
         } else {
             false
@@ -624,7 +610,7 @@ impl Group {
         };
         let accepted = summary.completed() != 0;
         for task in request.tasks.into_values() {
-            self.totals.remove(task.progress, accepted);
+            self.totals.remove(task, accepted);
         }
         for root in request.roots.into_values() {
             self.active_roots -= usize::from(root.active());
@@ -1191,16 +1177,14 @@ impl Activity {
                 return None;
             }
             let request = state.group.as_mut()?.requests.get_mut(&self.request)?;
-            // The request has joined and its report has been written. Keep
-            // progress visible until WAL acknowledgement, but move the paths
-            // out for ownership projection without copying nested trees.
-            let started = request.roots.values_mut().filter_map(|root| {
-                if cancelled { root.path.take().map(SmallOrderedSet::One) }
-                else { (!root.started.is_empty()).then(|| std::mem::take(&mut root.started)) }
-            }).collect::<Vec<_>>();
+            // A segment or descendant makes its root visible. Use the same
+            // root paths as the report, even if nested outputs have moved.
+            // Cancellation also covers queued roots that never started.
+            let started = request.roots.values_mut().filter(|root| cancelled || root.visible)
+                .filter_map(|root| root.path.take()).collect::<Vec<_>>();
             (request.visible, started, std::mem::take(&mut request.settled))
         };
-        let started = started.iter().flat_map(SmallOrderedSet::iter).map(|path| result_owner(path, &owner))
+        let started = started.into_iter().map(|path| result_owner(&path, &owner))
             .filter(|root| !settled.contains(root)).collect();
         let summary = Summary::for_result(result, cancelled, output_cleanup_failed, visible,
             &owner, Some(&started));

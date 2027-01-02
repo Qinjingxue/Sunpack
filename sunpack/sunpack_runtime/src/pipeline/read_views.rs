@@ -479,7 +479,6 @@ pub(super) fn refine_stream_masks(
             };
             let Some((&first, rest)) = ends.split_first() else { continue; };
             let logical = &mut task.inputs[index];
-            let primary = task.primary.as_deref_mut().filter(|p| *p == &logical.input);
             let input = &mut logical.input;
             if input.mode == OpenMode::FileRange {
                 input.parts[0].extent.end = Some(first);
@@ -491,7 +490,6 @@ pub(super) fn refine_stream_masks(
             }
             input.analysis.standalone_truncated = false;
             input.analysis.distinguish_end = !rest.is_empty();
-            if let Some(primary) = primary { primary.clone_from(input); }
             if logical.failure.as_ref().is_some_and(|f| f.kind == FailureKind::Damaged) {
                 logical.failure = None;
             }
@@ -1511,7 +1509,7 @@ pub(super) fn discover<'a>(
     if !replaced.is_empty() || !excluded_heads.is_empty() || !clipped.covered.is_empty() || !enclosed_locals.is_empty() {
         out.tasks.retain_mut(|task| {
             let count = task.inputs.len();
-            task.inputs.retain(|logical| {
+            task.retain_inputs(|logical| {
                 let input = &logical.input;
                 if !input.mode.structured() && logical.failure.is_none()
                     && !(input.format_hint == "7z" && interrupted_seven_zip_heads.contains(&input_head_key(input)))
@@ -1571,7 +1569,6 @@ pub(super) fn discover<'a>(
                 return false;
             }
             if task.inputs.len() != count {
-                task.primary = None;
                 let remaining: HashSet<_> = task.input_paths().map(path_key).collect();
                 task.owned_paths
                     .retain(|p| remaining.contains(&path_key(p)));

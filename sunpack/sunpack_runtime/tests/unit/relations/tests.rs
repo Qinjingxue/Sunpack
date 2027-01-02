@@ -266,7 +266,7 @@ fn parsed_rar_head_extent_keeps_native_volume_scan_layout() {
     assert_eq!(input.mode, OpenMode::NativeVolumes);
     assert_eq!(input.parts[0].extent.start, 0);
     assert_eq!(input.parts[0].extent.end, Some(end));
-    let layout = crate::pipeline::ScanLayout::from_input(&input, crate::pipeline::Mode::Scan);
+    let layout = crate::pipeline::ScanLayout::from_input(&input, crate::pipeline::Mode::Scan).unwrap();
     assert!(!layout.range);
     assert!(layout.volumes);
     std::fs::remove_file(path).unwrap();

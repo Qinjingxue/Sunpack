@@ -975,7 +975,7 @@ fn watch_family_join_preserves_owner_and_propagates_infrastructure_error() {
             path: input.entry_path.clone(), start: 0, end: Some(5), view: None,
         })]);
         Task {
-            primary: None,
+            primary: 0,
             owned_paths: [path, &tail1, &tail2].into_iter()
                 .map(|member| member.to_string_lossy().into_owned()).collect(),
             inputs: vec![LogicalInput { password: None, input, failure: None }],
@@ -1108,7 +1108,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         crate::io::archive_state::InputExtent { unconfirmed_volume: false, view: None, path: path.to_string_lossy().into_owned(), start: 0, end: None },
     )).into();
     let mut task = Task {
-        primary: None, owned_paths: [&head, &tail, &launcher].map(|path| path.to_string_lossy().into_owned()).into(),
+        primary: 0, owned_paths: [&head, &tail, &launcher].map(|path| path.to_string_lossy().into_owned()).into(),
         inputs: vec![LogicalInput {
             input,
             password: None, failure: None }],
@@ -1125,7 +1125,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
     partial.remove(&path_key(&tail.to_string_lossy()));
     assert!(matches!(run.task_admission(&task, &partial, &[tail.clone()], true, |_| None, None), TaskAdmission::Execute(None)));
     assert!(matches!(run.task_admission(&task, &HashMap::new(), &[head.clone(), tail.clone()], true, |_| None, None), TaskAdmission::Skip));
-    let single = Task { primary: None, owned_paths: vec![head.to_string_lossy().into_owned()],
+    let single = Task { primary: 0, owned_paths: vec![head.to_string_lossy().into_owned()],
         inputs: vec![LogicalInput {
             input: ArchiveInput::file(head.to_string_lossy().into_owned(), "zip".into(), "archive".into()),
             password: None, failure: None }],
@@ -1167,7 +1167,7 @@ fn completed_watch_family_skips_extraction_without_republishing_success() {
         minimum_size: None, tail_totals: Box::new([]),
     }));
     let alternative_task = Task {
-        primary: None,
+        primary: 0,
         owned_paths: [&head, &tail, &alternative, &launcher].map(|path| path.to_string_lossy().into_owned()).into(),
         inputs: vec![LogicalInput { input: alternative_input, password: None, failure: None }],
         source: DiscoverySource::Relations, context: None,
@@ -1250,7 +1250,7 @@ fn partial_departure_fails_admission_and_keeps_generations_for_extraction() {
         )).into();
         let companion = missing.with_extension("exe");
         let mut task = Task {
-            primary: None,
+            primary: 0,
             owned_paths: [&path, &missing, &companion].map(|path| path.to_string_lossy().into_owned()).into(),
             inputs: vec![LogicalInput {
                 input,
@@ -1351,7 +1351,7 @@ fn discovery_blocked_tasks_register_display_segments_without_executing_them() {
                 })),
         }).collect();
         let task = Task {
-            primary: None, inputs, owned_paths,
+            primary: 0, inputs, owned_paths,
             source: DiscoverySource::Embedded,
             context: Some(discovery::TaskContext::Report(Arc::new(crate::scan::scope::NativeDiscoveryScope::new(
                 path.parent().unwrap().to_string_lossy().into_owned(), Some(0), Vec::new())))),
@@ -1435,7 +1435,7 @@ fn retry_panel_uses_checkpoint_positions_without_creating_execution_work() {
     let observer = |event: Event| { events.lock().unwrap().push(event); };
     let run = test_run(&engine, &request, &observer);
     let mut task = Task {
-        primary: None, owned_paths: vec![input.entry_path.clone()],
+        primary: 0, owned_paths: vec![input.entry_path.clone()],
         inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
         source: DiscoverySource::Embedded, context: None,
     };
@@ -1475,7 +1475,7 @@ fn departed_discovered_tasks_skip_before_started_across_modes_and_depths() {
                 let observer = |event: Event| { events.lock().unwrap().push(event); };
                 let run = test_run(&engine, &request, &observer);
                 let task = Task {
-                    primary: None,
+                    primary: 0,
                     owned_paths: vec![input.entry_path.clone()],
                     inputs: vec![LogicalInput { input: input.clone(), password: None, failure: None }],
                     source: DiscoverySource::Detection,
@@ -1563,7 +1563,7 @@ fn retained_carrier_outputs_do_not_reenter_recursive_discovery() {
         };
         let run = test_run(&engine, &request, &observer);
         let task = Task {
-            primary: None,
+            primary: 0,
             owned_paths: inputs.iter().map(|input| input.entry_path.clone()).collect(),
             inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
             source: DiscoverySource::Embedded,
@@ -1695,7 +1695,7 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     };
     let run = test_run(&engine, &request, &observer);
     let task = Task {
-        primary: None, inputs: vec![LogicalInput { input, password: None, failure: None }],
+        primary: 0, inputs: vec![LogicalInput { input, password: None, failure: None }],
         owned_paths: vec![source.to_string_lossy().into_owned()], source: DiscoverySource::Embedded, context: None,
     };
     let scheduler = Scheduler::single_slot();
@@ -2073,7 +2073,7 @@ fn a_same_size_replacement_cannot_execute_an_old_read_view() {
     })].into();
     let task = Task {
         inputs: vec![LogicalInput { input, password: None, failure: None }],
-        primary: None, owned_paths: vec![spelled], source: DiscoverySource::Detection, context: None,
+        primary: 0, owned_paths: vec![spelled], source: DiscoverySource::Detection, context: None,
     };
     let engine = Engine::new(PathBuf::from("must-not-start-worker.exe"));
     let mut request = Request::new(vec![path.clone()], Mode::Extract);
@@ -2114,7 +2114,7 @@ fn cancelled_batch_does_not_swallow_unrelated_journal_io_errors() {
         let run = test_run(&engine, &request, &observer);
         let batch = Discovered {
             tasks: vec![Task {
-                primary: None,
+                primary: 0,
                 inputs: vec![LogicalInput {
                     input: ArchiveInput::file("child.zip".into(), "zip".into(), "child".into()),
                     password: None,
@@ -2227,10 +2227,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let id = crate::watch_store::watch_path_key(&first);
     let state = crate::watch_store::NativeWatchState::new();
     use crate::watch_store::{EntryRecord, EntryStatus};
-    let entry = Arc::new(EntryRecord {
-        failure_kind: Some(FailureKind::MissingVolume),
-        ..EntryRecord::fixture(path.as_ref(), EntryStatus::SuspendedMissingVolume, 72)
-    });
+    let entry = Arc::new(EntryRecord::fixture(path.as_ref(), EntryStatus::SuspendedMissingVolume, 72));
     let mut operations = crate::watch_store::NativeWatchOperations::empty();
     operations.put_entry(Arc::clone(&entry));
     state.apply(&operations);
@@ -2388,7 +2385,7 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
             }));
         }
         Task {
-            primary: None,
+            primary: 0,
             owned_paths: vec![input.entry_path.clone()],
             inputs: vec![LogicalInput { input, password: None,
                 failure: blocked.then(|| Failure::new(FailureKind::MissingVolume, "missing")) }],
@@ -2405,6 +2402,16 @@ fn alias_dedup_covers_candidate_and_preflight_failure_plans() {
     let [winner] = tasks.as_slice() else { panic!("one executable alias") };
     assert!(winner.inputs[0].failure.is_none());
     assert_eq!(winner.entry().entry_path, alias.to_string_lossy());
+    // The preferred input of a shared carrier can lose to an executable
+    // alias. Its sibling must no longer be published under the removed plan.
+    let mut shared = make(&path, false, false);
+    shared.inputs[0].input.format_hint = "zip".into();
+    shared.inputs.extend(make(&path, true, true).inputs);
+    shared.primary = 1;
+    let mut tasks = vec![shared, make(&alias, true, false)];
+    dedup_resolved_plans(&mut tasks);
+    assert_eq!(tasks[0].entry().format_hint, "zip");
+    assert_eq!(tasks[1].entry().format_hint, "7z");
     let mut first = make(&path, false, true);
     first.inputs[0].input.mode = OpenMode::FileRange;
     first.inputs[0].input.parts = Box::new([InputPart::range(InputExtent { unconfirmed_volume: false,
@@ -2849,7 +2856,7 @@ fn complete_carrier_discards_only_failed_segments() {
         let observer = |_: Event| {};
         let run = test_run(&engine, &request, &observer);
         let task = Task {
-            primary: None,
+            primary: 0,
             inputs: inputs.into_iter().map(|input| LogicalInput { input, password: None, failure: None }).collect(),
             owned_paths: vec![source.to_string_lossy().into_owned()],
             source: DiscoverySource::Embedded,
@@ -2937,7 +2944,7 @@ fn retained_carrier_recomputes_content_policy_without_reexecuting_inputs() {
                     let observer = RetainedOnly(Mutex::new(None));
                     let run = test_run(&engine, &request, &observer);
                     let task = Task {
-                        primary: None,
+                        primary: 0,
                         inputs: inputs.iter().cloned().map(|input| LogicalInput {
                             input, password: None, failure: None,
                         }).collect(),
@@ -3483,7 +3490,7 @@ fn carrier_overlaps_ready_subtree_but_watch_cannot_commit_an_unstarted_sibling()
         let (slices, _) = archive_input_slices(&input,
             &[("zip", 0, Some(split)), ("zip", split, Some(bytes.len() as u64))]).unwrap();
         let task = Task {
-            primary: None, source: DiscoverySource::Embedded, context: None,
+            primary: 0, source: DiscoverySource::Embedded, context: None,
             owned_paths: vec![input.entry_path],
             inputs: slices.into_iter().map(|input| LogicalInput { input: input.unwrap(), password: None, failure: None }).collect(),
         };
@@ -3565,7 +3572,7 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                 config.post_extract.flatten_single_directory = false;
                 let observer = CancelAfterTask { cancel: request.cancel.clone(), enabled: cancel_after };
                 let run = test_run(&engine, &request, &observer);
-                let task = Task { primary: None, inputs: inputs.iter().cloned().map(|input|
+                let task = Task { primary: 0, inputs: inputs.iter().cloned().map(|input|
                     LogicalInput { input, password: None, failure: None }).collect(),
                     owned_paths: vec![source.to_string_lossy().into_owned()],
                     source: DiscoverySource::Embedded, context: None };
@@ -3595,7 +3602,7 @@ fn request_cancellation_rolls_back_partial_but_not_complete_or_continued_outputs
                     continued.checkpoints = outcome.checkpoints.into_vec();
                     let observer = CancelAfterTask { cancel: continued.cancel.clone(), enabled: true };
                     let run = test_run(&engine, &continued, &observer);
-                    let task = Task { primary: None, inputs: inputs.into_iter().map(|input|
+                    let task = Task { primary: 0, inputs: inputs.into_iter().map(|input|
                         LogicalInput { input, password: None, failure: None }).collect(),
                         owned_paths: vec![source.to_string_lossy().into_owned()],
                         source: DiscoverySource::Embedded, context: None };
@@ -3688,7 +3695,7 @@ fn cancelled_recursive_batch_returns_incomplete_outcome_not_parent_unwind() {
     let input = ArchiveInput::file("parent/child.zip".into(), "zip".into(), "child".into());
     let batch = Discovered {
         tasks: vec![Task {
-            primary: None,
+            primary: 0,
             inputs: vec![LogicalInput { input, password: None, failure: None }],
             owned_paths: Vec::new(),
             source: DiscoverySource::Embedded,
@@ -3710,7 +3717,7 @@ fn cancelled_recursive_batch_returns_incomplete_outcome_not_parent_unwind() {
     let input = ArchiveInput::file("parent/unstarted.zip".into(), "zip".into(), "unstarted".into());
     let batch = Discovered {
         tasks: vec![Task {
-            primary: None,
+            primary: 0,
             inputs: vec![LogicalInput { input, password: None, failure: None }],
             owned_paths: Vec::new(), source: DiscoverySource::Embedded, context: None,
         }],
@@ -4048,7 +4055,7 @@ fn declined_watch_input_retires_without_worker_success_or_cleanup() {
     let observer = Decline(Mutex::default());
     let run = test_run(&engine, &request, &observer);
     let task = Task {
-        primary: None, owned_paths: vec![source.to_string_lossy().into_owned()],
+        primary: 0, owned_paths: vec![source.to_string_lossy().into_owned()],
         inputs: vec![LogicalInput {
             input: ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), "archive".into()),
             password: None, failure: None,

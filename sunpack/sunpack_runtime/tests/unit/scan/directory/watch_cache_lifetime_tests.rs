@@ -143,11 +143,11 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     // Publication and refresh must address the same catalog with either spelling.
     let publish_scope = NativeDiscoveryScope::new(format!("{}\\", scope.root), None, Vec::new());
     let publish_options = options.clone();
-    let publish_path = path.to_owned();
+    let publish_key = crate::path_keys::resolved_path_key(&output);
     AFTER_CATALOG_SCAN.with(|hook| hook.set(Some(Box::new(move || {
         assert!(during.catalogs.try_lock().is_ok());
         assert!(during.candidate_paths(&publish_scope).is_empty());
-        let published = during.publish_outputs(&[publish_path], std::slice::from_ref(&publish_scope), &publish_options, OutputOrigin::Foreground).unwrap();
+        let published = during.publish_outputs([publish_key], std::slice::from_ref(&publish_scope), &publish_options, OutputOrigin::Foreground).unwrap();
         assert_eq!(published.len(), 1);
         let targets = &published[0].1;
         assert_eq!(targets.len(), 1);

@@ -741,17 +741,28 @@ fn write_json(session: &dyn Session, value: &impl Serialize) -> io::Result<()> {
 
 fn trim_password_retry_recovery(paths: &[PathBuf], checkpoints: &mut Vec<crate::pipeline::InputCheckpoint>,
     generated: &mut Vec<crate::pipeline::GeneratedSource>) {
-    let candidates: HashSet<_> = paths.iter().map(|path| path_key(path)).collect();
+    if checkpoints.is_empty() && generated.is_empty() {
+        *checkpoints = Vec::new();
+        *generated = Vec::new();
+        return;
+    }
+    let mut candidates: HashSet<_> = paths.iter().map(path_key).collect();
     // Preserve all logical siblings of the failed physical carrier and its
     // source receipts, not unrelated successful ancestors or descendants.
-    let carriers: HashSet<_> = checkpoints.iter().filter(|checkpoint|
-        candidates.contains(&path_key(checkpoint.carrier()))
-        || checkpoint.source_paths().any(|path| candidates.contains(&path_key(path))))
-        .map(|checkpoint| path_key(checkpoint.carrier())).collect();
+    let mut carriers = HashSet::new();
+    for checkpoint in checkpoints.iter() {
+        let carrier = path_key(checkpoint.carrier());
+        if !carriers.contains(&carrier) && (candidates.contains(&carrier)
+            || checkpoint.source_paths().any(|path| candidates.contains(&path_key(path))))
+        {
+            carriers.insert(carrier);
+        }
+    }
     checkpoints.retain(|checkpoint| carriers.contains(&path_key(checkpoint.carrier())));
-    let mut sources = candidates;
-    sources.extend(checkpoints.iter().flat_map(|checkpoint| checkpoint.source_paths()).map(path_key));
-    generated.retain(|source| sources.contains(&path_key(source.path())));
+    if !generated.is_empty() {
+        candidates.extend(checkpoints.iter().flat_map(|checkpoint| checkpoint.source_paths()).map(path_key));
+        generated.retain(|source| candidates.contains(&path_key(source.path())));
+    }
     // The prompt can remain open indefinitely: release discarded inline slots,
     // not only the layouts formerly owned by those slots.
     if checkpoints.capacity() > checkpoints.len().saturating_mul(4) { checkpoints.shrink_to_fit(); }
@@ -1430,8 +1441,8 @@ impl Observer for Progress {
         Ok(())
     }
 
-    fn outputs_finished(&self, paths: impl FnOnce() -> Vec<String>) -> io::Result<()> {
-        self.watch.finish_external_outputs(&paths())
+    fn outputs_finished(&self, keys: impl FnOnce() -> Vec<Arc<str>>) -> io::Result<()> {
+        self.watch.finish_external_outputs(keys())
     }
 }
 
@@ -1928,6 +1939,7 @@ fn report_scan(
         }));
         return Ok((code, result));
     }
+    let plain = crate::pipeline::ScanLayout::default();
     let mut start = 0;
     while start < rows.len() {
         let key = &rows[start].0;
@@ -1940,12 +1952,13 @@ fn report_scan(
         line(session, Stream::Out, &outcome.archives[group[0].1].path.to_string_lossy())?;
         for (index, &(_, row)) in group.iter().enumerate() {
             let entry = &outcome.archives[row];
-            let embedded = entry.scan_layout.range;
+            let layout = entry.scan_layout.as_deref().unwrap_or(&plain);
+            let embedded = layout.range;
             let show_password = entry.encrypted == Some(true)
                 || entry.password.is_some()
                 || password_failure(entry);
             let plan = entry.volume_attempts.as_deref();
-            let (show_parts, completeness) = entry.scan_layout.volumes(entry);
+            let (show_parts, completeness) = layout.volumes(entry);
             let multiple = group.len() > 1;
             let last = index + 1 == group.len();
             let (edge, continuation) = if multiple {
@@ -1995,8 +2008,8 @@ fn report_scan(
                 let format = language.translate("cli.scan.format", &[("format", &entry.format)]);
                 line(session, Stream::Out, &format!("{prefix}{format}"))?;
             }
-            if !entry.scan_layout.views.is_empty() {
-                let views = entry.scan_layout.views.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+            if !layout.views.is_empty() {
+                let views = layout.views.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                 let text = language.translate("cli.scan.views", &[("views", &views)]);
                 line(session, Stream::Out, &format!("{prefix}{text}"))?;
             }

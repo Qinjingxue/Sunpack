@@ -10,10 +10,10 @@
 namespace spg {
 class FindController {
     struct Source {
-        size_t first;
-        std::vector<size_t> remaining;
+        // searchSources emits a widget's tags consecutively in display order.
+        size_t first, last;
         float offset=0;
-        explicit Source(size_t index):first(index) {}
+        explicit Source(size_t index):first(index),last(index) {}
     };
     using Sources=std::unordered_map<std::string,Source>;
     struct Target {

@@ -132,7 +132,7 @@ void FindController::refresh(Search& s) {
         if(ranges.empty()) continue;
         const auto& id=source.at("id").get_ref<const std::string&>();
         auto [widget,inserted]=s.byId.try_emplace(id,s.targets.size());
-        if(!inserted) widget->second.remaining.push_back(s.targets.size());
+        if(!inserted) widget->second.last=s.targets.size();
         Target target{&*widget,source.at("row").get<int>(),source.at("tag").get<int>(),std::move(ranges)};
         if(!changed && id==old.id && target.tag==old.tag) {
             const auto found=std::lower_bound(target.ranges.begin(),target.ranges.end(),old.start,
@@ -189,14 +189,12 @@ void FindController::decorate(Search& s) {
                 if(found!=s.byId.end()) {
                     const auto& active=s.targets[s.current.target];
                     if(active.widget==&*found) active_tag=active.tag;
-                    tags.reserve(1+found->second.remaining.size());
-                    // searchSources emits each collection in tag-index order.
-                    auto add=[&](size_t index) {
+                    const auto& source=found->second;
+                    tags.reserve(source.last-source.first+1);
+                    for(size_t index=source.first;index<=source.last;++index) {
                         const auto& target=s.targets[index];
                         if(target.tag>=0) tags.push_back({size_t(target.tag),target.ranges});
-                    };
-                    add(found->second.first);
-                    for(size_t index:found->second.remaining) add(index);
+                    }
                 }
                 const bool has_tags=!tags.empty();
                 collection->SetHighlights(std::move(tags),active_tag);
@@ -209,8 +207,7 @@ void FindController::decorate(Search& s) {
                     }
                 }
             } else if(found!=s.byId.end()) {
-                const auto& source=found->second;
-                w->textHighlights=s.targets[source.remaining.empty()?source.first:source.remaining.back()].ranges;
+                w->textHighlights=s.targets[found->second.last].ranges;
             }
             else if(w->textHighlights.capacity()) decltype(w->textHighlights)().swap(w->textHighlights);
         }

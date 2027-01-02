@@ -36,9 +36,18 @@ pub(crate) fn group_archives<T: Borrow<ArchiveResult>>(
     path_key: impl Fn(&str) -> String,
 ) -> Vec<ArchiveGroup<T>> {
     let mut positions = HashMap::new();
-    let mut groups = Vec::new();
+    let mut groups: Vec<ArchiveGroup<T>> = Vec::new();
     for archive in archives {
         let entry = archive.borrow();
+        // Segments normally arrive together. Only a different spelling or
+        // depth needs the full Windows key lookup, including interleaved roots.
+        if let Some(group) = groups.last_mut() {
+            let first = group.as_slice()[0].borrow();
+            if first.depth == entry.depth && first.path.as_os_str() == entry.path.as_os_str() {
+                group.push(archive);
+                continue;
+            }
+        }
         let key = (path_key(&entry.path.to_string_lossy()), entry.depth);
         match positions.entry(key) {
             Entry::Vacant(position) => {

@@ -317,7 +317,7 @@ fn report_archive(path: &str, offset: u64) -> ArchiveResult {
         end_offset: None, volume_completeness: None, volume_attempts: None,
         source_paths: vec![], password: None, discovery_source: crate::pipeline::DiscoverySource::Embedded,
         partial: false, retained: false, recovered_complete_files: 0,
-          scan_layout: crate::pipeline::ScanLayout { range: offset != 0, ..Default::default() },
+          scan_layout: (offset != 0).then(|| Box::new(crate::pipeline::ScanLayout { range: true, ..Default::default() })),
     }
 }
 

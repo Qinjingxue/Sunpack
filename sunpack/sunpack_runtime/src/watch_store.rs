@@ -441,6 +441,9 @@ pub(crate) struct VolumeCandidates {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FailurePayload {
+    pub(crate) last_error: Box<str>,
+    pub(crate) failure_kind: Option<FailureKind>,
+    pub(crate) last_attempt_at: f64,
     pub(crate) source_group: Option<Arc<crate::event_log::TaskGroup>>,
     pub(crate) segments: Option<Arc<[crate::event_log::TaskSegment]>>,
     pub(crate) volume_candidates: Option<Box<VolumeCandidates>>,
@@ -449,6 +452,12 @@ pub(crate) struct FailurePayload {
     pub(crate) generated_sources: Option<Arc<[GeneratedSource]>>,
     pub(crate) password_scope_dir: PathBuf,
     pub(crate) password_signature: Option<Box<str>>,
+    // Catalog revisions belong to this process. Reconcile restored blockers against the new catalog.
+    #[serde(skip)]
+    pub(crate) layout_checked_at: u64,
+    // Only a blocker competing for disks needs a winning selection on restart.
+    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
+    pub(crate) selections: Box<[Arc<crate::runtime::CompletedFamily>]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -457,22 +466,16 @@ pub(crate) struct EntryRecord {
     pub(crate) path: String,
     pub(crate) baseline: FileBaseline,
     pub(crate) status: EntryStatus,
-    pub(crate) last_error: String,
-    pub(crate) failure_kind: Option<FailureKind>,
     // Successful range receipts and interrupted admissions need no blocker data.
     pub(crate) failure_payload: Option<Box<FailurePayload>>,
     pub(crate) input_checkpoints: crate::pipeline::StoredCheckpoints,
-    pub(crate) last_attempt_at: f64,
-    // Catalog revisions belong to the running process. Reconcile restored entries against the new catalog.
-    #[serde(skip)]
-    pub(crate) layout_checked_at: u64,
-    // Only competing selections needed by a live blocker survive restart.
-    // Share the same immutable records as the source membership index.
-    #[serde(default, skip_serializing_if = "<[_]>::is_empty")]
-    pub(crate) selections: Box<[Arc<crate::runtime::CompletedFamily>]>,
 }
 
 impl EntryRecord {
+    fn last_attempt_at(&self) -> f64 {
+        self.failure_payload.as_ref().map_or(0.0, |payload| payload.last_attempt_at)
+    }
+
     pub(crate) fn source_group(&self) -> Option<&Arc<crate::event_log::TaskGroup>> {
         self.failure_payload.as_ref()?.source_group.as_ref()
     }
@@ -589,13 +592,6 @@ pub(crate) type Cursor = (u64, i64);
 
 pub(crate) type PendingUpdate = (String, FileBaseline, String, Option<Arc<StoredScope>>);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Collection {
-    Pending,
-    Entries,
-    SettledEntries,
-}
-
 pub(crate) const CONTINUATION_PREFIX: &str = "continuation|";
 pub(crate) const CONTINUATION_OUTPUT_PREFIX: &str = "continuation-output|";
 pub(crate) const SOURCE_DELETE_PREFIX: &str = "delete-source|";
@@ -603,9 +599,10 @@ pub(crate) const SOURCE_DELETE_PREFIX: &str = "delete-source|";
 enum Operation {
     Output(String, OutputChange),
     ObservePending(String, Arc<PendingRecord>),
-    PutEntry(String, Arc<EntryRecord>),
+    PutEntry { key: String, record: Arc<EntryRecord>, retire_pending: bool },
     RefreshEntry(String, f64, i64),
-    Delete(Collection, String),
+    DeleteEntry { key: String, settled: bool, retire_pending: bool },
+    RetirePending(String),
     SetMetadata(i64, String),
     SetCursor(String, Option<Cursor>),
     Runtime(String, Option<RuntimeRecord>),
@@ -617,11 +614,10 @@ impl Serialize for Operation {
         match self {
             Self::Output(key, change) => (7u8, key, change).serialize(serializer),
             Self::ObservePending(_, record) => (9u8, record).serialize(serializer),
-            Self::PutEntry(_, record) => (1u8, record).serialize(serializer),
+            Self::PutEntry { record, retire_pending, .. } => (1u8, record, retire_pending).serialize(serializer),
             Self::RefreshEntry(key, mtime, usn) => (10u8, key, mtime, usn).serialize(serializer),
-            Self::Delete(Collection::Pending, key) => (2u8, key).serialize(serializer),
-            Self::Delete(Collection::Entries, key) => (3u8, key).serialize(serializer),
-            Self::Delete(Collection::SettledEntries, key) => (8u8, key).serialize(serializer),
+            Self::RetirePending(key) => (2u8, key).serialize(serializer),
+            Self::DeleteEntry { key, settled, retire_pending } => (3u8, key, settled, retire_pending).serialize(serializer),
             Self::SetMetadata(generation, signature) => {
                 (4u8, generation, signature).serialize(serializer)
             }
@@ -653,21 +649,22 @@ impl<'de> Deserialize<'de> for Operation {
                 let op = match tag {
                     1 => {
                         let record: Arc<EntryRecord> = field(&mut seq)?;
-                        Operation::PutEntry(watch_path_key(&record.path), record)
+                        Operation::PutEntry {
+                            key: watch_path_key(&record.path), record, retire_pending: field(&mut seq)?,
+                        }
                     }
-                    2 | 3 | 8 => {
+                    2 | 3 | 10 => {
                         let key: String = field(&mut seq)?;
                         if key.is_empty() {
                             return Err(A::Error::custom("empty record key"));
                         }
-                        Operation::Delete(
-                            match tag {
-                                2 => Collection::Pending,
-                                3 => Collection::Entries,
-                                _ => Collection::SettledEntries,
+                        match tag {
+                            2 => Operation::RetirePending(key),
+                            3 => Operation::DeleteEntry {
+                                key, settled: field(&mut seq)?, retire_pending: field(&mut seq)?,
                             },
-                            key,
-                        )
+                            _ => Operation::RefreshEntry(key, field(&mut seq)?, field(&mut seq)?),
+                        }
                     }
                     4 => {
                         let generation = field(&mut seq)?;
@@ -690,13 +687,6 @@ impl<'de> Deserialize<'de> for Operation {
                             return Err(A::Error::custom("pending observation contains output receipts"));
                         }
                         Operation::ObservePending(crate::path_keys::path_key(&record.path), record)
-                    }
-                    10 => {
-                        let key: String = field(&mut seq)?;
-                        if key.is_empty() {
-                            return Err(A::Error::custom("empty record key"));
-                        }
-                        Operation::RefreshEntry(key, field(&mut seq)?, field(&mut seq)?)
                     }
                     _ => return Err(A::Error::custom("unknown operation opcode")),
                 };
@@ -857,7 +847,8 @@ impl StateData {
                     self.pending.insert(key.clone(), Arc::clone(record));
                 }
             }
-            Operation::PutEntry(key, record) => {
+            Operation::PutEntry { key, record, retire_pending } => {
+                if *retire_pending { self.pending.remove(key); }
                 let previous = self.entries.insert(key.clone(), Arc::clone(record));
                 self.missing_volume_count += usize::from(record.is_missing_volume());
                 let waiting = record.waits_for_volume();
@@ -878,12 +869,13 @@ impl StateData {
                     record.baseline.change_usn = *usn;
                 }
             }
-            Operation::Delete(Collection::Pending, key) => {
+            Operation::RetirePending(key) => {
                 self.pending.remove(key);
             }
-            Operation::Delete(collection @ (Collection::Entries | Collection::SettledEntries), key) => {
+            Operation::DeleteEntry { key, settled, retire_pending } => {
+                if *retire_pending { self.pending.remove(key); }
                 let previous = self.entries.remove(key);
-                if *collection == Collection::Entries {
+                if !settled {
                     if let Some(id) = previous.as_deref().and_then(EntryRecord::continuation) {
                         if let Some(RuntimeRecord::Continuation(record)) = self.runtime.get_mut(id) {
                             let record = Arc::make_mut(record);
@@ -948,7 +940,7 @@ fn sparse_runtime(record: &RuntimeRecord) -> bool {
 impl NativeWatchOperations {
     pub(crate) fn encode(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
         let named = self.0.iter().any(|operation| match operation {
-            Operation::PutEntry(_, entry) => matches!(entry.input_checkpoints, crate::pipeline::StoredCheckpoints::Recovery(_)),
+            Operation::PutEntry { record, .. } => matches!(record.input_checkpoints, crate::pipeline::StoredCheckpoints::Recovery(_)),
             Operation::Runtime(_, Some(record)) => sparse_runtime(record),
             _ => false,
         });
@@ -1006,7 +998,7 @@ impl NativeWatchOperations {
     }
 
     pub(crate) fn put_entry(&mut self, entry: Arc<EntryRecord>) {
-        self.0.push(Operation::PutEntry(watch_path_key(&entry.path), entry));
+        self.0.push(Operation::PutEntry { key: watch_path_key(&entry.path), record: entry, retire_pending: false });
     }
 
     pub(crate) fn finish_pending(&mut self, path: &str, entry: Option<Arc<EntryRecord>>) {
@@ -1015,17 +1007,16 @@ impl NativeWatchOperations {
 
     pub(crate) fn complete_entry(&mut self, path: &str, entry: Option<Arc<EntryRecord>>, settled: bool, retire_pending: bool) {
         let key = watch_path_key(path);
-        let collection = if settled { Collection::SettledEntries } else { Collection::Entries };
-        if retire_pending { self.retire_pending(key.clone()); }
-        let retry = match entry {
-            Some(entry) => Operation::PutEntry(key, entry),
-            None => Operation::Delete(collection, key),
-        };
-        self.0.push(retry);
+        // Retiring the matching admission is part of this same WAL update.
+        // The pending owner can outlive a peer's result when it was not admitted.
+        self.0.push(match entry {
+            Some(record) => Operation::PutEntry { key, record, retire_pending },
+            None => Operation::DeleteEntry { key, settled, retire_pending },
+        });
     }
 
     pub(crate) fn retire_pending(&mut self, key: String) {
-        self.0.push(Operation::Delete(Collection::Pending, key));
+        self.0.push(Operation::RetirePending(key));
     }
 
     pub(crate) fn update_volume_candidates(&mut self, state: &NativeWatchState,
@@ -1047,8 +1038,8 @@ impl NativeWatchOperations {
         if affected.is_empty() { return; }
         // A newer disposition in this batch supersedes the previous blocker.
         for op in &self.0 {
-            if let Operation::PutEntry(id, _) | Operation::Delete(Collection::Entries | Collection::SettledEntries, id) = op {
-                affected.remove(id.as_str());
+            if let Operation::PutEntry { key, .. } | Operation::DeleteEntry { key, .. } = op {
+                affected.remove(key.as_str());
             }
         }
         for entry in affected.into_values() {
@@ -1061,7 +1052,7 @@ impl NativeWatchOperations {
 
     pub(crate) fn retire_entries(keys: impl IntoIterator<Item = String>) -> Self {
         Self(keys.into_iter()
-            .map(|key| Operation::Delete(Collection::Entries, key))
+            .map(|key| Operation::DeleteEntry { key, settled: false, retire_pending: false })
             .collect())
     }
 
@@ -1202,14 +1193,15 @@ pub(crate) struct NativeWatchReplay {
 }
 
 fn entry_event(record: &EntryRecord) -> TaskEvent {
-    TaskEvent {
-        ts: record.last_attempt_at,
-        error: Some(record.last_error.clone()),
-        error_kind: record.failure_kind,
-        group: record.source_group().cloned(),
-        segments: record.segments().cloned(),
-        ..TaskEvent::new(record.status.into(), &record.path)
+    let mut event = TaskEvent::new(record.status.into(), &record.path);
+    if let Some(payload) = &record.failure_payload {
+        event.ts = payload.last_attempt_at;
+        event.error = Some(payload.last_error.to_string());
+        event.error_kind = payload.failure_kind;
+        event.group.clone_from(&payload.source_group);
+        event.segments.clone_from(&payload.segments);
     }
+    event
 }
 
 pub(crate) struct NativeWatchState {
@@ -1255,7 +1247,7 @@ impl NativeWatchState {
         };
         let mut member_presence = HashMap::new();
         entries.sort_unstable_by(|a, b| {
-            a.last_attempt_at.total_cmp(&b.last_attempt_at).then_with(|| a.path.cmp(&b.path))
+            a.last_attempt_at().total_cmp(&b.last_attempt_at()).then_with(|| a.path.cmp(&b.path))
         });
         entries.into_iter().map(|record| {
             let mut status = entry_event(&record);
@@ -1297,13 +1289,13 @@ impl NativeWatchState {
             for operation in operations.0.iter() {
                 if events.is_some() {
                     match operation {
-                        Operation::Delete(Collection::Entries | Collection::SettledEntries, path) => {
-                            if let Some(record) = data.entries.get(path) {
-                                removed.push(Arc::clone(record));
+                        Operation::DeleteEntry { key, .. } => {
+                            if let Some(record) = data.entries.get(key) {
+                                removed.push((key, Arc::clone(record)));
                             }
                         }
-                        Operation::PutEntry(path, record) if record.displays_blocker() => {
-                            blockers.push((path, record));
+                        Operation::PutEntry { key, record, .. } if record.displays_blocker() => {
+                            blockers.push((key, record));
                         }
                         _ => {}
                     }
@@ -1315,13 +1307,14 @@ impl NativeWatchState {
             // head. Publish the committed state, never the temporary gap
             // between Delete(old) and PutEntry(head), which clears GUI groups.
             if events.is_some() {
-                for record in removed {
+                for (key, record) in removed {
                     let remaining = record.source_group().into_iter()
-                        .flat_map(|group| group.members.iter().map(String::as_str))
-                        .chain(std::iter::once(record.path.as_str()))
+                        .flat_map(|group| &group.members)
+                        .filter(|member| **member != record.path)
                         .filter_map(|member| data.entries.get(&watch_path_key(member)))
+                        .chain(data.entries.get(key))
                         .filter(|entry| entry.displays_blocker())
-                        .max_by(|a, b| a.last_attempt_at.total_cmp(&b.last_attempt_at));
+                        .max_by(|a, b| a.last_attempt_at().total_cmp(&b.last_attempt_at()));
                     if let Some(record) = remaining {
                         notifications.push(Notification::Blocked(Arc::clone(record)));
                     } else {
@@ -1591,12 +1584,12 @@ impl NativeWatchState {
 
     // Snapshot and WAL decoding create separate copies of a winning layout
     // for each blocker. Re-share them on startup before checking files, even
-    // when a stale layout will not be admitted to the live index.
-    pub(crate) fn restore_selections(&self) -> std::collections::BTreeSet<Arc<crate::runtime::CompletedFamily>> {
+    // when a layout cannot be verified because a volume is temporarily offline.
+    pub(crate) fn restore_selections(&self, mut retain: impl FnMut(&Arc<crate::runtime::CompletedFamily>) -> bool) {
         let mut unique = std::collections::BTreeSet::new();
         for entry in self.lock().entries.values_mut() {
-            if entry.selections.is_empty() { continue; }
-            for family in &mut Arc::make_mut(entry).selections {
+            if entry.failure_payload.as_ref().is_none_or(|payload| payload.selections.is_empty()) { continue; }
+            for family in &mut Arc::make_mut(entry).payload_mut().selections {
                 if let Some(shared) = unique.get(family) {
                     *family = Arc::clone(shared);
                 } else {
@@ -1604,7 +1597,18 @@ impl NativeWatchState {
                 }
             }
         }
-        unique
+        // Release obsolete receipts from the blockers as well as the live index.
+        // Check each physical layout once, with the state lock released.
+        let stale: HashSet<_> = unique.iter().filter(|family| !retain(family)).map(Arc::as_ptr).collect();
+        if stale.is_empty() { return; }
+        for entry in self.lock().entries.values_mut() {
+            let Some(payload) = &entry.failure_payload else { continue; };
+            if !payload.selections.iter().any(|family| stale.contains(&Arc::as_ptr(family))) { continue; }
+            let selections = &mut Arc::make_mut(entry).payload_mut().selections;
+            let mut retained = std::mem::take(selections).into_vec();
+            retained.retain(|family| !stale.contains(&Arc::as_ptr(family)));
+            *selections = retained.into_boxed_slice();
+        }
     }
 
     pub(crate) fn has_volume_waiters(&self) -> bool {
@@ -1671,7 +1675,7 @@ impl NativeWatchState {
                         && !crate::path_keys::path_ancestors(key)
                             .any(|ancestor| recovery_roots.contains(ancestor))
                 })
-                .map(|(key, _)| Operation::Delete(Collection::Entries, key.clone()))
+                .map(|(key, _)| Operation::DeleteEntry { key: key.clone(), settled: false, retire_pending: false })
                 .collect::<Vec<_>>();
             (operations, cursors)
         };
@@ -1722,27 +1726,31 @@ impl NativeWatchState {
         departed_admissions: Vec<String>,
     ) -> NativeWatchOperations {
         let mut operations = NativeWatchOperations::empty();
-        let mut entries = {
+        let entries = {
             let data = self.lock();
-            let mut entries: Vec<_> = missing.filter_map(|(key, entry)| {
-                data.entries.get(&key).is_some_and(|current| Arc::ptr_eq(&entry, current)).then_some(key)
-            }).collect();
+            // A missing blocker and its admission can leave in the same burst.
+            // Merge the two retirements without sorting or duplicating the key.
+            let mut entries = HashMap::new();
             for key in departed_admissions {
                 let pending = data.pending.get(&key);
                 if pending.is_some_and(|record| record.has_output_work()) { continue; }
-                let has_entry = data.entries.contains_key(&key);
-                match (pending.is_some(), has_entry) {
-                    (true, true) => { operations.retire_pending(key.clone()); entries.push(key); }
-                    (true, false) => operations.retire_pending(key),
-                    (false, true) => entries.push(key),
-                    (false, false) => (),
+                if data.entries.contains_key(&key) {
+                    entries.insert(key, pending.is_some());
+                } else if pending.is_some() {
+                    operations.retire_pending(key);
+                }
+            }
+            // The state snapshot already has unique keys. Only the intersection
+            // with departed admissions needs a lookup during a whole-root sweep.
+            for (key, entry) in missing {
+                if data.entries.get(&key).is_some_and(|current| Arc::ptr_eq(&entry, current)) {
+                    let retire_pending = entries.remove(&key).unwrap_or(false);
+                    operations.0.push(Operation::DeleteEntry { key, settled: false, retire_pending });
                 }
             }
             entries
         };
-        entries.sort_unstable();
-        entries.dedup();
-        operations.0.extend(entries.into_iter().map(|key| Operation::Delete(Collection::Entries, key)));
+        operations.0.extend(entries.into_iter().map(|(key, retire_pending)| Operation::DeleteEntry { key, settled: false, retire_pending }));
         operations
     }
 

@@ -510,6 +510,17 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
         .iter()
         .any(|path| path_key(path) == path_key(&head.to_string_lossy())));
     assert!(paths.iter().all(|path| inner.contains(path)));
+    // Filtered and raw views share row numbers, including when a sibling
+    // contributes a volume peer that the filter hid.
+    let sibling = NativeDiscoveryScope::new(other.to_string_lossy().into_owned(), None, Vec::new());
+    let selected = outer_raw.view(outer_raw.rows()
+        .filter(|&row| inner.contains(&outer_raw.table.paths[row])).collect());
+    let views = scope_views(&[(1, inner.clone(), None), (2, sibling, None), (3, inner.clone(), None)], outer.key(),
+        (selected, outer_raw.clone()));
+    assert!(views[0].0.same_view(&views[0].1));
+    assert!(views[0].1.same_view(&views[2].1));
+    assert_eq!(views[1].0.rows().len(), 0);
+    assert!(views[1].1.records().any(|(path, _, _)| path.ends_with("split.7z.002")));
     // Both an explicit child directory and a covered child file's parent
     // remain logical boundaries when only the ancestor was discovered.
     let mut scopes = vec![Arc::new(RetryScope {
@@ -573,22 +584,23 @@ fn shared_logical_order_does_not_replace_relation_primary() {
             DiscoverySource::Relations,
             None,
         );
-        let embedded = Task::single(
+        let embedded = || Task::single(
             ArchiveInput::file(paths[1].clone(), "zip".into(), "sample.aaa".into()),
             vec![paths[1].clone()],
             DiscoverySource::Embedded,
             None,
         );
         let mut tasks = if relation_first {
-            vec![relation, embedded]
+            vec![relation, embedded(), embedded()]
         } else {
-            vec![embedded, relation]
+            vec![embedded(), embedded(), relation]
         };
         merge_shared_inputs(&mut tasks, &mut HashSet::new());
         assert_eq!(tasks.len(), 1);
         let task = &tasks[0];
         assert_eq!(task.entry().entry_path, paths[0]);
         assert_eq!(task.entry().logical_name, "sample");
+        assert_eq!(task.inputs.len(), 2);
         assert_eq!(task.inputs[0].input.entry_path, paths[1]);
         assert_eq!(task.source, DiscoverySource::Embedded);
         assert_eq!(task.owned_paths.len(), 2);
@@ -620,11 +632,13 @@ fn shared_logical_order_does_not_replace_relation_primary() {
         file_segment("carrier", "sample".into(), "zip", None, 10, Some(end), 100),
         vec!["carrier".into()], DiscoverySource::Embedded, None,
     )).collect();
+    tasks[2].source = DiscoverySource::Relations;
     tasks[2].inputs[0].password = Some(Arc::from("known"));
     merge_shared_inputs(&mut tasks, &mut HashSet::new());
     let [first, second] = tasks[0].inputs.as_slice() else { panic!("expected two distinct ends") };
     assert_eq!(first.input.parts[0].extent.end, Some(40));
     assert_eq!(first.password.as_deref(), Some("known"));
+    assert!(std::ptr::eq(tasks[0].entry(), &first.input));
     assert_eq!(second.input.parts[0].extent.end, Some(60));
 }
 

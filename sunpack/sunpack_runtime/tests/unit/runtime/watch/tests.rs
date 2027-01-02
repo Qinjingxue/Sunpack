@@ -71,6 +71,18 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
     let output = root.join("output");
     let state_dir = marker.with_extension("state");
     let watch = Watch::new(Arc::new(|| {}));
+    let physical = |path: &Path| Arc::<str>::from(crate::path_keys::resolved_path_key(path));
+    // With Watch detached, retire all aliases except ones reassigned by a newer writer.
+    let old = [root.join("old"), root.join("moved"), root.join("other-alias")]
+        .map(|path| path.to_string_lossy().into_owned());
+    let reservations = &watch.external.reservations;
+    active_outputs::register(reservations, &old, &[], Registration::Create);
+    active_outputs::register(reservations, &old[1..2], &[], Registration::Relocate);
+    watch.finish_external_outputs(vec![physical(Path::new(&old[0]))]).unwrap();
+    assert!(!active_outputs::covers_path(reservations, &old[0]));
+    assert!(active_outputs::covers_path(reservations, &old[1]));
+    assert!(!active_outputs::covers_path(reservations, &old[2]));
+    watch.finish_external_outputs(vec![physical(Path::new(&old[1]))]).unwrap();
     // Publishing an inventory pins the current target, both before Watch
     // attaches and while it is active. Independent registrations must proceed.
     let register_during_publication = |path: &Path| {
@@ -133,7 +145,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
             let unrelated = reused.join("arrival.zip");
             fs::write(&unrelated, b"new arrival").unwrap();
             assert!(!catalog.is_owned(unrelated.to_str().unwrap()));
-            watch.finish_external_outputs(&[previous.join("same-name").to_string_lossy().into_owned()]).unwrap();
+            watch.finish_external_outputs(vec![physical(&previous.join("same-name"))]).unwrap();
             assert!(catalog.generated_observation(unrelated.to_str().unwrap()).is_none());
             let filter = journal.owned_event_filter(std::iter::once(member.as_path()), watched).unwrap();
             assert!(filter.contains(&member));
@@ -159,11 +171,7 @@ fn foreground_output_reservation_survives_scheduler_replacement_and_is_published
             crate::pipeline::block_on(watch.prepare_external_flatten(
                 Flatten::new(&excluded, &excluded_leaf, &excluded, Some(&excluded.join("work"))))).unwrap();
             assert!(journal.state().runtime_keys("flatten|").is_empty());
-            watch.finish_external_outputs(&[
-                output.to_string_lossy().into_owned(),
-                fs::canonicalize(&concurrent).unwrap().to_string_lossy().into_owned(),
-                excluded.to_string_lossy().into_owned(),
-            ]).unwrap();
+            watch.finish_external_outputs(vec![physical(&output), physical(&concurrent), physical(&excluded)]).unwrap();
             assert!(!catalog.is_owned(member.to_str().unwrap()));
             assert!(catalog.generated_observation(hidden_file.to_str().unwrap()).is_none());
             let before = catalog.observation(member.to_str().unwrap()).unwrap().baseline;
@@ -206,15 +214,12 @@ fn completed_family_follows_sources_independently_of_output() {
     assert!(!cache.covers(&head, true, None));
     let mut mapped = completion_archive(head.to_str().unwrap(), 1, Some(FailureKind::MissingVolume));
     let view = crate::io::archive_state::ViewReport { method: crate::io::view::ViewMethod::Apate, depth: 1 };
-    mapped.scan_layout.observed = true;
-    mapped.scan_layout.views = Box::new([view]);
-    mapped.scan_layout.head_view = Some(view);
+    mapped.scan_layout.get_or_insert_default().head_view = Some(view);
     assert!(!cache.covers(&head, false, Some(&mapped)));
     let mapped_cache = CompletedFamilies::default();
     mapped_cache.remember(generations.clone(), false, 2, std::slice::from_ref(&mapped), None);
     assert!(mapped_cache.covers(&head, false, Some(&mapped)));
-    mapped.scan_layout.head_view = None;
-    mapped.scan_layout.views = Box::new([]);
+    mapped.scan_layout.as_mut().unwrap().head_view = None;
     assert!(!mapped_cache.covers(&head, false, Some(&mapped)));
     assert!(!cache.covers(&head, false, Some(&mapped)));
     fs::rename(&tail, directory.join("away")).unwrap();
@@ -349,16 +354,17 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     restored.restore(&reopened);
     let first = reopened.entry(&entry.path).unwrap();
     let second = reopened.entry(&sibling.path).unwrap();
-    assert!(Arc::ptr_eq(&first.selections[0], &second.selections[0]));
+    assert!(Arc::ptr_eq(&first.failure_payload.as_ref().unwrap().selections[0],
+        &second.failure_payload.as_ref().unwrap().selections[0]));
     assert!(restored.volume(&generations, false, &input).is_some());
     // A second blocker can carry an independently decoded copy of the same
     // selection while it still has more candidates to resolve.
     entry.payload_mut().volume_candidates = Some(Box::new(crate::watch_store::VolumeCandidates {
         slots: 1, members: vec![other.to_string_lossy().into_owned()],
     }));
-    assert!(!restored.live(&entry.selections[0]));
+    assert!(!restored.live(&entry.payload_mut().selections[0]));
     restored.resolve(&mut entry, false);
-    assert!(restored.live(&entry.selections[0]));
+    assert!(restored.live(&entry.payload_mut().selections[0]));
     fs::remove_file(snapshot).unwrap();
     fs::remove_file(peer).unwrap();
     input.format_hint = "zip".into();
@@ -373,6 +379,9 @@ fn completed_volume_reuses_only_the_winning_order_when_other_disks_arrive() {
     let changed = CompletedFamilies::default();
     changed.restore(&reopened);
     assert!(changed.0.lock().unwrap().is_empty());
+    for path in [&entry.path, &sibling.path] {
+        assert!(reopened.entry(path).unwrap().failure_payload.as_ref().unwrap().selections.is_empty());
+    }
     fs::write(&tail, b"new tail").unwrap();
     generations.insert(key(&tail), capture_file_generation(&tail).unwrap());
     assert!(cache.volume(&generations, false, &input).is_none());
@@ -397,8 +406,7 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
     cache.remember(capture(&tail), false, 1, &[], None);
     let mut mapped = completion_archive(tail.to_str().unwrap(), 1, Some(FailureKind::MissingVolume));
     let view = crate::io::archive_state::ViewReport { method: crate::io::view::ViewMethod::Apate, depth: 1 };
-    mapped.scan_layout.observed = true;
-    mapped.scan_layout.head_view = Some(view);
+    mapped.scan_layout.get_or_insert_default().head_view = Some(view);
     cache.remember(capture(&tail), false, 2, std::slice::from_ref(&mapped), None);
     fs::rename(&tail, &arrived).unwrap();
     let current = watch_candidate_for_path(&arrived, None).unwrap().unwrap();
@@ -1395,8 +1403,7 @@ fn retained_carrier_segments_share_blockers_without_hiding_independent_terminal_
     partial.partial = true;
     let terminal = completion_archive(retained_path, 2, Some(FailureKind::Damaged));
     let mut blocked = completion_archive(retained_path, 2, Some(FailureKind::WrongPassword));
-    blocked.scan_layout.observed = true;
-    blocked.scan_layout.head_view = Some(crate::io::archive_state::ViewReport {
+    blocked.scan_layout.get_or_insert_default().head_view = Some(crate::io::archive_state::ViewReport {
         method: crate::io::view::ViewMethod::Apate, depth: 1,
     });
     let mut outcome = Outcome::default();
@@ -1495,14 +1502,12 @@ fn nested_retry_handoff_keeps_descendant_checkpoints_after_owner_retirement() {
             ))
         }).unwrap();
         let mut blocker = crate::watch_store::EntryRecord {
-            path: carrier_text.into(), baseline: FileBaseline { size: 15, mtime: 1.0, ..Default::default() }, status: EntryStatus::FailedPassword, last_error: "blocked".into(),
-            failure_kind: Some(FailureKind::WrongPassword),
+            path: carrier_text.into(), baseline: FileBaseline { size: 15, mtime: 1.0, ..Default::default() }, status: EntryStatus::FailedPassword,
             failure_payload: Some(Box::new(crate::watch_store::FailurePayload {
+                last_error: "blocked".into(), failure_kind: Some(FailureKind::WrongPassword), last_attempt_at: 1.0,
                 password_signature: Some("stale".into()), ..Default::default()
             })),
             input_checkpoints: Default::default(),
-            layout_checked_at: 0, selections: Box::default(),
-            last_attempt_at: 1.0,
         };
         store_checkpoints(&mut blocker, &RecoveryReceipts::new(&checkpoints).select([carrier.as_path()]));
         journal.commit(true, |_| {
