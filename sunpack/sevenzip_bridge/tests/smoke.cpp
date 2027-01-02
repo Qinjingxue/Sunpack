@@ -226,7 +226,7 @@ bool check_rar5_short_keyed_member_password_proof() {
     const auto with_metadata = probe(candidates + 1, 1);
     const bool skipped_payloads = observed_logical_read_bytes > 0 && observed_logical_read_bytes < acl.size();
     const bool metadata_preserved = [&] {
-        auto input = open_archive_stream(path.wstring(), {});
+        CMyComPtr<IInStream> input(new FileInStream(path.native()));
         CMyComPtr<IInArchive> handler;
         CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(candidates[1].c_str()));
         const auto formats = extraction_formats_for_hint(L"rar5");
@@ -326,7 +326,7 @@ bool check_rar5_encrypted_comment_password_fallback() {
     const auto comment = test_password_batch(path.wstring(), {}, {}, L"rar5", keys, 2, {}, true);
     write_fixture(comment_header, {ciphertext, sizeof(ciphertext) - 1}, false, true);
     const bool comment_metadata_preserved = [&] {
-        auto input = open_archive_stream(path.wstring(), {});
+        CMyComPtr<IInStream> input(new FileInStream(path.native()));
         CMyComPtr<IInArchive> handler;
         CMyComPtr<IArchiveOpenCallback> callback(new OpenCallback(keys[1].c_str()));
         const auto formats = extraction_formats_for_hint(L"rar5");

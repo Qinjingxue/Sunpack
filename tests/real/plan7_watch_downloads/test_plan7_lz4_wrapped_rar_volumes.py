@@ -4,7 +4,7 @@ from zipfile import ZipFile
 
 import pytest
 
-from tests.helpers.marker_utils import open_shared_file
+from tests.helpers.marker_utils import marker_present, open_shared_file
 from tests.helpers.native_fixture import create_lz4_frames
 from tests.helpers.real_archives import ArchiveFixtureFactory, create_encrypted_rar_archive
 from tests.real.archive_boundary import require_generator
@@ -108,7 +108,8 @@ def test_plan7_lz4_wrapped_volumes(package, tmp_path, format, mode, cleanup, ord
         watch.await_event("suspended_missing_volume", path=case.entry_path.name)
         watch.restart()
         package.await_watch_admission()
-        assert not list(watch.output.rglob(case.marker_name))
+        # Admission can overlap removal of the empty wrapper directory.
+        assert not marker_present(watch.output, case.marker_name)
         assert generated.read_bytes() == parts[-1].read_bytes()
         first.rename(tmp_path / "consumed-wrapper.lz4")
         download(watch, sources[0])

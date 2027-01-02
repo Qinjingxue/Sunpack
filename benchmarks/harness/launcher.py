@@ -172,7 +172,9 @@ class NativePackage:
         }
 
     def shutdown(self):
-        self.run("--persistent-shutdown", json_output=False)
+        # The launcher waits for the resident process to exit on daemon stop.
+        # A shutdown acknowledgement alone can race cleanup or the next cold run.
+        self.run("daemon", "stop", json_output=False)
         self._known.clear()
         self._runtime = None
 

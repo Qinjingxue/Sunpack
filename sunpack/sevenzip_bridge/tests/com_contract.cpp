@@ -501,6 +501,8 @@ void check_open_archive_stream_ownership()
     const auto head = (root / L"payload.part1.exe").wstring();
     const auto tail = (root / L"payload.part2.exe").wstring();
     const std::vector<std::wstring> parts{head, tail};
+    const std::vector<std::wstring> no_parts;
+    const std::vector<ExtractInputRange> no_ranges;
     const std::vector<std::wstring> names{L"logical.part1.exe", L"logical.part2.rar"};
     std::ofstream(std::filesystem::path(head)).put('a');
     std::ofstream(std::filesystem::path(tail)).put('b');
@@ -523,7 +525,7 @@ void check_open_archive_stream_ownership()
           "handler naming distinguishes named ZIP volumes from unnamed byte splits");
     {
         auto input = open_archive_stream(head, parts, nullptr, InputPrefetchConfig{false},
-                                         {}, nullptr, ArchiveOpenMode::SfxWithVolumes);
+                                         no_ranges, nullptr, ArchiveOpenMode::SfxWithVolumes);
         IUnknown *unknown = as_unknown(input.Interface());
         const ULONG after_add_ref = unknown->AddRef();
         const ULONG after_release = unknown->Release();
@@ -543,7 +545,7 @@ void check_open_archive_stream_ownership()
             VolumeReadUncertainty observed;
             observed.uncertain_ranges = {{0, 1, 0}, {1, 2, 1}};
             observed.observed = std::make_unique<std::atomic<bool>[]>(2);
-            auto mapped = open_archive_stream(head, {}, nullptr, InputPrefetchConfig{false},
+            auto mapped = open_archive_stream(head, no_parts, nullptr, InputPrefetchConfig{false},
                                               ranges, &observed, mode);
             check(mapped && mapped->Read(bytes, sizeof(bytes), &read) == S_OK &&
                   read == 1 && bytes[0] == 'a' && mapped->Read(bytes, sizeof(bytes), &read) == S_OK &&
@@ -555,14 +557,14 @@ void check_open_archive_stream_ownership()
         stale->physical_size = 2;
         ranges.front().view = stale;
         ExtractInputTrace trace;
-        auto rejected = open_archive_stream(head, {}, &trace, InputPrefetchConfig{false},
+        auto rejected = open_archive_stream(head, no_parts, &trace, InputPrefetchConfig{false},
                                             ranges, nullptr, ArchiveOpenMode::SfxWithVolumes);
         check(!rejected && FAILED(static_cast<HRESULT>(trace.read_hresult)),
               "an invalidated view records an input-open error");
         observed_range_size_queries = 0;
         trace = {};
         ranges.front() = {(root / L"missing.part1").wstring()};
-        rejected = open_archive_stream(head, {}, &trace, InputPrefetchConfig{false},
+        rejected = open_archive_stream(head, no_parts, &trace, InputPrefetchConfig{false},
                                        ranges, nullptr, ArchiveOpenMode::NativeVolumes);
         check(!rejected && is_missing_input_file(trace.read_hresult) &&
               trace.last_source_path == ranges.front().path && observed_range_size_queries == 1,
@@ -570,7 +572,7 @@ void check_open_archive_stream_ownership()
     }
     {
         auto input = open_archive_stream(head, parts, nullptr, InputPrefetchConfig{false},
-                                         {}, nullptr, ArchiveOpenMode::NativeVolumes);
+                                         no_ranges, nullptr, ArchiveOpenMode::NativeVolumes);
         char bytes[2]{};
         UInt32 read = 0;
         check(input && input->Read(bytes, sizeof(bytes), &read) == S_OK &&
@@ -592,14 +594,16 @@ void check_open_archive_stream_ownership()
 void check_streams()
 {
     std::printf("Streams\n");
-    auto *file_raw = new FileInStream(L"");
+    const std::wstring empty_path;
+    auto *file_raw = new FileInStream(empty_path);
     CMyComPtr<IInStream> file(file_raw);
     check(queries_as(as_unknown(file_raw), IID_IUnknown), "FileInStream QI(IUnknown) == S_OK");
     check(queries_as(as_unknown(file_raw), IID_ISequentialInStream), "FileInStream QI(ISequentialInStream) == S_OK");
     check(queries_as(as_unknown(file_raw), IID_IInStream), "FileInStream QI(IInStream) == S_OK");
     check(rejects(as_unknown(file_raw), IID_IProgress), "FileInStream QI(foreign IID) == E_NOINTERFACE");
 
-    auto *multi_raw = new MultiRangeInStream(std::vector<ExtractInputRange>{});
+    const std::vector<ExtractInputRange> empty_ranges;
+    auto *multi_raw = new MultiRangeInStream(empty_ranges);
     CMyComPtr<IInStream> multi(multi_raw);
     check(queries_as(as_unknown(multi_raw), IID_ISequentialInStream), "MultiRangeInStream QI(ISequentialInStream) == S_OK");
     check(queries_as(as_unknown(multi_raw), IID_IInStream), "MultiRangeInStream QI(IInStream) == S_OK");
@@ -747,7 +751,8 @@ void check_prefetch_lifetime_and_seek()
     PipelineTiming timing;
     ExtractInputTrace trace;
     trace.pipeline_timing = &timing;
-    auto *raw = new FileInStream(executable, &trace, {true, 64});
+    const std::wstring executable_path(executable);
+    auto *raw = new FileInStream(executable_path, &trace, {true, 64});
     CMyComPtr<IInStream> stream(raw);
     UInt32 read = 0;
     check(stream->Read(bytes, 64, &read) == S_OK && read == 64, "file stream starts with direct read");
@@ -768,7 +773,7 @@ void check_prefetch_lifetime_and_seek()
           "backward relative Seek uses the logical offset");
     unsigned char expected[65]{};
     InputPrefetchConfig disabled{false, 64};
-    auto *direct_raw = new FileInStream(executable, nullptr, disabled);
+    auto *direct_raw = new FileInStream(executable_path, nullptr, disabled);
     CMyComPtr<IInStream> direct(direct_raw);
     direct->Read(expected, 65, &read);
     check(stream->Read(bytes, 1, &read) == S_OK && read == 1 && bytes[0] == expected[63],
@@ -794,7 +799,7 @@ void check_prefetch_virtual_inputs()
         // The virtual-input checks below cannot exercise OVERLAPPED buffer
         // reuse or a physical short read. Reuse this tiny fixture to cover
         // cross-window reads, direct fallback, EOF and seek/close ownership.
-        auto *raw = new FileInStream(first.wstring(), nullptr, {true, 64});
+        auto *raw = new FileInStream(first.native(), nullptr, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         unsigned char bytes[300]{};
         UInt32 read = 0;
@@ -837,7 +842,8 @@ void check_prefetch_virtual_inputs()
     }
     {
         std::ofstream(empty, std::ios::binary).close();
-        auto *raw = new MultiRangeInStream(std::vector<std::wstring>{first.wstring(), empty.wstring(), second.wstring()}, nullptr, {true, 64});
+        const std::vector<std::wstring> paths{first.wstring(), empty.wstring(), second.wstring()};
+        auto *raw = new MultiRangeInStream(paths, nullptr, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         unsigned char bytes[513]{};
         bool correct = true;
@@ -865,7 +871,8 @@ void check_prefetch_virtual_inputs()
         c.start = 251;
         c.end = 257;
         observed_range_size_queries = 0;
-        auto *raw = new MultiRangeInStream({a, b, c}, nullptr, {true, 64});
+        const std::vector<ExtractInputRange> slices{a, b, c};
+        auto *raw = new MultiRangeInStream(slices, nullptr, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         check(observed_range_size_queries == 2, "interleaved slices stat each physical file once");
         unsigned char bytes[497]{};
@@ -894,8 +901,8 @@ void check_prefetch_virtual_inputs()
         auto boundary = c;
         boundary.end = boundary.start;
         observed_range_size_queries = 0;
-        CMyComPtr<IInStream> mapped(new MultiRangeInStream(
-            {a, gap, split, boundary, gap, b, c}, nullptr, {true, 64}));
+        const std::vector<ExtractInputRange> ranges{a, gap, split, boundary, gap, b, c};
+        CMyComPtr<IInStream> mapped(new MultiRangeInStream(ranges, nullptr, {true, 64}));
         check(observed_range_size_queries == 3, "interleaved three-carrier view reuses physical sizes");
         for (unsigned offset = 0; offset < sizeof(bytes); offset += 17) {
             const UInt32 size = (std::min)(17u, static_cast<unsigned>(sizeof(bytes) - offset));
@@ -910,8 +917,8 @@ void check_prefetch_virtual_inputs()
     }
     {
         ExtractInputTrace trace;
-        auto *raw = new MultiRangeInStream(
-            std::vector<std::wstring>{first.wstring(), second.wstring()}, &trace, {false});
+        const std::vector<std::wstring> paths{first.wstring(), second.wstring()};
+        auto *raw = new MultiRangeInStream(paths, &trace, {false});
         CMyComPtr<IInStream> stream(raw);
         std::filesystem::remove(second);
         char byte = 0;
@@ -951,9 +958,10 @@ void check_prefetch_virtual_inputs()
         forward->file_generation = generation.stamp;
         auto reverse = std::make_shared<ReadView>(*forward);
         reverse->spans = {{0, 4, true}};
-        auto *raw = new MultiRangeInStream({
+        const std::vector<ExtractInputRange> ranges{
             {range.path, 0, 4, true, forward}, {range.path, 0, 4, true, reverse}, range
-        }, &trace, {true, 64});
+        };
+        auto *raw = new MultiRangeInStream(ranges, &trace, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         unsigned char bytes[8]{};
         UInt32 read = 0;
@@ -982,7 +990,8 @@ void check_prefetch_virtual_inputs()
         view->physical_size = 257;
         view->spans = {{128, 257, false}, {0, 128, false}};
         range.view = view;
-        auto *raw = new MultiRangeInStream({range}, &trace, {false});
+        const std::vector<ExtractInputRange> ranges{range};
+        auto *raw = new MultiRangeInStream(ranges, &trace, {false});
         CMyComPtr<IInStream> stream(raw);
         std::filesystem::resize_file(first, 131);
         unsigned char bytes[8]{};

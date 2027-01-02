@@ -213,8 +213,10 @@ pub(super) fn consider(
 ) -> io::Result<bool> {
     if inputs.is_empty() { return Ok(false); }
     // Both baseline and active requests may outlive a view-policy reset.
-    let Some(epoch) = index.lock().unwrap().admission_epoch(scope, Some(generation)) else {
-        return Ok(false);
+    let (epoch, scope) = {
+        let index = index.lock().unwrap();
+        let Some(scope) = index.admission_scope(scope, Some(generation)) else { return Ok(false); };
+        (index.epoch, Arc::clone(scope))
     };
     // Describing the sources opens files and queries NTFS/ReFS. Each job can
     // do that under its existing Watch work budget while other jobs commit.
@@ -306,13 +308,18 @@ type RecordIds = SmallOrderedSet<u64>;
 #[derive(Default)]
 struct SizeBucket { count: usize, unhashed: RecordIds }
 
+struct Domain {
+    id: u64,
+    // A scope may inherit records before its first volume checkpoint.
+    stamp: Option<(String, u64)>,
+}
+
 pub(super) struct Index {
     views: ConfiguredViews,
     path: PathBuf, mode: WatchDeduplication, scope: WatchDeduplicationScope, file: Option<File>, seq: u64,
     epoch: u64, generation: u64, next_id: u64, ready: bool, edits: usize,
-    domains: HashMap<Arc<str>, u64>,
+    domains: HashMap<Arc<str>, Domain>,
     next_domain: u64,
-    journals: HashMap<Arc<str>, (String, u64)>,
     records: HashMap<u64, Record>,
     // A Put replaces the previous layout of this owner during admission and replay.
     owners: HashMap<Arc<str>, u64>,
@@ -323,7 +330,7 @@ pub(super) struct Index {
 impl Index {
     pub(super) fn open(folder: &Path, mode: WatchDeduplication, scope: WatchDeduplicationScope, views: ConfiguredViews) -> io::Result<Self> {
         let mut index = Self { path: folder.join("dedup.wal.bin"), mode, scope, views, file: None, seq: 0,
-            epoch: 0, generation: 0, next_id: 1, ready: false, edits: 0, domains: HashMap::new(), next_domain: 1, journals: HashMap::new(), records: HashMap::new(),
+            epoch: 0, generation: 0, next_id: 1, ready: false, edits: 0, domains: HashMap::new(), next_domain: 1, records: HashMap::new(),
             owners: HashMap::new(), paths: BTreeMap::new(), sizes: HashMap::new(),
             hashes: HashMap::new(), objects: HashMap::new(), buffer: Vec::new() };
         if mode == WatchDeduplication::None { index.erase()?; return Ok(index); }
@@ -338,7 +345,11 @@ impl Index {
                 match delta {
                     Delta::Begin(saved, saved_scope, views) if !begun && saved == mode_tag(mode)
                         && saved_scope == scope_tag(scope) && views == index.views => begun = true,
-                    Delta::Put(record) if begun => { index.insert(record.into_owned()); },
+                    Delta::Put(record) if begun => {
+                        let mut record = record.into_owned();
+                        record.scope = index.domain(record.scope).0;
+                        index.insert(record);
+                    }
                     Delta::Remove(ids) if begun => { for id in ids { index.remove(id); } },
                     Delta::Journals(stamps) if begun => { index.apply_journals(&stamps); },
                     Delta::Ready if begun => index.ready = true,
@@ -379,16 +390,17 @@ impl Index {
         if self.generation != generation { return Ok(false); }
         self.finish_rebuild()?; Ok(true)
     }
-    fn admission_epoch(&self, scope: &str, generation: Option<u64>) -> Option<u64> {
-        (self.mode != WatchDeduplication::None
-            && generation.is_none_or(|generation| generation == self.generation)
-            && self.journals.get(scope).is_some_and(|stamp| !stamp.0.is_empty()))
-            .then_some(self.epoch)
+    fn admission_scope(&self, scope: &str, generation: Option<u64>) -> Option<&Arc<str>> {
+        if self.mode == WatchDeduplication::None || generation.is_some_and(|g| g != self.generation) { return None; }
+        let (key, domain) = self.domains.get_key_value(scope)?;
+        (!domain.stamp.as_ref()?.0.is_empty()).then_some(key)
     }
     pub(super) fn needs_rebuild(&self) -> bool { self.mode != WatchDeduplication::None && !self.ready }
     pub(super) fn finish_rebuild(&mut self) -> io::Result<()> {
         if self.mode != WatchDeduplication::None && !self.ready {
-            if self.journals.values().any(|stamp| stamp.0.is_empty()) { return Err(io::Error::other("deduplication journal continuity unavailable")); }
+            if self.domains.values().any(|domain| domain.stamp.as_ref().is_some_and(|stamp| stamp.0.is_empty())) {
+                return Err(io::Error::other("deduplication journal continuity unavailable"));
+            }
             self.append(&Delta::Ready)?; self.ready = true;
             if let Some(file) = &self.file { file.sync_data()?; }
             // Rebuilds can change only journal stamps without a Put or Remove.
@@ -403,7 +415,7 @@ impl Index {
         Ok(())
     }
     fn erase(&mut self) -> io::Result<()> {
-        self.file = None; self.domains = HashMap::new(); self.next_domain = 1; self.journals = HashMap::new(); self.records = HashMap::new(); self.owners = HashMap::new(); self.paths = BTreeMap::new();
+        self.file = None; self.domains = HashMap::new(); self.next_domain = 1; self.records = HashMap::new(); self.owners = HashMap::new(); self.paths = BTreeMap::new();
         self.sizes = HashMap::new(); self.hashes = HashMap::new(); self.objects = HashMap::new(); self.buffer = Vec::new();
         self.seq = 0; self.next_id = 1; self.ready = false; self.edits = 0; self.epoch += 1; self.generation += 1;
         for path in [&self.path, &self.path.with_extension("tmp")] {
@@ -423,15 +435,12 @@ impl Index {
     fn prepare(&mut self, epoch: u64, mut record: Record, baseline: bool) -> Option<Prepared> {
         // Removing a scope with no resident entries can retire its journal
         // without bumping the epoch.
-        if self.admission_epoch(&record.scope, None) != Some(epoch) { return None; }
+        if self.epoch != epoch || self.admission_scope(&record.scope, None).is_none() { return None; }
         if let Some(saved) = self.owners.get(&record.owner).and_then(|id| self.records.get(id))
             .filter(|saved| saved.matches_input(&record))
         {
             if saved.admitted && saved.scope == record.scope { return None; }
             record.digest = saved.digest;
-        }
-        if self.mode == WatchDeduplication::Hash && record.digest.is_none() {
-            record.digest = self.cached_digest(&record, |other| record.same_source_versions(other));
         }
         record.id = self.next_id; self.next_id += 1;
         Some(Prepared { epoch, record, representative: None, baseline })
@@ -444,19 +453,16 @@ impl Index {
             bucket.count > usize::from(own)
         })
     }
-    fn cached_digest(&self, record: &Record, valid: impl Fn(&Record) -> bool) -> Option<[u8; 16]> {
-        if self.hashes.is_empty() { return None; }
-        self.objects.get(&(self.signature(record), Arc::clone(&record.identities)))?
-            .iter().filter_map(|id| self.records.get(id))
-            .find(|other| other.digest.is_some() && valid(other))
-            .and_then(|other| other.digest)
-    }
     fn unhashed_representative(&self, record: &Record) -> Option<Record> {
-        let mut representative = self.sizes.get(&self.signature(record))?.unhashed.iter()
+        let signature = self.signature(record);
+        let mut representative = self.sizes.get(&signature)?.unhashed.iter()
             .filter_map(|id| self.records.get(id)).find(|other| other.owner != record.owner)?.clone();
-        representative.digest = self.cached_digest(&representative, |other| {
-            representative.same_source_versions(other) || other.current()
-        });
+        if !self.hashes.is_empty() {
+            representative.digest = self.objects[&(signature, Arc::clone(&representative.identities))]
+                .iter().filter_map(|id| self.records.get(id))
+                .find(|other| other.digest.is_some() && (representative.same_source_versions(other) || other.current()))
+                .and_then(|other| other.digest);
+        }
         Some(representative)
     }
     fn publish_representative(&mut self, prepared: &mut Prepared) -> io::Result<()> {
@@ -480,14 +486,14 @@ impl Index {
 
     #[cfg(test)]
     fn prepare_path(&mut self, owner: &str, scope: &str, inputs: &[&ArchiveInput], baseline: bool) -> io::Result<Option<Prepared>> {
-        let Some(epoch) = self.admission_epoch(scope, None) else { return Ok(None); };
-        Ok(describe(owner, scope, inputs)?.and_then(|record| self.prepare(epoch, record, baseline)))
+        let Some(scope) = self.admission_scope(scope, None) else { return Ok(None); };
+        Ok(describe(owner, Arc::clone(scope), inputs)?.and_then(|record| self.prepare(self.epoch, record, baseline)))
     }
     /// Advance from one locked decision to the next. A live match is checked
     /// after the candidate and used immediately, without a second probe.
     fn advance(&mut self, mut prepared: Prepared) -> io::Result<Admission> {
         let record = &mut prepared.record;
-        if self.admission_epoch(&record.scope, None) != Some(prepared.epoch) {
+        if self.epoch != prepared.epoch || self.admission_scope(&record.scope, None).is_none() {
             return Ok(Admission::Finished(false));
         }
         // A retry by its original owner is never suppressed by an alias that arrived later.
@@ -502,20 +508,22 @@ impl Index {
         loop {
             let record = &mut prepared.record;
             let signature = self.signature(record);
-            let objects = self.objects.get(&(signature.clone(), Arc::clone(&record.identities)));
-            let hashes = if self.mode == WatchDeduplication::Hash {
-                record.digest.and_then(|digest| self.hashes.get(&(signature, digest)))
-            } else {
-                None
-            };
-            let checked = objects.is_some() || hashes.is_some();
-            if checked && !record.current() {
-                return Ok(Admission::Finished(false));
-            }
+            let mut checked = false;
             let mut stale = Vec::new();
             let mut matching = None;
-            'buckets: for (ids, digest_only) in [(objects, false), (hashes, true)] {
+            // Visit physical aliases once. Searching the entire bucket for a
+            // cached digest first makes an unhashed hard-link burst quadratic.
+            'buckets: for digest_only in [false, true] {
+                let ids = if digest_only {
+                    record.digest.and_then(|digest| self.hashes.get(&(signature.clone(), digest)))
+                } else {
+                    self.objects.get(&(signature.clone(), Arc::clone(&record.identities)))
+                };
                 let Some(ids) = ids else { continue };
+                if !checked && !record.current() {
+                    return Ok(Admission::Finished(false));
+                }
+                checked = true;
                 let mut ids = ids.iter().filter_map(|id| self.records.get(id)).filter(|other| {
                     other.owner != record.owner && (!digest_only || other.identities != record.identities)
                 });
@@ -532,6 +540,12 @@ impl Index {
                     if !missing && other.current() {
                         matching = Some(other);
                         break 'buckets;
+                    }
+                    // A renamed source can still supply a digest for this
+                    // exact generation, but its old name cannot suppress work.
+                    if !digest_only && record.digest.is_none() && other.digest.is_some()
+                        && record.same_source_versions(other) {
+                        record.digest = other.digest;
                     }
                     stale.push(other.id);
                     if stale.len() == STALE_BATCH {
@@ -586,14 +600,16 @@ impl Index {
         // Every previously reconciled scope on a volume already shares its
         // journal ID. A normal checkpoint therefore needs only exact lookups.
         let mut changed: HashSet<&str> = stamps.iter()
-            .filter(|(scope, volume, journal)| self.journals.get(scope.as_str()).is_none_or(|old| old.0 != *volume || old.1 != *journal))
+            .filter(|(scope, volume, journal)| self.domains.get(scope.as_str()).and_then(|domain| domain.stamp.as_ref())
+                .is_none_or(|old| old.0 != *volume || old.1 != *journal))
             .map(|(scope, _, _)| scope.as_str()).collect();
         if changed.is_empty() { return false; }
         let volumes: HashMap<_, _> = stamps.iter().filter(|(_, volume, _)| !volume.is_empty()).map(|(_, volume, journal)| (volume.as_str(), *journal)).collect();
         // A journal belongs to a volume, not to a monitored root. A checkpoint
         // may probe just one root; invalidate every old incarnation on that
         // volume before Global comparisons can observe another root's record.
-        for (scope, (volume, old_journal)) in &mut self.journals {
+        for (scope, domain) in &mut self.domains {
+            let Some((volume, old_journal)) = &mut domain.stamp else { continue; };
             if let Some(&journal) = volumes.get(volume.as_str()) {
                 if *old_journal != journal { changed.insert(scope.as_ref()); *old_journal = journal; }
             }
@@ -603,8 +619,8 @@ impl Index {
         for id in ids { self.remove(id); }
         self.trim_record_indices();
         for (scope, volume, journal) in stamps {
-            let scope = self.domain(scope);
-            self.journals.insert(scope, (volume.clone(), *journal));
+            let stamp = (volume.clone(), *journal);
+            self.domain(Arc::from(scope.as_str())).1.stamp = Some(stamp);
         }
         self.ready = false; self.epoch += 1; self.generation += 1;
         true
@@ -614,13 +630,16 @@ impl Index {
     ) -> io::Result<()> {
         let scopes: HashMap<_, _> = scopes.into_iter().map(|scope| (scope.key(), scope)).collect();
         if scopes.is_empty() {
-            if !self.journals.is_empty() || self.records.capacity() != 0 || self.needs_rebuild() {
+            if !self.domains.is_empty() || self.records.capacity() != 0 || self.needs_rebuild() {
                 self.reset(self.mode, self.scope, self.views.clone())?; self.finish_rebuild()?;
             }
             return Ok(());
         }
-        self.journals.retain(|key, _| scopes.contains_key(key.as_ref()));
-        trim_map(&mut self.journals);
+        // Removal and rebinding below still use the old domain IDs. Exclude
+        // their retired stamps if a removal triggers WAL compaction.
+        for (key, domain) in &mut self.domains {
+            if !scopes.contains_key(key.as_ref()) { domain.stamp = None; }
+        }
         let mut removed = Vec::new();
         let mut rebound = Vec::new();
         for r in self.records.values() {
@@ -647,7 +666,10 @@ impl Index {
         self.remove_ids(removed)?;
         for (id, scope) in rebound {
             let mut record = self.records[&id].clone();
-            record.scope = self.domain(scope);
+            record.scope = match self.domains.get_key_value(scope) {
+                Some((key, _)) => Arc::clone(key),
+                None => self.domain(Arc::from(scope)).0,
+            };
             self.append(&Delta::Put(Cow::Borrowed(&record)))?;
             self.insert(record);
         }
@@ -674,22 +696,24 @@ impl Index {
     pub(super) fn release_write_buffer(&mut self) {
         self.buffer = Vec::new();
     }
-    fn domain(&mut self, scope: &str) -> Arc<str> {
-        if let Some((scope, _)) = self.domains.get_key_value(scope) { return Arc::clone(scope); }
-        let scope: Arc<str> = Arc::from(scope);
-        self.domains.insert(Arc::clone(&scope), self.next_domain);
-        self.next_domain += 1;
-        scope
+    fn domain(&mut self, scope: Arc<str>) -> (Arc<str>, &mut Domain) {
+        let entry = self.domains.entry(scope);
+        let key = Arc::clone(entry.key());
+        let domain = entry.or_insert_with(|| {
+            let id = self.next_domain;
+            self.next_domain += 1;
+            Domain { id, stamp: None }
+        });
+        (key, domain)
     }
     fn signature(&self, r: &Record) -> Signature {
         let scope = match self.scope {
-            WatchDeduplicationScope::Root => self.domains[&r.scope],
+            WatchDeduplicationScope::Root => self.domains[&r.scope].id,
             WatchDeduplicationScope::Global => 0,
         };
         (scope, r.bytes, r.layout.clone())
     }
-    fn insert(&mut self, mut r: Record) {
-        r.scope = self.domain(&r.scope);
+    fn insert(&mut self, r: Record) {
         let signature = self.signature(&r);
         if let Some(previous) = self.owners.get(&r.owner).copied().filter(|previous| *previous != r.id) {
             self.remove(previous);
@@ -755,7 +779,10 @@ impl Index {
             writer.append(seq, |out| rmp_serde::encode::write(out, d).map_err(wal::invalid))
         };
         write(&begin)?;
-        write(&Delta::Journals(Cow::Owned(self.journals.iter().map(|(scope, (volume, id))| (scope.to_string(), volume.clone(), *id)).collect())))?;
+        write(&Delta::Journals(Cow::Owned(self.domains.iter().filter_map(|(scope, domain)| {
+            let (volume, id) = domain.stamp.as_ref()?;
+            Some((scope.to_string(), volume.clone(), *id))
+        }).collect())))?;
         for r in self.records.values() { write(&Delta::Put(Cow::Borrowed(r)))?; }
         if self.ready { write(&Delta::Ready)?; }
         writer.finish()?;
@@ -787,7 +814,7 @@ impl Index {
 fn remove_bucket<K: std::hash::Hash + Eq>(map: &mut HashMap<K, RecordIds>, key: &K, id: u64) {
     if map.get_mut(key).is_some_and(|ids| ids.remove_last(&id)) { map.remove(key); }
 }
-fn describe(owner: &str, scope: &str, inputs: &[&ArchiveInput]) -> io::Result<Option<Record>> {
+fn describe(owner: &str, scope: Arc<str>, inputs: &[&ArchiveInput]) -> io::Result<Option<Record>> {
     describe_with_snapshots(owner, scope, inputs, |path| {
         crate::filesystem::watch_ready_file_snapshot(path, None, physical_file_generation_from_metadata)
     })
@@ -795,7 +822,7 @@ fn describe(owner: &str, scope: &str, inputs: &[&ArchiveInput]) -> io::Result<Op
 
 fn describe_with_snapshots(
     owner: &str,
-    scope: &str,
+    scope: Arc<str>,
     inputs: &[&ArchiveInput],
     mut snapshot: impl FnMut(&Path) -> io::Result<Option<SourceSnapshot>>,
 ) -> io::Result<Option<Record>> {
@@ -924,7 +951,7 @@ fn describe_with_snapshots(
     Ok(Some(Record {
         id: 0,
         owner: Arc::from(path_key(owner)),
-        scope: Arc::from(scope),
+        scope,
         bytes,
         layout,
         admitted: false,

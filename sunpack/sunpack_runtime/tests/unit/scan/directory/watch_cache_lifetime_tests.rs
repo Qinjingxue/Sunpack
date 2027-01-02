@@ -186,6 +186,12 @@ fn refresh_rescans_when_output_is_published_after_enumeration() {
     assert!(reopened.generated_under_key(&scope, &output_key));
     assert!(reopened.generated_under_key(&scope, &crate::path_keys::path_key(file_path)));
     assert!(!reopened.generated_under_key(&scope, &crate::path_keys::path_key(root.join("out").to_str().unwrap())));
+    // One event can cover an entire tree. Its child may also be named by
+    // the same notification batch, but must only be validated once.
+    let tree = reopened.generated_baselines(&scope, Some(std::iter::once(output.as_path())));
+    assert_eq!(tree.len(), 1);
+    assert_eq!(tree[0].1, file_path);
+    assert_eq!(tree, reopened.generated_baselines(&scope, Some([file.as_path(), output.as_path()].into_iter())));
 
     // A newly configured nested root owns its own observation. Its parent's
     // generated baseline still matters to the original archive's retries.

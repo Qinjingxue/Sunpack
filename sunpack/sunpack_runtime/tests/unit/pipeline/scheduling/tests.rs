@@ -220,14 +220,18 @@ fn cancelled_queued_stage_settles_without_waiting_for_busy_stage() {
     let cancel = Cancellation::new();
     let token = cancel.clone();
     let (settled, settled_rx) = mpsc::channel();
-    let pending = scheduler.submit(2, Origin::Watch, &cancel, |_| Box::pin(async move {
-        let cancelled = Stage::Cleanup.enter(&token).await.is_err();
-        settled.send(cancelled).unwrap();
-    }));
+    let pending = scheduler.submit(2, Origin::Watch, &cancel, |spawner| {
+        let sibling = token.clone();
+        let work = spawner.spawn(Box::pin(async move { Stage::Work.enter(&sibling).await }));
+        Box::pin(async move {
+            let cancelled = Stage::Cleanup.enter(&token).await.is_err();
+            settled.send(cancelled && work.wait().await.is_err()).unwrap();
+        })
+    });
     // The shared driver's FIFO Start handling has admitted request 2 before
     // this control-only request completes, despite the occupied worker.
     scheduler.submit(3, Origin::Foreground, &Cancellation::default(), |_| Box::pin(async {})).blocking_wait();
-    assert_eq!(scheduler.state.lock().unwrap().pending, 2);
+    assert_eq!(scheduler.state.lock().unwrap().pending, 3);
     cancel.cancel();
     let result = settled_rx.recv_timeout(Duration::from_secs(10));
     release.send(()).unwrap();
@@ -511,15 +515,15 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
     let (tx, rx) = mpsc::channel();
     let signals = Signals::Scoped(tx);
     let first = scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(0, &signals)).unwrap();
-    for id in 1..=MAX_PENDING_JOBS {
+    for id in 1..=MAX_PENDING_JOBS + 1 {
         assert!(scheduler.acquire_or_queue(1, Origin::Watch, Stage::Work, &TaskWake::new(id, &signals)).is_none());
     }
     {
         let state = scheduler.state.lock().unwrap();
         assert_eq!(state.pending, MAX_PENDING_JOBS);
-        assert_eq!(state.waiting.len(), 1);
+        assert_eq!(state.waiting.len(), 2);
     }
-    assert!(scheduler.withdraw(1, Origin::Watch, 1));
+    scheduler.withdraw(1, Origin::Watch, |id| id == 1 || id == MAX_PENDING_JOBS + 1);
     {
         let state = scheduler.state.lock().unwrap();
         assert_eq!(state.pending, MAX_PENDING_JOBS);
@@ -528,7 +532,7 @@ fn global_stage_budget_releases_cancelled_admission_to_oldest_waiter() {
     drop(first);
     for _ in 1..MAX_PENDING_JOBS {
         let Signal::Granted(id, slot) = rx.recv().unwrap() else { panic!("grant") };
-        assert_ne!(id, 1);
+        assert!((2..=MAX_PENDING_JOBS).contains(&id));
         drop(slot);
     }
     assert_eq!(scheduler.state.lock().unwrap().pending, 0);
@@ -575,7 +579,7 @@ fn ready_batches_drain_in_order_after_foreground_work() {
     ] {
         assert!(scheduler.acquire_or_queue(request, origin, Stage::Work, &TaskWake::new(index, &signals)).is_none());
     }
-    assert!(scheduler.withdraw(2, Origin::Watch, 3));
+    scheduler.withdraw(2, Origin::Watch, |id| id == 3);
     assert!(scheduler.acquire_or_queue(2, Origin::Watch, Stage::Work, &TaskWake::new(6, &signals)).is_none());
     drop(first);
     let mut order = Vec::new();

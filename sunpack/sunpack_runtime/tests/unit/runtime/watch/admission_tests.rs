@@ -1165,7 +1165,7 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
         let changes = PathChanges::from([(tail, PathChange { event: Some(CandidateEvent::Created), ..PathChange::default() })]);
         scheduler.observe_file_changes_blocking(&mut ChangedRoots::from([(root_id.clone(), changes)])).unwrap();
         assert!(!scheduler.pending.contains_key(&id), "an unrelated invalid tail must not execute the blocker");
-        scheduler.observe_candidate_with_event(&root_id, path.into(), CandidateAdmission::Retry,
+        scheduler.observe_candidate_with_event(&root_id, path, CandidateAdmission::Retry,
             None, None, Some(&CandidateEvent::Business("volume_changed")), None).unwrap();
         assert!(scheduler.pending[&id].due >= before + Duration::from_secs(9),
             "quiet summary after volume arrival: {:?}", scheduler.pending[&id].quiet.summary());

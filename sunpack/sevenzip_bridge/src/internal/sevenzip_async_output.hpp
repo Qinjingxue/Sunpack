@@ -309,7 +309,6 @@ namespace sunpack::sevenzip
             bool new_writes = false;
             bool output_created = false;
             ReplayFile *replay = nullptr;
-            bool track_replay = false;
             WrittenRanges written_ranges_;
         };
 
@@ -456,7 +455,6 @@ namespace sunpack::sevenzip
             constexpr std::size_t long_stream = 16U << 20;
             const auto direct_threshold = size_hint % kDirectAlignment ? long_stream : kStreamBufferSize;
             file->prefer_buffered = size_hint && size_hint < direct_threshold;
-            file->track_replay = replay || job->track_replay;
             if (replay) {
                 file->written_ranges_ = replay->written;
                 file->written_bytes = replay->written.bytes();
@@ -1111,7 +1109,7 @@ namespace sunpack::sevenzip
                 // A short write or a retry only advances the confirmed prefix.
                 // Publish it once, including on cancellation and terminal errors.
                 file->written_bytes += buffer->transferred;
-                if (file->track_replay && buffer->transferred)
+                if (buffer->transferred && (file->job->track_replay || file->replay))
                 {
                     const auto offset = buffer->output_offset;
                     try { file->written_ranges_.add(offset, offset + buffer->transferred); }
@@ -1859,7 +1857,7 @@ namespace sunpack::sevenzip
             const auto &file = item.file;
             auto &handle = item.handle;
             auto &result = item.result;
-            const auto job = file->job;
+            const auto &job = file->job;
             HRESULT global_error;
             bool ready_to_flush;
             bool should_open;

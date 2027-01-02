@@ -176,17 +176,6 @@ impl StageQueue {
         if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
         wake
     }
-
-    fn remove(&mut self, id: usize) -> bool {
-        for bucket in &mut self.0 {
-            if let Some(index) = bucket.iter().position(|wake| wake.id == id) {
-                bucket.remove(index);
-                if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
-                return true;
-            }
-        }
-        false
-    }
 }
 
 impl Queue {
@@ -212,9 +201,15 @@ impl Queue {
         }
         Some(grant)
     }
-    fn remove(&mut self, request: u64, id: usize) -> bool {
-        let Some((position, tasks)) = self.requests.get_mut(&request) else { return false };
-        let removed = tasks.remove(id);
+    fn withdraw(&mut self, request: u64, cancelled: &mut impl FnMut(usize) -> bool) -> usize {
+        let Some((position, tasks)) = self.requests.get_mut(&request) else { return 0 };
+        let mut removed = 0;
+        for bucket in &mut tasks.0 {
+            let before = bucket.len();
+            bucket.retain(|wake| !cancelled(wake.id));
+            removed += before - bucket.len();
+            if bucket.capacity() > 256 { crate::collections::trim_deque(bucket); }
+        }
         if tasks.is_empty() {
             self.order.remove(position);
             self.requests.remove(&request);
@@ -375,20 +370,13 @@ impl Scheduler {
         }
     }
 
-    fn withdraw(&self, request: u64, origin: Origin, id: usize) -> bool {
+    fn withdraw(&self, request: u64, origin: Origin, mut cancelled: impl FnMut(usize) -> bool) {
         let mut state = self.state.lock().unwrap();
         let queue = match origin { Origin::Foreground => &mut state.foreground, Origin::Watch => &mut state.watch };
-        if queue.remove(request, id) {
-            state.pending -= 1;
-            state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
-            return true;
-        }
-        if let Some(index) = state.waiting.iter().position(|(owner, _, _, wake)| *owner == request && wake.id == id) {
-            state.waiting.remove(index);
-            crate::collections::trim_deque(&mut state.waiting);
-            return true;
-        }
-        false
+        let removed = queue.withdraw(request, &mut cancelled);
+        state.pending -= removed;
+        state.waiting.retain(|(owner, _, _, wake)| *owner != request || !cancelled(wake.id));
+        state.promote_waiters(MAX_PENDING_JOBS.max(self.capacity));
     }
 
     fn release(self: &Arc<Self>) {
@@ -603,11 +591,23 @@ impl<'a> RequestState<'a> {
                     match &mut task.status {
                         Status::Parked => return Some(self.job(id, None)),
                         Status::Running { notified } => *notified = true,
-                        Status::Queued { cancel, .. } => {
-                            if cancel.cancelled() && self.scheduler.withdraw(self.request, self.origin, id) {
+                        Status::Queued { withdrawn: true, .. } => return Some(self.job(id, None)),
+                        Status::Queued { cancel, .. } if cancel.cancelled() => {
+                            // One cancellation wakes the whole batch. Compact its
+                            // queues once and keep each subscription until its own
+                            // wake arrives. A grant already in flight is untouched.
+                            let tasks = &mut self.tasks;
+                            self.scheduler.withdraw(self.request, self.origin, |queued| {
+                                let task = tasks.get_mut(&queued).unwrap();
+                                let Status::Queued { cancel, withdrawn, .. } = &mut task.status else { unreachable!() };
+                                *withdrawn = cancel.cancelled();
+                                *withdrawn
+                            });
+                            if matches!(tasks[&id].status, Status::Queued { withdrawn: true, .. }) {
                                 return Some(self.job(id, None));
                             }
                         }
+                        Status::Queued { .. } => {}
                     }
                 }
             }
@@ -629,7 +629,7 @@ impl<'a> RequestState<'a> {
                     let wake = Arc::clone(&task.wake);
                     cancel.subscribe(move || wake.wake_by_ref())
                 } else { None };
-                task.status = Status::Queued { cancel, _subscription: subscription };
+                task.status = Status::Queued { cancel, withdrawn: false, _subscription: subscription };
                 if !queued { return Some(self.job(id, slot)); }
             }
             Signal::Parked(id, None) => {
@@ -700,7 +700,7 @@ struct TaskState<'a> {
 }
 
 enum Status {
-    Queued { cancel: Cancellation, _subscription: Option<crate::io::cancellation::Subscription> },
+    Queued { cancel: Cancellation, withdrawn: bool, _subscription: Option<crate::io::cancellation::Subscription> },
     Running { notified: bool },
     Parked,
 }
@@ -943,15 +943,16 @@ impl<'a> Spawner<'a> {
                         let mut state = work.lock().unwrap();
                         let (remaining, results) = &mut *state;
                         if let Some((index, value)) = finished { results[index] = Some(value); }
-                        if cancel.cancelled() { return None; }
-                        let next = remaining.as_mut()?.next()?;
-                        if next.0 + 1 == len {
-                            // A slow descendant must not retain the source batch.
+                        let items = remaining.as_mut()?;
+                        let next = if cancel.cancelled() { None } else { items.next() };
+                        if next.as_ref().is_none_or(|(index, _)| *index + 1 == len) {
+                            // Release the source batch on exhaustion or cancellation
+                            // without waiting for a slow sibling or holding the lock.
                             let drained = remaining.take();
                             drop(state);
                             drop(drained);
                         }
-                        Some(next)
+                        next
                     };
                     let mut next = claim(None);
                     while let Some((index, item)) = next {

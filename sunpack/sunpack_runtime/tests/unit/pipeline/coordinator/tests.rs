@@ -1669,16 +1669,22 @@ fn changed_carrier_inputs_keep_their_slots_not_their_old_results() {
 fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     use std::os::windows::fs::OpenOptionsExt;
     for locked in [false, true] {
-    let source = crate::test_support::temp_file("background_source_cleanup", b"archive");
+    let archive = crate::test_support::temp_file("background_source_cleanup", b"archive");
+    let selected = archive.with_extension("selected");
+    let output = archive.with_extension("output");
+    fs::create_dir(&selected).unwrap();
+    let source = selected.join("archive.zip");
+    fs::rename(archive, &source).unwrap();
     let held = locked.then(|| fs::OpenOptions::new().read(true).share_mode(1).open(&source).unwrap());
-    let output = source.with_extension("output");
     fs::create_dir(&output).unwrap();
     fs::write(output.join("payload"), b"keep").unwrap();
     let input = ArchiveInput::file(source.to_string_lossy().into_owned(), "zip".into(), output.file_name().unwrap().to_string_lossy().into_owned());
     let generations = HashMap::from([(path_key(&input.entry_path), capture_file_generation(&source).unwrap())]);
     let mut request = Request::new(vec![source.clone()], Mode::Extract);
+    request.output_root = Some(output.parent().unwrap().to_owned());
     request.max_depth = 0;
     let config = Arc::make_mut(&mut request.config);
+    config.output.fixed_root = true;
     config.post_extract.archive_cleanup_mode = CleanupMode::Delete;
     config.post_extract.flatten_single_directory = false;
     let mut result = receipt(&input, DiscoverySource::Embedded, 1);
@@ -1686,6 +1692,9 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     result.files = 1;
     request.checkpoints.push(InputCheckpoint::create(&source, Arc::new(input.clone()), &result, &generations, None).unwrap());
     let engine = Engine::new(PathBuf::from("unused-worker"));
+    // The retry request contains only the failed file. Its original directory
+    // selection remains claimed throughout the interactive retry.
+    let _claim = engine.leases.reserve_request(1, Origin::Foreground, std::slice::from_ref(&selected), &request.cancel).unwrap();
     let finished = std::sync::atomic::AtomicBool::new(false);
     let observer = |event| {
         if matches!(event, Event::Finished { .. }) {
@@ -1720,11 +1729,13 @@ fn source_cleanup_runs_after_consumer_finish_and_is_joined_by_request() {
     })).unwrap();
     assert!(finished.load(Ordering::Acquire));
     assert_eq!(source.exists(), locked, "request returned before background cleanup settled");
+    assert!(selected.is_dir(), "retry cleanup removed the selected directory");
     assert_eq!(outcome.cleanup_results.len(), usize::from(locked));
     assert!(outcome.errors.is_empty());
     assert_eq!(fs::read(output.join("payload")).unwrap(), b"keep");
     drop(held);
     if locked { fs::remove_file(source).unwrap(); }
+    fs::remove_dir(selected).unwrap();
     fs::remove_dir_all(output).unwrap();
     }
 }

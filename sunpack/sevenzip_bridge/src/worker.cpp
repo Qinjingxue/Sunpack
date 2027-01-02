@@ -2286,7 +2286,8 @@ private:
     struct JobExecution {
         struct InputStamp {
             // Input paths belong to the same queue node across all attempts.
-            const std::wstring* part_path = nullptr;
+            explicit InputStamp(const std::wstring& source) : path(source) {}
+            const std::wstring& path;
             // Ordinary attempts only need the inexpensive attributes. At
             // withdrawal replace them with the same generation used by read views.
             std::variant<std::monostate, WIN32_FILE_ATTRIBUTE_DATA, sunpack::sevenzip::FileGeneration> version;
@@ -2297,19 +2298,16 @@ private:
         }
         JobExecution(sunpack::sevenzip::NativeMemoryManager &manager, const WorkerRequest &request) : memory(manager) {
             if (!request.scan_only) replay.emplace();
-            std::wstring_view first_path;
             std::optional<std::unordered_set<std::wstring_view>> additional_paths;
             const auto& input = request.archive_input;
             const auto remember = [&](const std::wstring& path, const sunpack::sevenzip::ReadView* view) {
-                if (path.empty() || path == first_path) return;
-                if (first_path.empty()) {
-                    first_path = path;
-                } else {
+                if (path.empty()) return;
+                if (!inputs.empty()) {
+                    if (path == inputs.front().path) return;
                     if (!additional_paths) additional_paths.emplace();
                     if (!additional_paths->insert(path).second) return;
                 }
-                auto& stamp = inputs.emplace_back();
-                if (path != input.archive_path) stamp.part_path = &path;
+                auto& stamp = inputs.emplace_back(path);
                 if (view && view->file_generation) {
                     stamp.version = sunpack::sevenzip::FileGeneration{*view->file_generation, view->physical_size};
                 } else {
@@ -2324,18 +2322,17 @@ private:
             for (const auto& path : input.part_paths) remember(path, nullptr);
             remember(input.archive_path, nullptr);
         }
-        bool verify_inputs(const WorkerArchiveInput& input, bool resuming) {
+        bool verify_inputs(bool resuming) {
             using namespace sunpack::sevenzip;
             for (auto& stamp : inputs) {
                 if (!resuming && !std::holds_alternative<WIN32_FILE_ATTRIBUTE_DATA>(stamp.version)) continue;
-                const auto& path = stamp.part_path ? *stamp.part_path : input.archive_path;
                 if (std::holds_alternative<std::monostate>(stamp.version)) {
                     WIN32_FILE_ATTRIBUTE_DATA data;
-                    if (read_stamp(path, data)) return false;
+                    if (read_stamp(stamp.path, data)) return false;
                     continue;
                 }
                 HANDLE file = INVALID_HANDLE_VALUE;
-                if (FAILED(open_input_file(file, path, 0, FILE_READ_ATTRIBUTES))) return false;
+                if (FAILED(open_input_file(file, stamp.path, 0, FILE_READ_ATTRIBUTES))) return false;
                 FileGeneration current;
                 FILE_BASIC_INFO basic;
                 const auto hr = current.read(file, basic);
@@ -2740,7 +2737,7 @@ private:
                 sunpack::sevenzip::ExtractionReplayScope replay_scope(replay ? &*replay : nullptr);
                 try {
                     const bool interrupted = memory_job.cancel->load(std::memory_order_acquire);
-                    if (replaying && !interrupted && !job.execution->verify_inputs(job.request.archive_input, true)) {
+                    if (replaying && !interrupted && !job.execution->verify_inputs(true)) {
                         outcome = input_changed();
                     } else if (!job.request.scan_only && !interrupted) {
                         auto lease = job.request.output_volume_key.empty()
@@ -2804,7 +2801,7 @@ private:
             retire_execution();
             if (outcome.code == kMemoryRetry && !replaying && !control.cancelled.load(std::memory_order_acquire)) {
                 try {
-                    if (!job.execution->verify_inputs(job.request.archive_input, false)) outcome = input_changed();
+                    if (!job.execution->verify_inputs(false)) outcome = input_changed();
                 } catch (...) { outcome = {-100, {}}; }
             }
             if (outcome.code == kMemoryRetry) {

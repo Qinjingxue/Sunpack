@@ -394,6 +394,13 @@ struct PendingEmbeddedVolume {
     scan: Option<Arc<NativeScanResult>>,
 }
 
+#[derive(Default)]
+struct VolumePath {
+    // Only pending heads count. A peer imported from the directory has zero.
+    anchors: usize,
+    passwords: Option<Arc<[Arc<str>]>>,
+}
+
 fn normalize_ranges(by_path: &mut HashMap<String, Vec<(u64, u64)>>) {
     for ranges in by_path.values_mut() {
         ranges.sort_unstable();
@@ -724,27 +731,41 @@ impl NativeEmbeddedBatch {
         }
     }
 
-    fn encrypted_volume_paths<'a>(&'a self, table: &'a NativeCandidateTable) -> HashSet<&'a str> {
-        let mut requests: HashSet<_> = self
-            .pending_volumes
-            .iter()
-            .filter(|pending| pending.anchor.needs_password)
-            .map(|pending| pending.anchor.path.as_str())
-            .collect();
-        if requests.is_empty() {
-            return requests;
+    fn volume_paths(
+        &mut self, table: &NativeCandidateTable,
+        mut passwords: impl FnMut(&str) -> Arc<[Arc<str>]>,
+    ) -> HashMap<String, VolumePath> {
+        let mut paths = HashMap::<String, VolumePath>::new();
+        // Only a standalone result can exclude its whole carrier. Ordinary
+        // split anchors need neither the multiplicity index nor passwords.
+        if !self.pending_volumes.iter().any(|item| item.anchor.needs_password || item.anchor.standalone) {
+            return paths;
         }
-        let selected: HashSet<_> = requests.iter().map(|path| path_key(path)).collect();
-        let cache = &self.relation_cache;
+        let mut encrypted = false;
+        for item in &self.pending_volumes {
+            let anchor = &item.anchor;
+            let info = paths.entry(path_key(&anchor.path)).or_default();
+            info.anchors += 1;
+            if anchor.needs_password {
+                encrypted = true;
+                info.passwords.get_or_insert_with(|| passwords(&anchor.path));
+            }
+        }
+        if !encrypted { return paths; }
+        let cache = &mut self.relation_cache.anchors;
+        let has_overrides = !cache.is_empty();
         let mut key = String::new();
         let mut stem = String::new();
         for snapshot in &table.relation_sources {
+            // Only original heads select a scope. A peer found in one view
+            // must not become a new seed in a later, overlapping view.
             let stems: HashSet<_> = snapshot
                 .rows()
                 .filter_map(|row| {
                     let path = &snapshot.table.paths[row];
                     path_key_into(path, &mut key);
-                    selected.contains(key.as_str()).then(|| catalog_stem(path))
+                    paths.get(key.as_str()).is_some_and(|p| p.anchors != 0 && p.passwords.is_some())
+                        .then(|| catalog_stem(path))
                 })
                 .collect();
             if stems.is_empty() {
@@ -756,8 +777,8 @@ impl NativeEmbeddedBatch {
                 }
                 let direct = snapshot.table.relation_anchors[row]
                     .as_ref()
-                    .and_then(CheapAnchor::anchor);
-                if cache.anchors.is_empty() && !direct.is_some_and(|anchor| anchor.needs_password) {
+                    .and_then(CheapAnchor::shared_anchor);
+                if !has_overrides && !direct.is_some_and(|anchor| anchor.needs_password) {
                     continue;
                 }
                 let path = &snapshot.table.paths[row];
@@ -766,16 +787,21 @@ impl NativeEmbeddedBatch {
                     continue;
                 }
                 path_key_into(path, &mut key);
-                if self.excluded.contains(key.as_str()) {
+                if self.excluded.contains(key.as_str()) || paths.contains_key(key.as_str()) {
                     continue;
                 }
-                let anchor = cache.anchors.get(key.as_str()).map(Arc::as_ref).or(direct);
-                if anchor.is_some_and(|a| a.needs_password) {
-                    requests.insert(path.as_str());
+                // Import the selected peer here, while we have both its key
+                // and its facts. A cached override always takes precedence.
+                if let Some(anchor) = cache.get(key.as_str()) {
+                    if !anchor.needs_password { continue; }
+                } else {
+                    let Some(anchor) = direct.filter(|a| a.needs_password) else { continue; };
+                    cache.insert(key.clone(), Arc::clone(anchor));
                 }
+                paths.insert(key.clone(), VolumePath { anchors: 0, passwords: Some(passwords(path)) });
             }
         }
-        requests
+        paths
     }
 
     /// One directed Relations call per source scope, using native scan facts.
@@ -783,66 +809,31 @@ impl NativeEmbeddedBatch {
     pub(crate) fn resolve_volumes(
         mut self,
         table: &mut NativeCandidateTable,
-        mut passwords: impl FnMut(&str) -> Arc<[Arc<str>]>,
+        passwords: impl FnMut(&str) -> Arc<[Arc<str>]>,
     ) -> io::Result<Vec<EmbeddedVolumeOutcome>> {
         use crate::analysis_native::volume_anchor::resolve_encrypted_relation_anchor;
         if self.pending_volumes.is_empty() {
             return Ok(Vec::new());
         }
-        let candidates: HashMap<_, _> = self.encrypted_volume_paths(table)
-            .into_iter()
-            .map(|path| (path_key(path), passwords(path)))
-            .collect();
-        drop(passwords);
+        let paths = self.volume_paths(table, passwords);
         let mut cache = std::mem::take(&mut self.relation_cache);
         let mut pending = std::mem::take(&mut self.pending_volumes);
-        let mut path_counts = HashMap::new();
-        for item in &pending {
-            *path_counts.entry(path_key(&item.anchor.path)).or_insert(0usize) += 1;
-        }
-        // Pending anchors and overrides already own their facts. Only look
-        // through raw rows for peer anchors that still need to be imported.
-        let mut external: HashSet<&str> = candidates.keys()
-            .filter(|key| !path_counts.contains_key(*key) && !cache.anchors.contains_key(*key))
-            .map(String::as_str)
-            .collect();
-        'sources: for snapshot in &table.relation_sources {
-            if external.is_empty() {
-                break;
-            }
-            for row in snapshot.rows() {
-                let Some(anchor) = snapshot.table.relation_anchors[row]
-                    .as_ref()
-                    .and_then(CheapAnchor::shared_anchor) else { continue; };
-                let key = path_key(&snapshot.table.paths[row]);
-                if external.remove(key.as_str()) {
-                    cache.anchors.insert(key, anchor.clone());
-                    if external.is_empty() {
-                        break 'sources;
-                    }
-                }
-            }
-        }
-        let encrypted: Vec<_> = pending
-            .iter_mut()
-            .map(|item| &mut item.anchor)
-            .filter(|anchor| anchor.needs_password)
-            .filter_map(|anchor| {
-                candidates
-                    .get(&path_key(&anchor.path))
-                    .map(|values| (anchor, values))
-            })
-            .chain(cache.anchors.iter_mut().filter_map(|(key, anchor)| {
-                if anchor.needs_password && !path_counts.contains_key(key) {
-                    candidates.get(key).map(|values| (anchor, values))
-                } else {
-                    None
-                }
-            }))
-            .collect();
         let cancellation = crate::io::cancellation::Cancellation::current();
         cancellation.check_io()?;
-        let matched = (|| {
+        let matched = if paths.is_empty() {
+            HashMap::new()
+        } else {
+            let encrypted: Vec<_> = pending.iter_mut()
+                .map(|item| &mut item.anchor)
+                .filter(|anchor| anchor.needs_password)
+                .filter_map(|anchor| {
+                    paths[&path_key(&anchor.path)].passwords.as_ref().map(|values| (anchor, values))
+                })
+                .chain(cache.anchors.iter_mut().filter_map(|(key, anchor)| {
+                    if !anchor.needs_password { return None; }
+                    paths.get(key).filter(|p| p.anchors == 0)?.passwords.as_ref().map(|values| (anchor, values))
+                }))
+                .collect();
             // Independent headers share the existing Rayon pool. Preserve the
             // request's cancellation on each worker, including expensive KDFs.
             encrypted
@@ -865,10 +856,9 @@ impl NativeEmbeddedBatch {
                         }))
                     })
                 })
-                .collect::<io::Result<Vec<_>>>()
-                .map(|rows| rows.into_iter().flatten().collect::<HashMap<_, _>>())
-        })()?;
-        drop(candidates);
+                .filter_map(Result::transpose)
+                .collect::<io::Result<HashMap<_, _>>>()?
+        };
         cancellation.check_io()?;
         // Own one scan reference and one sparse resolution table per physical
         // carrier. Project its hits/candidates only after every head is resolved.
@@ -878,9 +868,9 @@ impl NativeEmbeddedBatch {
         // one scan are adjacent, including on carriers with many signatures.
         let mut last_projected = None;
         for item in pending {
-            let key = path_key(&item.anchor.path);
             let mut anchor = item.anchor;
             if anchor.standalone || (!anchor.multivolume && anchor.needs_password) {
+                let key = path_key(&anchor.path);
                 if !anchor.standalone && anchor.rar5_encryption.is_some() {
                     // Relations decides whether these public header facts have
                     // peers. Keep the ordinary fallback until that decision.
@@ -892,7 +882,7 @@ impl NativeEmbeddedBatch {
                 } else {
                     matched.get(&(key.clone(), offset)).cloned()
                 };
-                if path_counts[&key] == 1 {
+                if paths[&key].anchors == 1 {
                     self.excluded.insert(key);
                 }
                 if let Some(scan) = item.scan {
@@ -907,8 +897,8 @@ impl NativeEmbeddedBatch {
             }
             // Encrypted RAR exposes its split role only after password
             // resolution. Apply the same ownership evidence at that point.
-            if !anchor.multivolume
-                || !self.claims_offset(&key, anchor.structure_offset.unwrap_or(0))
+            if !anchor.multivolume || self.claimed_ranges.is_empty()
+                || !self.claims_offset(&path_key(&anchor.path), anchor.structure_offset.unwrap_or(0))
             {
                 Arc::make_mut(&mut anchor).flags |= EMBEDDED_VOLUME;
                 anchors.push(anchor);
@@ -924,7 +914,7 @@ impl NativeEmbeddedBatch {
                     .or_insert_with(|| (scan, HashMap::new()));
             }
         }
-        drop(path_counts);
+        drop(paths);
         let mut fallback: Vec<_> = fallback_scans
             .into_iter()
             .map(|(index, (scan, resolutions))| EmbeddedVolumeOutcome::Embedded {
@@ -936,18 +926,20 @@ impl NativeEmbeddedBatch {
             fallback.retain(|row| row.index() < self.primary_len);
             return Ok(fallback);
         }
-        if !table.read_scopes.is_empty() {
+        // Only these newly discovered slices may re-enter a claimed carrier.
+        // Only fallback scans need a set for matching unresolved ranges.
+        let mut anchor_paths = HashSet::new();
+        if !table.read_scopes.is_empty() || !self.excluded.is_empty() || !fallback.is_empty() {
             for anchor in &anchors {
-                table.plain_volume_anchors.entry(path_key(&anchor.path)).or_default().push(anchor.clone());
+                let key = path_key(&anchor.path);
+                self.excluded.remove(&key);
+                if !fallback.is_empty() { anchor_paths.insert(key.clone()); }
+                if !table.read_scopes.is_empty() {
+                    table.plain_volume_anchors.entry(key).or_default().push(anchor.clone());
+                }
             }
         }
-        let sources = &table.relation_sources;
-        // Only these newly discovered slices may re-enter a claimed carrier.
-        // Other files retain the existing whole-file ownership exclusion.
-        let anchor_paths: HashSet<_> = anchors.iter().map(|a| path_key(&a.path)).collect();
-        self.excluded.retain(|key| !anchor_paths.contains(key));
-        let excluded = &self.excluded;
-        let mut groups = resolve_embedded_volumes(sources, anchors, excluded, cache);
+        let mut groups = resolve_embedded_volumes(&table.relation_sources, anchors, &self.excluded, cache);
         let mut covered = HashMap::<_, Vec<_>>::new();
         if !fallback.is_empty() || groups.len() > 1 {
             for (head, end) in groups.iter().filter_map(NativeRelationGroup::required_prefix) {
@@ -982,8 +974,10 @@ impl NativeEmbeddedBatch {
         }
         let mut grouped_ranges = HashMap::new();
         let mut seen_facts = HashSet::new();
-        for group in groups.iter().filter(|group| group.unresolved_password_group()) {
-            group.collect_source_ranges(&anchor_paths, &mut grouped_ranges, &mut seen_facts);
+        if !fallback.is_empty() {
+            for group in groups.iter().filter(|group| group.unresolved_password_group()) {
+                group.collect_source_ranges(&anchor_paths, &mut grouped_ranges, &mut seen_facts);
+            }
         }
         for ranges in grouped_ranges.values_mut() {
             ranges.sort_unstable();

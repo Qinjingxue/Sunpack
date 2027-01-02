@@ -266,23 +266,28 @@ impl ScopeCatalog {
         self.generated.insert(Arc::clone(stored_key), baseline);
     }
 
-    pub fn generated_baseline(&self, key: &Arc<str>) -> Option<super::directory::GeneratedBaseline> {
-        let baseline = *self.generated.get(key)?;
-        Some((Arc::clone(key), self.rows[key].path(key), baseline))
+    pub fn generated_baseline(&self, (key, baseline): (&Arc<str>, &FileBaseline)) -> super::directory::GeneratedBaseline {
+        (Arc::clone(key), self.rows[key].path(key), *baseline)
     }
 
-    pub fn generated_keys_under(&self, mut key: String) -> impl Iterator<Item = &Arc<str>> {
+    pub fn generated_under(&self, mut key: String) -> impl Iterator<Item = (&Arc<str>, &FileBaseline)> {
         use std::ops::Bound::{Included, Unbounded};
         let exact = if key.ends_with('\\') {
             None
         } else {
-            let exact = self.generated.get_key_value(key.as_str()).map(|(key, _)| key);
+            let exact = self.generated.get_key_value(key.as_str());
             key.push('\\');
             exact
         };
         exact.into_iter().chain(self.generated.range::<str, _>((Included(key.as_str()), Unbounded))
-            .map(|(candidate, _)| candidate)
-            .take_while(move |candidate| candidate.starts_with(&key)))
+            .take_while(move |(candidate, _)| candidate.starts_with(&key)))
+    }
+
+    pub fn has_generated_under(&self, key: &str) -> bool {
+        if self.generated.is_empty() { return false; }
+        let mut prefix = String::with_capacity(key.len() + 1);
+        prefix.push_str(key);
+        self.generated_under(prefix).next().is_some()
     }
 
     pub fn row_view(&self, key: &str) -> Option<CatalogRowView<'_>> {

@@ -233,7 +233,20 @@ impl Engine {
         if !request.config.passwords.recent_success_enabled {
             request.password_store = None;
         }
-        let resolve_aliases = request.inputs.len() > 1 && self.leases.has_aliases(request_id);
+        // The claim already resolved and classified the original selection.
+        // An interactive retry supplies failed files only, but its selected
+        // directories must remain protected until the claim is released.
+        let (resolve_aliases, mut cleanup_boundaries) = {
+            let state = self.leases.state.lock().unwrap();
+            state.requests.get(&request_id)
+                .map(|claim| (request.inputs.len() > 1 && claim.has_aliases, claim.directories.clone()))
+                .unwrap_or_default()
+        };
+        if !request.cleanup_boundaries.is_empty() && tracks_source_cleanup(&request) {
+            Arc::make_mut(cleanup_boundaries.get_or_insert_default())
+                .extend(request.cleanup_boundaries.iter().map(|path| resolved_key(path)));
+        }
+        request.cleanup_boundaries = Vec::new();
         let options = OnceLock::new();
         let deep_options = request.deep.then(|| discovery::scan_options(&request.config, true)).transpose()?;
         if request.mode == Mode::Extract && request.origin == Origin::Foreground
@@ -262,8 +275,6 @@ impl Engine {
             .iter().enumerate()
             .map(|(index, source)| (path_key(&source.path().to_string_lossy()), index))
             .collect();
-        let cleanup_boundaries = cleanup_boundaries(&request);
-        request.cleanup_boundaries = Vec::new();
         Ok(Arc::new(Run {
             engine: self.clone(),
             request: Arc::new(request),
@@ -474,7 +485,7 @@ struct Run<P> {
     checkpoint_anchors: OnceLock<RecoveryAnchorIndex>,
     watch_input_positions: OnceLock<HashMap<String, SmallOrderedSet<usize>>>,
     generated_sources: HashMap<String, usize>,
-    cleanup_boundaries: HashSet<String>,
+    cleanup_boundaries: Option<Arc<HashSet<String>>>,
     scan_errors: Mutex<DirectoryReadErrors>,
     cleanup_tasks: Mutex<CleanupTasks>,
     cleanup_refs: Arc<Mutex<CleanupRefs>>,
@@ -954,15 +965,22 @@ impl OutputNames {
 
     fn plan_checked(
         registry: &Mutex<Self>, preferred: &Path,
-        owner: u64, input: Option<&Path>, mut exists: impl FnMut(&Path) -> io::Result<bool>,
+        owner: u64, input: Option<&Path>, exists: impl FnMut(&Path) -> io::Result<bool>,
     ) -> io::Result<Result<(PathBuf, String), Failure>> {
         // Resolve aliases before taking the naming lock. All keys below are
         // derived from this namespace; the lock protects only memory claims.
         let directory = preferred.parent().unwrap_or(Path::new("."));
-        let original = output_key(directory);
-        let mut parent = Cow::Borrowed(original.as_str());
+        let parent = output_key(directory);
         let other = input.filter(|&path| path != directory).map(output_key);
-        let input = input.map(|_| other.as_deref().unwrap_or(&original));
+        let input = input.map(|_| other.as_deref().unwrap_or(&parent));
+        Self::plan_in(registry, preferred, owner, &parent, input, exists)
+    }
+
+    fn plan_in(
+        registry: &Mutex<Self>, preferred: &Path, owner: u64,
+        parent: &str, input: Option<&str>, mut exists: impl FnMut(&Path) -> io::Result<bool>,
+    ) -> io::Result<Result<(PathBuf, String), Failure>> {
+        let mut parent = Cow::Borrowed(parent);
         let mut occupied_preferred = None;
         let mut rebased_parent: Option<(PathBuf, String)> = None;
         loop {
@@ -1137,8 +1155,15 @@ impl CreatedOutputs {
     }
 
     fn commit_if_unowned(registry: &Mutex<Self>, root: &Path) {
-        let key = output_key(root);
+        // Registration already resolved this output after creation. Only reuse
+        // that key for the exact recorded path. Resolve aliases outside the lock.
+        let mut key = path_key(&root.to_string_lossy());
         let mut outputs = registry.lock().unwrap();
+        if !outputs.0.get(&key).is_some_and(|output| output.path.as_os_str() == root.as_os_str()) {
+            drop(outputs);
+            key = output_key(root);
+            outputs = registry.lock().unwrap();
+        }
         if !path_ancestors(&key).skip(1)
             .any(|ancestor| outputs.0.contains_key(ancestor))
         {
@@ -1172,10 +1197,12 @@ impl CreatedOutputs {
         };
         // Detach the whole moved tree before reinserting it. Its new keys may
         // overlap old keys, including the root itself for outer-name flatten.
-        let root = outputs.0.extract_if(&key..=&key, relocate).next().map(|(_, owner)| owner);
-        let descendants: Vec<_> = outputs.0.extract_if(descendant_key_range(&key), relocate)
-            .map(|(_, output)| output).collect();
-        for mut output in root.into_iter().chain(descendants) {
+        let mut root = outputs.0.extract_if(&key..=&key, relocate).next();
+        let mut descendants: Vec<_> = outputs.0.extract_if(descendant_key_range(&key), relocate).collect();
+        // Descendants have joined and the name reservation still covers the
+        // move. Resolving their new paths must not block independent roots.
+        drop(outputs);
+        for (key, output) in root.iter_mut().chain(&mut descendants) {
             if let Some((archive, sources)) = &mut output.publication {
                 if let Ok(tail) = archive.strip_prefix(source) {
                     *archive = destination.join(tail);
@@ -1186,8 +1213,12 @@ impl CreatedOutputs {
                     }
                 }
             }
-            // Root first so a flattened leaf cannot replace its receipt.
-            let key = if output.path == destination { destination_key.clone() } else { output_key(&output.path) };
+            if output.path == destination { key.clone_from(&destination_key); }
+            else { *key = output_key(&output.path); }
+        }
+        // Root first so a flattened leaf cannot replace its receipt.
+        let mut outputs = registry.lock().unwrap();
+        for (key, output) in root.into_iter().chain(descendants) {
             outputs.0.entry(key).or_insert(output);
         }
     }
@@ -1916,6 +1947,9 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                 }
                 let single_volume_retry = single && task.inputs[0].failure.as_ref()
                     .is_some_and(|failure| failure.kind == FailureKind::MissingVolume);
+                // Scan retries only a preflight missing-volume proposal. No
+                // worker result can require the directory snapshot in this mode.
+                if this.request.mode == Mode::Scan && !single_volume_retry { retry = None; }
                 if !single_volume_retry && (admission || discovery_blocked) {
                     let failure = if admission { missing_input_failure(missing) }
                         else { task.inputs[0].failure.as_ref().unwrap().clone() };
@@ -2066,6 +2100,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                     // Reserve logical names in input order before discovery/password
                     // failures can return. A planned slot is not a physical output.
                     planned_slots.reserve_exact(count);
+                    let mut carrier_key = None;
                     for (index, logical) in task.inputs.iter_mut().enumerate() {
                         let slot = match recovery.get(index) {
                             Some(SegmentRecovery::RetrySlot(p)) => this.request.checkpoints[*p].output_slot(),
@@ -2087,8 +2122,11 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                             Some(slot.to_owned())
                         } else {
                             let source = Path::new(&logical.input.entry_path);
-                            match OutputNames::plan_checked(&this.output_names.registry, &root.join(archive_name(&logical.input)),
-                                this.output_names.owner, Some(root), |path| this.observer.output_exists(source, path))?
+                            // All segment names are single components under the
+                            // same reserved directory. Resolve its aliases once.
+                            let parent = carrier_key.get_or_insert_with(|| output_key(root)).as_str();
+                            match OutputNames::plan_in(&this.output_names.registry, &root.join(archive_name(&logical.input)),
+                                this.output_names.owner, parent, Some(parent), |path| this.observer.output_exists(source, path))?
                             {
                                 Ok((slot, _)) => Some(slot),
                                 Err(failure) => {
@@ -2180,8 +2218,6 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                     let mut replacement_checkpoint = None;
                     let retry_context = retry.take().filter(|_| {
                         !cancel.cancelled()
-                            && !multi
-                            && (before_worker || this.request.mode == Mode::Extract)
                             && executed
                                 .result
                                 .failure
@@ -2491,6 +2527,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                         // A carrier's segments are independent output trees. Their
                         // containers must keep the original layout for continuation.
                         let flatten = !multi
+                            && result.output.is_some()
                             && !result.retained
                             && result.failure.is_none()
                             && this.request.config.post_extract.flatten_single_directory
@@ -2632,8 +2669,13 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                             if let Some(root) = carrier.as_deref() {
                                 CreatedOutputs::commit_if_unowned(&this.created_outputs, root);
                             }
-                            for output in completed.iter().filter_map(|result| result.output.as_deref()) {
-                                CreatedOutputs::commit_if_unowned(&this.created_outputs, output);
+                            // A newly created carrier covers every segment in
+                            // its tree, including after flatten. A continuation
+                            // can also have an earlier output outside that tree.
+                            if carrier.is_none() || continued_output {
+                                for output in completed.iter().filter_map(|result| result.output.as_deref()) {
+                                    CreatedOutputs::commit_if_unowned(&this.created_outputs, output);
+                                }
                             }
                         }
                     }
@@ -2707,8 +2749,8 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                                 if Stage::Background.enter(&cleanup.request.cancel).await.is_ok() {
                                     let mut shell = extraction_root.then(|| cleanup.engine.shell.branch());
                                     if cleanup.engine.cleanup_sources(&actions, cleanup.request.origin == Origin::Watch,
-                                        |parent| !cleanup.cleanup_boundaries.is_empty()
-                                            && cleanup.cleanup_boundaries.contains(&resolved_key(parent)), shell.as_mut(),
+                                        |parent| cleanup.cleanup_boundaries.as_ref()
+                                            .is_some_and(|roots| roots.contains(&resolved_key(parent))), shell.as_mut(),
                                         |source, error| failures.extend(cleanup_failure(&source.path, if source.recycle { "recycle" } else { "delete" }, error)),
                                     ) {
                                         cleanup.observer.source_cleanup_done(task_id);
@@ -4740,14 +4782,6 @@ fn tracks_source_cleanup(request: &Request) -> bool {
         || request.config.post_extract.archive_cleanup_mode != CleanupMode::Keep)
 }
 
-fn cleanup_boundaries(request: &Request) -> HashSet<String> {
-    if !tracks_source_cleanup(request) {
-        return HashSet::new();
-    }
-    request.cleanup_boundaries.iter().chain(request.inputs.iter().filter(|path| path.is_dir()))
-        .map(|path| resolved_key(path)).collect()
-}
-
 fn dedup_resolved_plans(tasks: &mut Vec<Task>) -> ResolvedPaths {
     // Alias paths can have different scan filters. Resolve them after discovery
     // so the path that actually supplied a plan stays eligible for extraction.
@@ -4958,7 +4992,7 @@ struct RequestClaim {
     paths: HashMap<String, ClaimPath>,
     has_aliases: bool,
     watch_keys: HashMap<String, String>,
-    directories: HashSet<String>,
+    directories: Option<Arc<HashSet<String>>>,
     objects: HashMap<crate::filesystem::ObjectId, usize>,
 }
 
@@ -4969,14 +5003,14 @@ impl RequestClaim {
             paths: HashMap::new(),
             has_aliases: false,
             watch_keys: HashMap::new(),
-            directories: HashSet::new(),
+            directories: None,
             objects: HashMap::new(),
         }
     }
 
     fn add(&mut self, input: ClaimedInput) {
         if input.directory {
-            self.directories
+            Arc::make_mut(self.directories.get_or_insert_default())
                 .insert(input.key.trim_end_matches('\\').to_owned());
         }
         self.has_aliases |= input.alias;
@@ -5003,8 +5037,9 @@ impl RequestClaim {
         }
     }
 
-    fn includes_directory(&self, path: &str) -> bool {
-        path_ancestors(path).any(|ancestor| self.directories.contains(ancestor))
+    fn covers_input(&self, other: &Self) -> bool {
+        self.directories.as_ref().is_some_and(|roots|
+            other.paths.keys().any(|path| path_ancestors(path).any(|ancestor| roots.contains(ancestor))))
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -5025,10 +5060,7 @@ impl RequestClaim {
             .paths
             .keys()
             .any(|path| large.paths.contains_key(path))
-            || (!self.directories.is_empty()
-                && other.paths.keys().any(|path| self.includes_directory(path)))
-            || (!other.directories.is_empty()
-                && self.paths.keys().any(|path| other.includes_directory(path)))
+            || self.covers_input(other) || other.covers_input(self)
     }
 
     fn conflict(&self) -> BusyConflict {
@@ -5118,7 +5150,7 @@ impl Engine {
     pub(crate) fn retire_watch_inputs(&self, request: u64, paths: &HashSet<String>) {
         let mut state = self.leases.state.lock().unwrap();
         let Some(claim) = state.requests.get_mut(&request) else { return; };
-        if claim.origin != Origin::Watch || !claim.directories.is_empty() { return; }
+        if claim.origin != Origin::Watch || claim.directories.is_some() { return; }
         let mut changed = false;
         for path in paths {
             let alias = claim.watch_keys.remove(path);
@@ -5232,15 +5264,6 @@ impl Leases {
             }
             waiting.park(state, HashSet::from([LeaseBlocker::Watch(owner)]), cancel, cx.waker())
         }).await
-    }
-
-    fn has_aliases(&self, id: u64) -> bool {
-        self.state
-            .lock()
-            .unwrap()
-            .requests
-            .get(&id)
-            .is_some_and(|claim| claim.has_aliases)
     }
 
     #[cfg(test)]

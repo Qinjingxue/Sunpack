@@ -1,3 +1,4 @@
+import os
 from itertools import product
 from pathlib import Path
 from time import time
@@ -5,7 +6,7 @@ from time import time
 import pytest
 
 from tests.helpers.case_matrix import MatrixCase, select_cases
-from tests.helpers.marker_utils import marker_present
+from tests.helpers.marker_utils import marker_present, marker_was_extracted
 from tests.helpers.native_fixture import assemble_carrier, assert_exact_tree
 from tests.helpers.real_archives import ArchiveCase, choose_entry_path, create_7z_archive
 from tests.real.archive_boundary import require_generator
@@ -48,12 +49,17 @@ def _lifecycle_matrix():
 
 
 def _healthy_branch_file_states(output, case):
-    states = []
-    for name in (case.ready_marker, case.lz4_marker):
-        path, = output.rglob(name)
-        state = path.stat()
-        # Completing a leaf can rebase its whole tree during Watch flatten.
-        states.append((state.st_ino, state.st_mtime_ns))
+    # A retry can remove its own directory during this walk. Keep walking
+    # the other branches and require both healthy files exactly once.
+    markers = {case.ready_marker, case.lz4_marker}
+    states = {}
+    for folder, _, files in os.walk(output):
+        for name in markers.intersection(files):
+            assert name not in states
+            state = (Path(folder) / name).stat()
+            # Completing a leaf can rebase its whole tree during Watch flatten.
+            states[name] = (state.st_ino, state.st_mtime_ns)
+    assert states.keys() == markers
     return states
 
 
@@ -102,8 +108,13 @@ def test_plan7_disguised_encrypted_split_nested_carrier(package, tmp_path, scena
             # A failed attempt can be followed immediately by another attempt as
             # a parent's successful password enters the history. Stop drains both.
             watch.stop()
+            assert_nested_outputs(watch.output, case, leaf_success=False)
+        else:
+            # Direct writes can expose a name while the next candidate is
+            # being tried. Check actual content and the root's delivery event.
+            assert not watch.event("done", path=case.parts[0].name)
+            assert not marker_was_extracted(watch.output, case.blocked.marker_name, case.blocked.marker_text)
         assert retry.is_relative_to(watch.output) and retry.is_file()
-        assert_nested_outputs(watch.output, case, leaf_success=False)
         healthy_files = _healthy_branch_file_states(watch.output, case)
         if leaf_recovery == "leaf-restart":
             watch.start()

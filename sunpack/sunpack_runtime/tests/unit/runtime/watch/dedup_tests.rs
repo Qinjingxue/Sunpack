@@ -88,7 +88,7 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
     drop(index);
     let mut index = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
     assert!(!index.needs_rebuild());
-    assert_eq!(index.journals["scope"], ("test-volume".into(), 2));
+    assert_eq!(index.domains["scope"].stamp, Some(("test-volume".into(), 2)));
     // The first rebuild after reopening must retry the deferred compaction
     // even when this process hasn't accumulated another 1024 edits.
     assert!(index.reconcile_journals(&[("scope".into(), "test-volume".into(), 3)]).unwrap());
@@ -97,7 +97,7 @@ fn compaction_sharing_conflict_keeps_the_index_writable() {
     drop(index);
     let reopened = Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root, Default::default()).unwrap();
     assert!(!reopened.needs_rebuild());
-    assert_eq!(reopened.journals["scope"], ("test-volume".into(), 3));
+    assert_eq!(reopened.domains["scope"].stamp, Some(("test-volume".into(), 3)));
     drop(reopened);
     let open = |depths: Vec<u32>| Index::open(&dir.0, WatchDeduplication::FileId, WatchDeduplicationScope::Root,
         crate::io::view::ConfiguredViews::from_methods(true, depths.into_iter().map(|n| (crate::io::view::ViewMethod::Apate, n)).collect())).unwrap();
@@ -147,7 +147,9 @@ fn hash_size_prefilter_concurrent_admission_restart_and_torn_cache() {
     assert!(matches!(index.advance(b).unwrap(), Admission::Finished(true)));
     let linked = ArchiveInput::file(alias.to_string_lossy().into_owned(), "zip".into(), "hardlink.zip".into());
     let cached = index.prepare_path(&linked.entry_path, "scope", &[&linked], true).unwrap().unwrap();
-    assert!(cached.record.digest.is_some(), "same physical generation reuses the hash without reading");
+    let id = cached.record.id;
+    assert!(matches!(index.advance(cached).unwrap(), Admission::Finished(true)));
+    assert!(index.records[&id].digest.is_some(), "same physical generation reuses the hash without reading");
     index.finish_rebuild().unwrap(); drop(index);
     let mut index = Index::open(&folder, WatchDeduplication::Hash, WatchDeduplicationScope::Root, Default::default()).unwrap(); assert!(!index.needs_rebuild());
     assert!(admit(&mut index, &copy, false));
@@ -165,8 +167,8 @@ fn hash_size_prefilter_concurrent_admission_restart_and_torn_cache() {
     assert!(index.records.is_empty() && index.needs_rebuild());
     assert_eq!(index.records.capacity(), 0);
     assert_eq!(index.objects.capacity(), 0);
-    assert_eq!(index.journals["other-scope"].1, 2);
-    assert!(index.admission_epoch("scope", Some(generation)).is_none());
+    assert_eq!(index.domains["other-scope"].stamp, Some(("test-volume".into(), 2)));
+    assert!(index.admission_scope("scope", Some(generation)).is_none());
     assert!(!admit(&mut index, &first, true));
     index.finish_rebuild().unwrap();
     drop(index); OpenOptions::new().append(true).open(folder.join("dedup.wal.bin")).unwrap().write_all(&[1, 2, 3]).unwrap();
@@ -206,8 +208,9 @@ fn scope_retirement_discards_an_admission_already_in_flight() {
         ("scope".into(), "test-volume".into(), 1),
         (other.key().into(), "test-volume".into(), 1),
     ]).unwrap();
-    let epoch = index.admission_epoch("scope", None).unwrap();
-    let record = describe(&source.entry_path, "scope", &[&source]).unwrap().unwrap();
+    let epoch = index.epoch;
+    let scope = Arc::clone(index.admission_scope("scope", None).unwrap());
+    let record = describe(&source.entry_path, scope, &[&source]).unwrap().unwrap();
     let prepared = index.prepare(epoch, record.clone(), true).unwrap();
 
     // There are no resident records to invalidate, but two jobs have already
@@ -368,13 +371,16 @@ fn root_and_global_domains_follow_live_scope_ownership() {
         let before = index.records.len();
         index.reconcile_scopes(&[parent_scope.clone(), other_scope.clone()]).unwrap();
         assert_eq!(index.records.len(), before);
-        assert!(index.records.values().filter(|r| r.owner.as_ref() == path_key(&alias.entry_path)).all(|r| r.scope.as_ref() == parent_scope.key()));
+        let rebound = index.owners[path_key(&alias.entry_path).as_str()];
+        assert_eq!(index.records[&rebound].scope.as_ref(), parent_scope.key());
+        let prepared = index.prepare_path(&alias.entry_path, parent_scope.key(), &[&alias], false).unwrap().unwrap();
+        let id = prepared.record.id;
+        // The physical match must settle immediately, without a content read.
+        assert!(matches!(index.advance(prepared).unwrap(), Admission::Finished(true)));
         if mode == WatchDeduplication::Hash {
-            let prepared = index.prepare_path(&alias.entry_path, parent_scope.key(), &[&alias], true).unwrap().unwrap();
-            assert!(prepared.record.digest.is_some(), "scope ownership rebinding retains the valid content hash");
-        }
-        assert!(admit_scope(&mut index, &alias, parent_scope.key()));
-        if mode == WatchDeduplication::Hash {
+            let copy_id = index.owners[path_key(&copy.entry_path).as_str()];
+            let digest = index.records[&copy_id].digest.unwrap();
+            assert_eq!(index.records[&id].digest, Some(digest), "rebinding must retain the cached content hash");
             fs::rename(&nested, dir.0.join("moved-out")).unwrap();
             let shared = Mutex::new(index);
             invalidate_tree(&shared, nested.to_str().unwrap()).unwrap();
@@ -653,7 +659,7 @@ fn mapped_parts_keep_exact_physical_source_paths() {
     // Use separate NTFS files for the snapshots even when the test directory
     // cannot create two filenames that differ only in case.
     let mut observed = Vec::new();
-    let record = describe_with_snapshots(&input.entry_path, "scope", &[&input], |path| {
+    let record = describe_with_snapshots(&input.entry_path, "scope".into(), &[&input], |path| {
         observed.push(path.to_owned());
         let actual = if path == second { Path::new(&backing.entry_path) } else { path };
         let snapshot = crate::filesystem::watch_ready_file_snapshot(actual, None, physical_file_generation_from_metadata)?;

@@ -592,7 +592,8 @@ impl NativeDirectoryScanOptions {
             let tables = state.catalogs.lock().unwrap();
             tables.scopes.get(scope.key()).filter(|table| !table.generated.is_empty()).map(|table| {
                 table.buckets.get(stem).into_iter().flat_map(|bucket| bucket.iter())
-                    .filter_map(|key| table.generated_baseline(key)).collect()
+                    .filter_map(|key| table.generated.get_key_value(key))
+                    .map(|entry| table.generated_baseline(entry)).collect()
             }).unwrap_or_default()
         };
         state.validate_generated(scope, baselines, None)?;
@@ -1502,9 +1503,8 @@ impl NativeWatchCatalog {
             let dependency = match origin {
                 OutputOrigin::Foreground => false,
                 OutputOrigin::Watch(root) => root == scope.key(),
-                OutputOrigin::Relocated(previous) => catalogs.get(scope.key()).is_some_and(|table| {
-                    !table.generated.is_empty() && table.generated_keys_under(previous.to_owned()).next().is_some()
-                }),
+                OutputOrigin::Relocated(previous) => catalogs.get(scope.key())
+                    .is_some_and(|table| table.has_generated_under(previous)),
             };
             for (key, record) in &records {
                 let target_key = match roots.target(scope, key) {
@@ -1606,12 +1606,7 @@ impl NativeWatchCatalog {
     }
 
     pub(crate) fn generated_under_key(&self, scope: &crate::scan::scope::NativeDiscoveryScope, key: &str) -> bool {
-        self.catalogs.lock().unwrap().scopes.get(scope.key()).is_some_and(|table| {
-            if table.generated.is_empty() { return false; }
-            let mut prefix = String::with_capacity(key.len() + 1);
-            prefix.push_str(key);
-            table.generated_keys_under(prefix).next().is_some()
-        })
+        self.catalogs.lock().unwrap().scopes.get(scope.key()).is_some_and(|table| table.has_generated_under(key))
     }
 
     pub(crate) fn generated_baselines<'a>(
@@ -1620,17 +1615,19 @@ impl NativeWatchCatalog {
         let tables = self.catalogs.lock().unwrap();
         let Some(table) = tables.scopes.get(scope.key()) else { return Vec::new(); };
         if table.generated.is_empty() { return Vec::new(); }
-        let Some(paths) = paths else {
-            return table.generated.iter().map(|(key, baseline)| {
-                (Arc::clone(key), table.rows[key].path(key), *baseline)
-            }).collect();
+        let Some(mut paths) = paths else {
+            return table.generated.iter().map(|entry| table.generated_baseline(entry)).collect();
         };
-        let mut keys = HashSet::new();
-        for path in paths {
-            let key = crate::path_keys::path_key(&path.to_string_lossy());
-            keys.extend(table.generated_keys_under(key));
-        }
-        keys.into_iter().filter_map(|key| table.generated_baseline(key)).collect()
+        // Ranges already yield their baselines. A single subtree cannot
+        // overlap itself, so it needs no per-file deduplication table.
+        let Some(first) = paths.next() else { return Vec::new(); };
+        let mut rest = paths.peekable();
+        let mut seen = rest.peek().map(|_| HashSet::new());
+        std::iter::once(first).chain(rest)
+            .flat_map(|path| table.generated_under(crate::path_keys::path_key(&path.to_string_lossy())))
+            .filter(|(key, _)| seen.as_mut().is_none_or(|keys| keys.insert(*key)))
+            .map(|entry| table.generated_baseline(entry))
+            .collect()
     }
 
     /// Exact-path receipts never follow a rename. Notifications, startup and

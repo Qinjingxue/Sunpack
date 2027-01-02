@@ -195,7 +195,7 @@ namespace sunpack::sevenzip
     class OverlappedPrefetcher final
     {
     public:
-        // Sources borrow immutable path/range metadata from the owning stream.
+        // Sources borrow immutable path/range metadata from the input descriptor.
         // Each slot clips its request at that source's end; no format probing
         // or copying of the stream's volume/range table is needed here.
         using Resolver = std::function<bool(UInt64, PrefetchSource &)>;
@@ -511,6 +511,8 @@ namespace sunpack::sevenzip
         std::unique_ptr<OverlappedPrefetcher> prefetch_;
     };
 
+    // The descriptor outlives the handler, its streams and any prefetch I/O.
+    // Require lvalues at construction so a stream cannot borrow a temporary.
     class FileInStream final : public CMyUnknownImp, public ArchiveInput
     {
         Z7_COM_UNKNOWN_IMP_2(ISequentialInStream, IInStream)
@@ -518,17 +520,17 @@ namespace sunpack::sevenzip
 
     public:
         explicit FileInStream(
-            const std::wstring &path,
+            std::reference_wrapper<const std::wstring> path,
             ExtractInputTrace *trace = nullptr,
             InputPrefetchConfig prefetch_config = input_prefetch_config(),
             NamedVolumeError volume_error = {})
 
-            : ArchiveInput(trace, std::move(volume_error))
+            : ArchiveInput(trace, std::move(volume_error)), path_(path)
         {
-            open_hresult_ = open_input_file(handle_, path);
+            open_hresult_ = open_input_file(handle_, path_);
             if (FAILED(open_hresult_))
             {
-                record_input_error(trace_, path, open_hresult_);
+                record_input_error(trace_, path_, open_hresult_);
                 return;
             }
             // A failed constructor does not run ~FileInStream. Keep the input
@@ -539,9 +541,6 @@ namespace sunpack::sevenzip
             // Lookahead only starts after a full window of contiguous reads.
             const bool prefetch = prefetch_config.enabled && prefetch_config.window_bytes &&
                 GetFileSizeEx(handle_, &size) && size.QuadPart > prefetch_config.window_bytes;
-            // Named volumes without prefetch report errors through their
-            // shared HRESULT and need no private copy of the physical path.
-            if (trace_ || prefetch) path_ = path;
             if (prefetch)
             {
                 const auto bytes = static_cast<UInt64>(size.QuadPart);
@@ -588,7 +587,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        std::wstring path_;
+        const std::wstring &path_;
         HANDLE handle_ = INVALID_HANDLE_VALUE;
     };
 
@@ -621,7 +620,7 @@ namespace sunpack::sevenzip
     struct NormalizedInputRange
     {
 
-        std::size_t path_index = 0;
+        const std::wstring *path = nullptr;
 
         UInt64 start = 0;
 
@@ -640,13 +639,13 @@ namespace sunpack::sevenzip
 
     public:
         explicit MultiRangeInStream(
-            const std::vector<std::wstring> &paths,
+            std::reference_wrapper<const std::vector<std::wstring>> parts,
             ExtractInputTrace *trace,
             InputPrefetchConfig prefetch_config)
             : ArchiveInput(trace)
         {
+            const auto &paths = parts.get();
             ranges_.reserve(paths.size());
-            paths_.reserve(paths.size());
             for (const auto &path : paths)
             {
                 std::error_code error;
@@ -657,29 +656,28 @@ namespace sunpack::sevenzip
                     record_input_error(trace_, path, open_hresult_);
                     return;
                 }
-                if (!append_range(paths_.size(), 0, length))
+                if (!append_range(&path, 0, length))
                 {
                     open_hresult_ = E_INVALIDARG;
                     record_input_error(trace_, path, open_hresult_);
                     return;
                 }
-                paths_.push_back(path);
             }
             initialize(prefetch_config);
         }
 
         explicit MultiRangeInStream(
-            const std::vector<ExtractInputRange> &ranges,
+            std::reference_wrapper<const std::vector<ExtractInputRange>> ranges,
             ExtractInputTrace *trace = nullptr,
             InputPrefetchConfig prefetch_config = InputPrefetchConfig{false},
             VolumeReadUncertainty *probe_reads = nullptr,
             ArchiveOpenMode mode = ArchiveOpenMode::NativeVolumes)
-            : MultiRangeInStream(ranges.data(), uses_named_volume_streams(mode) && !ranges.empty()
-                ? 1 : ranges.size(), trace, prefetch_config, std::nullopt, probe_reads, {}) {}
+            : MultiRangeInStream(ranges.get().data(), uses_named_volume_streams(mode) && !ranges.get().empty()
+                ? 1 : ranges.get().size(), trace, prefetch_config, std::nullopt, probe_reads, {}) {}
 
-        MultiRangeInStream(const ExtractInputRange &range, InputPrefetchConfig prefetch_config,
+        MultiRangeInStream(std::reference_wrapper<const ExtractInputRange> range, InputPrefetchConfig prefetch_config,
                            NamedVolumeError volume_error, std::size_t named_slot)
-            : MultiRangeInStream(&range, 1, nullptr, prefetch_config, named_slot, nullptr, std::move(volume_error)) {}
+            : MultiRangeInStream(&range.get(), 1, nullptr, prefetch_config, named_slot, nullptr, std::move(volume_error)) {}
 
     private:
         MultiRangeInStream(const ExtractInputRange *ranges, std::size_t count,
@@ -693,13 +691,14 @@ namespace sunpack::sevenzip
             ranges_.reserve(count);
             struct PhysicalInput
             {
-                std::size_t path_index = SIZE_MAX;
+                const std::wstring *path = nullptr;
                 UInt64 size = 0;
             };
-            // Keep the common one- and two-carrier cases allocation-free.
-            // Extra keys borrow the input array only during construction.
+            // All slices of a carrier reuse its first path as the handle key.
+            // One or two carriers need no map.
             PhysicalInput first, second;
             std::optional<std::unordered_map<std::wstring_view, PhysicalInput>> others;
+            const ReadView *last_generation = nullptr;
 
             for (std::size_t index = 0; index < count; ++index)
             {
@@ -714,11 +713,11 @@ namespace sunpack::sevenzip
 
                 const auto available = [&](const PhysicalInput &source)
                 {
-                    return source.path_index == SIZE_MAX || paths_[source.path_index] == input.path;
+                    return !source.path || *source.path == input.path;
                 };
                 auto &current = available(first) ? first : available(second) ? second :
                     (others ? *others : others.emplace())[input.path];
-                if (current.path_index == SIZE_MAX)
+                if (!current.path)
                 {
                     std::error_code error;
 #ifdef SUP7Z_DEBUG
@@ -731,24 +730,24 @@ namespace sunpack::sevenzip
                         record_input_error(trace_, input.path, open_hresult_);
                         return;
                     }
-                    current = {paths_.size(), size};
-                    paths_.push_back(input.path);
+                    current = {&input.path, size};
                 }
 
-                const auto [path_index, file_size] = current;
+                const auto *path = current.path;
+                const auto file_size = current.size;
                 if (input.view) {
                     // The wire can describe consecutive slices of one carrier
                     // with distinct views. Normalize each mapping separately,
                     // but share its handle guard when the generation matches.
                     const ReadView *generation = nullptr;
                     if (input.view->file_generation) {
-                        if (views_.empty() || views_.back()->physical_size != input.view->physical_size ||
-                            views_.back()->file_generation != input.view->file_generation)
-                            views_.push_back(input.view);
-                        generation = views_.back().get();
+                        if (!last_generation || last_generation->physical_size != input.view->physical_size ||
+                            last_generation->file_generation != input.view->file_generation)
+                            last_generation = input.view.get();
+                        generation = last_generation;
                     }
                     const HRESULT hr = visit_view_range(input, file_size, [&](UInt64 at, UInt64 length, bool reverse) {
-                        return append_range(path_index, at, length, reverse, generation);
+                        return append_range(path, at, length, reverse, generation);
                     });
                     if (FAILED(hr)) {
                         open_hresult_ = hr;
@@ -776,7 +775,7 @@ namespace sunpack::sevenzip
                     continue;
                 }
 
-                if (!append_range(path_index, start, length))
+                if (!append_range(path, start, length))
                 {
                     open_hresult_ = E_INVALIDARG;
                     record_input_error(trace_, input.path, open_hresult_);
@@ -827,7 +826,7 @@ namespace sunpack::sevenzip
                 }
 
                 const auto *range = &ranges_[index];
-                const auto &path = paths_[range->path_index];
+                const auto &path = *range->path;
 
                 const UInt64 offset_in_range = position_ - range->virtual_offset;
 
@@ -872,7 +871,7 @@ namespace sunpack::sevenzip
             return S_OK;
         }
 
-        bool append_range(std::size_t path_index, UInt64 start, UInt64 length, bool reversed = false,
+        bool append_range(const std::wstring *path, UInt64 start, UInt64 length, bool reversed = false,
                           const ReadView *view = nullptr)
         {
             // Both IInStream::Seek and Windows file positions use signed offsets.
@@ -882,7 +881,7 @@ namespace sunpack::sevenzip
             if (!ranges_.empty())
             {
                 auto &last = ranges_.back();
-                if (last.path_index == path_index && last.view == view && last.reversed == reversed &&
+                if (last.path == path && last.view == view && last.reversed == reversed &&
                     (reversed ? start + length == last.start : last.start + last.length == start))
                 {
                     if (reversed) last.start = start;
@@ -891,7 +890,7 @@ namespace sunpack::sevenzip
                     return true;
                 }
             }
-            ranges_.push_back({path_index, start, length, total_size_, reversed, view});
+            ranges_.push_back({path, start, length, total_size_, reversed, view});
             total_size_ += length;
             return true;
         }
@@ -912,7 +911,7 @@ namespace sunpack::sevenzip
                         const auto &range = ranges_[index];
                         if (range.reversed) return false;
                         const UInt64 displacement = offset - range.virtual_offset;
-                        source = PrefetchSource{&paths_[range.path_index], range.start + displacement,
+                        source = PrefetchSource{range.path, range.start + displacement,
                             range.length - displacement, range.view};
                         return true;
                     }, trace_);
@@ -957,12 +956,10 @@ namespace sunpack::sevenzip
 
         HRESULT ensure_cached_handle(std::size_t index) noexcept
         {
-            const auto path_index = ranges_[index].path_index;
-            const auto &path = paths_[path_index];
+            const auto *path = ranges_[index].path;
             if (cached_handle_ != INVALID_HANDLE_VALUE &&
                 ranges_[cached_index_].view == ranges_[index].view &&
-                (ranges_[cached_index_].path_index == path_index ||
-                 paths_[ranges_[cached_index_].path_index] == path))
+                (ranges_[cached_index_].path == path || *ranges_[cached_index_].path == *path))
             {
                 cached_index_ = index;
                 return S_OK;
@@ -971,7 +968,7 @@ namespace sunpack::sevenzip
 #ifdef SUP7Z_DEBUG
             ++observed_range_handle_opens;
 #endif
-            const auto hr = open_input_file(cached_handle_, path);
+            const auto hr = open_input_file(cached_handle_, *path);
             if (FAILED(hr)) return hr;
             const HRESULT generation = validate_file_generation(cached_handle_, ranges_[index].view);
             if (FAILED(generation)) {
@@ -999,9 +996,6 @@ namespace sunpack::sevenzip
 
 
         std::vector<NormalizedInputRange> ranges_;
-        std::vector<std::shared_ptr<const ReadView>> views_;
-        // Slices of the same file share path storage and the prefetcher's handle key.
-        std::vector<std::wstring> paths_;
 
         UInt64 total_size_ = 0;
 
@@ -1027,16 +1021,13 @@ namespace sunpack::sevenzip
         return canonical_names.empty() ? &archive_path : &canonical_names.front();
     }
 
+    // As with OpenCallback, the caller keeps the input descriptor immutable
+    // until the stream and any handler references to it have been released.
     CMyComPtr<IInStream> open_archive_stream(
-
-        const std::wstring &archive_path,
-
-        const std::vector<std::wstring> &part_paths,
-
-        ExtractInputTrace *trace = nullptr,
-
-        InputPrefetchConfig prefetch_config = input_prefetch_config(),
-        const std::vector<ExtractInputRange> &input_ranges = {}, VolumeReadUncertainty* probe_reads = nullptr,
-        ArchiveOpenMode mode = ArchiveOpenMode::File);
+        std::reference_wrapper<const std::wstring> archive_path,
+        std::reference_wrapper<const std::vector<std::wstring>> part_paths,
+        ExtractInputTrace *trace, InputPrefetchConfig prefetch_config,
+        std::reference_wrapper<const std::vector<ExtractInputRange>> input_ranges,
+        VolumeReadUncertainty *probe_reads, ArchiveOpenMode mode);
 
 } // namespace sunpack::sevenzip

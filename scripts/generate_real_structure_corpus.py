@@ -89,19 +89,23 @@ def generate(destination: Path = DESTINATION, cases: tuple = STRUCTURE_CASES) ->
                     "operation": "libarchive", "root": ".", "output": archive.name,
                     "paths": sorted(members), "format": variant,
                 }
-            elif variant.startswith("winrar"):
+            elif variant == "winrar-zip":
                 assert winrar, "WinRAR ZIP writer is required"
                 command = [str(winrar), "a", "-afzip", "-r", "-ep1", "-ibck", "-inul", "-y", str(archive), "*"]
+                # A Windows process can retain its working directory after
+                # the writer returns. Keep the disposable source out of cwd.
+                run([*command[:-1], str(source / "*")], ROOT)
                 quoted_winrar = str(winrar).replace("'", "''")
                 version = run([
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                     f"(Get-Item -LiteralPath '{quoted_winrar}').VersionInfo.FileVersion",
-                ], source).strip()
+                ], ROOT).strip()
                 creator = f"WinRAR {version} ZIP writer (independent of the 7-Zip fixture generator)"
             elif variant == "rar5":
                 assert rar, "Rar.exe writer is required"
                 command = [str(rar), "a", "-ma5", "-s", "-m3", "-r", "-ep1", "-idq", "-y", str(archive), "*"]
                 creator = run([str(rar)], source).splitlines()[1].strip()
+                run(command, source)
             else:
                 writer_format = "ustar" if variant == "duplicate" else "zip" if variant.startswith("zip") else variant
                 command = [tar, "--format", writer_format, "-cf", str(archive)]
@@ -116,7 +120,6 @@ def generate(destination: Path = DESTINATION, cases: tuple = STRUCTURE_CASES) ->
                     file_list.write_text("", encoding="utf-8")
                     command.extend(["-T", file_list.name])
                 creator = run([tar, "--version"], source).strip()
-            if variant not in {"pax", "zip"}:
                 run(command, source)
             if variant == "zip":
                 listing = run([str(require_7z()), "l", "-slt", "-sccUTF-8", str(archive)], source)

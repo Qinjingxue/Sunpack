@@ -229,7 +229,7 @@ fn replay(base: &Path, input: Replay) -> Value {
             scheduler
                 .observe_candidate_with_event(
                     &root,
-                    path_text.to_owned(),
+                    path_text,
                     CandidateAdmission::Observe,
                     None,
                     None,

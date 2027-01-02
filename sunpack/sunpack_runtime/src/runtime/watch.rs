@@ -4314,7 +4314,7 @@ impl Scheduler {
                     self.departed(&source, false, None)?;
                 }
                 if retry_volumes { stems.insert(crate::scan::catalog::catalog_stem(&source)); }
-                self.observe_candidate_with_event(id, source.into_owned(), CandidateAdmission::Observe,
+                self.observe_candidate_with_event(id, &source, CandidateAdmission::Observe,
                     None, None, change.event.as_ref(), change.observation.take())?;
             }
             // Check a stem once against the inventory after this event burst.
@@ -4869,7 +4869,7 @@ impl Scheduler {
                 if !admitted.insert(path_id) { continue; }
                 if retry_volumes { stems.insert(crate::scan::catalog::catalog_stem(&path)); }
                 let event = named_changes.and_then(|changes| changes.get(Path::new(&path))).and_then(|change| change.event.as_ref());
-                self.observe_candidate_with_event(&id, path, admission,
+                self.observe_candidate_with_event(&id, &path, admission,
                     None, None, Some(event.unwrap_or(&CandidateEvent::Business(
                         if index >= recovered_paths { "initial_scan" }
                         else if startup { "startup_usn_recovery" } else { "usn_recovery" }))), None)?;
@@ -5041,7 +5041,7 @@ impl Scheduler {
                 quiet.retry_head(Path::new(head.as_ref()));
             } else if !self.pending.contains_key(head.as_ref()) {
                 let Some((root, _)) = containing_root(&self.roots, &head) else { continue; };
-                self.observe_candidate_with_event(&root.clone(), head.to_string(), CandidateAdmission::VolumeRetry,
+                self.observe_candidate_with_event(&root.clone(), &head, CandidateAdmission::VolumeRetry,
                     None, None, Some(&CandidateEvent::Business("volume_departed")), None)?;
             }
         }
@@ -5100,7 +5100,7 @@ impl Scheduler {
             CandidateAdmission::CrashRecovery => Some(CandidateEvent::Business("crash_recovery")),
             _ => None,
         };
-        self.observe_candidate_with_event(root_id, path, admission, None, None, event.as_ref(), None)
+        self.observe_candidate_with_event(root_id, &path, admission, None, None, event.as_ref(), None)
     }
 
     fn defer_claimed_path(&mut self, id: &str, removed: bool) -> bool {
@@ -5142,18 +5142,18 @@ impl Scheduler {
     }
 
     fn observe_candidate_with_event(
-        &mut self, root_id: &str, path: String, admission: CandidateAdmission,
+        &mut self, root_id: &str, path: &str, admission: CandidateAdmission,
         recovery: Option<Arc<Recovery>>, captured: Option<&WatchCandidateRow>,
         event: Option<&CandidateEvent>, capture: Option<Box<CapturedPath>>,
     ) -> io::Result<()> {
         let Some((_, scope)) = self.roots.get(root_id) else {
             return Ok(());
         };
-        let lexical_key = crate::path_keys::path_key(&path);
+        let lexical_key = crate::path_keys::path_key(path);
         if !recovery.as_ref().map_or(scope, |recovery| &recovery.scope).contains_key(&lexical_key) {
             return Ok(());
         }
-        let id = key(&path);
+        let id = key(path);
         if recovery.is_none()
             && active_outputs::covers_key(&self.journal.state().outputs, &id)
         {
@@ -5186,13 +5186,13 @@ impl Scheduler {
                 || baseline == Some(observation.candidate.baseline.change_usn)
         }) {
             Some(observation) => Ok((Some(observation.candidate), observation.now, observation.at)),
-            None => activity.probe(Path::new(&path), baseline),
+            None => activity.probe(Path::new(path), baseline),
         };
         let (candidate, observed_now, observed_at) = match current {
             Ok((Some(candidate), now, at)) => (candidate, now, at),
             Ok((None, _, _)) => {
                 self.candidate_diagnostics.log_unobservable(
-                    &self.journal, admission_now(), &id, &path);
+                    &self.journal, admission_now(), &id, path);
                 return Ok(());
             }
             Err(error) if missing_path(&error) => {
@@ -5201,7 +5201,7 @@ impl Scheduler {
             }
             Err(error) => {
                 self.candidate_diagnostics.log_observation(
-                    &self.journal, admission_now(), &id, &path, &error, event);
+                    &self.journal, admission_now(), &id, path, &error, event);
                 return Ok(());
             }
         };
@@ -5209,7 +5209,7 @@ impl Scheduler {
         if self.defer_claimed_path(&id, returned) { return Ok(()); }
         if recovery.is_some() && blocked.as_ref().is_some_and(|before|
             before.baseline.source_changed(&candidate)) {
-            self.retire_recovery(std::iter::once(path))?;
+            self.retire_recovery(std::iter::once(candidate.path))?;
             return Ok(());
         }
         let blocked_unchanged = !returned && blocked.as_ref().is_some_and(|before| !before.baseline.content_changed(&candidate));
@@ -5502,7 +5502,7 @@ impl Scheduler {
             {
                 continue;
             }
-            self.observe_candidate_with_event(&root, entry.path.clone(),
+            self.observe_candidate_with_event(&root, &entry.path,
                 CandidateAdmission::PasswordRetry, recovery, None, Some(&CandidateEvent::Business(event)), None)?;
             self.journal
                 .log(history!("retry_password_failure", path: entry.path));
@@ -5568,7 +5568,7 @@ impl Scheduler {
             Ok(prepared) => prepared,
             Err(error) if crate::io::reader::InputChanged::is(&error) => {
                 // No stable plan to cache. Let normal discovery gate the changing disks.
-                return self.observe_candidate_with_event(&root, entry.path.clone(), CandidateAdmission::Retry,
+                return self.observe_candidate_with_event(&root, &entry.path, CandidateAdmission::Retry,
                     recovery, None, Some(&CandidateEvent::Business("pipeline_input_changed")), None);
             }
             Err(error) => {
@@ -5580,7 +5580,7 @@ impl Scheduler {
             // A claim or a replacement can arrive during lookup. Keep a
             // prepared plan only while there is an admission to hand it to.
             self.journal.state().forget_volume_checks(&id, false);
-            self.observe_candidate_with_event(&root, entry.path.clone(), CandidateAdmission::Retry,
+            self.observe_candidate_with_event(&root, &entry.path, CandidateAdmission::Retry,
                 recovery, None, Some(&CandidateEvent::Business("volume_changed")), None)?;
             if !self.pending.contains_key(&id) { return Ok(()); }
         }
@@ -5875,7 +5875,7 @@ impl Scheduler {
                         parent: None,
                     })))
                 };
-                self.observe_candidate_with_event(&root, path.clone(), admission, recovery, None,
+                self.observe_candidate_with_event(&root, &path, admission, recovery, None,
                     Some(&event), None)?;
                 if !self.pending.contains_key(&id) && !recorded_file_is_absent(&path) {
                     rebase = false;
@@ -6093,7 +6093,7 @@ impl Scheduler {
             // A callback can arrive while the filesystem readiness probe runs.
             // Read its generation, deadline and learned cadence atomically.
             if pending.recovery.is_some() && pending.candidate.baseline.source_changed(&current) {
-                self.retire_recovery(std::iter::once(pending.candidate.path.clone()))?;
+                self.retire_recovery(std::iter::once(pending.candidate.path))?;
                 continue;
             }
             let (captured, deadline, cadence) = pending.quiet.observation(&current, readiness == Readiness::Busy);
@@ -6171,7 +6171,7 @@ impl Scheduler {
                     self.check_volume_waiter(&entry, None)?;
                     continue;
                 }
-                self.observe_candidate_with_event(&pending.root, head.to_string_lossy().into_owned(),
+                self.observe_candidate_with_event(&pending.root, &head.to_string_lossy(),
                     CandidateAdmission::VolumeRetry, pending.recovery.clone(), None,
                     Some(&CandidateEvent::Business("volume_changed")), None)?;
                 if prepared.len() + ready.len() + heads.len() + 1 < available {
@@ -6747,7 +6747,7 @@ impl Scheduler {
             let path = before.as_ref().map_or(id, |row| row.path.as_str());
             // Only a surviving blocker may authorize a retry outside the watched root.
             let admission = if heads.is_empty() { CandidateAdmission::Observe } else { CandidateAdmission::VolumeRetry };
-            self.observe_candidate_with_event(root, path.to_owned(), admission,
+            self.observe_candidate_with_event(root, path, admission,
                 None, before.as_ref(),
                 Some(if removed { &CandidateEvent::Removed }
                     else { &CandidateEvent::Business("pipeline_claim_released") }), None)?;
@@ -6974,7 +6974,7 @@ impl Scheduler {
                     let id = key(path);
                     let heads = dirty.remove(&id).unwrap_or_default().heads;
                     if !self.pending.contains_key(&id) {
-                        self.observe_candidate_with_event(&request.root, path.to_string_lossy().into_owned(),
+                        self.observe_candidate_with_event(&request.root, &path.to_string_lossy(),
                             CandidateAdmission::Retry, request.recovery.clone(), None,
                             Some(&CandidateEvent::Business("pipeline_input_changed")), None)?;
                     }
@@ -7592,7 +7592,7 @@ impl Scheduler {
                 .and_then(|entry| self.blocker_route(&entry))
             {
                 let reason = if admission == CandidateAdmission::PasswordRetry { "password_retry" } else { "pipeline_worker_retry" };
-                self.observe_candidate_with_event(&root, path, admission, recovery, None,
+                self.observe_candidate_with_event(&root, &path, admission, recovery, None,
                     Some(&CandidateEvent::Business(reason)), None)?;
             }
         }
@@ -7652,7 +7652,7 @@ impl Scheduler {
             });
         }
         self.observe_candidate_with_event(
-            &active.batch.root, path.to_owned(), CandidateAdmission::ExplicitRetry, active.batch.recovery.clone(),
+            &active.batch.root, path, CandidateAdmission::ExplicitRetry, active.batch.recovery.clone(),
             None, Some(&CandidateEvent::Business("pipeline_completion_error")), None,
         )
     }

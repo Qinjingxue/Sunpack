@@ -26,6 +26,28 @@ fn one_physical_row_preserves_both_embedded_heads_through_group_selection() {
 }
 
 #[test]
+fn encrypted_peers_follow_only_the_original_heads_views() {
+    let paths = ["same.head", "same.peer", "same.other", "same.overridden"];
+    let anchors = paths.map(|path| Arc::new(VolumeAnchor {
+        path: path.into(), needs_password: true, multivolume: true, ..Default::default()
+    }));
+    let (_, raw) = NativeDirectorySnapshot::from_views(vec![], anchors.iter().map(|anchor| DirectoryEntryRecord {
+        path: anchor.path.clone(), relation_member_eligible: true,
+        relation_anchor: Some(CheapAnchor::Full(Arc::clone(anchor))), ..Default::default()
+    }), Default::default(), Vec::new());
+    let table = NativeCandidateTable {
+        relation_sources: vec![raw.view(vec![0, 1, 3]), raw.view(vec![1, 2])], ..Default::default()
+    };
+    let mut batch = NativeEmbeddedBatch::default();
+    batch.pending_volumes.push(PendingEmbeddedVolume { index: 0, anchor: anchors[0].clone(), scan: None });
+    batch.relation_cache.anchors.insert(path_key(paths[3]), Arc::new(VolumeAnchor::default()));
+    let mut requested = Vec::new();
+    batch.volume_paths(&table, |path| { requested.push(path.to_owned()); Arc::default() });
+    assert_eq!(requested, paths[..2]);
+    assert!(Arc::ptr_eq(&batch.relation_cache.anchors[paths[1]], &anchors[1]));
+}
+
+#[test]
 fn targeted_zip_carrier_reuses_the_scan_and_preserves_the_peer_archive() {
     use crate::analysis_native::volume_anchor::probe_volume_anchor_path_cheap;
     use std::io::Write;
