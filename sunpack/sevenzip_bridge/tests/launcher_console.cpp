@@ -226,10 +226,10 @@ int main() {
         require(ConnectNamedPipe(server, &connected) || GetLastError() == ERROR_PIPE_CONNECTED, "connect pipe");
         CloseHandle(connected.hEvent);
         {
-            ConsoleCancellation controls(client, supports_cancellation({L"scan"}), true);
+            ConsoleCancellation controls(client, supports_cancellation({L"scan"}), true, {80, 25});
             DWORD active_mode = 0;
             require(GetConsoleMode(input, &active_mode) && (active_mode & ENABLE_WINDOW_INPUT), "resize input enabled");
-            expect_resize(server, 80, 25);
+            expect_empty(server); // The request header already carried this size.
             controls.pause();
             test_viewport = {0, 0, 39, 9};
             for (wchar_t value : std::wstring(L"quietQpassword\r")) key(input, value);

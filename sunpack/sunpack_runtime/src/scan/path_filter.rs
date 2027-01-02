@@ -5,11 +5,11 @@ use regex_automata::{
 };
 use regex_syntax::hir::{literal::Extractor, Hir, HirKind, Look};
 use std::io;
-use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::Path};
+use std::{borrow::Cow, cell::OnceCell, collections::HashSet, path::Path, sync::Arc};
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 pub(crate) struct RuleEntry {
-    pub(crate) value: String,
+    pub(crate) value: Arc<str>,
     pub(crate) regex: bool,
 }
 
@@ -38,7 +38,7 @@ fn wildcard_pattern(value: &str) -> String {
     pattern
 }
 
-fn compile_patterns(patterns: &[String]) -> io::Result<Option<Regex>> {
+fn compile_patterns(patterns: &[Cow<'_, str>]) -> io::Result<Option<Regex>> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -64,40 +64,29 @@ fn compile_patterns(patterns: &[String]) -> io::Result<Option<Regex>> {
 type TextScratch = Option<Cache>;
 
 struct TextMatcher {
-    exact: HashSet<String>,
+    exact: HashSet<Arc<str>>,
     patterns: Option<Regex>,
 }
 
 impl TextMatcher {
-    fn compile(values: Vec<String>, mut patterns: Vec<String>) -> io::Result<Self> {
+    fn from_entries(entries: &[RuleEntry], field: &str) -> io::Result<Self> {
         let mut exact = HashSet::new();
-        for value in values {
-            if value.contains(['*', '?']) {
-                patterns.push(wildcard_pattern(&value));
+        let mut patterns = Vec::new();
+        for entry in entries {
+            if entry.regex {
+                patterns.push(Cow::Borrowed(entry.value.as_ref()));
+            } else if entry.value.contains(['/', '\\']) {
+                return Err(invalid_rule(format!("{field} must not contain a path separator")));
+            } else if entry.value.contains(['*', '?']) {
+                patterns.push(Cow::Owned(wildcard_pattern(&entry.value)));
             } else {
-                exact.insert(value);
+                exact.insert(Arc::clone(&entry.value));
             }
         }
         Ok(Self {
             exact,
             patterns: compile_patterns(&patterns)?,
         })
-    }
-    fn from_entries(entries: Vec<RuleEntry>, field: &str) -> io::Result<Self> {
-        let (mut values, mut patterns) = (Vec::new(), Vec::new());
-        for entry in entries {
-            if entry.regex {
-                patterns.push(entry.value);
-            } else {
-                if entry.value.contains(['/', '\\']) {
-                    return Err(invalid_rule(format!(
-                        "{field} must not contain a path separator"
-                    )));
-                }
-                values.push(entry.value);
-            }
-        }
-        Self::compile(values, patterns)
     }
     fn is_empty(&self) -> bool {
         self.exact.is_empty() && self.patterns.is_none()
@@ -115,16 +104,14 @@ impl TextMatcher {
 struct PathMatcher {
     names: TextMatcher,
     rooted: TextMatcher,
-    patterns: TextMatcher,
     // None means at least one pattern can match below an arbitrary prefix.
-    routes: Option<Vec<String>>,
+    routes: Option<Vec<Arc<str>>>,
 }
 
 #[derive(Default)]
 struct PathScratch {
     names: TextScratch,
     rooted: TextScratch,
-    patterns: TextScratch,
     // Stop at the first matching ancestor. Every earlier component failed,
     // so a cached path and its final result suffice even when changing branches.
     relative: String,
@@ -141,7 +128,7 @@ fn start_anchored(hir: &Hir) -> bool {
     }
 }
 
-fn regex_routes(pattern: &str) -> Option<Vec<String>> {
+fn regex_routes(pattern: &str, routes: &mut Vec<Arc<str>>) -> Option<()> {
     let hir = regex_syntax::ParserBuilder::new()
         .build()
         .parse(pattern)
@@ -152,63 +139,63 @@ fn regex_routes(pattern: &str) -> Option<Vec<String>> {
     // Extractor bounds expansion. Infinite/empty/invalid UTF-8 prefixes disable
     // this optimization; they never reject an otherwise valid expression.
     let seq = Extractor::new().extract(&hir);
-    let mut result = HashSet::new();
     for literal in seq.literals()? {
         let bytes = literal.as_bytes();
         if bytes.is_empty() {
             return None;
         }
-        result.insert(String::from_utf8(bytes.to_vec()).ok()?);
+        routes.push(Arc::from(std::str::from_utf8(bytes).ok()?));
     }
-    Some(result.into_iter().collect())
+    Some(())
 }
 
 impl PathMatcher {
-    fn compile(entries: Vec<RuleEntry>) -> io::Result<Self> {
-        let (mut names, mut paths, mut patterns) = (Vec::new(), Vec::new(), Vec::new());
-        let mut routes = Some(Vec::new());
+    fn compile(entries: &[RuleEntry]) -> io::Result<Self> {
+        let (mut names, mut paths) = (HashSet::new(), HashSet::new());
+        let (mut name_patterns, mut patterns) = (Vec::new(), Vec::new());
         for entry in entries {
             if entry.regex {
-                if let Some(combined) = routes.as_mut() {
-                    if let Some(prefixes) = regex_routes(&entry.value) {
-                        combined.extend(prefixes);
-                    } else {
-                        routes = None;
-                    }
-                }
-                patterns.push(entry.value);
+                patterns.push(Cow::Borrowed(entry.value.as_ref()));
+                continue;
+            }
+            let value = if entry.value.contains('\\') || entry.value.starts_with('/') || entry.value.ends_with('/') {
+                Arc::from(entry.value.replace('\\', "/").trim_matches('/'))
             } else {
-                let value = entry.value.replace('\\', "/").trim_matches('/').to_owned();
-                if value.is_empty() {
-                    return Err(invalid_rule("Path must not be empty"));
-                }
-                if value.contains('/') {
-                    if let Some(combined) = routes.as_mut() {
-                        if value.contains(['*', '?']) {
-                            if let Some(prefixes) = regex_routes(&wildcard_pattern(&value)) {
-                                combined.extend(prefixes);
-                            } else {
-                                routes = None;
-                            }
-                        } else {
-                            combined.push(value.clone());
-                        }
-                    }
-                    paths.push(value);
-                } else {
-                    names.push(value);
-                }
+                Arc::clone(&entry.value)
+            };
+            if value.is_empty() {
+                return Err(invalid_rule("Path must not be empty"));
+            }
+            let rooted = value.contains('/');
+            if value.contains(['*', '?']) {
+                let target = if rooted { &mut patterns } else { &mut name_patterns };
+                target.push(Cow::Owned(wildcard_pattern(&value)));
+            } else if rooted {
+                paths.insert(value);
+            } else {
+                names.insert(value);
             }
         }
+        // A component rule can match at any depth. Otherwise keep a prefix-free
+        // list: shorter prefixes cover every directory admitted by longer ones.
+        let mut prefixes = Vec::new();
+        let routes = if names.is_empty() && name_patterns.is_empty()
+            && patterns.iter().all(|p| regex_routes(p, &mut prefixes).is_some())
+        {
+            prefixes.extend(paths.iter().cloned());
+            prefixes.sort_unstable();
+            prefixes.dedup_by(|next, prev| next.starts_with(prev.as_ref()));
+            crate::collections::trim_vec(&mut prefixes);
+            Some(prefixes)
+        } else { None };
         Ok(Self {
-            names: TextMatcher::compile(names, Vec::new())?,
-            rooted: TextMatcher::compile(paths, Vec::new())?,
-            patterns: TextMatcher::compile(Vec::new(), patterns)?,
+            names: TextMatcher { exact: names, patterns: compile_patterns(&name_patterns)? },
+            rooted: TextMatcher { exact: paths, patterns: compile_patterns(&patterns)? },
             routes,
         })
     }
     fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.rooted.is_empty() && self.patterns.is_empty()
+        self.names.is_empty() && self.rooted.is_empty()
     }
     fn matches(&self, relative: &str, scratch: &mut PathScratch) -> bool {
         let mut start = 0;
@@ -230,8 +217,7 @@ impl PathMatcher {
         for component in relative[start..].split('/') {
             end += component.len();
             matched = self.names.matches(component, &mut scratch.names)
-                || self.rooted.matches(&relative[..end], &mut scratch.rooted)
-                || self.patterns.matches(&relative[..end], &mut scratch.patterns);
+                || self.rooted.matches(&relative[..end], &mut scratch.rooted);
             if matched || end == relative.len() { break; }
             end += 1;
         }
@@ -240,15 +226,13 @@ impl PathMatcher {
         scratch.matched = Some(matched);
         matched
     }
-    fn allows_directory(&self, relative: &str, scratch: &mut PathScratch) -> bool {
-        if self.is_empty() || !self.names.is_empty() || self.matches(relative, scratch) {
-            return true;
-        }
-        self.routes.as_ref().is_none_or(|routes| {
-            routes
-                .iter()
-                .any(|route| relative.starts_with(route) || route.starts_with(relative))
-        })
+    fn allows_directory(&self, relative: &str) -> bool {
+        let Some(routes) = &self.routes else { return true; };
+        // A matching ancestor also starts with one of these prefixes. Only the
+        // predecessor can cover us, and the first successor tests descendants.
+        let (before, after) = routes.split_at(routes.partition_point(|p| p.as_ref() < relative));
+        before.last().is_some_and(|p| relative.starts_with(p.as_ref()))
+            || after.first().is_some_and(|p| p.starts_with(relative))
     }
 }
 
@@ -271,7 +255,7 @@ pub(super) struct PathRuleScratch {
 pub(super) struct FilterPath<'a> {
     path: &'a Path,
     root: &'a Path,
-    relative_directory: OnceCell<String>,
+    relative_directory: OnceCell<Option<String>>,
     name: OnceCell<Cow<'a, str>>,
     extension_start: OnceCell<Option<usize>>,
 }
@@ -303,16 +287,16 @@ impl<'a> FilterPath<'a> {
             FilePart::Full => unreachable!(),
         }
     }
-    fn relative_directory(&self, is_dir: bool) -> &str {
+    fn relative_directory(&self, is_dir: bool) -> Option<&str> {
         self.relative_directory.get_or_init(|| {
-            let relative = crate::path_keys::relative_to(self.path, self.root).unwrap_or(self.path);
+            let relative = crate::path_keys::relative_to(self.path, self.root)?;
             let directory = if is_dir {
                 relative
             } else {
                 relative.parent().unwrap_or(Path::new(""))
             };
-            directory.to_string_lossy().replace('\\', "/")
-        })
+            Some(directory.to_string_lossy().replace('\\', "/"))
+        }).as_deref()
     }
 }
 
@@ -322,10 +306,10 @@ impl PathRule {
     }
 
     pub(crate) fn compile(
-        paths: Vec<RuleEntry>,
-        files: Vec<RuleEntry>,
-        extensions: Vec<RuleEntry>,
-        full_names: Vec<RuleEntry>,
+        paths: &[RuleEntry],
+        files: &[RuleEntry],
+        extensions: &[RuleEntry],
+        full_names: &[RuleEntry],
     ) -> io::Result<Self> {
         Ok(Self {
             paths: PathMatcher::compile(paths)?,
@@ -356,12 +340,12 @@ impl PathRule {
             if self.paths.is_empty() {
                 return false;
             }
-            let relative = candidate.relative_directory(true);
+            let Some(relative) = candidate.relative_directory(true) else { return true; };
             if relative.is_empty() {
                 return false;
             }
             return if whitelist {
-                !self.paths.allows_directory(relative, &mut scratch.paths)
+                !self.paths.allows_directory(relative)
             } else {
                 self.paths.matches(relative, &mut scratch.paths)
             };
@@ -377,11 +361,9 @@ impl PathRule {
                 return true;
             }
         }
-        !self.paths.is_empty()
-            && (self
-                .paths
-                .matches(candidate.relative_directory(false), &mut scratch.paths)
-                != whitelist)
+        !self.paths.is_empty() && candidate.relative_directory(false).is_none_or(|relative| {
+            self.paths.matches(relative, &mut scratch.paths) != whitelist
+        })
     }
 }
 

@@ -241,7 +241,7 @@ impl Projection {
             TaskStatus::Expired(group) => group.as_mut(),
         };
         if let Some(group) = group {
-            Arc::make_mut(group).members.retain(|member| keep(member));
+            Arc::make_mut(group).retain_members(keep);
         }
         self.mark(&id);
     }
@@ -595,7 +595,9 @@ impl Shared {
             return Err(std::io::Error::other("display writer stopped"));
         }
         let result = apply(&mut state);
-        if history || state.projection.changed() {
+        // A late completion may have been suppressed by the projection.
+        // Do not rewrite the manifest for an empty history queue.
+        if !state.queue.is_empty() || state.projection.changed() {
             self.schedule(&mut state);
         }
         result

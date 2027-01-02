@@ -740,16 +740,14 @@ bool registry_creation_allows_other_volumes() {
     return true;
 }
 
-// Ordinary extraction and facility expiry do not test pressure reclamation
-// across small pools. Eight 1 MiB outputs expose that gap, then reuse every
-// writer to verify that trimming does not invalidate its buffer descriptors.
-bool registry_reclaims_aggregate_small_pools(const std::filesystem::path& directory) {
+// Under pressure, trim even when all volumes together hold less than one
+// warm window. Reuse both writers to catch invalidated buffer descriptors.
+bool registry_reclaims_small_pools(const std::filesystem::path& directory) {
     AsyncWriterConfig config;
     config.threads_per_volume = 1;
     config.buffer_count = 4;
     VolumeWriterRegistry registry(config);
-    std::vector<VolumeWriterRegistry::Lease> leases;
-    for (int i = 0; i < 8; ++i) leases.push_back(registry.acquire("pool-" + std::to_string(i)));
+    auto leases = std::array{registry.acquire("pool-0"), registry.acquire("pool-1")};
     const std::vector<unsigned char> payload(1U << 20, 0x5A);
     for (int phase = 0; phase < 2; ++phase) {
         for (std::size_t i = 0; i < leases.size(); ++i) {
@@ -763,8 +761,7 @@ bool registry_reclaims_aggregate_small_pools(const std::filesystem::path& direct
                 processed != payload.size()) return false;
             writer.record_operation_result(file, 0);
             writer.close_file(file);
-            if (writer.finish_job(job) != S_OK || writer.idle_memory_bytes() < payload.size() ||
-                writer.idle_memory_bytes() >= (8U << 20)) return false;
+            if (writer.finish_job(job) != S_OK || writer.idle_memory_bytes() < payload.size()) return false;
             std::vector<unsigned char> actual(payload.size());
             std::ifstream output(path, std::ios::binary);
             output.read(reinterpret_cast<char *>(actual.data()), actual.size());
@@ -996,7 +993,7 @@ int main() {
         registry_creation_failure_does_not_retain_entries() &&
         registry_creation_allows_other_volumes() &&
         registry_routes_by_volume_and_releases_leases() &&
-        registry_reclaims_aggregate_small_pools(directory) &&
+        registry_reclaims_small_pools(directory) &&
         registry_trims_payloads_at_completion(directory) &&
         directory_pool_lifetime() &&
         registry_reclaims_idle_facilities();

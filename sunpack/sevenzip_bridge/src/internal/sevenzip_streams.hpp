@@ -737,8 +737,16 @@ namespace sunpack::sevenzip
 
                 const auto [path_index, file_size] = current;
                 if (input.view) {
-                    const auto *generation = input.view->file_generation ? input.view.get() : nullptr;
-                    if (generation) views_.push_back(input.view);
+                    // The wire can describe consecutive slices of one carrier
+                    // with distinct views. Normalize each mapping separately,
+                    // but share its handle guard when the generation matches.
+                    const ReadView *generation = nullptr;
+                    if (input.view->file_generation) {
+                        if (views_.empty() || views_.back()->physical_size != input.view->physical_size ||
+                            views_.back()->file_generation != input.view->file_generation)
+                            views_.push_back(input.view);
+                        generation = views_.back().get();
+                    }
                     const HRESULT hr = visit_view_range(input, file_size, [&](UInt64 at, UInt64 length, bool reverse) {
                         return append_range(path_index, at, length, reverse, generation);
                     });

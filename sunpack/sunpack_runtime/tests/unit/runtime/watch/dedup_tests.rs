@@ -29,6 +29,31 @@ fn invalidate_path(index: Index, path: &str) -> Index {
 }
 
 #[test]
+fn failed_rebuild_does_not_strand_root_replies_in_the_same_wake() {
+    use super::super::{admission_tests, Completed, RootCompleted};
+    let dir = Directory::new("watch_rebuild_reply");
+    let mut scheduler = admission_tests::isolated_scheduler(&dir.0, &dir.0, None);
+    let mode = WatchDeduplication::FileId;
+    Arc::make_mut(&mut scheduler.settings).watch.deduplication = mode;
+    {
+        let mut index = scheduler.dedup.lock().unwrap();
+        index.reset(mode, WatchDeduplicationScope::Root, Default::default()).unwrap();
+        index.file = None; // The next Pending frame cannot be written.
+    }
+    let root = RootCompleted {
+        request: 1, reply: Arc::default(), batch: "retired".into(), root_key: "head".into(),
+        groups: HashMap::new(),
+        completed: Completed { cancelled: false, result: Ok(Default::default()), outputs: BTreeMap::new() },
+    };
+    let reply = Arc::clone(&root.reply);
+    scheduler.hub.root_completed(root);
+    scheduler.hub.update(|signals| signals.dedup_rebuild = true);
+    assert!(scheduler.run_inner().is_err());
+    // A missing reply here would block drain forever. Probe without waiting.
+    assert!(reply.poll(&mut std::task::Context::from_waker(std::task::Waker::noop())).is_ready());
+}
+
+#[test]
 fn compaction_sharing_conflict_keeps_the_index_writable() {
     use std::os::windows::fs::OpenOptionsExt;
     use std::sync::mpsc;

@@ -2167,6 +2167,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
 
     let mut request = Request::new(vec![first.clone()], Mode::Extract);
     request.origin = Origin::Watch;
+    Arc::make_mut(&mut request.config).post_extract.archive_cleanup_mode = CleanupMode::Keep;
     Arc::make_mut(&mut request.config).filesystem.read_views = crate::io::view::ConfiguredViews::parse([Some("plain"), Some("apate:1")].into_iter()).unwrap();
     let engine = Engine::new(PathBuf::from("unused-worker"));
     let candidates = CandidateSet::new(Arc::from([]), None, None);
@@ -2178,6 +2179,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let Some(discovery::TaskContext::Retry(context)) = &task.context else {
         panic!("expected retained volume resolution context");
     };
+    let context = &context.source;
     assert_eq!(task.entry().parts[0].extent.view.as_ref().unwrap().depth, 1);
     let mut original = receipt(task.entry(), task.source, 1);
     let output = root.join("damaged-output");
@@ -2251,6 +2253,13 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let mut writer = fs::OpenOptions::new().append(true).open(&last).unwrap();
     writer.write_all(&[0; 9]).unwrap();
     writer.write_all(&next_header).unwrap();
+    // A readable archive can still gain a trailer. Destructive cleanup needs
+    // the writer's final generation, while Keep can use the complete payload.
+    Arc::make_mut(&mut lookup.config).post_extract.archive_cleanup_mode = CleanupMode::Delete;
+    let deleting = discovery::scan_options(&lookup.config, false).unwrap();
+    let deferred = discovery::discover(&lookup, &deleting, &candidates, true).unwrap();
+    assert!(deferred.tasks.iter().all(|task| !task.input_paths().any(|path| Path::new(path) == last)));
+    lookup.config = request.config.clone();
     let planned = discovery::discover(&lookup, &options, &candidates, true).unwrap();
     let [proposal] = planned.tasks.as_slice() else { panic!("expected one volume group"); };
     assert!(proposal.inputs[0].failure.is_none());
@@ -2331,6 +2340,7 @@ fn watch_volume_retry_waits_for_a_late_writer_to_close() {
     let pending = discovery::discover(&deep, &deep_options, &candidates, true).unwrap();
     let [head] = pending.tasks.as_slice() else { panic!("expected an incomplete carrier") };
     let Some(discovery::TaskContext::Retry(context)) = &head.context else { panic!("missing retry scope") };
+    let context = &context.source;
     assert_eq!(head.entry().parts[0].extent.start, 7);
     fs::copy(&previous, &last).unwrap();
     options.catalog_update(&catalog, scope, last.to_str(), CatalogUpdate::Refresh).unwrap();

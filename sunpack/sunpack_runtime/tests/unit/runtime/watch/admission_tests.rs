@@ -38,7 +38,7 @@ fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker:
         (key(path), (root, scope))
     }).collect();
     Scheduler {
-        dedup_rebuild: None, dedup_job_id: 0,
+        dedup_rebuild: None,
         dedup: Arc::new(Mutex::new(dedup::Index::open(&directory.join("state"),
             config::WatchDeduplication::None, config::WatchDeduplicationScope::Root, Default::default()).unwrap())),
         resuming: false, baseline_roots: HashSet::new(),
@@ -61,12 +61,16 @@ fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker:
 }
 
 #[test]
-fn dropping_scheduler_releases_published_catalog_for_only_its_journal() {
+fn dropping_scheduler_releases_its_inventory_and_only_its_own_published_catalog() {
     let marker = crate::test_support::temp_file("watch_failed_start_catalog", b"");
     let base = marker.with_extension("watch");
     let mut old = audit_scheduler(&base.join("old"), base.join("unused-worker.exe"));
     let next = audit_scheduler(&base.join("next"), base.join("unused-worker.exe"));
     old.external = Arc::clone(&next.external);
+    let hub = Arc::clone(&old.hub);
+    let generations: SourceGenerations = [(key(&marker), crate::io::reader::capture_file_generation(&marker).unwrap())].into();
+    hub.completed_families.remember(generations.clone(), false, 1, &[], None);
+    assert!(hub.completed_families.contains(&generations, false, 1));
     let external = Arc::clone(&next.external);
     let catalog = Arc::downgrade(&next.catalog);
     *external.current.write().unwrap() = Some(ExternalOutputs {
@@ -74,6 +78,7 @@ fn dropping_scheduler_releases_published_catalog_for_only_its_journal() {
         scopes: Arc::from([]), options: next.deep_options.clone(), hub: Arc::downgrade(&next.hub),
     });
     drop(old);
+    assert!(hub.completed_families.0.lock().unwrap().is_empty());
     assert!(external.current.read().unwrap().is_some());
     // Opening can return after publishing this route, before run owns cleanup.
     drop(next);
@@ -100,9 +105,8 @@ fn dedup_rebuild_keeps_current_baseline_and_replaces_stale_generation() {
         index.generation()
     };
     let cancel = Cancellation::new();
-    scheduler.dedup_job_id = 1;
     scheduler.dedup_rebuild = Some(DedupRebuild {
-        id: 1, generation, cancel: cancel.clone(), handle: None, roots: VecDeque::new(),
+        generation, cancel: cancel.clone(), handle: None, last_root: None,
         baseline_paths: None,
     });
     scheduler.rebuild_dedup(false, false, false).unwrap();
@@ -1013,7 +1017,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         // receipt for recovery even when the pipeline returned an outcome.
         scheduler.apply_completion(CompletionContext {
             batch: &tests::watch_batch("cancelled", &watched),
-            inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(), groups: HashMap::new(),
+            inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(), groups: &HashMap::new(),
         }, Completed { cancelled: true, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
         assert!(scheduler.journal.state().pending(owner).unwrap().has_output_work());
         scheduler.recover_pending(None).unwrap();
@@ -1238,7 +1242,7 @@ fn volume_retry_retires_only_the_tail_version_it_extracted() {
             batch: &WatchBatch { max_depth: 1, claimed: Mutex::new(claimed), ..tests::watch_batch("retry", &dir) },
             inputs: tests::admitted_inputs([first.clone()]),
             dirty: HashMap::from([(key(&tail), DeferredChange::default())]),
-            groups: groups.into_aliases(),
+            groups: &groups.into_aliases(),
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
         if !later_write {
             assert!(scheduler.prepare_ready(Instant::now(), 4).unwrap().is_empty());
@@ -1299,7 +1303,7 @@ fn completing_volume_alias_preserves_independently_admitted_head() {
     let (outcome, _) = scheduler.apply_completion(CompletionContext {
         batch: &WatchBatch { max_depth: 1, ..tests::watch_batch("tail-request", &directory) },
         inputs: tests::admitted_inputs([last]), dirty: HashMap::new(),
-        groups: HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
+        groups: &HashMap::from([(key(&tail), Arc::clone(&group)), (key(&head), group)]),
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert!(scheduler.journal.state().pending(tail.to_str().unwrap()).is_none());
     assert!(scheduler.hub.claims.lock().unwrap()[&key(&head)].iter().map(AsRef::as_ref).eq(["head-request"]));
@@ -1336,7 +1340,7 @@ fn password_reload_during_extraction_retries_the_completed_blocker() {
     let signature = scheduler.passwords.snapshot().scope_signature(&directory);
     let context = CompletionContext {
         batch: &WatchBatch { max_depth: 1, password_signature: signature.clone(), ..tests::watch_batch("request", &directory) },
-        inputs: tests::admitted_inputs([watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()]), dirty: HashMap::new(), groups: HashMap::new(),
+        inputs: tests::admitted_inputs([watch_candidate_for_path(Path::new(source), None).unwrap().unwrap()]), dirty: HashMap::new(), groups: &HashMap::new(),
     };
     scheduler.passwords.append_password("added after admission", std::slice::from_ref(&directory)).unwrap();
     scheduler.passwords.reload().unwrap();
@@ -1716,7 +1720,7 @@ fn changed_volume_already_in_flight_retries_its_carriers_after_release() {
         scheduler.apply_completion(CompletionContext {
             batch: &tests::watch_batch("stale", &watched),
             inputs: tests::admitted_inputs([watch_candidate_for_path(head, None).unwrap().unwrap()]),
-            dirty: HashMap::new(), groups: HashMap::new(),
+            dirty: HashMap::new(), groups: &HashMap::new(),
         }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     }
     assert!(scheduler.next_admission().is_none());
@@ -1749,7 +1753,7 @@ fn changed_unclaimed_peer_wakes_only_unresolved_seeds_in_its_bucket() {
     outcome.archives.push(tests::completion_archive(done.to_str().unwrap(), 1, None));
     outcome.errors.push(crate::pipeline::InputError::changed_source(peer.clone()));
     scheduler.apply_completion(CompletionContext {
-        batch: &tests::watch_batch("scan", &watched), inputs, dirty: HashMap::new(), groups: HashMap::new(),
+        batch: &tests::watch_batch("scan", &watched), inputs, dirty: HashMap::new(), groups: &HashMap::new(),
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     let pending = &scheduler.pending[&key(&peer)];
     let heads = Arc::downgrade(&pending.quiet.admit(Instant::now(), Instant::now()).unwrap().unwrap());
@@ -1787,7 +1791,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     scheduler.apply_completion(CompletionContext {
         batch: &tests::watch_batch("stale", &watched),
         inputs: tests::admitted_inputs([watch_candidate_for_path(&head, None).unwrap().unwrap()]), dirty: HashMap::new(),
-        groups: HashMap::new(),
+        groups: &HashMap::new(),
     }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
     assert_eq!(scheduler.pending.len(), 1);
     assert!(scheduler.prepare_ready_blocking(scheduler.pending[&key(&peer)].due, 8).unwrap().is_empty());
@@ -1811,7 +1815,7 @@ fn changed_volume_gates_one_rediscovery_of_the_carrier_head() {
     scheduler.apply_completion(CompletionContext {
         batch: &tests::watch_batch("reopened", &watched),
         inputs, dirty: HashMap::from([(key(&peer), DeferredChange::default())]),
-        groups: HashMap::new(),
+        groups: &HashMap::new(),
     }, Completed { cancelled: false, result: Ok(Outcome::default()), outputs: BTreeMap::new() }).unwrap();
     let due = scheduler.pending[&key(&peer)].due;
     let ready = scheduler.prepare_ready_blocking(due, 8).unwrap();

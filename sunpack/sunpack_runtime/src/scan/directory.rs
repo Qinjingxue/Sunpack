@@ -18,7 +18,6 @@ use crate::analysis_native::volume_anchor::{
 };
 use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
 use crate::io::resource_lifecycle::{NativeReadScope, PromotionCompletion};
-use crate::path_keys::relative_to;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct DirectoryEntryRecord {
@@ -409,7 +408,7 @@ impl NativeOutputInventory {
         let mut prepare = |record: &mut DirectoryEntryRecord, head: &[u8], lossy: bool| {
             record.relation_member_eligible = (!lossy || lossy_names.insert(record.path.clone()))
                 && options.accepts_mtime(record.mtime_ns)
-                && !filters.rejects_file(Path::new(&record.path), &root);
+                && !filters.rejects(Path::new(&record.path), &root, false);
             if record.relation_member_eligible {
                 if let Some(size) = record.size.filter(|&size| head.len() >= size.min(512) as usize) {
                     record.relation_anchor = Some(probe_volume_anchor_from_head(&record.path, size, head));
@@ -474,6 +473,7 @@ impl NativeDirectorySnapshot {
 pub(crate) struct NativeDirectoryScanOptions {
     pub(crate) probe_plain: bool,
     pub(crate) probe_views: crate::io::view::ViewProbes,
+    pub(crate) keep_watch_sources: bool,
     pub(crate) blacklist_rules: Vec<Arc<PathRule>>,
     pub(crate) whitelist_rules: Vec<Arc<PathRule>>,
     pub(crate) size_range: Option<NumericBounds>,
@@ -485,6 +485,7 @@ impl Default for NativeDirectoryScanOptions {
         Self {
             probe_plain: true,
             probe_views: Default::default(),
+            keep_watch_sources: false,
             blacklist_rules: Vec::new(),
             whitelist_rules: Vec::new(),
             size_range: None,
@@ -511,8 +512,8 @@ impl NativeDirectoryScanOptions {
     ) -> bool {
         if self.has_path_filters() {
             let filters = scratch.get_or_insert_with(|| PathFilterScratch::new(self, false));
-            let rejected = filters.rejects_file(old, root);
-            if rejected != filters.rejects_file(new, root) { return false; }
+            let rejected = filters.rejects(old, root, false);
+            if rejected != filters.rejects(new, root, false) { return false; }
             if rejected { return true; }
         }
         // A short volume can borrow eligibility from an in-range anchor.
@@ -546,7 +547,9 @@ impl NativeDirectoryScanOptions {
 
     fn probes<'a>(&self, full_directory: bool, target: Option<WatchTarget<'a>>) -> Option<DirectoryProbes<'a>> {
         let views = self.probe_plain.then(|| if full_directory { self.probe_views } else { Default::default() });
-        (views.is_some() || target.is_some()).then_some(DirectoryProbes { views, target })
+        (views.is_some() || target.is_some()).then_some(DirectoryProbes {
+            views, target: target.map(|target| (target, self.keep_watch_sources)),
+        })
     }
 
     pub(crate) fn can_share_recursive_context(&self) -> bool {
@@ -615,7 +618,7 @@ impl NativeDirectoryScanOptions {
                                 let path = Path::new(&record.path);
                                 let root = if in_scope { root } else { path.parent().unwrap_or(root) };
                                 record.relation_member_eligible = self.accepts_mtime(record.mtime_ns)
-                                    && !filters.rejects_file(path, root);
+                                    && !filters.rejects(path, root, false);
                                 cells.push(CatalogProbe {
                                     key: Arc::clone(key),
                                     id: row.observation.as_ref().map(|seen| seen.baseline.file_id.bytes),
@@ -633,11 +636,9 @@ impl NativeDirectoryScanOptions {
             };
             // A lone submitted file already passed Watch admission.
             let lone = matches!(cells.as_slice(), [one] if is_target(&one.key));
-            let probes = DirectoryProbes {
-                views: self.probe_plain.then_some(self.probe_views),
-                target: (!lone).then_some(&is_target),
-            };
-            probes.populate(&mut raw, &mut cells, &scope.root);
+            if let Some(probes) = self.probes(true, (!lone).then_some(&is_target)) {
+                probes.populate(&mut raw, &mut cells, &scope.root);
+            }
             let cells = cells.into_iter().zip(&mut raw).map(|(probe, row)| {
                 // A retained group must retry under its original owner and
                 // checkpoints. Mask only the fallback direction in this
@@ -684,7 +685,7 @@ impl NativeDirectoryScanOptions {
         }
         let mut records = scan_directory_impl(scope, self, ScanTarget::Relation(&stem))?;
         if watch {
-            records.exclude_unready_watch_peers(&is_target);
+            records.exclude_unready_watch_peers(&is_target, self.keep_watch_sources);
         }
         if let Some(probes) = self.probes(true, None) {
             if let Some(previous) = previous {
@@ -764,31 +765,31 @@ fn reuse_retry_anchors(records: &mut [DirectoryEntryRecord], previous: &NativeDi
 }
 
 impl DirectoryScanRecords {
-    fn exclude_unready_watch_peers(&mut self, is_target: &dyn Fn(&str) -> bool) {
+    fn exclude_unready_watch_peers(&mut self, is_target: &dyn Fn(&str) -> bool, keep_sources: bool) {
         for record in &mut self.raw {
-            exclude_unready_watch_peer(record, is_target, None);
+            exclude_unready_watch_peer(record, is_target, keep_sources, None);
         }
         self.filtered.retain(|&row| self.raw[row].relation_member_eligible || self.raw[row].is_dir);
     }
 }
 
-// A readable peer can supply bytes while its writer is still open. Leave the
-// completeness check to archive discovery. A live download under a staging
-// name can still be renamed for publication, so wait for its rename or close.
+// A valid archive can precede the end of a carrier download. Delete/recycle
+// needs the final generation, even for peers that never went through admission.
+// Keep can read a shared writer unless its staging name can still change.
 fn exclude_unready_watch_peer(record: &mut DirectoryEntryRecord, is_target: &dyn Fn(&str) -> bool,
-    probe: Option<&mut CatalogProbe>) -> bool {
+    keep_sources: bool, probe: Option<&mut CatalogProbe>) -> bool {
     if record.is_dir || !record.relation_member_eligible { return false; }
     let target = match &probe {
         Some(p) => is_target(&p.key),
         None => is_target(&crate::path_keys::path_key(&record.path)),
     };
     if target && probe.is_none() { return false; }
-    let staging = !target && Path::new(&record.path).extension().and_then(|value| value.to_str())
-        .is_some_and(|ext| ["crdownload", "downloading", "part", "tmp"]
-            .iter().any(|staging| ext.eq_ignore_ascii_case(staging)));
+    let allow_writer = target || (keep_sources && !Path::new(&record.path).extension()
+        .and_then(|value| value.to_str()).is_some_and(|ext| ["crdownload", "downloading", "part", "tmp"]
+            .iter().any(|staging| ext.eq_ignore_ascii_case(staging))));
     // A catalog scan can predate the last write. Use the existing shared
     // open to bind both the relation geometry and its lease to the same file.
-    let opened = crate::filesystem::with_readable_watch_file(Path::new(&record.path), !staging, |file| {
+    let opened = crate::filesystem::with_readable_watch_file(Path::new(&record.path), allow_writer, |file| {
         if let Some(probe) = probe {
             let metadata = file.metadata()?;
             let generation = crate::io::reader::physical_file_generation_from_metadata(file, &metadata)?;
@@ -1020,7 +1021,7 @@ struct CatalogProbe {
 #[derive(Clone, Copy)]
 struct DirectoryProbes<'a> {
     views: Option<crate::io::view::ViewProbes>,
-    target: Option<WatchTarget<'a>>,
+    target: Option<(WatchTarget<'a>, bool)>,
 }
 
 impl DirectoryProbes<'_> {
@@ -1042,7 +1043,7 @@ impl DirectoryProbes<'_> {
     fn prepare(&self, row: &mut DirectoryEntryRecord, mut slot: Option<&mut CatalogProbe>,
         scope: Option<&NativeReadScope>) {
         if row.is_dir || !row.relation_member_eligible { return; }
-        if self.target.is_some_and(|target| exclude_unready_watch_peer(row, target, slot.as_deref_mut())) {
+        if self.target.is_some_and(|(target, keep)| exclude_unready_watch_peer(row, target, keep, slot.as_deref_mut())) {
             if let Some(slot) = slot { slot.cell = None; }
             return;
         }
@@ -1165,10 +1166,10 @@ fn scan_directory_impl(
         &observed
     };
     let mut filters = PathFilterScratch::new(options, !collect_filtered);
-    if root != filter_root
-        && ((metadata.is_dir() && filters.rejects(root, filter_root, true))
-            || filters.parent_rejected(root, filter_root))
-    {
+    // A catalog update can enter at any depth. Check its containing directory
+    // even when file rules are deferred until the bucket is requested.
+    let directory = if metadata.is_dir() { Some(root) } else { root.parent() };
+    if root != filter_root && directory.is_some_and(|dir| filters.rejects(dir, filter_root, true)) {
         return Ok(DirectoryScanRecords {
             filtered: Vec::new(),
             raw: Vec::new(),
@@ -1351,7 +1352,6 @@ fn scan_directory_impl(
 pub(crate) struct PathFilterScratch<'a> {
     rules: Vec<(&'a PathRule, bool, PathRuleScratch)>,
     check_directories: bool,
-    directories: HashMap<PathBuf, bool>,
 }
 
 impl<'a> PathFilterScratch<'a> {
@@ -1372,37 +1372,19 @@ impl<'a> PathFilterScratch<'a> {
                 }
             }
         }
-        Self { rules, check_directories, directories: HashMap::new() }
+        Self { rules, check_directories }
     }
 
     fn rejects(&mut self, path: &Path, root: &Path, is_dir: bool) -> bool {
         if self.rules.is_empty() || (is_dir && !self.check_directories) {
             return false;
         }
+        // Each path rule already matches all ancestors. A file that passes
+        // also satisfies every whitelist prefix needed to reach its parent.
         let candidate = FilterPath::new(path, root);
         self.rules.iter_mut().any(|(rule, whitelist, scratch)| {
             rule.rejects(&candidate, is_dir, *whitelist, scratch)
         })
-    }
-
-    fn rejects_file(&mut self, path: &Path, root: &Path) -> bool {
-        self.rejects(path, root, false) || self.parent_rejected(path, root)
-    }
-
-    fn parent_rejected(&mut self, path: &Path, root: &Path) -> bool {
-        if !self.check_directories { return false; }
-        let Some(directory) = path.parent() else { return false; };
-        // A generated file can use its own parent as root in the same bucket.
-        // A rejection relative to the watched root does not apply there.
-        if directory == root { return false; }
-        if let Some(rejected) = self.directories.get(directory) {
-            return *rejected;
-        }
-        let Some(relative) = relative_to(directory, root) else { return true; };
-        if relative.as_os_str().is_empty() { return false; }
-        let rejected = self.parent_rejected(directory, root) || self.rejects(directory, root, true);
-        self.directories.insert(directory.to_owned(), rejected);
-        rejected
     }
 }
 

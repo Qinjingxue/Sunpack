@@ -511,12 +511,21 @@ bool supports_cancellation(const std::vector<std::wstring>& arguments) {
     return is_extract_command(command) || command == L"scan" || command == L"s";
 }
 
+COORD console_size(HANDLE output) {
+    CONSOLE_SCREEN_BUFFER_INFO screen{};
+    if (!GetConsoleScreenBufferInfo(output, &screen)) return {};
+    const auto& window = screen.srWindow;
+    const SHORT columns = window.Right - window.Left + 1;
+    const SHORT rows = window.Bottom - window.Top + 1;
+    return columns > 0 && rows > 0 ? COORD{columns, rows} : COORD{};
+}
+
 class ConsoleCancellation {
     inline static std::mutex active_mutex_;
     inline static ConsoleCancellation* active_ = nullptr;
     HANDLE pipe_, input_ = INVALID_HANDLE_VALUE, output_ = INVALID_HANDLE_VALUE, stop_ = nullptr, main_thread_ = nullptr;
     bool enabled_, window_input_added_ = false;
-    SHORT last_columns_ = 0, last_rows_ = 0;
+    COORD last_size_;
     std::thread listener_;
     std::mutex write_mutex_;
     std::atomic<bool> sent_{false}, prompt_{false};
@@ -557,7 +566,8 @@ class ConsoleCancellation {
         }
     }
 public:
-    ConsoleCancellation(HANDLE pipe, bool enabled, bool terminal_resize) : pipe_(pipe), enabled_(enabled) {
+    ConsoleCancellation(HANDLE pipe, bool enabled, bool terminal_resize, COORD initial_size)
+        : pipe_(pipe), enabled_(enabled), last_size_(initial_size) {
         if (!enabled && !terminal_resize) return;
         input_ = GetStdHandle(STD_INPUT_HANDLE);
         DWORD mode = 0;
@@ -586,20 +596,15 @@ public:
     void resized() {
         if (output_ == INVALID_HANDLE_VALUE) return;
         std::lock_guard lock(write_mutex_);
-        CONSOLE_SCREEN_BUFFER_INFO screen{};
-        if (!GetConsoleScreenBufferInfo(output_, &screen)) return;
-        const SHORT columns = screen.srWindow.Right - screen.srWindow.Left + 1;
-        const SHORT rows = screen.srWindow.Bottom - screen.srWindow.Top + 1;
-        if (columns <= 0 || rows <= 0) return;
-        if (columns == last_columns_ && rows == last_rows_) return;
+        // The request already advertised its size. Only forward changes
+        // during the handshake, a prompt, or the active control session.
+        const auto size = console_size(output_);
+        if (!size.X || (size.X == last_size_.X && size.Y == last_size_.Y)) return;
         std::string frame;
         append_u32(frame, kResizeControl);
-        append_u32(frame, static_cast<std::uint32_t>(columns));
-        append_u32(frame, static_cast<std::uint32_t>(rows));
-        if (write_all(pipe_, frame.data(), frame.size())) {
-            last_columns_ = columns;
-            last_rows_ = rows;
-        }
+        append_u32(frame, size.X);
+        append_u32(frame, size.Y);
+        if (write_all(pipe_, frame.data(), frame.size())) last_size_ = size;
     }
     void cancel() {
         if (!sent_.exchange(true)) {
@@ -666,13 +671,7 @@ RequestOutcome request(const InstallContext& context, const std::vector<std::wst
     const bool stdout_tty = GetConsoleMode(output, &console_mode) &&
         ((console_mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) ||
          SetConsoleMode(output, console_mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING));
-    std::string terminal_size;
-    CONSOLE_SCREEN_BUFFER_INFO screen{};
-    if (stdout_tty && GetConsoleScreenBufferInfo(output, &screen)) {
-        terminal_size = kTerminalSizeArgumentPrefix +
-            std::to_string(screen.srWindow.Right - screen.srWindow.Left + 1) + "x" +
-            std::to_string(screen.srWindow.Bottom - screen.srWindow.Top + 1);
-    }
+    const auto initial_size = stdout_tty ? console_size(output) : COORD{};
     DWORD input_mode = 0;
     const bool stdin_tty = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &input_mode) != 0;
     const bool terminal_resize = stdout_tty && stdin_tty;
@@ -685,9 +684,9 @@ RequestOutcome request(const InstallContext& context, const std::vector<std::wst
         // Bit 16 advertises WriteConsoleW or redirected UTF-8, independent of VT.
         // Bit 32 marks the final field as terminal metadata rather than a user argument.
         append_u32(wire, (shutdown ? 1u : 0u) | (stdout_tty ? 2u : 0u) | (stdin_tty ? 4u : 0u) |
-                         (terminal_resize ? 8u : 0u) | 16u | (!terminal_size.empty() ? 32u : 0u));
+                         (terminal_resize ? 8u : 0u) | 16u | (initial_size.X ? 32u : 0u));
         append_u32(wire, static_cast<std::uint32_t>(cwd.size()));
-        append_u32(wire, static_cast<std::uint32_t>(arguments.size() + !terminal_size.empty()));
+        append_u32(wire, static_cast<std::uint32_t>(arguments.size() + (initial_size.X != 0)));
         wire.append(cwd);
         auto append_argument = [&](const std::string& encoded) {
             append_u32(wire, static_cast<std::uint32_t>(encoded.size()));
@@ -696,7 +695,8 @@ RequestOutcome request(const InstallContext& context, const std::vector<std::wst
         // Windows bounds argv and the working directory. Send one request buffer
         // so the server can read the fixed header without waiting for three more writes.
         for (const auto& argument : arguments) append_argument(utf8(argument));
-        if (!terminal_size.empty()) append_argument(terminal_size);
+        if (initial_size.X)
+            append_argument(kTerminalSizeArgumentPrefix + std::to_string(initial_size.X) + "x" + std::to_string(initial_size.Y));
         if (!write_all(pipe, wire.data(), wire.size())) return RequestOutcome::DeliveryUncertain;
     }
     std::array<char, 20> handshake{};
@@ -705,7 +705,7 @@ RequestOutcome request(const InstallContext& context, const std::vector<std::wst
         memcmp(handshake.data() + 4, runtime_build_id.data(), 16) != 0) {
         return RequestOutcome::DeliveryUncertain;
     }
-    ConsoleCancellation controls(pipe, supports_cancellation(arguments), terminal_resize);
+    ConsoleCancellation controls(pipe, supports_cancellation(arguments), terminal_resize, initial_size);
     std::array<char, 4096> inline_payload;
     while (true) {
         std::array<char, 5> header{};

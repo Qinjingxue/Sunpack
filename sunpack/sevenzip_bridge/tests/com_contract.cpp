@@ -941,11 +941,27 @@ void check_prefetch_virtual_inputs()
         view->file_generation.emplace();
         const auto changed = HRESULT_FROM_WIN32(ERROR_FILE_INVALID);
         check(resized() == changed, "a resize before open invalidates the stamped view");
-        auto *raw = new MultiRangeInStream({range}, &trace, {true, 64});
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        FileGeneration generation{};
+        FILE_BASIC_INFO basic{};
+        check(open_input_file(handle, range.path) == S_OK && generation.read(handle, basic) == S_OK,
+              "read the carrier generation");
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+        auto forward = std::make_shared<ReadView>(*view);
+        forward->file_generation = generation.stamp;
+        auto reverse = std::make_shared<ReadView>(*forward);
+        reverse->spans = {{0, 4, true}};
+        auto *raw = new MultiRangeInStream({
+            {range.path, 0, 4, true, forward}, {range.path, 0, 4, true, reverse}, range
+        }, &trace, {true, 64});
         CMyComPtr<IInStream> stream(raw);
         unsigned char bytes[8]{};
         UInt32 read = 0;
-        check(raw->is_open() && stream->Read(bytes, sizeof(bytes), &read) == changed &&
+        observed_range_handle_opens = 0;
+        check(raw->is_open() && stream->Read(bytes, sizeof(bytes), &read) == S_OK && read == sizeof(bytes) &&
+              !std::memcmp(bytes, payload + 128, 4) && std::equal(bytes + 4, bytes + 8, std::make_reverse_iterator(payload + 4)) &&
+              observed_range_handle_opens == 1, "distinct mappings of one generation reuse their read handle");
+        check(stream->Read(bytes, sizeof(bytes), &read) == changed &&
               trace.read_hresult == changed && read == 0,
               "the real mapped read handle rejects a different generation of the same size");
 

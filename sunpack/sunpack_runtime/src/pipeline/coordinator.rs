@@ -438,6 +438,7 @@ type SourceGenerations = HashMap<String, PhysicalFileGeneration>;
 type WatchGenerations = BTreeMap<String, PhysicalFileGeneration>;
 type WatchBatchGenerations = (Arc<WatchGenerations>, Arc<[u128]>);
 type WatchTaskGenerations = (Arc<WatchGenerations>, Option<u128>);
+type ResolvedPaths = HashMap<String, Arc<str>>;
 
 struct CompletedFamily {
     layout: u128,
@@ -1584,11 +1585,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
         // paths from deduplication for read leases in both modes.
         let dedup_aliases = request_entry && batch.tasks.len() > 1
             && (self.resolve_aliases || (self.request.mode == Mode::Scan && self.request.inputs.len() > 1));
-        let resolved_paths = if dedup_aliases {
-            dedup_resolved_plans(&mut batch.tasks)
-        } else {
-            HashMap::new()
-        };
+        let resolved_paths = dedup_aliases.then(|| Arc::new(dedup_resolved_plans(&mut batch.tasks)));
         let mut root_errors = HashMap::new();
         if request_entry && self.request.watch_catalog.is_some()
             && batch.errors.iter().any(|error| error.kind == InputErrorKind::EmbeddedDiscovery)
@@ -1629,18 +1626,20 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
         // Register every planned consumer before any one of them can finish.
         debug_assert!(registered.as_ref().is_none_or(|owners| !dedup_aliases && owners.len() == batch.tasks.len()));
         let mut sources = registered.or_else(|| self.cleanup_owners(&batch.tasks)).map(Vec::into_iter);
+        // The iterator releases its index references when all tasks are claimed.
+        // Only tasks still entering preflight need the shared path resolution.
         let tasks = batch.tasks.into_iter().enumerate().map(move |(index, task)| {
             let sources = sources.as_mut().and_then(Iterator::next);
-            (index, task, sources, root_errors.remove(&index))
-        });
-        let executed = spawner.bounded_map(tasks, move |(index, task, sources, root_errors)| {
-            let keys = (!resolved_paths.is_empty()).then(|| source_lease_keys(&task, &resolved_paths));
             let requested = requested.as_ref().filter(|_| task.owned_paths.len() > 1)
                 .map(|(members, layouts)| (Arc::clone(members), (!dedup_aliases).then(|| layouts[index])));
+            ((task, sources, resolved_paths.clone(), requested), root_errors.remove(&index))
+        });
+        let executed = spawner.bounded_map(tasks, move |(planned, root_errors)| {
             let this = Arc::clone(&owner);
             let children = children.clone();
             let scope = inherited_scope.clone();
             Box::pin(async move {
+                let task = &planned.0;
                 let entry = task.entry();
                 let extent = entry.physical_extents().next();
                 let path = PathBuf::from(&entry.entry_path);
@@ -1657,7 +1656,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                 };
                 let id = this.queue_task(task.entry(), parent_id, || None);
                 let mut result = match ready {
-                    Ok(()) => this.execute_task((task, sources, keys, requested), &path, id, depth, scope, children).await,
+                    Ok(()) => this.execute_task(planned, &path, id, depth, scope, children).await,
                     Err(error) => Err(error),
                 };
                 let unowned_errors = match (&mut result, root_errors) {
@@ -1847,7 +1846,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
 
     fn execute_task<'task>(
         self: &'task Arc<Self>,
-        (mut task, mut sources, keys, requested): (Task, Option<CleanupOwner>, Option<HashSet<Arc<str>>>, Option<WatchTaskGenerations>),
+        (mut task, mut sources, resolved, requested): (Task, Option<CleanupOwner>, Option<Arc<ResolvedPaths>>, Option<WatchTaskGenerations>),
         owner_path: &'task Path,
         task_id: TaskId,
         depth: usize,
@@ -1862,7 +1861,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
             let extraction_root = depth == this.request.start_depth && this.request.mode == Mode::Extract;
             let watch_root = extraction_root && this.request.origin == Origin::Watch;
             let captured = requested.is_none().then(|| this.requested_generation(&task, watch_root)).flatten();
-            let mut lease = this.claim_task(&task, keys).await?;
+            let mut lease = this.claim_task(&task, resolved).await?;
             Stage::Preflight.enter(cancel).await?;
             // Stage and lease waiters keep the planned input, without the execution frame.
             let execution = boxed_phase(move || async move {
@@ -2240,6 +2239,9 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                                 this.observer.after_outputs(std::iter::once((&executed.result, None)), None).await?;
                                 if let Some(sources) = &mut sources { sources.refresh(&replacement.owned_paths); }
                                 drop(lease);
+                                // The publication callback may resume on the
+                                // control driver. The new family can touch disk.
+                                Stage::Preflight.enter(cancel).await?;
                                 let requested = this.requested_generation(&replacement, watch_root);
                                 lease = this.claim_task(&replacement, None).await?;
                                 Stage::Preflight.enter(cancel).await?;
@@ -2247,7 +2249,7 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
                                 generations = current_generations;
                                 let admission = this.task_admission(&replacement, &generations, &missing, watch_root,
                                     |path| requested.as_ref().and_then(|members| members.get(path)), None);
-                                drop(requested);
+                                drop((requested, replacement.context.take()));
                                 completed_family = match admission {
                                     TaskAdmission::Execute(family) => family,
                                     TaskAdmission::Changed(changed) => {
@@ -2992,8 +2994,14 @@ impl<'run, O: Observer + 'run, P: std::ops::Deref<Target = O> + Send + Sync + 'r
         )
     }
 
-    async fn claim_task(&self, task: &Task, keys: Option<HashSet<Arc<str>>>) -> io::Result<Lease> {
-        let keys = keys.unwrap_or_else(|| source_lease_keys(task, &HashMap::new()));
+    async fn claim_task(&self, task: &Task, resolved: Option<Arc<ResolvedPaths>>) -> io::Result<Lease> {
+        // Cleanup-only peers can be absent from the alias index. Canonicalize
+        // them here on the preflight pool, never on the control driver.
+        let keys = task.owned_paths.iter().map(|path| {
+            resolved.as_ref().and_then(|index| index.get(path))
+                .map_or_else(|| Arc::from(resolved_key(Path::new(path))), Arc::clone)
+        }).collect();
+        drop(resolved);
         self.engine.leases.acquire_paths(keys, Some(self.output_names.owner), &self.request.cancel).await
     }
 
@@ -4723,12 +4731,6 @@ pub(crate) fn resolved_key(path: &Path) -> String {
     }
 }
 
-fn source_lease_keys(task: &Task, resolved: &HashMap<String, Arc<str>>) -> HashSet<Arc<str>> {
-    task.owned_paths.iter().map(|path| {
-        resolved.get(path).map_or_else(|| Arc::from(resolved_key(Path::new(path))), Arc::clone)
-    }).collect()
-}
-
 // Nested inputs and generated Watch sources can still be deleted in Keep mode.
 // Otherwise foreground Keep needs read leases only, including on volume retry.
 fn tracks_source_cleanup(request: &Request) -> bool {
@@ -4746,7 +4748,7 @@ fn cleanup_boundaries(request: &Request) -> HashSet<String> {
         .map(|path| resolved_key(path)).collect()
 }
 
-fn dedup_resolved_plans(tasks: &mut Vec<Task>) -> HashMap<String, Arc<str>> {
+fn dedup_resolved_plans(tasks: &mut Vec<Task>) -> ResolvedPaths {
     // Alias paths can have different scan filters. Resolve them after discovery
     // so the path that actually supplied a plan stays eligible for extraction.
     type Extent = (Arc<str>, crate::io::archive_state::PhysicalRanges);

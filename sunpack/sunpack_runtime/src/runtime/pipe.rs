@@ -900,11 +900,12 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
         while !server.host.watch.shutdown_requested() {
             let (exit_wait, cache_wait) = {
                 let state = server.activity.lock().unwrap();
-                // A live Watch schedules the same engine cache cleanup.
-                if state.active == state.observers && !server.host.watch.is_running() {
+                // Watch owns engine cleanup and keeps the host alive. CLI
+                // configuration subscriptions still retire after the last request.
+                if state.active == state.observers {
                     let policy = server.host.idle_policy();
                     (
-                        state.last_completed.zip(policy.exit)
+                        state.last_completed.zip(policy.exit).filter(|_| !server.host.watch.is_running())
                             .map_or(INFINITE, |(completed, idle)| idle_wait(completed, idle)),
                         state.last_cache_use.map_or(INFINITE, |used| idle_wait(used, policy.caches)),
                     )

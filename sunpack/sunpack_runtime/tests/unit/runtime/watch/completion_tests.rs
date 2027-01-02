@@ -93,7 +93,7 @@ fn done_counts_survive_disk_per_root_without_counting_volume_aliases_twice() {
             ..tests::watch_batch("one-batch", &base)
         },
         inputs,
-        dirty: HashMap::new(), groups,
+        dirty: HashMap::new(), groups: &groups,
     };
     scheduler.apply_completion(context, Completed {
         cancelled: false, result: Ok(outcome),  outputs,

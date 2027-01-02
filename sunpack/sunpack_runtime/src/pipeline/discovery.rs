@@ -2,7 +2,7 @@
 mod read_views;
 use super::passwords::CandidateSet;
 use super::{DiscoverySource, Failure, FailureKind, InputError, InputErrorKind, Origin, Request};
-use crate::core::config::{Config, ContentRequirement, ScanFilterKind};
+use crate::core::config::{CleanupMode, Config, ContentRequirement, ScanFilterKind};
 use crate::io::archive_state::{
     AnalysisOrigin, ArchiveInput, InputExtent, InputPart, OpenMode, VolumeCompleteness,
 };
@@ -46,6 +46,8 @@ pub(super) struct Task {
 pub(super) enum TaskContext {
     Report(Arc<NativeDiscoveryScope>),
     Retry(Arc<RetryScope>),
+    // A replacement is admitted once and cannot itself be retried.
+    Peers(Arc<crate::scan::directory::WatchMembers>),
 }
 
 impl Task {
@@ -123,6 +125,7 @@ impl Task {
     pub(super) fn watch_peers(&self) -> Option<&crate::scan::directory::WatchMembers> {
         match &self.context {
             Some(TaskContext::Retry(scope)) => scope.watch_peers.as_deref(),
+            Some(TaskContext::Peers(peers)) => Some(peers),
             _ => None,
         }
     }
@@ -134,19 +137,16 @@ impl Task {
         }
     }
 
-    pub(super) fn take_context(&mut self, report: bool) -> (Option<Arc<NativeDiscoveryScope>>, Option<Arc<RetryScope>>) {
+    pub(super) fn take_context(&mut self, report: bool) -> (Option<Arc<NativeDiscoveryScope>>, Option<RetrySource>) {
         match self.context.take() {
             Some(TaskContext::Report(scope)) => (report.then_some(scope), None),
-            Some(TaskContext::Retry(mut retry)) => {
-                // The lease has validated the plan. A retry takes a fresh
-                // snapshot, so release the bucket when its last task starts.
-                if retry.watch_peers.is_some() {
-                    if let Some(context) = Arc::get_mut(&mut retry) { context.watch_peers = None; }
-                }
-                let scope = report.then(|| Arc::clone(&retry.scope));
-                (scope, (self.inputs.len() == 1).then_some(retry))
+            Some(TaskContext::Retry(retry)) => {
+                // The peer generations belong to admission only. Siblings
+                // already extracting must not pin them through a worker wait.
+                let scope = report.then(|| Arc::clone(&retry.source.scope));
+                (scope, (self.inputs.len() == 1).then(|| retry.source.clone()))
             }
-            None => (None, None),
+            Some(TaskContext::Peers(_)) | None => (None, None),
         }
     }
 }
@@ -175,9 +175,14 @@ impl Default for Discovered {
     }
 }
 
-pub(super) struct RetryScope {
+#[derive(Clone)]
+pub(super) struct RetrySource {
     scope: Arc<NativeDiscoveryScope>,
     snapshot: Option<NativeDirectorySnapshot>,
+}
+
+pub(super) struct RetryScope {
+    pub(super) source: RetrySource,
     watch_peers: Option<Arc<crate::scan::directory::WatchMembers>>,
     bucket: String,
 }
@@ -186,8 +191,10 @@ impl RetryScope {
     fn new(scope: NativeDiscoveryScope, mut snapshot: NativeDirectorySnapshot, bucket: String, request: &Request) -> Self {
         Self {
             watch_peers: snapshot.watch_peers.take(),
-            snapshot: retry_catalog(request, &scope).is_none().then_some(snapshot),
-            scope: Arc::new(scope),
+            source: RetrySource {
+                snapshot: retry_catalog(request, &scope).is_none().then_some(snapshot),
+                scope: Arc::new(scope),
+            },
             bucket,
         }
     }
@@ -336,7 +343,7 @@ fn build_scope(
         }
     }
     let retry = retain_retry.then(|| Arc::new(if is_directory {
-        RetryScope { scope: Arc::new(scope), snapshot: Some(raw), watch_peers: None, bucket }
+        RetryScope { source: RetrySource { scope: Arc::new(scope), snapshot: Some(raw) }, watch_peers: None, bucket }
     } else { RetryScope::new(scope, raw, bucket, request) }));
     Ok(ScopeDiscovery { table, passwords, retry, errors, scan_errors })
 }
@@ -345,6 +352,7 @@ pub(crate) fn scan_options(config: &Config, deep: bool) -> io::Result<NativeDire
     let mut options = NativeDirectoryScanOptions {
         probe_plain: config.filesystem.read_views.plain,
         probe_views: config.filesystem.read_views.probes(),
+        keep_watch_sources: config.post_extract.archive_cleanup_mode == CleanupMode::Keep,
         ..Default::default()
     };
     if !deep && config.filesystem.scan_filters_enabled {
@@ -722,8 +730,10 @@ impl OutputSnapshot {
         assign_retry_scopes(
             &mut result.tasks,
             &[Arc::new(RetryScope {
-                scope: Arc::new(NativeDiscoveryScope::new(root, None, Vec::new())),
-                snapshot: Some(raw),
+                source: RetrySource {
+                    scope: Arc::new(NativeDiscoveryScope::new(root, None, Vec::new())),
+                    snapshot: Some(raw),
+                },
                 watch_peers: None,
                 bucket: String::new(),
             })],
@@ -749,28 +759,27 @@ fn retain_logical_retry_scopes(
 ) {
     let mut by_root: HashMap<_, _> = scopes
         .iter()
-        .map(|scope| (scope.scope.key().to_owned(), Arc::clone(scope)))
+        .map(|scope| (scope.source.scope.key().to_owned(), Arc::clone(scope)))
         .collect();
     for scope in logical_scopes {
         if by_root.contains_key(scope.key()) {
             continue;
         }
-        let Some(source) = path_ancestors(scope.key()).find_map(|key| {
+        let Some(parent) = path_ancestors(scope.key()).find_map(|key| {
             by_root
                 .get(key)
-                .filter(|source| source.scope.contains_key(scope.key()))
+                .filter(|parent| parent.source.scope.contains_key(scope.key()))
         }) else {
             continue;
         };
         let retry = Arc::new(RetryScope {
             // Retry takes a fresh inventory within scope. It uses the old
             // snapshot only to reuse anchors for paths in that inventory.
-            snapshot: source.snapshot.clone(),
-            watch_peers: source.watch_peers.clone(),
-            scope: Arc::new(scope),
-            bucket: source.bucket.clone(),
+            source: RetrySource { snapshot: parent.source.snapshot.clone(), scope: Arc::new(scope) },
+            watch_peers: parent.watch_peers.clone(),
+            bucket: parent.bucket.clone(),
         });
-        by_root.insert(retry.scope.key().to_owned(), Arc::clone(&retry));
+        by_root.insert(retry.source.scope.key().to_owned(), Arc::clone(&retry));
         scopes.push(retry);
     }
 }
@@ -781,7 +790,7 @@ fn assign_retry_scopes(tasks: &mut [Task], scopes: &[Arc<RetryScope>]) {
     }
     let has_buckets = scopes.iter().any(|scope| !scope.bucket.is_empty());
     let by_root = (!has_buckets && scopes.len() > 1).then(|| scopes.iter()
-        .map(|scope| (scope.scope.key(), scope)).collect::<HashMap<_, _>>());
+        .map(|scope| (scope.source.scope.key(), scope)).collect::<HashMap<_, _>>());
     // Catalog buckets already define membership, including generated files
     // outside the ordinary root. Physical ancestry only defines CLI scopes.
     let by_bucket = has_buckets.then(|| scopes.iter().map(|scope|
@@ -801,19 +810,19 @@ fn assign_retry_scopes(tasks: &mut [Task], scopes: &[Arc<RetryScope>]) {
             if let Some(by_root) = &by_root {
                 path_ancestors(&key).find_map(|root| {
                     by_root.get(root)
-                        .filter(|scope| scope.scope.contains_key(&key))
+                        .filter(|scope| scope.source.scope.contains_key(&key))
                         .copied()
                 })
             } else {
                 let scope = &scopes[0];
-                scope.scope.contains_key(&key).then_some(scope)
+                scope.source.scope.contains_key(&key).then_some(scope)
             }
         };
         task.context = selected.map(|scope| {
             if (task.inputs.len() == 1 && may_split) || scope.watch_peers.is_some() {
                 TaskContext::Retry(Arc::clone(scope))
             } else {
-                TaskContext::Report(Arc::clone(&scope.scope))
+                TaskContext::Report(Arc::clone(&scope.source.scope))
             }
         });
     }
@@ -824,7 +833,7 @@ pub(super) fn retry_volume(
     result: &super::ArchiveResult,
     generations: &HashMap<String, PhysicalFileGeneration>,
     missing: &[PathBuf],
-    context: &RetryScope,
+    context: &RetrySource,
     options: &NativeDirectoryScanOptions,
     candidates: &CandidateSet,
     request: &Request,
@@ -863,12 +872,7 @@ pub(super) fn retry_volume(
         return Ok(None);
     }
     let replacement = |mut task: Task| {
-        if raw.watch_peers.is_some() {
-            task.context = Some(TaskContext::Retry(Arc::new(RetryScope {
-                scope: Arc::clone(&context.scope), snapshot: None,
-                watch_peers: raw.watch_peers.clone(), bucket: context.bucket.clone(),
-            })));
-        }
+        task.context = raw.watch_peers.clone().map(TaskContext::Peers);
         Some(task)
     };
     let mut verified = HashMap::new();
@@ -989,7 +993,7 @@ pub(super) fn find_watch_volume(
         task.context = Some(if task.inputs.len() == 1 || context.watch_peers.is_some() {
             TaskContext::Retry(Arc::clone(&context))
         } else {
-            TaskContext::Report(Arc::clone(&context.scope))
+            TaskContext::Report(Arc::clone(&context.source.scope))
         });
         for path in &task.owned_paths {
             let key = path_key(path);

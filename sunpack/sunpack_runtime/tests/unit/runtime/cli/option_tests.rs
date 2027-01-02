@@ -10,7 +10,9 @@ fn alternating_request_sources_reuse_their_config_subscriptions() {
     let path_a = cwd.join("english.json");
     let path_b = cwd.join("chinese.json");
     std::fs::write(&path_a, br#"{"cli":{"language":"en"}}"#).unwrap();
-    std::fs::write(&path_b, br#"{"cli":{"language":"zh"}}"#).unwrap();
+    std::fs::write(&path_b, br#"{"cli":{"language":"zh"},"filesystem":{"scan_filters":[
+        {"name":"whitelist","enabled":true,"paths":[{"value":"a/keep*","regex":false}]}
+    ]}}"#).unwrap();
     let mut source_a = config::ConfigSources::default();
     source_a.simple = Some(path_a.clone());
     let mut source_b = config::ConfigSources::default();
@@ -38,7 +40,12 @@ fn alternating_request_sources_reuse_their_config_subscriptions() {
     let host = Host::new();
     assert_eq!(host.generation(cwd, source_a.clone(), ReadMode::CheckStamp).language(), Language::En);
     let first = Arc::clone(host.sources.lock().unwrap().front().unwrap());
-    assert_eq!(host.generation(cwd, source_b, ReadMode::CheckStamp).language(), Language::Zh);
+    let inactive_filter = {
+        let settings = host.generation(cwd, source_b.clone(), ReadMode::CheckStamp).normalized(true).unwrap();
+        assert_eq!(settings.cli.language, Language::Zh);
+        let config::ScanFilterKind::Whitelist(rule) = &settings.filesystem.scan_filters[0].kind else { panic!() };
+        Arc::downgrade(&rule.compile().unwrap())
+    };
     drop(leave);
     issuer.join().unwrap();
     // Joining the issuer cancels its outstanding read. Wait for the
@@ -52,10 +59,17 @@ fn alternating_request_sources_reuse_their_config_subscriptions() {
     drop(sources);
     host.clear_idle_caches();
     assert!(inactive.upgrade().is_none());
+    assert!(inactive_filter.upgrade().is_none());
     assert!(Arc::ptr_eq(host.sources.lock().unwrap().front().unwrap(), &first));
     // The same observer must also deliver subsequent file changes.
     std::fs::write(&path_a, br#"{"cli":{"language":"en"}}"#).unwrap();
     changed.recv_timeout(Duration::from_secs(5)).unwrap();
+    // Compiled filters may be discarded, but a broken edit still has a
+    // usable last-known configuration when returning to that directory.
+    std::fs::write(&path_b, b"{").unwrap();
+    let settings = host.generation(cwd, source_b, ReadMode::CheckStamp).normalized(true).unwrap();
+    assert_eq!(settings.cli.language, Language::Zh);
+    assert!(settings.validate_scan_filters().is_empty());
     drop(first);
     drop(host);
     drop(seed);

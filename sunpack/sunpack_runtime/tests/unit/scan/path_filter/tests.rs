@@ -10,17 +10,17 @@ fn directory_rules_keep_member_case_across_windows_root_aliases() {
         (r"\\?\C:\Foo", r"\\?\c:\FOO\MiXeD\File.zip"),
     ] {
         let candidate = FilterPath::new(Path::new(file), Path::new(root));
-        assert_eq!(candidate.relative_directory(false), "MiXeD");
+        assert_eq!(candidate.relative_directory(false), Some("MiXeD"));
     }
 }
 
 #[test]
 fn regex_cache_pressure_keeps_concurrent_batch_results() {
     let rule = PathRule::compile(
-        vec![],
-        vec![],
-        vec![],
-        vec![RuleEntry {
+        &[],
+        &[],
+        &[],
+        &[RuleEntry {
             value: r"\A[01]*1[01]{18}\z".into(),
             regex: true,
         }],
@@ -78,13 +78,13 @@ fn reused_path_scratch_follows_ancestors_in_arbitrary_order() {
         (r"\A\z", true),
     ] {
         let rule = PathRule::compile(
-            vec![RuleEntry {
+            &[RuleEntry {
                 value: value.into(),
                 regex,
             }],
-            vec![],
-            vec![],
-            vec![],
+            &[],
+            &[],
+            &[],
         )
         .unwrap();
         for whitelist in [false, true] {
@@ -106,5 +106,27 @@ fn reused_path_scratch_follows_ancestors_in_arbitrary_order() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn mixed_whitelist_keeps_ancestors_and_covered_siblings_without_accepting_unmatched_files() {
+    let entries = [
+        ("z/end", false), ("a/keep/a", false), (r"\A中文/(甲|乙)/data\z", true),
+        ("a/keep", false), ("b/proj?/done", false), ("a/keep/y", false),
+    ].map(|(value, regex)| RuleEntry { value: value.into(), regex });
+    let rule = PathRule::compile(&entries, &[], &[], &[]).unwrap();
+    let base = Path::new("C:/input");
+    let mut scratch = PathRuleScratch::default();
+    for (dir, descend, accept) in [
+        ("a", true, false), ("a/keep/z", true, true), ("a/drop", false, false),
+        ("b/proj1", true, false), ("b/proj1/done", true, true),
+        ("中文/乙", true, false), ("中文/甲/data/more", true, true), ("z/end", true, true),
+        ("zz", false, false),
+    ] {
+        let path = base.join(dir);
+        assert_eq!(!rule.rejects(&FilterPath::new(&path, base), true, true, &mut scratch), descend, "{dir}");
+        let file = path.join("data.001");
+        assert_eq!(!rule.rejects(&FilterPath::new(&file, base), false, true, &mut scratch), accept, "{dir}");
     }
 }

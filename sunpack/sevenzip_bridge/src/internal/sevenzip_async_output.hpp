@@ -500,13 +500,6 @@ namespace sunpack::sevenzip
             receipt.padded_eof = file.padded_eof;
         }
 
-        std::size_t idle_memory_bytes() noexcept {
-            std::lock_guard<std::mutex> lock(mutex_);
-            std::size_t bytes = 0;
-            for (const auto *buffer : free_buffers_) bytes += buffer->payload.committed;
-            return bytes;
-        }
-
         void trim_completed_batch(std::chrono::steady_clock::time_point now,
                                   std::chrono::milliseconds idle_timeout) noexcept {
             std::unique_lock<std::mutex> lock(mutex_);
@@ -540,6 +533,13 @@ namespace sunpack::sevenzip
         }
 
 #ifdef SUP7Z_DEBUG
+        std::size_t idle_memory_bytes() noexcept {
+            std::lock_guard<std::mutex> lock(mutex_);
+            std::size_t bytes = 0;
+            for (const auto *buffer : free_buffers_) bytes += buffer->payload.committed;
+            return bytes;
+        }
+
         HRESULT write(const FileStatePtr &file, const void *data, UInt32 size, UInt32 *processed_size)
         {
             if (processed_size) *processed_size = 0;

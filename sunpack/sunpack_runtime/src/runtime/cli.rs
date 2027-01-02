@@ -99,7 +99,11 @@ impl Host {
         };
         // The last subscription joins its observer outside the registry lock.
         drop(retired);
-        if let Some(store) = self.passwords.lock().unwrap().as_ref() {
+        config::release_idle_filters();
+        // Watch owns the shared engine deadline, but not these CLI subscriptions.
+        if self.watch.is_running() { return; }
+        let passwords = self.passwords.lock().unwrap().clone();
+        if let Some(store) = passwords {
             store.release_missing_snapshot();
         }
         if let Some(engine) = self.engine.get() {
@@ -1867,22 +1871,14 @@ fn report_scan(
     session: &dyn Session,
     language: Language,
 ) -> io::Result<(i32, CommandResult)> {
-    let scan_errors = outcome
-        .errors
-        .iter()
-        .filter(|error| error.kind == InputErrorKind::FilesystemScan)
-        .count();
-    let input_errors = outcome
-        .errors
-        .iter()
-        .filter(|error| error.kind == InputErrorKind::InvalidInput)
-        .count();
     let mut result = CommandResult::new("scan");
     let mut failed = 0;
-    let mut archive_input_errors = 0;
+    let mut scan_errors = 0;
+    let mut input_errors = 0;
     let scan_failures = outcome.errors.iter().filter(|error| matches!(error.kind,
         InputErrorKind::FilesystemScan | InputErrorKind::EmbeddedDiscovery));
     for error in scan_failures {
+        scan_errors += usize::from(error.kind == InputErrorKind::FilesystemScan);
         failed += usize::from(error.kind == InputErrorKind::EmbeddedDiscovery);
         let message = input_error_message(error, language, true);
         result.errors.push(if options.json { message } else {
@@ -1892,12 +1888,11 @@ fn report_scan(
     if !options.json && scan_errors != 0 {
         result.errors.push(language.text("report.scan_incomplete").into());
     }
-    result.errors.extend(outcome.errors.iter()
-        .filter(|error| error.kind == InputErrorKind::InvalidInput)
-        .map(|error| {
-            let message = failures::invalid_input_message(error, language);
-            if options.json { message } else { format!("{}: {message}", error.path.display()) }
-        }));
+    for error in outcome.errors.iter().filter(|error| error.kind == InputErrorKind::InvalidInput) {
+        input_errors += 1;
+        let message = failures::invalid_input_message(error, language);
+        result.errors.push(if options.json { message } else { format!("{}: {message}", error.path.display()) });
+    }
     for task in &outcome.scan_failures {
         let entries = &outcome.archives[task.archives.clone()];
         let failure = task.preflight.as_deref()
@@ -1905,7 +1900,7 @@ fn report_scan(
             .expect("failed scan task");
         let invalid = failure.kind == FailureKind::InvalidInput;
         failed += usize::from(!invalid);
-        archive_input_errors += usize::from(invalid);
+        input_errors += usize::from(invalid);
         if options.json {
             let message = if task.preflight.is_some() {
                 failure_message(failure, language)
@@ -1932,7 +1927,7 @@ fn report_scan(
         result.inputs = Inputs::Scan { paths: inputs, deep_detect: options.deep };
         result.summary = Summary::Scan {
             archive_count: rows.len(), failed_count: failed,
-            scan_error_count: scan_errors, input_error_count: input_errors + archive_input_errors,
+            scan_error_count: scan_errors, input_error_count: input_errors,
         };
         result.items = Items::Scan(Box::new(json::ScanReport {
             archives: outcome.archives, rows, language, verbose: options.verbose,

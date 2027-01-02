@@ -363,7 +363,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
         let dirty = [key(&source), key(&sibling)].map(|id| (id, DeferredChange::default())).into();
         scheduler.apply_completion(CompletionContext {
             batch: &WatchBatch { claimed: Mutex::new(captured), ..tests::watch_batch("owner", &watched) },
-            inputs: tests::admitted_inputs([old, same]), dirty, groups,
+            inputs: tests::admitted_inputs([old, same]), dirty, groups: &groups,
         }, Completed { cancelled: true, result: Err(io::Error::other("cancelled owner")),
              outputs: BTreeMap::new() }).unwrap();
         assert_eq!(scheduler.pending.len(), 1);
@@ -400,7 +400,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             scheduler.apply_completion(CompletionContext {
                 batch: &WatchBatch { claimed: Mutex::new(claimed), ..tests::watch_batch("claim", &watched) },
                 inputs: tests::admitted_inputs([candidate]), dirty: HashMap::new(),
-                groups: group.members.iter().map(|path| (key(path), Arc::clone(&group))).collect(),
+                groups: &group.members.iter().map(|path| (key(path), Arc::clone(&group))).collect(),
             }, Completed { cancelled: false, result: Ok(outcome), outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&head.to_string_lossy()).is_none());
             assert!(!scheduler.pending.contains_key(&key(&head)));
@@ -441,7 +441,7 @@ fn claimed_release_reobserves_cancelled_replacement_and_remembers_late_sibling()
             scheduler.apply_completion(CompletionContext {
                 batch: &tests::watch_batch("late-old-failure", &watched),
                 inputs: tests::admitted_inputs([candidate.clone()]), dirty: HashMap::new(),
-                groups: HashMap::new(),
+                groups: &HashMap::new(),
             }, Completed { cancelled: false, result: Ok(outcome),
                  outputs: BTreeMap::new() }).unwrap();
             assert!(scheduler.journal.state().entry(&candidate.path).is_none());

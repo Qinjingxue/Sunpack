@@ -253,14 +253,9 @@ namespace sunpack::sevenzip
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto &entry : entries_) if (entry.second.writer) writers.push_back(entry.second.writer);
         }
-        std::size_t bytes = 0;
-        for (const auto &writer : writers)
-        {
-            bytes += writer->idle_memory_bytes();
-            if (bytes < (8U << 20)) continue;
-            for (const auto &candidate : writers) candidate->reclaim_idle_memory();
-            return;
-        }
+        // Only the memory governor requests this pass. Even one free block
+        // may fund a parked decoder. Leave normal warm reuse to batch trimming.
+        for (const auto &writer : writers) writer->reclaim_idle_memory();
     }
 
     void VolumeWriterRegistry::wake_all_writers() noexcept

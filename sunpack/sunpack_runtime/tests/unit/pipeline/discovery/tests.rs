@@ -405,7 +405,7 @@ fn recursive_outputs_keep_their_retry_scope_and_empty_output() {
             let Some(TaskContext::Retry(retry)) = &task.context else {
                 panic!("expected a retained volume resolution context");
             };
-            assert_eq!(retry.scope.key(), path_key(&scope.to_string_lossy()));
+            assert_eq!(retry.source.scope.key(), path_key(&scope.to_string_lossy()));
         }
     }
     assert!(expected.is_empty());
@@ -455,7 +455,7 @@ fn covered_explicit_targets_keep_their_retry_boundary() {
             let Some(TaskContext::Retry(retry)) = &task.context else {
                 panic!("expected a retained volume resolution context");
             };
-            assert_eq!(retry.scope.key(), path_key(&child.to_string_lossy()));
+            assert_eq!(retry.source.scope.key(), path_key(&child.to_string_lossy()));
         }
     }
     let mut request = Request::new(vec![root.clone(), archive.clone()], super::super::Mode::Scan);
@@ -499,8 +499,8 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     let completed = build_scope_group(vec![(0, outer.clone(), None), (1, inner.clone(), None)],
         &roots, &options, &request, &candidates, true).unwrap();
     let [(0, outer_scan), (1, inner_scan)] = completed.as_slice() else { panic!("scope order changed"); };
-    let outer_raw = outer_scan.retry.as_ref().unwrap().snapshot.as_ref().unwrap().clone();
-    let inner_raw = inner_scan.retry.as_ref().unwrap().snapshot.as_ref().unwrap();
+    let outer_raw = outer_scan.retry.as_ref().unwrap().source.snapshot.as_ref().unwrap().clone();
+    let inner_raw = inner_scan.retry.as_ref().unwrap().source.snapshot.as_ref().unwrap();
     assert!(Arc::ptr_eq(&outer_raw.table, &inner_raw.table));
     let paths: Vec<_> = inner_raw
         .rows()
@@ -524,23 +524,22 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     // Both an explicit child directory and a covered child file's parent
     // remain logical boundaries when only the ancestor was discovered.
     let mut scopes = vec![Arc::new(RetryScope {
-        scope: Arc::new(outer.clone()),
-        snapshot: Some(outer_raw),
+        source: RetrySource { scope: Arc::new(outer.clone()), snapshot: Some(outer_raw) },
         watch_peers: None,
         bucket: String::new(),
     })];
     retain_logical_retry_scopes([outer, inner.clone(), inner.clone()], &mut scopes);
     assert_eq!(scopes.len(), 2);
     assert!(Arc::ptr_eq(
-        &scopes[0].snapshot.as_ref().unwrap().table,
-        &scopes[1].snapshot.as_ref().unwrap().table
+        &scopes[0].source.snapshot.as_ref().unwrap().table,
+        &scopes[1].source.snapshot.as_ref().unwrap().table
     ));
     let sub = child.join("incoming");
     std::fs::create_dir(&sub).unwrap();
     let peer = sub.join("split.7z.003");
     std::fs::write(&peer, b"late").unwrap();
     let (filtered, refreshed) = options.refresh_relation_bucket(
-        &scopes[1].scope, &head.to_string_lossy(), scopes[1].snapshot.as_ref(), None, false,
+        &scopes[1].source.scope, &head.to_string_lossy(), scopes[1].source.snapshot.as_ref(), None, false,
     ).unwrap();
     assert!(refreshed.records().any(|(path, _, _)| path == head.to_string_lossy()));
     assert!(filtered.records().any(|(path, _, _)| path == peer.to_string_lossy()));
@@ -556,6 +555,22 @@ fn shared_walk_keeps_child_rows_and_retry_scope_local() {
     let (scope, retry) = tasks[0].take_context(true);
     assert_eq!(retry.unwrap().scope.key(), inner.key());
     assert_eq!(scope.unwrap().key(), inner.key());
+    // Concurrent workers can still retry after both admissions, without
+    // keeping the entire Watch generation index alive until extraction ends.
+    let peers = Arc::new(crate::scan::directory::WatchMembers::new());
+    let released = Arc::downgrade(&peers);
+    let shared = Arc::new(RetryScope {
+        source: RetrySource { scope: Arc::new(inner.clone()), snapshot: None },
+        watch_peers: Some(peers),
+        bucket: String::new(),
+    });
+    tasks[0].context = Some(TaskContext::Retry(Arc::clone(&shared)));
+    let first = tasks[0].take_context(true);
+    tasks[0].context = Some(TaskContext::Retry(shared));
+    assert!(tasks[0].watch_peers().is_some());
+    let second = tasks[0].take_context(true);
+    assert!(released.upgrade().is_none());
+    assert!(first.1.is_some() && second.1.is_some());
     // Scope is a discovery fact, not a split-retry capability. A TAR and a
     // multi-input carrier retain it without retaining the retry snapshot.
     tasks[0].inputs[0].input.format_hint = "tar".into();

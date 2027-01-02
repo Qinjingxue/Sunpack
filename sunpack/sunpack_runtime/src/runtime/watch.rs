@@ -26,7 +26,7 @@ use crate::watch_store::runtime_records::{FlattenRecord, RuntimeRecord, SourceCl
 use crate::watch_store::{is_path_under, recorded_file_is_absent, watch_path_key as key, EntryStatus, OutputAction, StoredScope, SOURCE_DELETE_PREFIX};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -543,7 +543,6 @@ struct FinishRun(Arc<Hub>);
 impl FinishRun {
     fn complete(&self, result: &io::Result<()>) {
         let hub = &self.0;
-        hub.clear_completed_families();
         {
             let mut signals = hub.signals.lock().unwrap_or_else(|error| error.into_inner());
             hub.stopped.store(true, Ordering::Release);
@@ -1287,7 +1286,7 @@ struct Signals {
     cancel: Vec<(String, CommandReply<bool>)>,
     roots: Vec<RootCompleted>,
     completed: Vec<Arc<str>>,
-    dedup_completed: Vec<(u64, io::Result<()>)>,
+    dedup_completed: Option<(u64, io::Result<()>)>,
     dedup_rebuild: bool,
     claimed: HashSet<String>,
 }
@@ -1872,7 +1871,7 @@ impl Hub {
                 && value.cancel.is_empty()
                 && value.claimed.is_empty()
                 && value.completed.is_empty()
-                && value.dedup_completed.is_empty()
+                && value.dedup_completed.is_none()
                 && !value.dedup_rebuild
                 && value.roots.is_empty()
         };
@@ -2744,7 +2743,7 @@ struct CompletionContext<'a> {
     inputs: HashMap<String, AdmittedInput>,
     dirty: HashMap<String, DeferredChange>,
     // Only this completion's aliases. Other roots can still be processing.
-    groups: HashMap<String, Arc<TaskGroup>>,
+    groups: &'a HashMap<String, Arc<TaskGroup>>,
 }
 
 struct Completed {
@@ -2871,11 +2870,10 @@ impl SourceGroups {
 }
 
 struct DedupRebuild {
-    id: u64,
     generation: u64,
     cancel: Cancellation,
     handle: Option<crate::pipeline::scheduling::Join<()>>,
-    roots: VecDeque<(Root, NativeDiscoveryScope)>,
+    last_root: Option<String>,
     baseline_paths: Option<Arc<HashSet<Arc<str>>>>,
 }
 impl Drop for DedupRebuild {
@@ -2905,7 +2903,6 @@ struct Scheduler {
     catalog: Arc<NativeWatchCatalog>,
     dedup: Arc<Mutex<dedup::Index>>,
     dedup_rebuild: Option<DedupRebuild>,
-    dedup_job_id: u64,
     recovery_ids: HashMap<String, filesystem::DirectoryRecoveryCache>,
     options: Option<NativeDirectoryScanOptions>,
     deep_options: NativeDirectoryScanOptions,
@@ -2944,6 +2941,9 @@ impl Drop for Scheduler {
     fn drop(&mut self) {
         // Startup can fail after installing the catalog for foreground work.
         self.external.retire(&self.journal);
+        // The service keeps the Hub while waiting for a repair. Only the
+        // scheduler that owned this inventory may use its completed families.
+        self.hub.clear_completed_families();
     }
 }
 
@@ -2991,21 +2991,24 @@ impl Scheduler {
             }
             Arc::new(paths)
         });
-        self.dedup_job_id += 1;
         self.dedup_rebuild = Some(DedupRebuild {
-            id: self.dedup_job_id,
             generation,
             cancel: Cancellation::new(), handle: None,
-            roots: self.roots.values().cloned().collect(),
+            last_root: None,
             baseline_paths,
         });
-        self.advance_dedup_rebuild()
+        self.advance_dedup_rebuild();
+        Ok(())
     }
 
-    fn advance_dedup_rebuild(&mut self) -> io::Result<()> {
-        let Some(job) = &mut self.dedup_rebuild else { return Ok(()); };
+    fn advance_dedup_rebuild(&mut self) {
+        let Some(job) = &mut self.dedup_rebuild else { return; };
         job.handle.take();
-        let Some((root, scope)) = job.roots.pop_front() else {
+        // A policy change cancels this job before replacing the root map.
+        // Keep only the cursor between requests, even for many nested roots.
+        use std::ops::Bound::{Excluded, Unbounded};
+        let start = job.last_root.as_deref().map_or(Unbounded, Excluded);
+        let Some((id, (root, scope))) = self.roots.range::<str, _>((start, Unbounded)).next() else {
             let generation = job.generation;
             self.dedup_rebuild.take();
             match self.dedup.lock().unwrap().finish_rebuild_if(generation) {
@@ -3013,8 +3016,10 @@ impl Scheduler {
                 Ok(false) => (),
                 Err(error) => self.journal.log(history!("watch_dedup_rebuild_failed", error: error.to_string())),
             }
-            return Ok(());
+            return;
         };
+        job.last_root = Some(id.clone());
+        let scope = scope.clone();
         let mut request = Request::with_config(
             Arc::from([root.path.clone()]), Mode::Scan, Arc::clone(&self.settings),
             CandidateSet::for_watch(self.passwords.snapshot(), &root.path), job.cancel.clone(),
@@ -3028,7 +3033,6 @@ impl Scheduler {
         let journal = Arc::clone(&self.journal);
         let baseline_paths = job.baseline_paths.clone();
         let generation = job.generation;
-        let id = job.id;
         let hub = Arc::clone(&self.hub);
         job.handle = Some(self.engine.submit_discovery(request, move |owner, inputs| {
             let owner = owner.to_string_lossy();
@@ -3045,9 +3049,10 @@ impl Scheduler {
             }
             Ok(())
         }, move |result| {
-            hub.update(|signals| signals.dedup_completed.push((id, result)));
+            // Only one root is submitted at a time. Replacing a job joins
+            // its callback before the next generation can publish here.
+            hub.update(|signals| signals.dedup_completed = Some((generation, result)));
         }));
-        Ok(())
     }
 
     fn persist_baseline(journal: &journal::Journal, baseline_roots: &HashSet<String>) -> io::Result<()> {
@@ -3194,7 +3199,6 @@ impl Scheduler {
             catalog,
             dedup,
             dedup_rebuild: None,
-            dedup_job_id: 0,
             recovery_ids: HashMap::new(),
             options: None,
             deep_options,
@@ -4001,18 +4005,6 @@ impl Scheduler {
             };
             let mut signals = self.hub.wait(deadline.into_iter().chain(reload_retry).min());
             self.candidate_diagnostics.clear_expired(Instant::now());
-            // The checkpoint already reconciled the journal stamps.
-            if signals.dedup_rebuild { self.rebuild_dedup(false, false, false)?; }
-            for (id, result) in signals.dedup_completed.drain(..) {
-                if !self.dedup_rebuild.as_ref().is_some_and(|job| job.id == id) { continue; }
-                match result {
-                    Ok(()) => self.advance_dedup_rebuild()?,
-                    Err(error) => {
-                        self.dedup_rebuild.take();
-                        self.journal.log(history!("watch_dedup_rebuild_failed", error: error.to_string()));
-                    }
-                }
-            }
             for (batch, waiter) in signals.cancel {
                 waiter.send(self.cancel_display_batch(&batch));
             }
@@ -4032,6 +4024,20 @@ impl Scheduler {
             // that was already removed from the Hub.
             if let Some(error) = completion_error {
                 return Err(error);
+            }
+            // Starting a rebuild writes the WAL and may fail. Harvest the
+            // completion notifications above first, so drain cannot lose them.
+            if signals.dedup_rebuild { self.rebuild_dedup(false, false, false)?; }
+            if let Some((_, result)) = signals.dedup_completed.filter(|(generation, _)|
+                self.dedup_rebuild.as_ref().is_some_and(|job| job.generation == *generation))
+            {
+                match result {
+                    Ok(()) => self.advance_dedup_rebuild(),
+                    Err(error) => {
+                        self.dedup_rebuild.take();
+                        self.journal.log(history!("watch_dedup_rebuild_failed", error: error.to_string()));
+                    }
+                }
             }
             for (enabled, waiter) in std::mem::take(&mut signals.monitor_commands) {
                 let result = self.set_enabled(enabled);
@@ -6629,11 +6635,10 @@ impl Scheduler {
         let Some(active) = self.active.get_mut(&root.batch) else {
             return Err(io::Error::other("Watch request already retired"));
         };
-        let members: HashSet<_> = root.groups.keys().cloned()
-            .chain(std::iter::once(root.root_key)).collect();
         let mut inputs = HashMap::new();
         let mut dirty = HashMap::new();
-        for member in &members {
+        let ungrouped = (!root.groups.contains_key(&root.root_key)).then_some(&root.root_key);
+        for member in root.groups.keys().chain(ungrouped) {
             if let Some((path, change)) = active.dirty.remove_entry(member) { dirty.insert(path, change); }
             if let Some((path, input)) = active.inputs.remove_entry(member) {
                 inputs.insert(path, input);
@@ -6641,13 +6646,12 @@ impl Scheduler {
         }
         crate::collections::trim_map(&mut active.inputs);
         if active.dirty.capacity() > 256 { crate::collections::trim_map(&mut active.dirty); }
-        let group = root.groups.values().next().cloned();
         let batch = Arc::clone(&active.batch);
         let context = CompletionContext {
-            batch: &batch, inputs, dirty, groups: root.groups,
+            batch: &batch, inputs, dirty, groups: &root.groups,
         };
         let result = self.apply_completion(context, root.completed);
-        if let Some(group) = group {
+        if let Some(group) = root.groups.values().next() {
             self.journal.event_log().shared().release(&root.batch, Some(&group.path));
         }
         let (outcome, _) = result?;
@@ -6655,9 +6659,11 @@ impl Scheduler {
         // Only the root's Toast callback reads this reply. Release all other
         // receipts before batching WAL waits with unrelated completions.
         let outcome = if batch.toast.is_some() { outcome } else { Outcome::default() };
+        // Move the alias keys into the release set once projection has finished.
+        let mut retired: HashSet<_> = root.groups.into_keys().collect();
+        retired.insert(root.root_key);
         let mut claimed = batch.claimed.lock().unwrap();
         let mut groups = batch.groups.lock().unwrap();
-        let mut retired = members;
         retired.retain(|member| !groups.members.contains_key(member));
         // Completion has consumed the observations, including dirty paths.
         // Keep a shared member's original generation until its last owner settles.
@@ -6725,7 +6731,7 @@ impl Scheduler {
                 completed.cancelled |= active.cancel.cancelled();
                 let groups = std::mem::take(&mut *active.batch.groups.lock().unwrap()).into_aliases();
                 self.apply_completion(CompletionContext {
-                    batch: &active.batch, inputs: active.inputs, dirty: active.dirty, groups,
+                    batch: &active.batch, inputs: active.inputs, dirty: active.dirty, groups: &groups,
                 }, completed).map(|(_, finish)| finish)
             });
         self.release_request_display_claims(batch);
@@ -6792,7 +6798,7 @@ impl Scheduler {
             let scopes = self.roots.values().map(|(_, scope)| scope);
             self.catalog.publish_outputs(keys, scopes, &self.deep_options, OutputOrigin::Watch(&request.root))?
         };
-        let groups = &active.groups;
+        let groups = active.groups;
         let start_depth = request.recovery.as_deref().map_or(1, Recovery::start_depth);
         let outcome = completed.result.as_ref().ok();
         let coalesced_from = outcome.and_then(|outcome| outcome.coalesced_from);

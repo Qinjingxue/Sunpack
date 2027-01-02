@@ -49,6 +49,11 @@ pub(crate) struct TaskGroup {
 }
 
 impl TaskGroup {
+    pub(crate) fn retain_members(&mut self, mut present: impl FnMut(&str) -> bool) {
+        self.members.retain(|member| present(member));
+        crate::collections::trim_vec(&mut self.members);
+    }
+
     pub(crate) fn from_paths(path: &Path, members: &[PathBuf], multipart: bool) -> Self {
         Self {
             path: path.to_string_lossy().into_owned(),
@@ -117,7 +122,7 @@ impl TaskEvent {
             && row.group.members.iter().any(|member| !present(member))) else { return; };
         for row in &mut Arc::make_mut(segments)[first..] {
             if row.event.is_some_and(TaskKind::blocked) {
-                row.group.members.retain(|member| present(member));
+                row.group.retain_members(&mut present);
             }
         }
     }

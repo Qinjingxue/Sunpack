@@ -594,8 +594,29 @@ pub(crate) enum ReadMode {
     Inspect,
 }
 
+static CACHE: Mutex<VecDeque<Arc<Generation>>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn release_idle_filters() {
+    // Keep the most recent source hot and retain earlier settings for malformed
+    // edits. Only detach compiled matchers whose configuration is no longer in use.
+    let mut retired = Vec::new();
+    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+    for generation in cache.iter_mut().skip(1).filter_map(Arc::get_mut) {
+        let Some(config) = Arc::get_mut(&mut generation.snapshot.config) else { continue; };
+        let Some(filters) = Arc::get_mut(&mut config.filesystem.scan_filters) else { continue; };
+        for filter in filters {
+            if let ScanFilterKind::Blacklist(rule) | ScanFilterKind::Whitelist(rule) = &mut filter.kind {
+                if let Some(compiled) = Arc::get_mut(&mut rule.inner).and_then(|inner| inner.compiled.take()) {
+                    retired.push(compiled);
+                }
+            }
+        }
+    }
+    drop(cache);
+    drop(retired);
+}
+
 pub(crate) fn read_generation(cwd: &Path, sources: ConfigSources, mode: ReadMode) -> ConfigRead {
-    static CACHE: Mutex<VecDeque<Arc<Generation>>> = Mutex::new(VecDeque::new());
     let revision = SOURCE_REVISION.load(std::sync::atomic::Ordering::Acquire);
     let previous = {
         let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
@@ -1124,7 +1145,7 @@ impl PathRule {
 
     pub(crate) fn compile(&self) -> io::Result<Arc<CompiledPathRule>> {
         self.inner.compiled.get_or_init(|| {
-            let [paths, files, extensions, full_names] = self.inner.entries.clone();
+            let [paths, files, extensions, full_names] = &self.inner.entries;
             CompiledPathRule::compile(paths, files, extensions, full_names).map(Arc::new)
         }).as_ref().cloned().map_err(|error| io::Error::new(error.kind(), error.to_string()))
     }

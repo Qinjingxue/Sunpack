@@ -433,27 +433,6 @@ fn completed_family_reuses_renamed_members_but_rejects_new_objects() {
 }
 
 #[test]
-fn scope_reset_releases_completed_families() {
-    let head = crate::test_support::temp_file("idle_family_head", b"head");
-    let tail = crate::test_support::temp_file("idle_family_tail", b"tail");
-    let output = head.with_extension("output");
-    fs::create_dir(&output).unwrap();
-    let generations: SourceGenerations = [&head, &tail].into_iter().map(|path|
-        (key(path), crate::io::reader::capture_file_generation(path).unwrap())).collect();
-    let hub = Hub::new();
-    hub.completed_families.remember(generations.clone(), false, 1, &[], None);
-    assert!(hub.completed_families.contains(&generations, false, 1));
-    hub.clear_completed_families();
-    let cache = &hub.completed_families;
-    assert!(!cache.contains(&generations, false, 1));
-    let stored = cache.0.lock().unwrap();
-    assert!(stored.is_empty());
-    fs::remove_dir(output).unwrap();
-    fs::remove_file(head).unwrap();
-    fs::remove_file(tail).unwrap();
-}
-
-#[test]
 fn completed_families_live_until_their_own_sources_depart() {
     let source = crate::test_support::temp_file("completed_family", b"member");
     let generation = crate::io::reader::capture_file_generation(&source).unwrap();
@@ -2550,10 +2529,10 @@ fn dedup_completion_and_rebuild_wake_an_idle_watch_without_other_events() {
         let (send, receive) = std::sync::mpsc::channel();
         let thread = std::thread::spawn(move || {
             let signals = waiter.wait(None);
-            send.send((signals.dedup_completed.len(), signals.dedup_rebuild)).unwrap();
+            send.send((signals.dedup_completed.is_some(), signals.dedup_rebuild)).unwrap();
         });
         hub.update(|signals| {
-            if completion { signals.dedup_completed.push((1, Ok(()))); }
+            if completion { signals.dedup_completed = Some((1, Ok(()))); }
             else { signals.dedup_rebuild = true; }
         });
         let received = receive.recv_timeout(std::time::Duration::from_secs(2));
@@ -2563,6 +2542,6 @@ fn dedup_completion_and_rebuild_wake_an_idle_watch_without_other_events() {
             hub.wake.notify_all();
         }
         thread.join().unwrap();
-        assert_eq!(received.unwrap(), if completion { (1, false) } else { (0, true) });
+        assert_eq!(received.unwrap(), (completion, !completion));
     }
 }
