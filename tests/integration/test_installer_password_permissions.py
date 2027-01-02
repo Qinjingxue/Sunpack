@@ -24,6 +24,7 @@ def test_installer_applies_upgrade_policy_before_replacing_application(tmp_path,
         "PowerShellSingleQuotedString", "InstalledVersion",
         "RemoveDataDirectory", "ExistingApplicationDirectory",
         "ExistingLauncherPath", "IsDaemonRunning", "RestoreDaemonAfterUpgrade",
+        "HasExplicitTaskSelection", "ApplyShellTaskDefaults", "ShouldSkipPage",
         "UpgradeConfigurationFields", "PrepareToInstall",
     ):
         match = re.search(rf"^(?:function|procedure) {name}\b.*?(?:^end;|external '[^']+';)", source, re.M | re.S)
@@ -57,6 +58,10 @@ DisableProgramGroupPage=yes
 CloseApplications=no
 OutputDir={tmp_path}
 OutputBaseFilename=reset
+[Tasks]
+Name: "addtopath"; Description: "User PATH"
+Name: "contextmenu"; Description: "Context menu"
+Name: "autostart"; Description: "Startup"; Flags: unchecked
 [Files]
 {chr(10).join(default_files + temporary_files)}
 Source: "{repo_root / 'sunpack_advanced_config.json'}"; DestDir: "{{app}}"; Flags: ignoreversion
@@ -71,18 +76,18 @@ const
   SunPackRegistryKey = '{registry_key}\\integration';
   EnvironmentRegistryKey = '{registry_key}\\machine';
   DesktopUser = '{registry_key}';
+  StartupRegistryKey = 'Run';
+  StartupValueName = 'SunPackWatchService';
   PathMarkerName = 'PathAddedByInstaller';
 var
   StopStage: Integer;
+  ShellTaskDefaultsApplied, MigrateLegacyContextMenu: Boolean;
   DaemonStateCaptured: Boolean;
   RestartDaemon: Boolean;
   InitializeLanguageOnInstall, UpgradePrepared: Boolean;
-{{ Task defaults consult the real desktop user's registry. }}
-procedure ApplyStartupTaskDefault;
+function HasContextMenu(const Surface: string): Boolean;
 begin
-end;
-procedure ApplyShellTaskDefaults;
-begin
+  Result := False;
 end;
 function ResolveDesktopUser: Boolean;
 begin
@@ -105,13 +110,21 @@ begin
   Result := True;
 end;
 {chr(10).join(routines)}
+procedure CurPageChanged(PageID: Integer);
+begin
+  if PageID <> wpSelectTasks then Exit;
+  {{ The first visible state matters. A later refresh must not undo a manual choice. }}
+  if WizardIsTaskSelected('addtopath') <> (ExpandConstant('{{param:ExpectPath|1}}') = '1') then
+    RaiseException('Unexpected PATH default on entry');
+  if ExpandConstant('{{param:UncheckPath|0}}') = '1' then WizardSelectTasks('!addtopath');
+end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
     if StopStage <> 2 then RaiseException('Installed before runtime/broker stop');
     RestoreDaemonAfterUpgrade;
-    if ExpandConstant('{{param:AddPath|1}}') = '1' then
+    if WizardIsTaskSelected('addtopath') then
       if not AddUserPath then RaiseException('Cannot add PATH');
     if InitializeLanguageOnInstall then
       SaveStringToFile(ExpandConstant('{{param:Fixture}}\\completed'), 'initialize language', False)
@@ -128,7 +141,7 @@ end;
     log = fresh / "setup.log"
     result = subprocess.run([
         str(harness.with_suffix(".exe")), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-", "/NORESTART",
-        f"/DIR={fresh / 'app'}", f"/Fixture={fresh}", f"/Data={fresh / 'data'}", "/AddPath=0", f"/LOG={log}",
+        f"/DIR={fresh / 'app'}", f"/Fixture={fresh}", f"/Data={fresh / 'data'}", f"/LOG={log}",
     ], capture_output=True, text=True)
     assert result.returncode == 0, log.read_text(encoding="utf-8-sig", errors="replace")
     assert (fresh / "completed").read_text() == "initialize language"
@@ -170,8 +183,11 @@ end;
                          for p in fixture.rglob("*") if p.is_file()}
             # A moved installation can leave both kinds of registration, even without a marker.
             keep = f"%SystemRoot%\\System32;;{installed}\\bin-other"
-            machine = f"{keep};{installed};{installed / 'bin'}"
-            user = f' "{installed}\\BIN/" ;{keep};{app / "bin"}'
+            machine = keep if index in (1, 2) else f"{keep};{installed};{installed / 'bin'}"
+            user = keep if index in (0, 2) else f' "{installed}\\BIN/" ;{keep};{app / "bin"}'
+            # System only, user only, neither, then both with manual or explicit deselection.
+            selection = {3: ["/UncheckPath=1"], 4: ["/TASKS=contextmenu"]}.get(index, [])
+            default_path = index not in (2, 4)
             for suffix, value, kind in ((r"\machine", machine, winreg.REG_SZ), (r"\Environment", user, winreg.REG_EXPAND_SZ)):
                 with winreg.CreateKey(winreg.HKEY_CURRENT_USER, registry_key + suffix) as key:
                     winreg.SetValueEx(key, "Path", 0, kind, value)
@@ -191,7 +207,7 @@ end;
             result = subprocess.run(
                 [str(harness.with_suffix(".exe")), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/SP-",
                  "/NORESTART", f"/DIR={app}", f"/Fixture={fixture}", f"/Data={data}",
-                 f"/StopFailure={int(index == 7)}", f"/LOG={log}"],
+                 f"/StopFailure={int(index == 7)}", f"/ExpectPath={int(default_path)}", *selection, f"/LOG={log}"],
                 capture_output=True, text=True,
             )
             if failure:
@@ -238,7 +254,8 @@ end;
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key + r"\machine") as key:
                 assert winreg.QueryValueEx(key, "Path") == (machine if failure else keep, winreg.REG_SZ)
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, registry_key + r"\Environment") as key:
-                assert winreg.QueryValueEx(key, "Path") == (user if failure else f"{keep};{app / 'bin'}", winreg.REG_EXPAND_SZ)
+                expected = f"{keep};{app / 'bin'}" if default_path and index != 3 else keep
+                assert winreg.QueryValueEx(key, "Path") == (user if failure else expected, winreg.REG_EXPAND_SZ)
     finally:
         for suffix in (r"\machine", r"\Environment", r"\integration"):
             try:

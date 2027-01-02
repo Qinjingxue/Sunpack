@@ -490,7 +490,7 @@ end;
 
 function RemoveSunPackPaths(const AppDirectory: string): Boolean;
 begin
-  { Only cleanup touches the old machine registration. No marker is required. }
+  { Only cleanup writes to the machine PATH. No marker is required. }
   Result := RemovePathEntries(HKLM, EnvironmentRegistryKey, AppDirectory);
   if Result and RegValueExists(HKLM, SunPackRegistryKey, PathMarkerName) then
   begin
@@ -549,40 +549,6 @@ begin
       Result := True;
       Exit;
     end;
-  end;
-end;
-
-function QueryOriginalUserStartupEnabled(var Enabled: Boolean): Boolean;
-var
-  ResultCode: Integer;
-begin
-  Enabled := False;
-  ResultCode := -1;
-  if not ExecAsOriginalUser(
-    ExpandConstant('{sys}\reg.exe'),
-    'query "HKCU\' + StartupRegistryKey + '" /v "' + StartupValueName + '"',
-    '',
-    SW_HIDE,
-    ewWaitUntilTerminated,
-    ResultCode
-  ) then
-  begin
-    Log('Failed to query the original user startup state.');
-    Result := False;
-    Exit;
-  end;
-
-  if ResultCode = 0 then
-  begin
-    Enabled := True;
-    Result := True;
-  end
-  else if ResultCode = 1 then
-    Result := True
-  else
-  begin
-    Log(Format('Original user startup state query failed with exit code %d.', [ResultCode]));
-    Result := False;
   end;
 end;
 
@@ -786,7 +752,6 @@ begin
 end;
 
 var
-  StartupTaskDefaultApplied: Boolean;
   DaemonStateCaptured: Boolean;
   RestartDaemon: Boolean;
   UpgradePrepared: Boolean;
@@ -810,27 +775,6 @@ begin
   end;
 end;
 
-procedure ApplyStartupTaskDefault;
-var
-  Enabled: Boolean;
-begin
-  if StartupTaskDefaultApplied then
-    Exit;
-  StartupTaskDefaultApplied := True;
-
-  if HasExplicitTaskSelection then
-    Exit;
-  if not FileExists(ExistingLauncherPath) then
-    Exit;
-  if not QueryOriginalUserStartupEnabled(Enabled) then
-    Exit;
-
-  if Enabled then
-    WizardSelectTasks('autostart')
-  else
-    WizardSelectTasks('!autostart');
-end;
-
 procedure ApplySelectedStartupState;
 var
   StartupAction: string;
@@ -847,11 +791,6 @@ begin
     RaiseException(Format(CustomMessage('StartupEnableCommandFailed'), [ResultCode]));
 end;
 
-procedure InitializeWizard();
-begin
-  StartupTaskDefaultApplied := False;
-end;
-
 function HasContextMenu(const Surface: string): Boolean;
 var
   Key: string;
@@ -862,9 +801,9 @@ end;
 
 procedure ApplyShellTaskDefaults;
 var
-  PreviousApp, PreviousVersion, UserPath: string;
+  PreviousApp, PreviousVersion, UserPath, MachinePath: string;
   Version: Int64;
-  ParsedVersion: Boolean;
+  ParsedVersion, HasLauncher: Boolean;
 begin
   if ShellTaskDefaultsApplied then Exit;
   ShellTaskDefaultsApplied := True;
@@ -881,26 +820,33 @@ begin
     MigrateLegacyContextMenu :=
       FileExists(PreviousApp + 'scripts\register_context_menu.ps1') or
       FileExists(PreviousApp + 'scripts\unregister_context_menu.ps1');
-  if HasExplicitTaskSelection or ((PreviousVersion = '') and not FileExists(ExistingLauncherPath)) then
-    Exit;
-  { The GUI can change both settings after setup. }
+  if HasExplicitTaskSelection then Exit;
+  HasLauncher := FileExists(ExistingLauncherPath);
+  if (PreviousVersion = '') and not HasLauncher then Exit;
   if not ResolveDesktopUser then Exit;
+
+  { Preserve the command-line entry across upgrades, including moves from system PATH. }
+  RegQueryStringValue(HKU, DesktopUser + '\Environment', 'Path', UserPath);
+  RegQueryStringValue(HKLM, EnvironmentRegistryKey, 'Path', MachinePath);
+  if PathContains(UserPath, PreviousApp + 'bin') or PathContains(MachinePath, PreviousApp + 'bin') then
+    WizardSelectTasks('addtopath')
+  else WizardSelectTasks('!addtopath');
   if HasContextMenu('Directory') or HasContextMenu('Directory\Background') or HasContextMenu('*') then
     WizardSelectTasks('contextmenu')
   else WizardSelectTasks('!contextmenu');
-  if RegQueryStringValue(HKU, DesktopUser + '\Environment', 'Path', UserPath) and
-     PathContains(UserPath, PreviousApp + 'bin') then
-    WizardSelectTasks('addtopath')
-  else WizardSelectTasks('!addtopath');
+  if HasLauncher then
+  begin
+    if RegValueExists(HKU, DesktopUser + '\' + StartupRegistryKey, StartupValueName) then
+      WizardSelectTasks('autostart')
+    else WizardSelectTasks('!autostart');
+  end;
 end;
 
-procedure CurPageChanged(CurPageID: Integer);
+function ShouldSkipPage(PageID: Integer): Boolean;
 begin
-  if CurPageID = wpSelectTasks then
-  begin
-    ApplyStartupTaskDefault;
-    ApplyShellTaskDefaults;
-  end;
+  { Tasks have been populated but the page has not yet been shown. }
+  if PageID = wpSelectTasks then ApplyShellTaskDefaults;
+  Result := False;
 end;
 
 function UpgradeConfigurationFields: Boolean;
@@ -959,7 +905,6 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
-  ApplyStartupTaskDefault;
   ApplyShellTaskDefaults;
   if not ResolveDesktopUser then
   begin
