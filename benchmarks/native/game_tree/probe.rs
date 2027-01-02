@@ -14,7 +14,7 @@ use std::time::Instant;
 #[ignore = "run through benchmarks scan game-tree"]
 fn scan() -> Result<(), Box<dyn std::error::Error>> {
     let roots: Arc<[PathBuf]> = serde_json::from_reader(BufReader::new(io::stdin().lock()))?;
-    let config = config::load(&std::env::current_dir()?)?;
+    let config = config::load()?;
     let policy = config.recursive_authorization;
     if !policy.enabled {
         return Err("recursive authorization must be enabled for this benchmark".into());

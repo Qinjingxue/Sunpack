@@ -2,9 +2,9 @@
 
 [简体中文](../zh-CN/configuration.md) | [English](../configuration.md) | **繁體中文** | [日本語](../ja/configuration.md) | [한국어](../ko/configuration.md)
 
-日常設定請修改 `sunpack_config.json`。開發建置使用項目根目錄中的檔案；安裝版使用 `%ProgramData%\SunPack\sunpack_config.json`。`sunpack_advanced_config.json` 提供其餘預設值。
+日常設定請修改 `sunpack_config.json`。安裝版從 `%ProgramData%\SunPack` 讀取此檔案，從安裝目錄讀取 `sunpack_advanced_config.json`。開發版從專案根目錄讀取這兩個檔案。CLI 和 Watch 共用一套設定。即使設定檔遺失，也不會從指令的工作目錄尋找同名檔案。
 
-一般設定的同名值優先於進階設定；`SUNPACK_CONFIG_OVERRIDES` 仍是最後一層顯式涵蓋。物件按欄位合並，`filesystem.scan_filters` 按 `name` 合並，其餘陣列整體涵蓋。Watch 會自動重新載入設定變更。
+一般設定的同名值優先於進階設定，最後套用 `SUNPACK_CONFIG_OVERRIDES` 指定的值。物件按欄位合併，`filesystem.scan_filters` 按 `name` 合併，其餘陣列整體覆寫。常駐 CLI 和 Watch 會自動重新載入設定變更。
 
 修改後驗證並查看最終設定：
 

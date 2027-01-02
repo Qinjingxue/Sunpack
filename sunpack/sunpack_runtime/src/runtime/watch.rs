@@ -160,8 +160,8 @@ fn root_scopes(entries: &[Root], metadata: &[String]) -> BTreeMap<String, (Root,
     }).collect()
 }
 
-fn configured_root_scopes(cwd: &Path, entries: &[Root]) -> io::Result<BTreeMap<String, (Root, NativeDiscoveryScope)>> {
-    let dir = state_dir(cwd)?;
+fn configured_root_scopes(entries: &[Root]) -> io::Result<BTreeMap<String, (Root, NativeDiscoveryScope)>> {
+    let dir = state_dir()?;
     let state = dir.to_string_lossy().into_owned();
     let resolved_state = crate::path_keys::resolved_path_key(&dir);
     let mut metadata = Vec::with_capacity(2);
@@ -242,12 +242,12 @@ fn resolve_output(root: &Path, value: &str) -> io::Result<PathBuf> {
     cli::resolve(root, value).map(|path| configured_path(&path).into_owned())
 }
 
-fn roots_path(cwd: &Path) -> io::Result<PathBuf> {
-    Ok(resources::writable_data_dir(cwd)?.join(ROOTS_FILE))
+fn roots_path() -> io::Result<PathBuf> {
+    Ok(resources::writable_data_dir()?.join(ROOTS_FILE))
 }
 
-pub(super) fn diagnostic_roots(cwd: &Path) -> io::Result<Vec<PathBuf>> {
-    read_roots(&roots_path(cwd)?).map(|roots| roots.into_iter().map(|root| root.path).collect())
+pub(super) fn diagnostic_roots() -> io::Result<Vec<PathBuf>> {
+    read_roots(&roots_path()?).map(|roots| roots.into_iter().map(|root| root.path).collect())
 }
 
 fn configuration_changes(
@@ -390,8 +390,8 @@ fn write_roots(path: &Path, roots: &[Root]) -> io::Result<()> {
     result
 }
 
-fn state_dir(cwd: &Path) -> io::Result<PathBuf> {
-    Ok(resources::writable_data_dir(cwd)?.join(WATCH_METADATA))
+fn state_dir() -> io::Result<PathBuf> {
+    Ok(resources::writable_data_dir()?.join(WATCH_METADATA))
 }
 
 // Presence is the saved pause, including when there is no daemon. Never
@@ -771,12 +771,12 @@ impl Watch {
         Ok((WatchActivity { running: phase != "stopped", enabled, phase }, generation, pending))
     }
 
-    pub(super) fn activity(&self, cwd: &Path) -> io::Result<WatchActivity> {
-        Ok(self.snapshot(&state_dir(cwd)?)?.0)
+    pub(super) fn activity(&self) -> io::Result<WatchActivity> {
+        Ok(self.snapshot(&state_dir()?)?.0)
     }
 
-    pub(super) fn status(&self, cwd: &Path) -> io::Result<Status> {
-        let state_dir = state_dir(cwd)?;
+    pub(super) fn status(&self) -> io::Result<Status> {
+        let state_dir = state_dir()?;
         let (activity, generation, pending) = self.snapshot(&state_dir)?;
         Ok(Status {
             activity, generation, pending, state_dir,
@@ -784,11 +784,11 @@ impl Watch {
         })
     }
 
-    pub(super) async fn start_async(&self, cwd: &Path, engine: Arc<Engine>, tray: bool) -> io::Result<(bool, u64)> {
-        self.start_with_intent(cwd, engine, tray, false).await
+    pub(super) async fn start_async(&self, engine: Arc<Engine>, tray: bool) -> io::Result<(bool, u64)> {
+        self.start_with_intent(engine, tray, false).await
     }
 
-    async fn start_with_intent(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<(bool, u64)> {
+    async fn start_with_intent(&self, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<(bool, u64)> {
         let lifecycle = self.lifecycle.lock().await;
         if self.shutdown_requested() { return Err(io::ErrorKind::Interrupted.into()); }
         let previous = {
@@ -800,7 +800,7 @@ impl Watch {
             slot.take()
         };
         if let Some(previous) = previous { let _ = Self::join_run(previous).await; }
-        let (running, ready) = self.spawn_run(cwd, engine, tray, pause_on_start).await?;
+        let (running, ready) = self.spawn_run(engine, tray, pause_on_start).await?;
         let hub = Arc::clone(&running.hub);
         *self.running.lock().unwrap() = Some(running);
         // Readiness may have been published before the run became visible.
@@ -824,17 +824,17 @@ impl Watch {
         Ok((true, generation))
     }
 
-    async fn spawn_run(&self, cwd: &Path, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<(Running, Arc<Reply<()>>)> {
+    async fn spawn_run(&self, engine: Arc<Engine>, tray: bool, pause_on_start: bool) -> io::Result<(Running, Arc<Reply<()>>)> {
         let cancel = Cancellation::new();
         Stage::Work.enter(&cancel).await?;
-        let snapshot = config::load_snapshot(cwd)?;
+        let config_revision = config::SOURCE.revision();
+        let snapshot = config::load_snapshot()?;
         // main applies the configured QoS before opening/handshaking the
         // shared engine. Worker acknowledgement is an async wait, not a
         // blocking Watch startup stage.
         super::diagnostics::retention(snapshot.config.watch.event_log_retention_days);
         windows::configure_priority_async(&engine, snapshot.config.runtime.process_mode).await;
         engine.worker_ready(&snapshot.config.performance.worker, &cancel).await?;
-        let cwd = cwd.to_path_buf();
         let mut hub = Hub::new();
         hub.status = Arc::clone(&self.status);
         hub.wake_host = Some(Arc::clone(&self.wake_host));
@@ -848,8 +848,13 @@ impl Watch {
         Stage::Work.enter(&cancel).await?;
         self.generation.fetch_add(1, Ordering::Relaxed);
         let thread = thread::Builder::new().name("sunpack-watch".into()).spawn(move || {
-            let result = match Scheduler::open(cwd, engine, Arc::clone(&finished.0), tray, external, snapshot) {
+            let result = match Scheduler::open(engine, Arc::clone(&finished.0), tray, external, snapshot) {
                 Ok(scheduler) => {
+                    // The host already listens while Watch opens its worker
+                    // and journal. Coalesce edits made before our subscription.
+                    if config::SOURCE.revision() != config_revision {
+                        finished.0.queue_reload(None);
+                    }
                     ready.send(Ok(()));
                     scheduler.run_service(&last_error)
                 }
@@ -910,8 +915,8 @@ impl Watch {
         Ok(())
     }
 
-    pub(super) async fn set_enabled_async(&self, cwd: &Path, engine: Arc<Engine>, enabled: bool) -> io::Result<()> {
-        self.start_with_intent(cwd, engine, true, !enabled).await?;
+    pub(super) async fn set_enabled_async(&self, engine: Arc<Engine>, enabled: bool) -> io::Result<()> {
+        self.start_with_intent(engine, true, !enabled).await?;
         let hub = self.running.lock().unwrap().as_ref().map(|run| Arc::clone(&run.hub))
             .ok_or_else(|| io::Error::other("Daemon stopped"))?;
         let (reply, wait) = command_reply();
@@ -937,8 +942,8 @@ impl Watch {
     // Final shutdown can run after the control driver has stopped.
     pub(super) fn stop(&self) -> io::Result<()> { block_on(self.stop_async()) }
 
-    pub(super) fn roots(cwd: &Path) -> io::Result<(PathBuf, Vec<PathBuf>)> {
-        let path = roots_path(cwd)?;
+    pub(super) fn roots() -> io::Result<(PathBuf, Vec<PathBuf>)> {
+        let path = roots_path()?;
         let roots = read_roots(&path)?
             .into_iter()
             .map(|root| root.path)
@@ -948,14 +953,13 @@ impl Watch {
 
     pub(super) async fn add_async(
         &self,
-        cwd: &Path,
         paths: &[PathBuf],
         output: Option<&str>,
         deep: bool,
         recursive: bool,
     ) -> io::Result<RootChange<Added>> {
         Stage::Work.enter(&Cancellation::default()).await?;
-        let path = roots_path(cwd)?;
+        let path = roots_path()?;
         let mut added = Vec::new();
         let mut updated = Vec::new();
         let mut rejected = Vec::new();
@@ -1019,9 +1023,9 @@ impl Watch {
         Ok(RootChange { roots_path: path, paths: Added { added, updated, rejected }, apply })
     }
 
-    pub(super) async fn remove_async(&self, cwd: &Path, paths: &[PathBuf]) -> io::Result<RootChange<Removed>> {
+    pub(super) async fn remove_async(&self, paths: &[PathBuf]) -> io::Result<RootChange<Removed>> {
         Stage::Work.enter(&Cancellation::default()).await?;
-        let path = roots_path(cwd)?;
+        let path = roots_path()?;
         let mut removed = Vec::new();
         {
             let _lock = FileMutex::lock(&path, ROOTS_LOCK)?;
@@ -1054,7 +1058,7 @@ impl Watch {
         Ok(Some(Applied { applied, generation: self.generation.load(Ordering::Relaxed) }))
     }
 
-    pub(super) async fn rebuild_log_async(&self, cwd: &Path) -> io::Result<bool> {
+    pub(super) async fn rebuild_log_async(&self) -> io::Result<bool> {
         let hub = self
             .running
             .lock()
@@ -1068,8 +1072,8 @@ impl Watch {
             return receive.wait().await;
         }
         Stage::Work.enter(&Cancellation::default()).await?;
-        let dir = state_dir(cwd)?;
-        let snapshot = config::load_snapshot(cwd)?;
+        let dir = state_dir()?;
+        let snapshot = config::load_snapshot()?;
         Ok(journal::Journal::open(&dir, snapshot.config.watch.event_log_retention_days)
             .and_then(|state| state.rebuild_log()).unwrap_or(false))
     }
@@ -1891,13 +1895,12 @@ impl Hub {
     }
 }
 
-fn configuration_targets(paths: &[PathBuf], passwords: &Path) -> io::Result<HashMap<PathBuf, HashMap<String, (bool, bool)>>> {
+fn configuration_targets<'a>(paths: impl IntoIterator<Item = &'a Path>, passwords: &'a Path) -> io::Result<HashMap<PathBuf, HashMap<String, (bool, bool)>>> {
     let mut targets: HashMap<PathBuf, HashMap<String, (bool, bool)>> = HashMap::new();
-    for path in paths.iter().map(PathBuf::as_path).filter(|path| *path != passwords).chain([passwords]) {
+    for path in paths.into_iter().filter(|path| *path != passwords).chain([passwords]) {
         let password = path == passwords;
-        // Source selection retains the lexical path so replacement or a new
-        // higher-priority file can wake the runtime. Watch its resolved name
-        // too when a config file points elsewhere, as main does.
+        // Keep watching the original name across deletion and replacement.
+        // A symbolic link's target also needs its own change notifications.
         let resolved: Option<PathBuf> = (!password).then(|| fs::canonicalize(path).ok())
             .flatten()
             .map(|path| PathBuf::from(crate::path_keys::normalize_windows_extended_prefix(path.to_string_lossy().into_owned())))
@@ -1921,7 +1924,7 @@ fn configuration_targets(paths: &[PathBuf], passwords: &Path) -> io::Result<Hash
     Ok(targets)
 }
 
-pub(super) fn observes_files(paths: &[PathBuf], passwords: &Path, observers: &[ConfigSubscription]) -> bool {
+pub(super) fn observes_files<'a>(paths: impl IntoIterator<Item = &'a Path>, passwords: &'a Path, observers: &[ConfigSubscription]) -> bool {
     let Ok(targets) = configuration_targets(paths, passwords) else { return false; };
     targets.len() == observers.len() && observers.iter().all(|subscription| {
         subscription.alive() && targets.get(&subscription.directory.path).is_some_and(|files| {
@@ -1931,8 +1934,8 @@ pub(super) fn observes_files(paths: &[PathBuf], passwords: &Path, observers: &[C
     })
 }
 
-pub(super) fn observe_files(
-    paths: &[PathBuf], passwords: &Path,
+pub(super) fn observe_files<'a>(
+    paths: impl IntoIterator<Item = &'a Path>, passwords: &'a Path,
     notify: impl Fn(bool, bool) + Send + Sync + 'static,
 ) -> io::Result<Vec<ConfigSubscription>> {
     let targets = configuration_targets(paths, passwords)?;
@@ -2892,7 +2895,6 @@ struct Scheduler {
     #[cfg(test)]
     admission_checkpoint: Option<Box<dyn FnOnce(&mut Self) -> io::Result<()> + Send>>,
     candidate_diagnostics: CandidateDiagnostics,
-    cwd: PathBuf,
     root_file: PathBuf,
     roots: BTreeMap<String, (Root, NativeDiscoveryScope)>,
     root_scope_records: HashMap<String, Arc<StoredScope>>,
@@ -3078,7 +3080,7 @@ impl Scheduler {
             let result: io::Result<()> = (|| {
                 if self.journal.resume()? {
                     self.catalog = Arc::new(NativeWatchCatalog::new(self.journal.state(),
-                        Some(state_dir(&self.cwd)?.to_string_lossy().into_owned())));
+                        Some(state_dir()?.to_string_lossy().into_owned())));
                 }
                 self.activate_scan_options()?;
                 // Subscribe before taking the baseline boundary. Events beyond
@@ -3125,25 +3127,24 @@ impl Scheduler {
     }
 
     fn open(
-        cwd: PathBuf, engine: Arc<Engine>, hub: Arc<Hub>,
+        engine: Arc<Engine>, hub: Arc<Hub>,
         tray_enabled: bool, external: Arc<OutputPublications>, snapshot: Snapshot,
     ) -> io::Result<Self> {
-        Self::open_with_lease(cwd, engine, hub, tray_enabled, external, snapshot, None)
+        Self::open_with_lease(engine, hub, tray_enabled, external, snapshot, None)
     }
 
     fn open_with_lease(
-        cwd: PathBuf, engine: Arc<Engine>, hub: Arc<Hub>,
+        engine: Arc<Engine>, hub: Arc<Hub>,
         tray_enabled: bool, external: Arc<OutputPublications>, snapshot: Snapshot,
         lease: Option<Arc<BrokerLease>>,
     ) -> io::Result<Self> {
         let executor = Arc::clone(&engine);
         executor.run_watch_stage("watch_start", || {
-            Self::open_blocking(cwd, engine, hub, tray_enabled, external, snapshot, lease)
+            Self::open_blocking(engine, hub, tray_enabled, external, snapshot, lease)
         })?
     }
 
     fn open_blocking(
-        cwd: PathBuf,
         engine: Arc<Engine>,
         hub: Arc<Hub>,
         tray_enabled: bool,
@@ -3151,8 +3152,8 @@ impl Scheduler {
         snapshot: Snapshot,
         lease: Option<Arc<BrokerLease>>,
     ) -> io::Result<Self> {
-        let root_file = roots_path(&cwd)?;
-        let dir = state_dir(&cwd)?;
+        let root_file = roots_path()?;
+        let dir = state_dir()?;
         let journal = Arc::new(journal::Journal::open_with_outputs(&dir, snapshot.config.watch.event_log_retention_days, Arc::clone(&external.reservations))?);
         let maintenance_hub = Arc::downgrade(&hub);
         journal.set_maintenance(Arc::new(move || {
@@ -3167,8 +3168,8 @@ impl Scheduler {
         // With no scheduler roots main never compiles scan rules. Reconcile
         // the root policy before activating its scan options below.
         let deep_options = crate::pipeline::scan_options(&snapshot.config, true)?;
-        let passwords = BuiltinStore::shared(&cwd)?;
-        let config_observers = Self::observe_config(&cwd, &snapshot, &root_file, passwords.path(), &hub)?;
+        let passwords = BuiltinStore::shared()?;
+        let config_observers = Self::observe_config(&root_file, passwords.path(), &hub)?;
         let baseline_roots = match journal.state().runtime_record("watch_baseline") {
             Some(RuntimeRecord::Baseline(roots)) => Arc::unwrap_or_clone(roots),
             _ => HashSet::new(),
@@ -3188,7 +3189,6 @@ impl Scheduler {
             baseline_roots,
             #[cfg(test)]
             admission_checkpoint: None,
-            cwd,
             root_file,
             roots: BTreeMap::new(),
             root_scope_records: HashMap::new(),
@@ -3315,16 +3315,13 @@ impl Scheduler {
     }
 
     fn observe_config(
-        cwd: &Path,
-        snapshot: &Snapshot,
         roots: &Path,
         passwords: &Path,
         hub: &Arc<Hub>,
     ) -> io::Result<Vec<ConfigSubscription>> {
-        let mut paths = config::watch_paths(cwd, &snapshot.sources);
-        paths.push(roots.to_owned());
+        let paths = config::SOURCE.paths().chain([roots]);
         let hub = Arc::clone(hub);
-        observe_files(&paths, passwords, move |reload, passwords| {
+        observe_files(paths, passwords, move |reload, passwords| {
             hub.update(|signals| {
                 signals.reload |= reload;
                 signals.password_changed |= passwords;
@@ -3332,12 +3329,12 @@ impl Scheduler {
         })
     }
 
-    fn reconcile_tray(cwd: &Path, settings: &Config, enabled: bool, hub: &Arc<Hub>,
+    fn reconcile_tray(settings: &Config, enabled: bool, hub: &Arc<Hub>,
         log: &Arc<crate::event_log::NativeEventLog>, tray: &mut Option<super::tray::Tray>) {
         let show_tray = enabled && settings.watch.tray_enabled;
         if show_tray && tray.is_none() {
             let diagnostic = Arc::downgrade(log);
-            match super::tray::Tray::start(cwd, settings.cli.language, Arc::clone(hub), move |message, error| {
+            match super::tray::Tray::start(settings.cli.language, Arc::clone(hub), move |message, error| {
                 if let Some(log) = diagnostic.upgrade() {
                     let _ = log.record(history!("tray_callback_error", error: error.to_string(),
                         error_type: format!("{:?}", error.kind()), message: message));
@@ -3354,14 +3351,13 @@ impl Scheduler {
     }
 
     fn reconcile_shell(&mut self) {
-        Self::reconcile_tray(&self.cwd, &self.settings, self.tray_enabled,
+        Self::reconcile_tray(&self.settings, self.tray_enabled,
             &self.hub, self.journal.event_log(), &mut self.tray);
         if self.options.is_some() && !self.roots.is_empty() && self.settings.watch.toast_enabled {
             if self.toast.is_none() {
                 let journal = Arc::downgrade(&self.journal);
-                match state_dir(&self.cwd).and_then(|dir| {
+                match state_dir().and_then(|dir| {
                     super::toast::Toast::start(
-                        &self.cwd,
                         Arc::clone(&self.engine),
                         dir.join("failures"),
                         self.settings.watch.toast_report_retention_days,
@@ -3461,7 +3457,7 @@ impl Scheduler {
             }
         }
         validate_outputs(&entries)?;
-        let next = configured_root_scopes(&self.cwd, &entries)?;
+        let next = configured_root_scopes(&entries)?;
         // The first root needs the broker for validation and recovery. Keep
         // this lease local until the root policy is published so a failed add
         // cannot leave the rootless service holding a connection.
@@ -3507,7 +3503,7 @@ impl Scheduler {
         if next.is_empty() && self.journal.suspended() && !baseline_changed { return Ok((false, false)); }
         if self.journal.resume()? {
             self.catalog = Arc::new(NativeWatchCatalog::new(self.journal.state(),
-                Some(state_dir(&self.cwd)?.to_string_lossy().into_owned())));
+                Some(state_dir()?.to_string_lossy().into_owned())));
         }
         // Validate the latest root file before stopping the running scheduler.
         // Draining async requests must never hold a blocking-stage permit.
@@ -3669,13 +3665,13 @@ impl Scheduler {
 
     fn reload_loaded(&mut self, retry: &mut Option<Instant>) -> io::Result<bool> {
         let confirmation = retry.take();
-        let snapshot = self.engine.run_watch_stage("watch_config_reload", || config::reload_snapshot(&self.cwd))??;
+        let snapshot = self.engine.run_watch_stage("watch_config_reload", config::reload_snapshot)??;
         let config_changed = self.settings != snapshot.config;
         let scheduler_changed = config_changed && scheduler_configuration_changed(&self.settings, &snapshot.config);
         // ReplaceFileW can briefly hide the user file. A replacement event
         // applies immediately. Only a deletion needs confirmation before
         // defaults can restart the scheduler and replay volume blockers.
-        if scheduler_changed && snapshot.sources.simple.is_none() {
+        if scheduler_changed && !snapshot.has_simple {
             let now = Instant::now();
             let due = confirmation.unwrap_or(now + EDITABLE_FILE_RETRY);
             if due > now {
@@ -3689,13 +3685,12 @@ impl Scheduler {
         let dedup_changed = self.settings.watch.deduplication != snapshot.config.watch.deduplication
             || self.settings.watch.deduplication_scope != snapshot.config.watch.deduplication_scope
             || self.settings.filesystem.read_views != snapshot.config.filesystem.read_views;
-        let mut observed_paths = config::watch_paths(&self.cwd, &snapshot.sources);
-        observed_paths.push(self.root_file.clone());
-        let observers_changed = !observes_files(&observed_paths, self.passwords.path(), &self.config_observers);
+        let observed_paths = config::SOURCE.paths().chain([self.root_file.as_path()]);
+        let observers_changed = !observes_files(observed_paths, self.passwords.path(), &self.config_observers);
         // Keep the previous subscriptions alive until apply succeeds. A failed
         // apply must not publish sources or lose the old recovery notifications.
         let observers = observers_changed.then(|| self.engine.run_watch_stage("watch_rearm", || Self::observe_config(
-            &self.cwd, &snapshot, &self.root_file, self.passwords.path(), &self.hub,
+            &self.root_file, self.passwords.path(), &self.hub,
         )).and_then(|result| result)).transpose()?;
         let (roots_changed, root_policy_changed) = match self.reconcile_roots(scheduler_changed) {
             Ok(changed) => changed,
@@ -3856,7 +3851,6 @@ impl Scheduler {
             *last_error.lock().unwrap() = Some(error.to_string());
             self.hub.set_phase("error");
             self.journal.log(history!("scheduler_error", error: error.to_string()));
-            let cwd = self.cwd.clone();
             let engine = Arc::clone(&self.engine);
             let hub = Arc::clone(&self.hub);
             let external = Arc::clone(&self.external);
@@ -3889,32 +3883,31 @@ impl Scheduler {
                 }
                 if !signals.reload { continue; }
                 let reload = (|| {
-                    let snapshot = config::reload_snapshot(&cwd)?;
-                    let root_file = roots_path(&cwd)?;
+                    let snapshot = config::reload_snapshot()?;
+                    let root_file = roots_path()?;
                     let entries = if roots.is_empty() {
                         read_root_records_or_empty(&root_file)?
                     } else {
                         read_root_records(&root_file)?
                     };
-                    let next_roots = configured_root_scopes(&cwd, &entries)?;
+                    let next_roots = configured_root_scopes(&entries)?;
                     let changed = scheduler_configuration_changed(&settings, &snapshot.config)
                         || root_policy_changed(&roots, &next_roots);
                     let shell_changed = settings != snapshot.config;
                     if !changed && (signals.reload_waiters.is_empty() || shell_changed) {
                         // A failed scheduler does not disable service-only policy
                         // changes. Keep the existing tray/configuration shell alive.
-                        let next_observers = Self::observe_config(&cwd, &snapshot,
-                            &roots_path(&cwd)?, &password_path, &hub)?;
+                        let next_observers = Self::observe_config(&root_file, &password_path, &hub)?;
                         settings = snapshot.config;
                         super::diagnostics::retention(settings.watch.event_log_retention_days);
                         log.configure_retention(settings.watch.event_log_retention_days);
                         windows::configure_priority(&engine, settings.runtime.process_mode);
-                        Self::reconcile_tray(&cwd, &settings, tray_enabled, &hub,
+                        Self::reconcile_tray(&settings, tray_enabled, &hub,
                             &log, &mut tray);
                         observers = next_observers;
                         return Ok(shell_changed);
                     }
-                    repaired = Some(Self::open_with_lease(cwd.clone(), Arc::clone(&engine), Arc::clone(&hub),
+                    repaired = Some(Self::open_with_lease(Arc::clone(&engine), Arc::clone(&hub),
                         false, Arc::clone(&external), snapshot,
                         lease.clone())?);
                     Ok(true)

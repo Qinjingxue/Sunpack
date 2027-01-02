@@ -2,7 +2,9 @@
 
 [简体中文](../zh-CN/configuration.md) | [English](../configuration.md) | [繁體中文](../zh-TW/configuration.md) | [日本語](../ja/configuration.md) | **한국어**
 
-일반 설정은 `sunpack_config.json`에서 변경합니다. 개발 빌드에서는 프로젝트 루트, 설치 버전에서는 `%ProgramData%\SunPack`에 있습니다. `sunpack_advanced_config.json`은 나머지 기본값을 제공하며, 같은 항목이 있으면 일반 설정이 우선합니다. 환경 변수 `SUNPACK_CONFIG_OVERRIDES`는 마지막에 적용합니다. 객체는 필드별로, `filesystem.scan_filters`는 `name`별로 병합합니다. 다른 배열은 전체를 대체합니다. Watch는 설정 변경을 자동으로 다시 읽습니다.
+일반 설정은 `sunpack_config.json`에서 변경합니다. 설치 버전은 이 파일을 `%ProgramData%\SunPack`에서 읽고 `sunpack_advanced_config.json`은 설치 디렉터리에서 읽습니다. 개발 빌드는 두 파일 모두 프로젝트 루트에서 읽습니다. CLI와 Watch는 같은 설정을 사용하며 파일이 없어도 작업 디렉터리에서 찾지 않습니다.
+
+같은 항목이 있으면 일반 설정이 고급 설정보다 우선합니다. 환경 변수 `SUNPACK_CONFIG_OVERRIDES`는 마지막에 적용합니다. 객체는 필드별로, `filesystem.scan_filters`는 `name`별로 병합합니다. 다른 배열은 전체를 대체합니다. 상주 중인 CLI와 Watch는 설정 변경을 자동으로 다시 읽습니다.
 
 ```powershell
 sunpack.exe config validate

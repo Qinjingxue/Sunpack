@@ -27,17 +27,15 @@ pub(super) mod reporting;
 pub(super) struct Host {
     scheduler: OnceLock<Arc<crate::pipeline::Scheduler>>,
     engine: OnceLock<Arc<Engine>>,
-    passwords: Arc<Mutex<Option<Arc<passwords::BuiltinStore>>>>,
+    passwords: Arc<OnceLock<Arc<passwords::BuiltinStore>>>,
     idle: Mutex<IdlePolicy>,
     pub(super) watch: Arc<watch::Watch>,
-    sources: Mutex<VecDeque<Arc<SourceObservers>>>,
+    source: Mutex<Option<Arc<SourceObservers>>>,
 }
 
 struct SourceObservers {
-    paths: Vec<PathBuf>,
     password_path: PathBuf,
     observers: Vec<watch::ConfigSubscription>,
-    changed: Arc<AtomicU64>,
     checked: AtomicU64,
 }
 
@@ -50,9 +48,9 @@ impl SourceObservers {
         if !self.alive() {
             return false;
         }
-        let generation = self.changed.load(Ordering::Acquire);
+        let generation = config::SOURCE.revision();
         if generation > self.checked.load(Ordering::Acquire) {
-            if !watch::observes_files(&self.paths, &self.password_path, &self.observers) {
+            if !watch::observes_files(config::SOURCE.paths(), &self.password_path, &self.observers) {
                 return false;
             }
             self.checked.fetch_max(generation, Ordering::Release);
@@ -73,7 +71,7 @@ impl Host {
             passwords: Arc::default(),
             idle: Mutex::default(),
             watch: Arc::new(watch::Watch::new(Arc::new(wake))),
-            sources: Mutex::default(),
+            source: Mutex::default(),
         }
     }
 
@@ -91,19 +89,7 @@ impl Host {
     }
 
     pub(super) fn clear_idle_caches(&self) {
-        // Keep the current configuration hot. Older CLI working directories
-        // need no native subscriptions once the request burst has ended.
-        let retired = {
-            let mut sources = self.sources.lock().unwrap();
-            (sources.len() > 1).then(|| sources.split_off(1))
-        };
-        // The last subscription joins its observer outside the registry lock.
-        drop(retired);
-        config::release_idle_filters();
-        // Watch owns the shared engine deadline, but not these CLI subscriptions.
-        if self.watch.is_running() { return; }
-        let passwords = self.passwords.lock().unwrap().clone();
-        if let Some(store) = passwords {
+        if let Some(store) = self.passwords.get() {
             store.release_missing_snapshot();
         }
         if let Some(engine) = self.engine.get() {
@@ -113,97 +99,71 @@ impl Host {
         }
     }
 
-    fn engine(&self, cwd: &Path) -> io::Result<Arc<Engine>> {
+    fn engine(&self) -> io::Result<Arc<Engine>> {
         if let Some(engine) = self.engine.get() {
             return Ok(Arc::clone(engine));
         }
-        let worker = resources::worker_path(cwd)?;
+        let worker = resources::worker_path()?;
         Ok(Arc::clone(
             self.engine.get_or_init(|| Arc::new(Engine::with_scheduler(worker, Arc::clone(self.scheduler())))),
         ))
     }
 
-    fn password_source(&self, cwd: &Path) -> io::Result<(Arc<passwords::BuiltinStore>, Arc<passwords::PasswordSnapshot>)> {
-        let store = passwords::BuiltinStore::shared(cwd)?;
-        {
-            let mut held = self.passwords.lock().unwrap();
-            if held.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &store)) {
-                // A notification may have arrived before this source was held.
+    fn password_source(&self) -> io::Result<(Arc<passwords::BuiltinStore>, Arc<passwords::PasswordSnapshot>)> {
+        let store = match self.passwords.get() {
+            Some(store) => store,
+            None => {
+                let store = passwords::BuiltinStore::shared()?;
+                // A notification may have arrived before we held this store.
                 store.invalidate();
-                *held = Some(Arc::clone(&store));
+                self.passwords.get_or_init(|| store)
             }
-        }
-        let source = self.sources.lock().unwrap().iter()
-            .find(|source| source.password_path == store.path()).cloned();
+        };
+        let source = self.source.lock().unwrap().clone();
         let snapshot = if source.as_ref().is_some_and(|source| source.current()) {
             store.observed_snapshot()
         } else {
             store.snapshot_for_request()
         };
-        Ok((store, snapshot))
+        Ok((Arc::clone(store), snapshot))
     }
 
-    fn generation(&self, cwd: &Path, config_sources: config::ConfigSources, mode: ReadMode) -> config::ConfigRead {
-        let Ok(data) = resources::writable_data_dir(cwd) else {
-            return config::read_generation(cwd, config_sources, mode);
-        };
-        let paths = config::watch_paths(cwd, &config_sources);
-        let password_path = data.join(passwords::FILENAME);
-        let matches = |source: &Arc<SourceObservers>| source.paths == paths && source.password_path == password_path;
-        let previous = {
-            let mut sources = self.sources.lock().unwrap();
-            sources.iter().position(&matches).and_then(|index| sources.remove(index)).inspect(|source| {
-                sources.push_front(Arc::clone(source));
-            })
-        };
+    fn generation(&self, mode: ReadMode) -> config::ConfigRead<'static> {
+        let previous = self.source.lock().unwrap().clone();
         if previous.as_ref().is_some_and(|source| source.current()) {
-            // Keep the subscription alive through the read, even if another
-            // request evicts or replaces the cache entry concurrently.
             let mode = if matches!(mode, ReadMode::CheckStamp) { ReadMode::Observe } else { mode };
-            return config::read_generation(cwd, config_sources, mode);
+            return config::SOURCE.read(mode);
         }
+        let Ok(data) = resources::writable_data_dir() else {
+            return config::SOURCE.read(mode);
+        };
+        let password_path = data.join(passwords::FILENAME);
         let passwords = Arc::clone(&self.passwords);
-        let changed = Arc::new(AtomicU64::new(0));
-        let notified = Arc::clone(&changed);
-        let notify_path = password_path.clone();
-        let observers = watch::observe_files(&paths, &password_path, move |config, changed_passwords| {
+        let checked = AtomicU64::new(config::SOURCE.revision());
+        let observers = watch::observe_files(config::SOURCE.paths(), &password_path, move |config, changed_passwords| {
             if config {
-                config::invalidate_sources();
-                notified.fetch_add(1, Ordering::Release);
+                config::SOURCE.invalidate();
             }
             if changed_passwords {
-                if let Some(store) = passwords.lock().unwrap().as_ref().filter(|store| store.path() == notify_path) {
+                if let Some(store) = passwords.get() {
                     store.invalidate();
                 }
             }
         });
         let Ok(observers) = observers else {
-            return config::read_generation(cwd, config_sources, mode);
+            return config::SOURCE.read(mode);
         };
-        if let Some(store) = self.passwords.lock().unwrap().as_ref().filter(|store| store.path() == password_path) {
+        if let Some(store) = self.passwords.get() {
             store.invalidate();
         }
-        // A cold or re-armed observer cannot account for edits before it
-        // started. Read once through it before allowing notification-only hits.
-        let read = config::read_generation(cwd, config_sources, mode);
-        let source = Arc::new(SourceObservers {
-            paths, password_path, observers, changed, checked: AtomicU64::new(0),
-        });
-        let retired = {
-            let mut sources = self.sources.lock().unwrap();
-            let current = sources.iter().position(|entry| entry.paths == source.paths && entry.password_path == source.password_path);
-            if current.is_some_and(|index| previous.as_ref().is_none_or(|old| !Arc::ptr_eq(old, &sources[index]))) {
-                None // Another reader already published a live group.
-            } else {
-                let retired = current.and_then(|index| sources.remove(index));
-                let evicted = if sources.len() == config::CONFIG_CACHE_LIMIT { sources.pop_back() } else { None };
-                sources.push_front(source);
-                retired.or(evicted)
-            }
-        };
-        // Dropping the last subscription joins the native observer, so let it
-        // retire after releasing the registry lock.
-        drop(retired);
+        // Arm before reading. Only allow notification-only hits after the
+        // initial read, and never replace a concurrent reader's subscription.
+        let read = config::SOURCE.read(mode);
+        let source = Arc::new(SourceObservers { password_path, observers, checked });
+        let mut slot = self.source.lock().unwrap();
+        if slot.as_ref().map(Arc::as_ptr) == previous.as_ref().map(Arc::as_ptr) {
+            *slot = Some(source);
+        }
         read
     }
 }
@@ -785,7 +745,7 @@ pub(super) async fn run(
         let [_, id] = args.as_slice() else { return Ok(2); };
         return Ok(i32::from(!host.watch.cancel_batch_async(id).await));
     }
-    let mut options = match Options::parse(args, &|| config::load_language(cwd)) {
+    let mut options = match Options::parse(args, &config::load_language) {
         Ok(options) => options,
         Err(error) => {
             line(session, Stream::Err, &error.to_string())?;
@@ -794,13 +754,13 @@ pub(super) async fn run(
     };
     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     if options.help {
-        let language = config::load_language(cwd);
+        let language = config::load_language();
         session.set_language(language);
         help(&options, language, session)?;
         return Ok(0);
     }
     if options.json && options.prompt_passwords {
-        let language = config::load_language(cwd);
+        let language = config::load_language();
         let mut result = CommandResult::new(options.command);
         result
             .errors
@@ -816,8 +776,8 @@ pub(super) async fn run(
     let needs_config = !matches!((options.command, options.action),
         ("version", _) | ("config", "edit") | ("password", "add" | "edit"));
     let generation = (needs_config && !options.rule_stdin)
-        .then(|| host.generation(cwd, config::resolve_sources(cwd), mode));
-    let language = generation.as_ref().map_or_else(|| config::load_language(cwd), config::ConfigRead::language);
+        .then(|| host.generation(mode));
+    let language = generation.as_ref().map_or_else(config::load_language, config::ConfigRead::language);
     session.set_language(language);
     let execution = match options.command {
         "scan" | "extract" => match generation.unwrap().normalized(true) {
@@ -830,19 +790,19 @@ pub(super) async fn run(
         "password" if options.action == "add" => {
             append_password(cwd, options.new_password.as_deref().unwrap(), &options.password_scopes, language)
         }
-        "password" if options.action == "edit" => passwords::editable_path(cwd).and_then(|path| edit_file("password", path)),
+        "password" if options.action == "edit" => passwords::editable_path().and_then(|path| edit_file("password", path)),
         "password" => match generation.unwrap().normalized(true) {
             Ok(config) => show_passwords(host, cwd, &mut options, session, language, config).await,
             Err(error) => Err(error),
         },
-        "config" if options.action == "edit" => config::editable_path(cwd).and_then(|path| edit_file("config", path)),
+        "config" if options.action == "edit" => config::editable_path().and_then(|path| edit_file("config", path)),
         "config" if options.rule_stdin => validate_scan_rule(session).await,
         "config" => show_config(generation.unwrap().into_inspection(), &options, session, language),
         "version" => show_version(session),
-        "doctor" => doctor(cwd, generation.unwrap().into_inspection(),
+        "doctor" => doctor(generation.unwrap().into_inspection(),
             session, options.json, language),
         "watch" => watch_command(host, cwd, &mut options, session, language).await,
-        "daemon" => daemon_command(host, cwd, &options, session, language).await,
+        "daemon" => daemon_command(host, &options, session, language).await,
         _ => unreachable!(),
     };
     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
@@ -1546,7 +1506,7 @@ async fn archives(
 ) -> io::Result<(i32, CommandResult)> {
     let session = owned_session.as_ref();
     let inputs = take_targets(cwd, options)?;
-    let engine = match host.engine(cwd) {
+    let engine = match host.engine() {
         Ok(engine) => engine,
         Err(error) => return Ok(command_error(options.command, 1, "cli.persistent_request_failed", error, language)),
     };
@@ -1579,7 +1539,7 @@ async fn archives(
         }
     };
     crate::pipeline::Stage::Work.enter(cancel).await?;
-    let (store, mut builtin) = host.password_source(cwd)?;
+    let (store, mut builtin) = host.password_source()?;
     let clipboard = cli_clipboard(&settings);
     if cancel.cancelled() {
         return interrupted(options, session, language, Some(inputs), Vec::new());
@@ -2307,7 +2267,7 @@ fn append_password(
         }
         resolve(cwd, scope)
     }).collect::<io::Result<Vec<_>>>()?;
-    let store = passwords::BuiltinStore::shared(cwd)?;
+    let store = passwords::BuiltinStore::shared()?;
     let added = store.append_password(value, &scopes)?;
     let mut result = CommandResult::new("password");
     result.inputs = Inputs::Action { action: "add" };
@@ -2327,7 +2287,7 @@ async fn show_passwords(
     let user = cli_passwords(cwd, options, session, language).await?;
     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
     let clipboard = cli_clipboard(&settings);
-    let (_, snapshot) = host.password_source(cwd)?;
+    let (_, snapshot) = host.password_source()?;
     let sources = PasswordSources::new(user, clipboard, snapshot);
     let item = sources.item();
     let mut result = CommandResult::new("password");
@@ -2421,7 +2381,6 @@ fn show_version(session: &dyn Session) -> io::Result<(i32, CommandResult)> {
 }
 
 fn doctor(
-    cwd: &Path,
     settings: io::Result<config::Inspection>,
     session: &dyn Session,
     json_output: bool,
@@ -2429,7 +2388,7 @@ fn doctor(
 ) -> io::Result<(i32, CommandResult)> {
     let mut result = CommandResult::new("doctor");
     let detail_language = if json_output { Language::En } else { language };
-    let checks = super::doctor::checks(cwd, settings, detail_language);
+    let checks = super::doctor::checks(settings, detail_language);
     let (mut ok, mut warnings, mut skipped, mut failed) = (0, 0, 0, 0);
     for check in &checks {
         match check.status {
@@ -2468,7 +2427,6 @@ fn doctor(
 
 async fn daemon_command(
     host: &Host,
-    cwd: &Path,
     options: &Options,
     session: &dyn Session,
     language: Language,
@@ -2476,7 +2434,7 @@ async fn daemon_command(
     let mut result = CommandResult::new("daemon");
     match options.action {
         "start" => {
-            let (started, generation) = host.watch.start_async(cwd, host.engine(cwd)?, !options.no_tray).await?;
+            let (started, generation) = host.watch.start_async(host.engine()?, !options.no_tray).await?;
             result.inputs = Inputs::Action { action: options.action };
             result.summary = Summary::Started { running: true, started, generation };
         }
@@ -2522,9 +2480,9 @@ async fn watch_command(
     let mut code = 0;
     match action {
         "enable" | "disable" => {
-            host.watch.set_enabled_async(cwd, host.engine(cwd)?, action == "enable").await?;
+            host.watch.set_enabled_async(host.engine()?, action == "enable").await?;
             if options.json {
-                result.summary = Summary::Status { status: Box::new(host.watch.status(cwd)?), count: None };
+                result.summary = Summary::Status { status: Box::new(host.watch.status()?), count: None };
             }
         }
         "reload" => result.summary = Summary::Reload(host.watch.reload_async().await),
@@ -2535,7 +2493,7 @@ async fn watch_command(
                 result.errors.push(language.text("cli.watch.output_dir_single_path").into());
                 code = 2;
             } else if action == "add" {
-                let change = host.watch.add_async(cwd, &paths, output, options.deep, options.recursive).await?;
+                let change = host.watch.add_async(&paths, output, options.deep, options.recursive).await?;
                 let added = &change.paths;
                 if added.added.is_empty() && added.updated.is_empty() && !added.rejected.is_empty() {
                     let paths = added.rejected.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n");
@@ -2544,7 +2502,7 @@ async fn watch_command(
                 }
                 if options.json { result.summary = Summary::Added(Box::new(change)); }
             } else {
-                let change = host.watch.remove_async(cwd, &paths).await?;
+                let change = host.watch.remove_async(&paths).await?;
                 if options.json { result.summary = Summary::Removed(Box::new(change)); }
             }
             if options.json {
@@ -2560,23 +2518,23 @@ async fn watch_command(
         }
         "list" | "status" => {
             if options.json {
-                let (path, roots) = watch::Watch::roots(cwd)?;
+                let (path, roots) = watch::Watch::roots()?;
                 result.summary = if action == "list" {
                     Summary::Roots { roots_path: path, count: roots.len() }
                 } else {
-                    Summary::Status { status: Box::new(host.watch.status(cwd)?), count: Some(roots.len()) }
+                    Summary::Status { status: Box::new(host.watch.status()?), count: Some(roots.len()) }
                 };
                 result.items = Items::Roots(roots);
             } else if action == "status" {
-                let message = format!("cli.watch.{}", host.watch.activity(cwd)?.phase);
+                let message = format!("cli.watch.{}", host.watch.activity()?.phase);
                 line(session, Stream::Out, language.text(&message))?;
             } else {
-                let (_, roots) = watch::Watch::roots(cwd)?;
+                let (_, roots) = watch::Watch::roots()?;
                 for root in roots { line(session, Stream::Out, &root.to_string_lossy())?; }
             }
         }
         "relog" => {
-            let rebuilt = host.watch.rebuild_log_async(cwd).await?;
+            let rebuilt = host.watch.rebuild_log_async().await?;
             result.summary = Summary::Rebuild { rebuilt };
             let key = if rebuilt {
                 "cli.watch.relog_done"

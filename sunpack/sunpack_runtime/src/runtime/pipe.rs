@@ -47,8 +47,8 @@ thread_local! {
     static PIPE_BUSY: std::cell::Cell<Option<std::sync::mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
-fn state_path(cwd: &Path, identity: &str) -> io::Result<PathBuf> {
-    Ok(resources::writable_data_dir(cwd)?.join(format!("runtime-{identity}.state")))
+fn state_path(identity: &str) -> io::Result<PathBuf> {
+    Ok(resources::writable_data_dir()?.join(format!("runtime-{identity}.state")))
 }
 
 fn runtime_stamp(path: &Path) -> io::Result<String> {
@@ -783,7 +783,7 @@ impl Server {
                     cancel.check_io()?;
                     let revision = self.host.watch.status_revision();
                     let stopping = self.host.watch.shutdown_requested();
-                    let activity = self.host.watch.activity(&header.cwd)?;
+                    let activity = self.host.watch.activity()?;
                     if previous != Some(activity) {
                         let mut line = serde_json::to_vec(&activity).map_err(io::Error::other)?;
                         line.push(b'\n');
@@ -808,7 +808,7 @@ impl Server {
                 Ok(code) => code,
                 Err(error) => {
                     crate::pipeline::Stage::Work.enter(&Cancellation::default()).await?;
-                    let message = config::load_language(&header.cwd)
+                    let message = config::load_language()
                         .translate("cli.persistent_request_failed", &[("error", &error.to_string())]);
                     connection.awrite(Stream::Err, format!("{message}\n").as_bytes()).await?;
                     1
@@ -849,8 +849,8 @@ fn idle_wait(started: Instant, idle: Duration) -> u32 {
     }
 }
 
-pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
-    let state = StateFile::acquire(state_path(cwd, identity)?)?;
+pub(super) fn serve(identity: &str) -> io::Result<()> {
+    let state = StateFile::acquire(state_path(identity)?)?;
     let exe = std::env::current_exe()?;
     let stamp = runtime_stamp(&exe)?;
     let build_id = crate::io::runtime_binary::runtime_binary_build_id(&exe)?;
@@ -866,7 +866,7 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
         let wake = Arc::clone(&wake);
         move || wake.signal()
     });
-    let settings = config::load(cwd).ok();
+    let settings = config::load().ok();
     let retention = settings.as_ref().map_or(7, |settings| settings.watch.event_log_retention_days);
     let mut log_path = state.path.as_os_str().to_owned();
     log_path.push(".events.json");
@@ -900,12 +900,11 @@ pub(super) fn serve(cwd: &Path, identity: &str) -> io::Result<()> {
         while !server.host.watch.shutdown_requested() {
             let (exit_wait, cache_wait) = {
                 let state = server.activity.lock().unwrap();
-                // Watch owns engine cleanup and keeps the host alive. CLI
-                // configuration subscriptions still retire after the last request.
-                if state.active == state.observers {
+                // Watch owns engine cleanup and keeps the host alive.
+                if state.active == state.observers && !server.host.watch.is_running() {
                     let policy = server.host.idle_policy();
                     (
-                        state.last_completed.zip(policy.exit).filter(|_| !server.host.watch.is_running())
+                        state.last_completed.zip(policy.exit)
                             .map_or(INFINITE, |(completed, idle)| idle_wait(completed, idle)),
                         state.last_cache_use.map_or(INFINITE, |used| idle_wait(used, policy.caches)),
                     )
@@ -974,7 +973,7 @@ pub(super) fn submit_existing(
     args: &[String],
     shutdown: bool,
 ) -> io::Result<Option<i32>> {
-    let raw = match fs::read_to_string(state_path(cwd, identity)?) {
+    let raw = match fs::read_to_string(state_path(identity)?) {
         Ok(raw) => raw,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),

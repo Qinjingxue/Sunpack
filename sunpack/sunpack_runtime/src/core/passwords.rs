@@ -599,8 +599,8 @@ enum ReadMode {
     CheckStamp,
 }
 
-pub(crate) fn editable_path(cwd: &Path) -> io::Result<PathBuf> {
-    let path = resources::writable_data_dir(cwd)?.join(FILENAME);
+pub(crate) fn editable_path() -> io::Result<PathBuf> {
+    let path = resources::writable_data_dir()?.join(FILENAME);
     resources::ensure_editable_file(&path, DEFAULT_DOCUMENT)?;
     Ok(path)
 }
@@ -618,19 +618,14 @@ pub struct BuiltinStore {
 }
 
 impl BuiltinStore {
-    pub fn shared(cwd: &Path) -> io::Result<Arc<Self>> {
-        static SOURCE: Mutex<Option<Weak<BuiltinStore>>> = Mutex::new(None);
-        let path = resources::writable_data_dir(cwd)?.join(FILENAME);
+    pub fn shared() -> io::Result<Arc<Self>> {
+        static SOURCE: Mutex<Weak<BuiltinStore>> = Mutex::new(Weak::new());
         let mut source = SOURCE.lock().unwrap_or_else(|error| error.into_inner());
-        let existing = source
-            .as_ref()
-            .and_then(Weak::upgrade)
-            .filter(|store| store.path == path);
-        if let Some(store) = existing {
+        if let Some(store) = source.upgrade() {
             return Ok(store);
         }
-        let store = Arc::new(Self::open(path)?);
-        *source = Some(Arc::downgrade(&store));
+        let store = Arc::new(Self::open(resources::writable_data_dir()?.join(FILENAME))?);
+        *source = Arc::downgrade(&store);
         Ok(store)
     }
 

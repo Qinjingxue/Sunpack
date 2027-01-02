@@ -18,18 +18,18 @@ pub(super) fn before_readiness(path: &str) {
 pub(super) fn audit_scheduler(base: &Path, worker: PathBuf) -> Scheduler {
     let watched = base.join("input");
     fs::create_dir_all(&watched).unwrap();
-    let mut scheduler = test_scheduler(base, base, Some(&watched), worker, BuiltinStore::fixture(base));
+    let mut scheduler = test_scheduler(base, base, Some(&watched), worker);
     scheduler.roots.get_mut(&key(&watched)).unwrap().0.output = Some(base.join("output"));
     Arc::make_mut(&mut scheduler.settings).post_extract.archive_cleanup_mode = config::CleanupMode::Keep;
     scheduler
 }
 
 pub(super) fn isolated_scheduler(base: &Path, directory: &Path, watched: Option<&Path>) -> Scheduler {
-    test_scheduler(base, directory, watched, base.join("unused-worker.exe"), BuiltinStore::shared(base).unwrap())
+    test_scheduler(base, directory, watched, base.join("unused-worker.exe"))
 }
 
-fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker: PathBuf,
-    passwords: Arc<BuiltinStore>) -> Scheduler {
+fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker: PathBuf) -> Scheduler {
+    let passwords = BuiltinStore::fixture(base);
     let journal = Arc::new(journal::Journal::open(&directory.join("state"), 7).unwrap());
     let roots: BTreeMap<_, _> = watched.into_iter().map(|path| {
         let root = Root { enabled: true, path: path.into(), output: None,
@@ -44,7 +44,7 @@ fn test_scheduler(base: &Path, directory: &Path, watched: Option<&Path>, worker:
         resuming: false, baseline_roots: HashSet::new(),
         candidate_diagnostics: CandidateDiagnostics::default(), admission_checkpoint: None,
         root_scope_records: HashMap::new(),
-        cwd: base.into(), root_file: directory.join(ROOTS_FILE),
+        root_file: directory.join(ROOTS_FILE),
         available_roots: roots.keys().cloned().collect(), roots,
         settings: Arc::new(Config::default()), engine: Arc::new(Engine::new(worker)),
         catalog: Arc::new(NativeWatchCatalog::new(journal.state(), None)), recovery_ids: HashMap::new(), journal,
@@ -585,21 +585,21 @@ fn stopped_watch_saves_conflicting_outputs_for_runtime_validation() {
         let nested = output.join("nested");
         for (root, output) in [(&first, &output), (&second, &nested)] {
             let result = block_on(watch.add_async(
-                &base, std::slice::from_ref(root), output.to_str(), false, false,
+                std::slice::from_ref(root), output.to_str(), false, false,
             )).unwrap();
             assert_eq!(result.paths.added, std::slice::from_ref(root));
         }
-        let roots = read_roots(&roots_path(&base).unwrap()).unwrap();
+        let roots = read_roots(&roots_path().unwrap()).unwrap();
         let error = validate_outputs(&roots).unwrap_err().to_string();
         for (root, output) in [(&first, &output), (&second, &nested)] {
             assert!(error.contains(&format!("{} -> {}", root.display(), output.display())));
         }
         let trailing = PathBuf::from(format!("{}\\", first.display()));
         let paths = std::slice::from_ref(&trailing);
-        let added = block_on(watch.add_async(&base, paths, None, true, false)).unwrap();
+        let added = block_on(watch.add_async(paths, None, true, false)).unwrap();
         assert!(added.paths.added.is_empty());
         assert_eq!(added.paths.updated, std::slice::from_ref(&first));
-        let removed = block_on(watch.remove_async(&base, paths)).unwrap();
+        let removed = block_on(watch.remove_async(paths)).unwrap();
         assert_eq!(removed.paths.removed, [first]);
         return;
     }
@@ -611,8 +611,6 @@ fn checkpoint_submits_the_first_ready_generation() {
     const CHILD: &str = "SUNPACK_ADMISSION_CHECKPOINT_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
         for case in ["stable", "resnapshot", "content", "claim", "owned", "owned_content", "error", "stop"] {
             let directory = base.join(case);
@@ -720,6 +718,8 @@ fn run_isolated(name: &str, child: &str) {
     let base = &fixture.0;
     let module = module_path!().split_once("::").unwrap().1;
     let test = format!("{module}::{name}");
+    fs::create_dir(base.join("sunpack")).unwrap();
+    fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
     let exe = base.join("sunpack-watch-test.exe");
     fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
     let output = Command::new(exe).args(["--exact", &test, "--nocapture"])
@@ -913,8 +913,6 @@ fn recovery_scans_surviving_outputs_while_requeueing_missing_output_owner() {
     const CHILD: &str = "SUNPACK_SURVIVING_OUTPUT_RECOVERY_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
         for case in ["source", "missing", "active"] {
             let directory = base.join(case);
@@ -983,8 +981,6 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
     const CHILD: &str = "SUNPACK_RELOAD_PENDING_RECOVERY_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         let configuration = base.join("sunpack_advanced_config.json");
         fs::write(&configuration, br#"{"cli":{"language":"en"}}"#).unwrap();
         let directory = base.join("recovery");
@@ -994,7 +990,7 @@ fn semantic_reload_recovers_pending_after_output_unlock() {
         fs::write(&source, b"outer archive").unwrap();
         let root_id = key(&watched);
         let mut scheduler = isolated_scheduler(&base, &directory, Some(&watched));
-        scheduler.settings = config::load_snapshot(&base).unwrap().config;
+        scheduler.settings = config::load_snapshot().unwrap().config;
         scheduler.broker_lease = Some(BrokerLease::acquire().unwrap());
         let owner = source.to_str().unwrap();
         let candidate = watch_candidate_for_path(&source, None).unwrap().unwrap();
@@ -1094,8 +1090,6 @@ fn password_retry_keeps_existing_quiet_and_checks_failure_snapshot() {
     const CHILD: &str = "SUNPACK_PASSWORD_RETRY_QUIET_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
         let directory = base.join("password");
         let watched = directory.join("watched");
@@ -1399,8 +1393,6 @@ fn native_event_provenance_survives_ordinary_and_checkpoint_admission() {
             std::env::set_var(sunpack_usn_core::PIPE_NAME_ENV,
                 format!("{}{suffix}", sunpack_usn_core::TEST_PIPE_NAME_PREFIX));
         }
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
         let directory = base.join("events");
         let watched = directory.join("watched");
@@ -1508,16 +1500,14 @@ fn scheduler_fault_keeps_reload_control_and_reopens_the_store() {
     const CHILD: &str = "SUNPACK_SCHEDULER_FAULT_SERVICE_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), br#"{"watch":{"clipboard_monitor_enabled":false,"toast_enabled":false}}"#).unwrap();
         let watched = base.join("watched");
         fs::create_dir_all(&watched).unwrap();
-        write_roots(&roots_path(&base).unwrap(), &[Root { enabled: true, path: watched,
+        write_roots(&roots_path().unwrap(), &[Root { enabled: true, path: watched,
             output: None, recursive: true, deep: false, scanned: true }]).unwrap();
         let hub = Arc::new(Hub::new());
-        let mut scheduler = Scheduler::open(base.clone(), Arc::new(Engine::new(base.join("unused-worker.exe"))),
-            Arc::clone(&hub), false, Arc::default(), config::load_snapshot(&base).unwrap()).unwrap();
+        let mut scheduler = Scheduler::open(Arc::new(Engine::new(base.join("unused-worker.exe"))),
+            Arc::clone(&hub), false, Arc::default(), config::load_snapshot().unwrap()).unwrap();
         // This test drives explicit reloads deterministically; do not race the
         // native filesystem notification against the corresponding waiter.
         scheduler.config_observers.clear();
@@ -1559,15 +1549,13 @@ fn a_retired_toast_activation_is_successful_and_leaves_current_request_running()
     const CHILD: &str = "SUNPACK_WATCH_RETIRED_TOAST_TEST";
     if let Some(base) = std::env::var_os(CHILD) {
         let base = PathBuf::from(base);
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
-        let mut scheduler = Scheduler::open(base.clone(), Arc::new(Engine::new(base.join("unused-worker.exe"))),
-            Arc::new(Hub::new()), false, Arc::default(), config::load_snapshot(&base).unwrap()).unwrap();
+        let mut scheduler = Scheduler::open(Arc::new(Engine::new(base.join("unused-worker.exe"))),
+            Arc::new(Hub::new()), false, Arc::default(), config::load_snapshot().unwrap()).unwrap();
         let retired = "80000000000000000000000000000000";
         assert!(!scheduler.cancel_display_batch(retired).unwrap());
         let toast = super::super::toast::Toast::start(
-            &base, Arc::clone(&scheduler.engine), base.join("state/failures"),
+            Arc::clone(&scheduler.engine), base.join("state/failures"),
             7, |_, _| {},
         ).unwrap();
         let current = toast.register(Arc::from("00000000000000000000000000000001"), crate::core::i18n::Language::En);
@@ -1587,13 +1575,11 @@ fn coalesced_watch_completion_keeps_the_leaders_blocker() {
         let base = PathBuf::from(base);
         let watched = base.join("watched");
         fs::create_dir_all(&watched).unwrap();
-        fs::create_dir_all(base.join("sunpack")).unwrap();
-        fs::write(base.join("sunpack/Cargo.toml"), b"").unwrap();
         fs::write(base.join("sunpack_advanced_config.json"), b"{}").unwrap();
         let mut scheduler = Scheduler::open(
-            base.clone(), Arc::new(Engine::new(base.join("unused-worker.exe"))),
+            Arc::new(Engine::new(base.join("unused-worker.exe"))),
             Arc::new(Hub::new()), false, Arc::default(),
-            config::load_snapshot(&base).unwrap(),
+            config::load_snapshot().unwrap(),
         ).unwrap();
         scheduler.journal.resume().unwrap();
         let source = watched.join("family.7z.002");

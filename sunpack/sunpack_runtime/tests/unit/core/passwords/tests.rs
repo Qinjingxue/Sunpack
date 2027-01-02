@@ -2,8 +2,7 @@ use super::{atomic_file, fs, io, resources, Document, History, PasswordSnapshot,
 use std::{path::Path, sync::Arc};
 
 impl super::BuiltinStore {
-    // shared() can resolve to the checkout even when the supplied directory
-    // belongs to a test. Keep edits and published snapshots local to the fixture.
+    // Keep edits and published snapshots local to the fixture.
     pub(crate) fn fixture(directory: &Path) -> Arc<Self> {
         let store = Self::open(directory.join(super::FILENAME)).unwrap();
         store.reload().unwrap();

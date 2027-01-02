@@ -58,7 +58,7 @@ pub fn main() -> i32 {
     let runtime_id = identity.as_deref().unwrap_or("v2-0000000000000000");
     let _ = RUNTIME_ID.set(runtime_id.to_owned());
     let result = match args.first().map(String::as_str) {
-        Some("--persistent-server") => pipe::serve(&cwd, runtime_id).map(|()| 0),
+        Some("--persistent-server") => pipe::serve(runtime_id).map(|()| 0),
         Some("--persistent-shutdown") => pipe::shutdown(&cwd, runtime_id).map(|()| 0),
         Some("--toast-activated") => windows::activate_toast(&cwd, runtime_id),
         // Plain command and action help can run locally. Longer requests

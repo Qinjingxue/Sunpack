@@ -489,13 +489,13 @@ fn configuration_subscriptions_share_directory_and_preserve_live_intersections()
     fs::create_dir(&directory).unwrap();
     let config = directory.join("config.json");
     let passwords = directory.join("passwords.json");
-    let first = observe_files(&[config.clone()], &passwords, |_, _| {}).unwrap();
-    let second = observe_files(&[config.clone(), directory.join("roots.txt")], &passwords, |_, _| {}).unwrap();
+    let first = observe_files([config.as_path()], &passwords, |_, _| {}).unwrap();
+    let second = observe_files([config.as_path(), &directory.join("roots.txt")], &passwords, |_, _| {}).unwrap();
     assert_eq!(first.len(), 1);
     assert_eq!(second.len(), 1);
     assert!(Arc::ptr_eq(&first[0].directory, &second[0].directory));
-    assert!(observes_files(&[config.clone()], &passwords, &first));
-    assert!(!observes_files(&[config.clone()], &passwords, &second));
+    assert!(observes_files([config.as_path()], &passwords, &first));
+    assert!(!observes_files([config.as_path()], &passwords, &second));
     let weak = Arc::downgrade(&first[0].directory);
     let directory_key = key(&first[0].directory.path);
     assert_eq!(first[0].directory.listeners.lock().unwrap().len(), 2);
@@ -503,7 +503,7 @@ fn configuration_subscriptions_share_directory_and_preserve_live_intersections()
     assert!(second[0].alive());
     assert_eq!(second[0].directory.listeners.lock().unwrap().len(), 1);
     // Re-arming a changed file set adds a listener, not a native observer.
-    let third = observe_files(&[config], &passwords, |_, _| {}).unwrap();
+    let third = observe_files([config.as_path()], &passwords, |_, _| {}).unwrap();
     assert!(Arc::ptr_eq(&second[0].directory, &third[0].directory));
     drop(second);
     drop(third);
@@ -511,16 +511,17 @@ fn configuration_subscriptions_share_directory_and_preserve_live_intersections()
     assert!(!CONFIG_DIRECTORIES.get().unwrap().lock().unwrap().contains_key(&directory_key));
 
     let child = directory.join("new");
-    let paths = [child.join("config.json")];
-    let ancestor = observe_files(&paths, &passwords, |_, _| {}).unwrap();
-    assert!(observes_files(&paths, &passwords, &ancestor));
+    let nested = child.join("config.json");
+    let paths = [nested.as_path()];
+    let ancestor = observe_files(paths, &passwords, |_, _| {}).unwrap();
+    assert!(observes_files(paths, &passwords, &ancestor));
     fs::create_dir(&child).unwrap();
-    assert!(!observes_files(&paths, &passwords, &ancestor));
-    let moved = observe_files(&paths, &passwords, |_, _| {}).unwrap();
+    assert!(!observes_files(paths, &passwords, &ancestor));
+    let moved = observe_files(paths, &passwords, |_, _| {}).unwrap();
     assert_eq!(moved.len(), 2);
     assert!(moved.iter().any(|subscription| Arc::ptr_eq(&ancestor[0].directory, &subscription.directory)));
     drop(ancestor);
-    assert!(observes_files(&paths, &passwords, &moved));
+    assert!(observes_files(paths, &passwords, &moved));
     drop(moved);
     fs::remove_dir(child).unwrap();
     fs::remove_dir(directory).unwrap();
@@ -1674,7 +1675,7 @@ fn concurrent_stop_keeps_the_draining_generation_visible_to_start() {
     drop(cancelled);
     assert_eq!(hub.completion.waiters.wakers.lock().unwrap().len(), 2);
     // A missing worker path also proves start never tries to spawn/handshake.
-    let start = block_on(watch.start_async(Path::new("."),
+    let start = block_on(watch.start_async(
         Arc::new(Engine::new(PathBuf::from("unused-worker"))), false)).unwrap();
     assert_eq!(start, (false, 4));
     release.send(()).unwrap();
@@ -2251,29 +2252,26 @@ fn cancelling_claimed_volumes_preserves_a_replaced_sibling_generation() {
 }
 
 #[test]
-fn configuration_candidates_remain_subscribed_after_deletion() {
-    let marker = crate::test_support::temp_file("config_recreation", b"");
-    let directory = marker.with_extension("dir");
-    fs::create_dir(&directory).unwrap();
-    let config = directory.join("sunpack_advanced_config.json");
+fn configuration_subscription_survives_the_issuing_thread_and_file_recreation() {
+    let directory = crate::test_support::Directory::new("config_recreation");
+    let config = directory.0.join("sunpack_advanced_config.json");
     fs::write(&config, b"{}").unwrap();
-    let sources = config::ConfigSources::default();
-    assert!(config::watch_paths(&directory, &sources).contains(&config));
     fs::remove_file(&config).unwrap();
-    let paths = config::watch_paths(&directory, &sources);
-    assert!(paths.contains(&config));
-    // Arm before recreating: verifies actual notification delivery, with
-    // a bounded receive only as a test failure guard, never idle polling.
-    let (send, receive) = mpsc::channel();
-    let observer = FileObserver::start(&directory, false, 0x01 | 0x02 | 0x08 | 0x10, 4096, move |names| {
-        let _ = send.send(names);
-    }).unwrap();
+    let (notify, changed) = mpsc::channel();
+    let path = config.clone();
+    let observer = std::thread::spawn(move || {
+        observe_files([path.as_path()], &path.with_file_name(crate::core::passwords::FILENAME), move |reload, _| {
+            if reload {
+                let _ = notify.send(());
+            }
+        }).unwrap()
+    }).join().unwrap();
+    // Thread exit cancels its pending OS read. The same observer must
+    // re-arm and deliver subsequent changes to the missing file.
+    changed.recv_timeout(Duration::from_secs(5)).unwrap();
     fs::write(&config, b"{}").unwrap();
-    let names = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-    assert!(names.iter().any(|change| change.name.eq_ignore_ascii_case("sunpack_advanced_config.json")));
-    drop(observer);
-    fs::remove_dir_all(directory).unwrap();
-    fs::remove_file(marker).unwrap();
+    changed.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(observer[0].alive());
 }
 
 #[test]

@@ -3,11 +3,13 @@ use super::*;
 #[test]
 fn observed_invalid_edit_is_consumed_while_inspection_stays_strict() {
     let path = crate::test_support::temp_file("observed_config", br#"{"cli":{"language":"en"}}"#);
-    let sources = ConfigSources { simple: Some(path.clone()), ..Default::default() };
-    let read = |mode| read_generation(Path::new("."), sources.clone(), mode);
+    let source = ConfigSource { simple: Some(path.clone()), ..Default::default() };
+    let read = |mode| source.read(mode);
     let first = read(ReadMode::Observe).observed.unwrap();
+    let refreshed = read(ReadMode::Refresh).normalized(false).unwrap();
+    assert!(Arc::ptr_eq(&first.snapshot.config, &refreshed));
     std::fs::write(&path, br#"{"cli":{"language":"zh"},"recursive_extract":0}"#).unwrap();
-    invalidate_sources();
+    source.invalidate();
     let failed = read(ReadMode::Observe);
     assert!(failed.language() == Language::Zh);
     let fallback = failed.observed.unwrap();
@@ -18,7 +20,7 @@ fn observed_invalid_edit_is_consumed_while_inspection_stays_strict() {
     assert!(read(ReadMode::Inspect).into_inspection().is_err());
 
     std::fs::write(&path, br#"{"cli":{"language":"zh"}}"#).unwrap();
-    invalidate_sources();
+    source.invalidate();
     let current = read(ReadMode::Observe).normalized(true).unwrap();
     assert!(current.cli.language == Language::Zh);
     std::fs::remove_file(path).unwrap();
@@ -28,13 +30,13 @@ fn observed_invalid_edit_is_consumed_while_inspection_stays_strict() {
 fn one_config_value_preserves_layer_precedence_and_named_filter_order() {
     let advanced = crate::test_support::temp_file("merge_advanced", br#"{"cli":{"language":"en","language":"zh"},"filesystem":{"scan_filters":[{"name":"a","z":0,"a":1},{"name":"b","keep":true},{"name":"c","untouched":7}]},"analysis":{"filesystem":{"scan_filters":[{"name":"a","old":true}]}}}"#);
     let simple = crate::test_support::temp_file("merge_simple", br#"{"filesystem":{"scan_filters":[{"name":"b","extra":7},{"name":"a","a":2,"new":3}]},"analysis":{"filesystem":{"scan_filters":[{"name":"a","new":true}]}}}"#);
-    let sources = ConfigSources {
+    let source = ConfigSource {
         advanced: Some(advanced.clone()),
         simple: Some(simple.clone()),
-        inline_override: Some(r#"{"filesystem":{"scan_filters":[{"name":"a","last":1},{"free":true},{"name":"a","later":2}]},"cli":{"verbose":true}}"#.into()),
-        ..ConfigSources::default()
+        overrides: Some(Override::Inline(r#"{"filesystem":{"scan_filters":[{"name":"a","last":1},{"free":true},{"name":"a","later":2}]},"cli":{"verbose":true}}"#.into())),
+        ..ConfigSource::default()
     };
-    let value = sources.load(Path::new(".")).unwrap();
+    let value = source.load().unwrap().0;
     std::fs::remove_file(advanced).unwrap();
     std::fs::remove_file(simple).unwrap();
     let expected = serde_json::json!({

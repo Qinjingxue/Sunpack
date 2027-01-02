@@ -43,7 +43,7 @@ fn checked(name: &'static str, result: io::Result<String>) -> Check {
     }
 }
 
-pub(super) fn checks(cwd: &Path, settings: io::Result<Inspection>, language: Language) -> Vec<Check> {
+pub(super) fn checks(settings: io::Result<Inspection>, language: Language) -> Vec<Check> {
     let (config_check, toast_enabled) = match settings {
         Ok(inspection) => {
             let errors = inspection.config().validate_scan_filters();
@@ -67,7 +67,7 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<Inspection>, language: Lan
         ),
         checked(
             "sevenzip_worker",
-            resources::worker_path(cwd).map(|path| path.display().to_string()),
+            resources::worker_path().map(|path| path.display().to_string()),
         ),
     ]);
     if let Some(root) = package_root {
@@ -97,11 +97,11 @@ pub(super) fn checks(cwd: &Path, settings: io::Result<Inspection>, language: Lan
         });
     }
     checks.push(match toast_enabled {
-        Some(true) => checked("toast", toast(cwd, language)),
+        Some(true) => checked("toast", toast(language)),
         Some(false) => check("toast", "skip", language.text("cli.doctor.detail.disabled")),
         None => check("toast", "skip", language.text("cli.doctor.detail.config_invalid")),
     });
-    match super::watch::diagnostic_roots(cwd) {
+    match super::watch::diagnostic_roots() {
         Ok(roots) => {
             checks.extend(roots.into_iter().map(|path| {
                 let exists = path.is_dir();
@@ -175,8 +175,8 @@ fn broker_service(root: &Path, language: Language) -> io::Result<String> {
     required_file(&target, language)
 }
 
-fn toast(cwd: &Path, language: Language) -> io::Result<String> {
-    windows::ToastLibrary::load(cwd)
+fn toast(language: Language) -> io::Result<String> {
+    windows::ToastLibrary::load()
         .and_then(|library| library.presenter().map(drop))
         .map_err(|error| io::Error::other(language.translate(
             "cli.doctor.detail.presenter_failed", &[("error", &error.to_string())],
@@ -184,7 +184,7 @@ fn toast(cwd: &Path, language: Language) -> io::Result<String> {
     if resources::package_root().is_some() {
         const CLSID: &str = "{C5A6B4E9-3184-44E2-9F15-6A71804F7A36}";
         let server = format!(r"Software\Classes\CLSID\{CLSID}\LocalServer32");
-        let launcher = resources::launcher_path(cwd)?;
+        let launcher = resources::launcher_path()?;
         for name in ["", "ServerExecutable"] {
             let value = windows::registry_text(HKEY_LOCAL_MACHINE, &server, name)?
                 .ok_or_else(|| io::Error::other(language.text("cli.doctor.detail.com_missing")))?;

@@ -2,7 +2,9 @@
 
 [简体中文](../zh-CN/configuration.md) | [English](../configuration.md) | [繁體中文](../zh-TW/configuration.md) | **日本語** | [한국어](../ko/configuration.md)
 
-日常の設定には `sunpack_config.json` を使います。開発版のファイルはプロジェクトのルート、インストール版は `%ProgramData%\SunPack` にあります。`sunpack_advanced_config.json` は既定値を提供し、通常設定は同名の詳細設定に優先します。最後に環境変数 `SUNPACK_CONFIG_OVERRIDES` が適用されます。オブジェクトはフィールド単位、`filesystem.scan_filters` は `name` 単位でマージされます。他の配列は全体が置き換わります。Watch は設定変更を自動で読み直します。
+日常の設定には `sunpack_config.json` を使います。インストール版はこのファイルを `%ProgramData%\SunPack` から、`sunpack_advanced_config.json` をインストール先のディレクトリから読み込みます。開発版ではどちらもプロジェクトのルートに置きます。CLI と Watch は同じ設定を使い、ファイルが見つからない場合も作業ディレクトリは検索しません。
+
+通常設定は同名の詳細設定に優先します。最後に環境変数 `SUNPACK_CONFIG_OVERRIDES` が適用されます。オブジェクトはフィールド単位、`filesystem.scan_filters` は `name` 単位でマージされます。他の配列は全体が置き換わります。常駐中の CLI と Watch は設定変更を自動で読み直します。
 
 ```powershell
 sunpack.exe config validate

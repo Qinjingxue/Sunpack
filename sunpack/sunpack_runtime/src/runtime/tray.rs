@@ -6,7 +6,6 @@ use std::{
     cell::Cell,
     ffi::{OsStr, OsString},
     io,
-    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
@@ -59,7 +58,6 @@ pub(super) struct Tray {
 
 impl Tray {
     pub(super) fn start(
-        cwd: &Path,
         language: Language,
         hub: Arc<Hub>,
         report_error: impl Fn(Option<u32>, &io::Error) + Send + 'static,
@@ -68,13 +66,12 @@ impl Tray {
         let event = stop.clone();
         let selected_language = Arc::new(AtomicU8::new(language as u8));
         let tray_language = Arc::clone(&selected_language);
-        let cwd = cwd.to_owned();
         let (ready, receive) = mpsc::sync_channel(1);
         let thread = thread::Builder::new()
             .name("sunpack-tray".into())
             .spawn(move || {
                 let mut ready = Some(ready);
-                let result = run_tray(cwd, tray_language, hub, Box::new(report_error), &event, &mut ready);
+                let result = run_tray(tray_language, hub, Box::new(report_error), &event, &mut ready);
                 if let Some(ready) = ready {
                     let error = result.as_ref().err().map_or_else(
                         || io::Error::other(language.text("tray.exit_before_start")),
@@ -123,7 +120,6 @@ impl Drop for Tray {
 }
 
 struct Context {
-    cwd: PathBuf,
     language: Arc<AtomicU8>,
     hub: Arc<Hub>,
     report_error: Box<dyn Fn(Option<u32>, &io::Error) + Send>,
@@ -132,7 +128,6 @@ struct Context {
 }
 
 fn run_tray(
-    cwd: PathBuf,
     language: Arc<AtomicU8>,
     hub: Arc<Hub>,
     report_error: Box<dyn Fn(Option<u32>, &io::Error) + Send>,
@@ -148,7 +143,6 @@ fn run_tray(
         return Err(io::Error::last_os_error());
     }
     let mut context = Context {
-        cwd,
         language,
         hub,
         report_error,
@@ -307,7 +301,7 @@ impl Context {
 
     fn command(&self, id: i32) -> io::Result<()> {
         match id {
-            OPEN => open_manager(&self.cwd),
+            OPEN => open_manager(),
             STARTUP => {
                 if windows::startup_status()?.is_some() {
                     windows::startup_disable()?;
@@ -372,8 +366,8 @@ impl Context {
     }
 }
 
-fn open_manager(cwd: &Path) -> io::Result<()> {
-    let data = resources::writable_data_dir(cwd)?;
+fn open_manager() -> io::Result<()> {
+    let data = resources::writable_data_dir()?;
     let (manager, args) = if let Some(root) = resources::package_root() {
         (root.join("SunPackGUI.exe"), Vec::new())
     } else {
@@ -382,18 +376,15 @@ fn open_manager(cwd: &Path) -> io::Result<()> {
         } else {
             "x64"
         };
-        let root = resources::resource_roots(cwd)
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| cwd.to_owned());
+        let root = resources::application_root()?;
         let manager = root.join(format!(".cache/gui-{arch}/Release/SunPackGUI.exe"));
         let args = vec![
             OsString::from("--data-dir"),
-            data.clone().into_os_string(),
+            data.as_os_str().to_owned(),
             OsString::from("--cli"),
-            resources::launcher_path(cwd)?.into_os_string(),
+            resources::launcher_path()?.into_os_string(),
             OsString::from("--app-root"),
-            root.into_os_string(),
+            root.as_os_str().to_owned(),
         ];
         (manager, args)
     };
@@ -403,7 +394,7 @@ fn open_manager(cwd: &Path) -> io::Result<()> {
             format!("SunPack GUI manager was not found: {}", manager.display()),
         ));
     }
-    launch_unelevated(&manager, &args, &data)
+    launch_unelevated(&manager, &args, data)
 }
 
 unsafe extern "system" fn window_proc(

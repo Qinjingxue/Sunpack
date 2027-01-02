@@ -6,6 +6,7 @@ from contextlib import nullcontext
 import pytest
 
 from tests.helpers.marker_utils import open_shared_file
+from tests.helpers.package import wait_for
 
 
 @pytest.mark.parametrize("name", ["blacklist", "whitelist"])
@@ -259,6 +260,38 @@ def test_saved_output_mapping_and_cli_override(package, tmp_path, mapping):
     if mapping == "cli":
         assert not saved.exists()
         assert not (override / "set").exists()
+
+
+def test_resident_config_ignores_request_files_and_reloads_the_fixed_path(package, tmp_path):
+    request = tmp_path / "request"
+    request.mkdir()
+    simple = package.data / "sunpack_config.json"
+    advanced = package.launcher.parents[1] / "sunpack_advanced_config.json"
+    advanced.unlink()  # The fixture may have hard-linked the shipped defaults.
+    simple.write_text("{}", encoding="utf-8")
+    for name in (simple.name, advanced.name):
+        (request / name).write_text('{"cli":{"language":"en"}}', encoding="utf-8")
+
+    # Ordinary requests exercise the notification cache. Explicit inspection
+    # would force a read and conceal a lost subscription.
+    def status(cwd):
+        result = package.run("watch", "status", cwd=cwd)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    assert "监控服务已停止" in status(request)
+    owner = package.runtime_owner()
+    advanced.write_text('{"cli":{"language":"ja"}}', encoding="utf-8")
+    wait_for(lambda: "監視サービスは停止しています" in status(tmp_path), "advanced config created")
+    advanced.unlink()
+    wait_for(lambda: "监控服务已停止" in status(request), "advanced config removed")
+    advanced.write_text('{"cli":{"language":"en"}}', encoding="utf-8")
+    wait_for(lambda: "Watch service is stopped" in status(tmp_path), "advanced config recreated")
+    assert package.runtime_owner() == owner
+
+    advanced.unlink()
+    simple.unlink()
+    assert package.json("config", "show", cwd=request, code=2)["errors"]
 
 
 def test_relative_override_file_uses_service_cwd_not_request_cwd(package, tmp_path):

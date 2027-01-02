@@ -715,7 +715,7 @@ fn idle_toast_start_stop_does_not_require_a_native_presenter() {
     let engine = Arc::new(crate::pipeline::Engine::new(directory.0.join("unused-worker.exe")));
     for _ in 0..3 {
         let reported = Arc::clone(&errors);
-        let host = Toast::start(&directory.0, Arc::clone(&engine), directory.0.join("failures"), 7,
+        let host = Toast::start(Arc::clone(&engine), directory.0.join("failures"), 7,
             move |_, _| { reported.fetch_add(1, Ordering::Relaxed); }).unwrap();
         drop(host);
     }

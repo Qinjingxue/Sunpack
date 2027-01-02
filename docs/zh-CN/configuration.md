@@ -2,9 +2,9 @@
 
 **简体中文** | [English](../configuration.md) | [繁體中文](../zh-TW/configuration.md) | [日本語](../ja/configuration.md) | [한국어](../ko/configuration.md)
 
-日常设置请修改 `sunpack_config.json`。开发构建使用项目根目录中的文件；安装版使用 `%ProgramData%\SunPack\sunpack_config.json`。`sunpack_advanced_config.json` 提供其余默认值。
+日常设置请修改 `sunpack_config.json`。安装版从 `%ProgramData%\SunPack` 读取此文件，从安装目录读取 `sunpack_advanced_config.json`。开发版从项目根目录读取这两个文件。CLI 和 Watch 共用一套配置。即使配置文件缺失，也不会从命令的工作目录查找同名文件。
 
-普通配置的同名值优先于高级配置；`SUNPACK_CONFIG_OVERRIDES` 仍是最后一层显式覆盖。对象按字段合并，`filesystem.scan_filters` 按 `name` 合并，其余数组整体覆盖。Watch 会自动重新加载配置变更。
+普通配置的同名值优先于高级配置，最后应用 `SUNPACK_CONFIG_OVERRIDES` 指定的显式覆盖。对象按字段合并，`filesystem.scan_filters` 按 `name` 合并，其余数组整体覆盖。常驻 CLI 和 Watch 会自动重新加载配置变更。
 
 修改后校验并查看最终配置：
 

@@ -1,18 +1,6 @@
 use super::*;
 
 #[test]
-fn observed_config_candidates_stop_at_selected_priority() {
-    let roots = [PathBuf::from(r"C:\application"), PathBuf::from(r"C:\request")];
-    let application = roots[0].join(ADVANCED);
-    let request = roots[1].join(ADVANCED);
-    assert_eq!(source_candidates(&roots, ADVANCED, Some(&application)), [application.clone()]);
-    // Missing sources and a lower-priority selection retain the higher
-    // candidate so its later creation can take precedence.
-    assert_eq!(source_candidates(&roots, ADVANCED, None), [application.clone(), request.clone()]);
-    assert_eq!(source_candidates(&roots, ADVANCED, Some(&request)), [application, request]);
-}
-
-#[test]
 fn filter_validation_errors_match_public_main_messages() {
     let cases = [
         (serde_json::json!({"name":"mtime_range","start_utc":"2026-02-30T00:00Z"}), "Invalid UTC minute (expected YYYY-MM-DDTHH:mmZ)"),

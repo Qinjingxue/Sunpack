@@ -3,10 +3,9 @@ use crate::io::reader::{capture_file_generation, PhysicalFileGeneration};
 use crate::scan::path_filter::{PathRule as CompiledPathRule, RuleEntry};
 use serde_json::{Map, Value};
 use std::{
-    collections::VecDeque,
     env, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, LazyLock, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -14,7 +13,6 @@ const SIMPLE: &str = "sunpack_config.json";
 const ADVANCED: &str = "sunpack_advanced_config.json";
 const OVERRIDES: &str = "SUNPACK_CONFIG_OVERRIDES";
 const DEFAULTS: &str = include_str!("../../../../sunpack_advanced_config.json");
-pub(crate) const CONFIG_CACHE_LIMIT: usize = 64;
 
 #[derive(Clone, PartialEq)]
 pub struct Config {
@@ -209,36 +207,74 @@ pub struct WorkerConfig {
     pub space_status_report_interval_ms: Option<u64>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ConfigSources {
-    pub simple: Option<PathBuf>,
-    pub advanced: Option<PathBuf>,
-    pub override_file: Option<PathBuf>,
-    inline_override: Option<Box<str>>,
+enum Override {
+    File(PathBuf),
+    Inline(Box<str>),
 }
 
-impl ConfigSources {
-    fn stamp(&self) -> io::Result<[Option<PhysicalFileGeneration>; 3]> {
-        let stamp = |path: Option<&Path>| path.map(capture_file_generation).transpose();
-        Ok([
-            stamp(self.advanced.as_deref())?,
-            stamp(self.simple.as_deref())?,
-            stamp(self.override_file.as_deref())?,
-        ])
+// Resolve the process's configuration once, including missing files. An edit
+// changes the current snapshot, never the set of directories we search.
+#[derive(Default)]
+pub(crate) struct ConfigSource {
+    simple: Option<PathBuf>,
+    advanced: Option<PathBuf>,
+    overrides: Option<Override>,
+    current: Mutex<Option<Arc<Generation>>>,
+    revision: AtomicU64,
+}
+
+pub(crate) static SOURCE: LazyLock<ConfigSource> = LazyLock::new(|| {
+    let overrides = env::var(OVERRIDES).ok().and_then(|text| {
+        let text = text.trim();
+        if text.is_empty() { return None; }
+        if !text.starts_with(['{', '[']) {
+            if let Ok(path) = std::path::absolute(text) {
+                return Some(Override::File(path));
+            }
+        }
+        Some(Override::Inline(text.into()))
+    });
+    ConfigSource {
+        simple: resources::writable_data_dir().ok().map(|root| root.join(SIMPLE)),
+        advanced: resources::application_root().ok().map(|root| root.join(ADVANCED)),
+        overrides,
+        ..Default::default()
+    }
+});
+
+impl ConfigSource {
+    fn override_file(&self) -> Option<&Path> {
+        match &self.overrides {
+            Some(Override::File(path)) => Some(path),
+            _ => None,
+        }
     }
 
-    pub(crate) fn primary(&self) -> &Path {
-        self.simple
-            .as_deref()
-            .or(self.advanced.as_deref())
-            .expect("valid configuration has a source")
+    pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.advanced.as_deref().into_iter().chain(self.simple.as_deref()).chain(self.override_file())
+    }
+
+    fn stamp(&self) -> io::Result<[Option<PhysicalFileGeneration>; 3]> {
+        Ok([
+            optional_file(self.advanced.as_deref(), capture_file_generation)?,
+            optional_file(self.simple.as_deref(), capture_file_generation)?,
+            self.override_file().map(capture_file_generation).transpose()?,
+        ])
+    }
+}
+
+fn optional_file<T>(path: Option<&Path>, read: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<Option<T>> {
+    let Some(path) = path else { return Ok(None); };
+    match read(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
     }
 }
 
 #[derive(Clone)]
-pub struct Snapshot {
-    pub config: Arc<Config>,
-    pub sources: ConfigSources,
+pub(crate) struct Snapshot {
+    pub(crate) config: Arc<Config>,
+    pub(crate) has_simple: bool,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -281,83 +317,8 @@ impl Default for IdlePolicy {
     }
 }
 
-// Include absent candidates: a deletion must not unsubscribe its recreation,
-// and a new higher-priority config must supersede the current source.
-fn source_candidates(roots: &[PathBuf], name: &str, selected: Option<&Path>) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for root in roots {
-        let path = root.join(name);
-        let selected = selected == Some(path.as_path());
-        paths.push(path);
-        if selected { break; }
-    }
-    paths
-}
-
-pub(crate) fn watch_paths(cwd: &Path, sources: &ConfigSources) -> Vec<PathBuf> {
-    let roots = resources::resource_roots(cwd);
-    // Lower-priority request directories cannot change the selected source.
-    // Keep the selected file and absent higher-priority candidates so deletion,
-    // recreation and a newly overriding configuration still wake readers.
-    let mut paths = source_candidates(&roots, ADVANCED, sources.advanced.as_deref());
-    if resources::package_root().is_some() {
-        if let Ok(root) = resources::program_data_dir() {
-            paths.push(root.join(SIMPLE));
-        }
-    } else {
-        paths.extend(source_candidates(&roots, SIMPLE, sources.simple.as_deref()));
-    }
-    paths.extend(sources.simple.iter().cloned());
-    paths.extend(sources.advanced.iter().cloned());
-    paths.extend(sources.override_file.iter().cloned());
-    paths.sort_unstable();
-    paths.dedup();
-    paths
-}
-
-pub(crate) fn resolve_sources(cwd: &Path) -> ConfigSources {
-    let roots = resources::resource_roots(cwd);
-    let search = |name| {
-        roots
-            .iter()
-            .map(|root| root.join(name))
-            .find(|path| path.exists())
-    };
-    let simple = if resources::package_root().is_some() {
-        resources::program_data_dir()
-            .ok()
-            .map(|root| root.join(SIMPLE))
-            .filter(|path| path.exists())
-    } else {
-        search(SIMPLE)
-    };
-    let mut sources = ConfigSources {
-        simple,
-        advanced: search(ADVANCED),
-        override_file: None,
-        inline_override: None,
-    };
-    let mut inline = env::var(OVERRIDES)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty());
-    if let Some(path) = inline
-        .as_deref()
-        .and_then(|value| std::path::absolute(value).ok())
-        .filter(|path| path.is_file())
-    {
-        sources.override_file = Some(path);
-        inline = None;
-    }
-    sources.inline_override = inline.map(String::into_boxed_str);
-    sources
-}
-
-pub(crate) fn editable_path(cwd: &Path) -> io::Result<PathBuf> {
-    let path = match resolve_sources(cwd).simple {
-        Some(path) => path,
-        None => resources::writable_data_dir(cwd)?.join(SIMPLE),
-    };
+pub(crate) fn editable_path() -> io::Result<PathBuf> {
+    let path = resources::writable_data_dir()?.join(SIMPLE);
     resources::ensure_editable_file(&path, include_str!("../../../../sunpack_config.json"))?;
     Ok(path)
 }
@@ -466,27 +427,26 @@ fn merge(base: &mut Value, layer: Value, scope: MergeScope) {
     }
 }
 
-impl ConfigSources {
-    fn load(&self, cwd: &Path) -> io::Result<Value> {
-        if self.simple.is_none() && self.advanced.is_none() {
-            return Err(io::Error::new(
+impl ConfigSource {
+    fn load(&self) -> io::Result<(Value, bool)> {
+        let advanced = optional_file(self.advanced.as_deref(), parse_config_file)?;
+        let simple = optional_file(self.simple.as_deref(), parse_config_file)?;
+        let has_simple = simple.is_some();
+        let mut value = match (advanced, simple) {
+            (Some(mut base), Some(user)) => {
+                merge(&mut base, user, MergeScope::Root);
+                base
+            }
+            (Some(value), None) | (None, Some(value)) => value,
+            (None, None) => return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("Missing required {SIMPLE} or {ADVANCED}. Searched: {}",
-                    watch_paths(cwd, self).iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")),
-            ));
-        }
-        let mut value = self
-            .advanced
-            .as_deref()
-            .map(parse_config_file)
-            .transpose()?
-            .unwrap_or_else(|| Value::Object(Map::new()));
-        if let Some(path) = self.simple.as_deref() {
-            merge(&mut value, parse_config_file(path)?, MergeScope::Root);
-        }
-        let overrides = match (self.override_file.as_deref(), self.inline_override.as_deref()) {
-            (Some(path), _) => Some(parse_file_json(path)?),
-            (None, Some(text)) => {
+                    self.paths().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ")),
+            )),
+        };
+        let overrides = match &self.overrides {
+            Some(Override::File(path)) => Some(parse_file_json(path)?),
+            Some(Override::Inline(text)) => {
                 let layer = serde_json::from_str::<Value>(text).map_err(|error| invalid(if text.starts_with(['{', '[']) {
                     format!("{OVERRIDES} contains invalid JSON: {error}")
                 } else {
@@ -494,7 +454,7 @@ impl ConfigSources {
                 }))?;
                 Some(layer)
             }
-            (None, None) => None,
+            None => None,
         };
         if let Some(layer) = overrides {
             let object = layer.as_object()
@@ -506,7 +466,7 @@ impl ConfigSources {
             }
             merge(&mut value, layer, MergeScope::Root);
         }
-        Ok(value)
+        Ok((value, has_simple))
     }
 }
 
@@ -527,13 +487,8 @@ impl Generation {
     }
 }
 
-static SOURCE_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-pub(crate) fn invalidate_sources() {
-    SOURCE_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-}
-
-pub(crate) struct ConfigRead {
+pub(crate) struct ConfigRead<'a> {
+    source: &'a ConfigSource,
     observed: io::Result<Arc<Generation>>,
     language: Language,
     raw: Option<Value>,
@@ -551,14 +506,13 @@ impl Inspection {
     }
 }
 
-fn inspection_path(sources: &ConfigSources) -> PathBuf {
-    let path = sources.primary();
+fn inspection_path(path: &Path) -> PathBuf {
     std::fs::canonicalize(path)
         .map(|path| crate::path_keys::normalize_windows_extended_prefix(path.to_string_lossy().into_owned()).into())
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-impl ConfigRead {
+impl ConfigRead<'_> {
     pub(crate) fn language(&self) -> Language {
         self.language
     }
@@ -574,16 +528,13 @@ impl ConfigRead {
     pub(crate) fn into_inspection(self) -> io::Result<Inspection> {
         let current = self.observed?;
         current.check_reload()?;
+        let primary = if current.snapshot.has_simple { &self.source.simple } else { &self.source.advanced };
         Ok(Inspection {
-            path: inspection_path(&current.snapshot.sources),
+            path: inspection_path(primary.as_deref().expect("loaded configuration has a source")),
             raw: self.raw,
             current,
         })
     }
-}
-
-pub(crate) fn generation(cwd: &Path) -> ConfigRead {
-    read_generation(cwd, resolve_sources(cwd), ReadMode::CheckStamp)
 }
 
 #[derive(Clone, Copy)]
@@ -594,114 +545,72 @@ pub(crate) enum ReadMode {
     Inspect,
 }
 
-static CACHE: Mutex<VecDeque<Arc<Generation>>> = Mutex::new(VecDeque::new());
+impl ConfigSource {
+    pub(crate) fn invalidate(&self) {
+        self.revision.fetch_add(1, Ordering::Release);
+    }
 
-pub(crate) fn release_idle_filters() {
-    // Keep the most recent source hot and retain earlier settings for malformed
-    // edits. Only detach compiled matchers whose configuration is no longer in use.
-    let mut retired = Vec::new();
-    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-    for generation in cache.iter_mut().skip(1).filter_map(Arc::get_mut) {
-        let Some(config) = Arc::get_mut(&mut generation.snapshot.config) else { continue; };
-        let Some(filters) = Arc::get_mut(&mut config.filesystem.scan_filters) else { continue; };
-        for filter in filters {
-            if let ScanFilterKind::Blacklist(rule) | ScanFilterKind::Whitelist(rule) = &mut filter.kind {
-                if let Some(compiled) = Arc::get_mut(&mut rule.inner).and_then(|inner| inner.compiled.take()) {
-                    retired.push(compiled);
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn read(&self, mode: ReadMode) -> ConfigRead<'_> {
+        let revision = self.revision();
+        let previous = self.current.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let observed = matches!(mode, ReadMode::Observe);
+        let stamp = if observed { None } else { self.stamp().ok() };
+        match previous {
+            Some(hit) if !matches!(mode, ReadMode::Refresh | ReadMode::Inspect)
+                && hit.revision == revision && (observed || stamp.is_some() && hit.stamp == stamp) =>
+            {
+                return ConfigRead { source: self, language: hit.language, observed: Ok(hit), raw: None };
+            }
+            _ => {}
+        }
+
+        let mut language = default_language();
+        let mut inspection = None;
+        let read = self.load().and_then(|(raw, has_simple)| {
+            language = raw_language(&raw);
+            let parsed = Config::parse(&raw)?;
+            // A no-op reload must keep the compiled rules shared with Watch.
+            let config = match &previous {
+                Some(hit) if *hit.snapshot.config == parsed => Arc::clone(&hit.snapshot.config),
+                _ => Arc::new(parsed),
+            };
+            if matches!(mode, ReadMode::Inspect) {
+                inspection = Some(raw);
+            }
+            Ok(Snapshot { config, has_simple })
+        });
+        let result = (|| {
+            let (snapshot, stamp, reload_error) = match read {
+                Ok(snapshot) => (snapshot, stamp, None),
+                Err(error) if matches!(mode, ReadMode::Observe | ReadMode::CheckStamp) => {
+                    let Some(previous) = previous.as_ref() else { return Err(error); };
+                    (previous.snapshot.clone(), None, Some(Arc::new(error)))
+                }
+                Err(error) => return Err(error),
+            };
+            let current = Arc::new(Generation { stamp, snapshot, revision, language, reload_error });
+            // Failed stamp checks must retry. A live observer will invalidate
+            // the fallback when the editor publishes another change.
+            if current.reload_error.is_none() || observed {
+                let mut cache = self.current.lock().unwrap_or_else(|e| e.into_inner());
+                // Parsing and file IO run outside the lock. Never overwrite a
+                // newer snapshot published by a concurrent CLI or Watch read.
+                if cache.as_ref().map(Arc::as_ptr) == previous.as_ref().map(Arc::as_ptr) {
+                    *cache = Some(Arc::clone(&current));
                 }
             }
-        }
+            Ok(current)
+        })();
+        ConfigRead { source: self, observed: result, language, raw: inspection }
     }
-    drop(cache);
-    drop(retired);
 }
 
-pub(crate) fn read_generation(cwd: &Path, sources: ConfigSources, mode: ReadMode) -> ConfigRead {
-    let revision = SOURCE_REVISION.load(std::sync::atomic::Ordering::Acquire);
-    let previous = {
-        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        cache
-            .iter()
-            .position(|entry| entry.snapshot.sources == sources)
-            .and_then(|index| cache.remove(index))
-            .inspect(|entry| cache.push_front(Arc::clone(entry)))
-    };
-    let refresh = matches!(mode, ReadMode::Refresh | ReadMode::Inspect)
-        || previous.as_ref().is_some_and(|hit| hit.revision != revision);
-    if let Some(hit) = previous.as_ref().filter(|_| matches!(mode, ReadMode::Observe) && !refresh) {
-        return ConfigRead {
-            observed: Ok(Arc::clone(hit)),
-            language: hit.language,
-            raw: None,
-        };
-    }
-    let stamp = if matches!(mode, ReadMode::Observe) { None } else { sources.stamp().ok() };
-    if let Some(hit) = previous
-        .as_ref()
-        .filter(|hit| !refresh && stamp.is_some() && hit.stamp == stamp)
-    {
-        return ConfigRead {
-            observed: Ok(Arc::clone(hit)),
-            language: hit.language,
-            raw: None,
-        };
-    }
-    let mut language = default_language();
-    let mut inspection = None;
-    let read = (|| {
-        let raw = sources.load(cwd)?;
-        language = raw_language(&raw);
-        let config = Config::parse(&raw)?;
-        if matches!(mode, ReadMode::Inspect) {
-            inspection = Some(raw);
-        }
-        Ok::<_, io::Error>(config)
-    })();
-    let observed = (|| {
-        let (snapshot, stamp, reload_error) = match read {
-            Ok(config) => (Snapshot { config: Arc::new(config), sources }, stamp, None),
-            Err(error) if matches!(mode, ReadMode::Observe | ReadMode::CheckStamp) => {
-                let Some(previous) = previous.as_ref() else { return Err(error); };
-                (Snapshot { config: Arc::clone(&previous.snapshot.config), sources }, None, Some(Arc::new(error)))
-            }
-            Err(error) => return Err(error),
-        };
-        let current = Arc::new(Generation { stamp, snapshot, revision, language, reload_error });
-        // A stamp-based reader can recheck an unavailable source on its next
-        // request. Event-observed requests consume this revision even on error.
-        if current.reload_error.is_some() && !matches!(mode, ReadMode::Observe) {
-            return Ok(current);
-        }
-        let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-        let index = cache
-            .iter()
-            .position(|entry| entry.snapshot.sources == current.snapshot.sources);
-        if let Some(hit) = index.map(|index| &cache[index]) {
-            if !refresh && current.stamp.is_some() && hit.stamp == current.stamp
-                && hit.revision == revision {
-                return Ok(Arc::clone(hit));
-            }
-            if !previous
-                .as_ref()
-                .is_some_and(|previous| Arc::ptr_eq(previous, hit))
-            {
-                // A later request already published a different generation.
-                return Ok(current);
-            }
-            cache.remove(index.unwrap());
-        } else if previous.is_some() {
-            // This source was evicted while it was being read.
-            return Ok(current);
-        }
-        cache.push_front(Arc::clone(&current));
-        cache.truncate(CONFIG_CACHE_LIMIT);
-        Ok(current)
-    })();
-    ConfigRead { observed, language, raw: inspection }
-}
-
-pub fn load_language(cwd: &Path) -> Language {
-    resolve_sources(cwd).load(cwd).map_or_else(|_| default_language(), |raw| raw_language(&raw))
+pub fn load_language() -> Language {
+    SOURCE.load().map_or_else(|_| default_language(), |(raw, _)| raw_language(&raw))
 }
 
 fn raw_language(raw: &Value) -> Language {
@@ -715,24 +624,24 @@ fn default_language() -> Language {
     Language::parse(defaults()["cli"]["language"].as_str().expect("valid built-in language"))
 }
 
-pub fn load_snapshot(cwd: &Path) -> io::Result<Snapshot> {
-    snapshot(generation(cwd))
+pub fn load_snapshot() -> io::Result<Snapshot> {
+    snapshot(SOURCE.read(ReadMode::CheckStamp))
 }
 
-pub(crate) fn reload_snapshot(cwd: &Path) -> io::Result<Snapshot> {
+pub(crate) fn reload_snapshot() -> io::Result<Snapshot> {
     // File notifications are authoritative even on filesystems whose metadata
     // cannot distinguish two same-size writes within one timestamp tick.
-    snapshot(read_generation(cwd, resolve_sources(cwd), ReadMode::Refresh))
+    snapshot(SOURCE.read(ReadMode::Refresh))
 }
 
-fn snapshot(read: ConfigRead) -> io::Result<Snapshot> {
+fn snapshot(read: ConfigRead<'_>) -> io::Result<Snapshot> {
     let generation = read.observed?;
     generation.check_reload()?;
     Ok(generation.snapshot.clone())
 }
 
-pub fn load(cwd: &Path) -> io::Result<Arc<Config>> {
-    generation(cwd).normalized(false)
+pub fn load() -> io::Result<Arc<Config>> {
+    SOURCE.read(ReadMode::CheckStamp).normalized(false)
 }
 
 fn field<'a>(value: &'a Value, path: &[&str]) -> &'a Value {

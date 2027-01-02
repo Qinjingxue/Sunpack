@@ -6,10 +6,12 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-pub fn program_data_dir() -> io::Result<PathBuf> {
-    env::var_os("PROGRAMDATA")
+pub fn program_data_dir() -> io::Result<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| env::var_os("PROGRAMDATA")
         .filter(|path| !path.is_empty())
-        .map(|path| PathBuf::from(path).join("SunPack"))
+        .map(|path| PathBuf::from(path).join("SunPack")))
+        .as_deref()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "PROGRAMDATA is not defined"))
 }
 
@@ -25,31 +27,30 @@ pub(crate) fn package_root() -> Option<&'static Path> {
     .as_deref()
 }
 
-fn development_root(cwd: &Path) -> Option<PathBuf> {
-    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-    ROOT.get_or_init(|| env::current_exe().ok().as_deref().and_then(checkout_root))
-        .clone()
-        .or_else(|| checkout_root(cwd))
+// Request directories resolve user arguments only. Configuration and tools
+// belong to the running executable even when a client invokes it elsewhere.
+pub(crate) fn application_root() -> io::Result<&'static Path> {
+    static CHECKOUT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    package_root().or_else(|| CHECKOUT.get_or_init(||
+        env::current_exe().ok().as_deref().and_then(checkout_root)
+    ).as_deref()).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SunPack application root was not found"))
 }
 
 fn checkout_root(path: &Path) -> Option<PathBuf> {
-    // Match main's module-root-first policy: the invoking directory may itself
-    // be a different checkout, but must not replace the running application's root.
     path.ancestors()
         .find(|root| root.join("sunpack/Cargo.toml").is_file())
         .map(Path::to_path_buf)
 }
 
 /// Resolve the native CLI entry point without mistaking a source build for a package.
-pub(crate) fn launcher_path(cwd: &Path) -> io::Result<PathBuf> {
+pub(crate) fn launcher_path() -> io::Result<PathBuf> {
     let exe = env::current_exe()?;
     let path = if let Some(root) = package_root() {
         let installed = root.join("bin/sunpack.exe");
         if installed.is_file() { installed } else { root.join("sunpack.exe") }
     } else {
-        let root = development_root(cwd)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SunPack application root was not found"))?;
-        development_launcher(&root, &exe)?
+        let root = application_root()?;
+        development_launcher(root, &exe)?
     };
     if !path.is_file() {
         return Err(io::Error::new(io::ErrorKind::NotFound,
@@ -73,22 +74,8 @@ fn development_artifact(root: &Path, exe: &Path, component: &str, name: &str) ->
     Ok(root.join(format!(".cache/native/{arch}/{profile}/{component}/Release/{name}")))
 }
 
-pub(crate) fn resource_roots(cwd: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::with_capacity(2);
-    if let Some(root) = package_root().map(Path::to_path_buf).or_else(|| development_root(cwd)) {
-        roots.push(root);
-    }
-    if roots.first().is_none_or(|root| root != cwd) {
-        roots.push(cwd.to_path_buf());
-    }
-    roots
-}
-
-pub fn writable_data_dir(cwd: &Path) -> io::Result<PathBuf> {
-    match package_root() {
-        Some(_) => program_data_dir(),
-        None => Ok(development_root(cwd).unwrap_or_else(|| cwd.to_path_buf())),
-    }
+pub fn writable_data_dir() -> io::Result<&'static Path> {
+    if package_root().is_some() { program_data_dir() } else { application_root() }
 }
 
 pub(crate) const EDITABLE_FILE_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
@@ -142,13 +129,12 @@ pub(crate) fn publish_editable_file(
     result
 }
 
-fn tool_path(cwd: &Path, component: &str, name: &str) -> io::Result<PathBuf> {
+fn tool_path(component: &str, name: &str) -> io::Result<PathBuf> {
     let path = if let Some(root) = package_root() {
         root.join("tools").join(name)
     } else {
-        let root = development_root(cwd)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "SunPack application root was not found"))?;
-        development_artifact(&root, &env::current_exe()?, component, name)?
+        let root = application_root()?;
+        development_artifact(root, &env::current_exe()?, component, name)?
     };
     if path.is_file() {
         return Ok(path);
@@ -159,12 +145,12 @@ fn tool_path(cwd: &Path, component: &str, name: &str) -> io::Result<PathBuf> {
     ))
 }
 
-pub fn worker_path(cwd: &Path) -> io::Result<PathBuf> {
-    tool_path(cwd, "sevenzip_bridge", "sunpack_sevenzip_worker.exe")
+pub fn worker_path() -> io::Result<PathBuf> {
+    tool_path("sevenzip_bridge", "sunpack_sevenzip_worker.exe")
 }
 
-pub fn toast_library_path(cwd: &Path) -> io::Result<PathBuf> {
-    tool_path(cwd, "toast_host", "sunpack_toast.dll")
+pub fn toast_library_path() -> io::Result<PathBuf> {
+    tool_path("toast_host", "sunpack_toast.dll")
 }
 
 pub(crate) struct FileMutex(*mut std::ffi::c_void);

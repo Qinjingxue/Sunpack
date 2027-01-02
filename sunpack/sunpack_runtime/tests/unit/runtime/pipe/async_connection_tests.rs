@@ -125,7 +125,7 @@ fn internal_toast_request_waits_for_the_next_pipe_instance() {
 
     let server = server();
     let cwd = std::env::current_dir().unwrap();
-    let path = state_path(&cwd, &identity).unwrap();
+    let path = state_path(&identity).unwrap();
     let state = StateFile::acquire(path.clone()).unwrap();
     state.publish(&name, &server.token, &server.build_id, "test").unwrap();
     let (busy, blocked) = mpsc::channel();

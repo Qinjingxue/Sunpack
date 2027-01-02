@@ -2,9 +2,9 @@
 
 [简体中文](zh-CN/configuration.md) | **English** | [繁體中文](zh-TW/configuration.md) | [日本語](ja/configuration.md) | [한국어](ko/configuration.md)
 
-Edit `sunpack_config.json` to change everyday settings. For a development build, use the file in the project root. For an installed copy, use `%ProgramData%\SunPack\sunpack_config.json`. `sunpack_advanced_config.json` supplies the remaining defaults.
+Edit `sunpack_config.json` for everyday settings. Installed copies read this file from `%ProgramData%\SunPack` and `sunpack_advanced_config.json` from the installation directory. Development builds read both files from the project root. CLI and Watch use the same settings regardless of the working directory, even if a file is missing.
 
-Ordinary configuration values take precedence over the same fields in the advanced file; `SUNPACK_CONFIG_OVERRIDES` remains the final explicit override layer. Objects are merged by field, and `filesystem.scan_filters` entries are merged by `name`. Other arrays are replaced as a whole. Watch reloads configuration changes automatically.
+Settings in `sunpack_config.json` take precedence over the advanced defaults. `SUNPACK_CONFIG_OVERRIDES` is applied last. Objects are merged by field, and `filesystem.scan_filters` entries are merged by `name`. Other arrays are replaced as a whole. The resident CLI and Watch reload changes automatically.
 
 Check your changes and view the resulting configuration:
 

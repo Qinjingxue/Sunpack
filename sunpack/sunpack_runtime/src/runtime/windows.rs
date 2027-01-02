@@ -352,13 +352,13 @@ type LibraryHandle = windows_sys::Win32::Foundation::HMODULE;
 pub(super) struct ToastLibrary(LibraryHandle);
 
 impl ToastLibrary {
-    pub(super) fn load(cwd: &Path) -> io::Result<Self> {
+    pub(super) fn load() -> io::Result<Self> {
         // WinRT retains final notifications after a presenter exits.
         // Match main's single process-lifetime DLL reference.
         static MODULE: Mutex<Option<usize>> = Mutex::new(None);
         let mut module = MODULE.lock().unwrap();
         if let Some(raw) = *module { return Ok(Self(raw as LibraryHandle)); }
-        let path = wide(resources::toast_library_path(cwd)?.as_os_str());
+        let path = wide(resources::toast_library_path()?.as_os_str());
         let raw = unsafe {
             LoadLibraryExW(
                 path.as_ptr(),
@@ -432,7 +432,7 @@ fn hresult(value: i32) -> io::Result<()> {
 }
 
 pub(super) fn activate_toast(cwd: &Path, identity: &str) -> io::Result<i32> {
-    let library = ToastLibrary::load(cwd)?;
+    let library = ToastLibrary::load()?;
     let activate: unsafe extern "C" fn() -> i32 =
         unsafe { std::mem::transmute(library.procedure(b"sunpack_toast_activate\0")?) };
     let cancel_batch: unsafe extern "C" fn(*mut u16, u32) -> i32 =
@@ -450,7 +450,7 @@ pub(super) fn activate_toast(cwd: &Path, identity: &str) -> io::Result<i32> {
     let id = String::from_utf16_lossy(&batch[..len]);
     let result = pipe::submit_existing(cwd, identity, &["--cancel-watch-batch".into(), id.clone()], false);
     if !matches!(result, Ok(Some(0))) {
-        let language = crate::core::config::load_language(cwd);
+        let language = crate::core::config::load_language();
         let presenter = library.presenter()?;
         presenter.show(&super::toast::Snapshot::stop_failed(&id, language).encode()?, 1)?;
     }
@@ -543,7 +543,7 @@ pub(super) fn startup_command() -> io::Result<String> {
 
 pub(super) fn launch_watch_request(cwd: &Path, args: &[String]) -> io::Result<i32> {
     use std::os::windows::process::CommandExt;
-    let launcher = crate::core::resources::launcher_path(cwd)?;
+    let launcher = crate::core::resources::launcher_path()?;
     let status = std::process::Command::new(launcher)
         .current_dir(cwd)
         .args(args)

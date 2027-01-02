@@ -1559,13 +1559,11 @@ pub(super) struct Toast {
 
 impl Toast {
     pub(super) fn start(
-        cwd: &Path,
         engine: Arc<crate::pipeline::Engine>,
         report_directory: PathBuf,
         retention: u64,
         report_error: impl Fn(&'static str, &io::Error) + Send + 'static,
     ) -> io::Result<Self> {
-        let cwd = cwd.to_owned();
         let reports = Arc::new(Reports {
             cancellation: Cancellation::new(),
             directory: report_directory,
@@ -1669,7 +1667,7 @@ impl Toast {
                         sequence = sequence.wrapping_add(1);
                         available = show_snapshot(
                             &mut presenter,
-                            || ToastLibrary::load(&cwd)?.presenter(),
+                            || ToastLibrary::load()?.presenter(),
                             |presenter| presenter.show(&payload, sequence),
                             &mut |event, error| failure = Some((event, error)),
                         );
