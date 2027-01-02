@@ -87,6 +87,9 @@ void check_theme(Application& app,int choice,bool light) {
     gui_test::same_color(root->bgColorFn?root->bgColorFn():root->bgColor,background);
     if(IsWindowVisible(window->Handle())) {
         gui_test::clear_color(*window,background);
+        auto* card=root->FindById("themeSetting");
+        assert(card && card->css.hasBorderColor && card->css.borderWidth==1);
+        gui_test::same_color(card->css.borderColor,theme::Current().cardBorder);
         auto* selector=dynamic_cast<ui::ComboBoxWidget*>(root->FindById("themeSelector"));
         assert(selector && selector->SelectedIndex()==choice);
     }

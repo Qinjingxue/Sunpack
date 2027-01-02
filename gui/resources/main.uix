@@ -977,12 +977,15 @@ export default {
   .search-field { placeholder-color:var(--fg-2); }
   .task-filters { flex-wrap:wrap; }
   .task-filters input { min-width:180px; }
-  .card { padding:16px 20px; gap:10px; border:1px solid var(--card-border); border-radius:8px; }
+  .card, .setting-card, .task, .history-entry, .root-header { border:1px solid var(--card-border); border-radius:8px; }
+  .light .card, .card.light, .setting-card.light, .task.light, .history-entry.light, .light .root-header { background:var(--card-bg); }
+  .dark .card, .card.dark, .setting-card.dark, .task.dark, .history-entry.dark, .dark .root-header { background:#2b2b2b; }
+  .card { padding:16px 20px; gap:10px; }
   .settings-row { flex-direction:row; align-items:center; gap:16px; }
   .setting-copy { flex:1; gap:4px; justify-content:center; }
   .setting-copy > label { width:100%; flex-shrink:0; }
   .setting-title { font-size:14px; }
-  .task { padding:10px 14px; gap:4px; border:1px solid var(--card-border); border-radius:8px; }
+  .task { padding:10px 14px; gap:4px; }
   .taskname { flex-shrink:1; background:#00000001; padding:0px; min-height:24px; border:0px; color:var(--fg); font-size:14px; font-weight:600; text-align:left; }
   .light .taskname:hover { color:#0067c0; }
   .dark .taskname:hover { color:#60cdff; }
@@ -1010,8 +1013,6 @@ export default {
   .dark .status-info { color:#75b6e7; background:#243b50; }
   .time { color:var(--fg-2); font-size:12px; }
   .error { color:#d15b48; font-size:12px; width:100%; flex-shrink:0; }
-  .light .card, .task.light, .card.light { background:var(--card-bg); border:1px solid var(--card-border); }
-  .dark .card, .task.dark, .card.dark { background:#2b2b2b; border:1px solid #303030; }
   /* Actions keep their intrinsic text width even when a scrollbar appears.
      Flexible text/inputs yield space; action rows wrap instead of shrinking. */
   button { padding:6px 12px; border-radius:4px; min-height:32px; flex-shrink:0; cursor:pointer; }
@@ -1045,9 +1046,6 @@ export default {
   .range-pick { width:72px; padding:6px 8px; }
   .setting-control input, .setting-control textarea { width:100%; }
   .toggle-host { height:26px; align-items:flex-end; }
-  .setting-card { padding:16px 20px; gap:10px; border:1px solid var(--card-border); border-radius:8px; }
-  .setting-card.light { background:var(--card-bg); border:1px solid var(--card-border); }
-  .setting-card.dark { background:#2b2b2b; border:1px solid #303030; }
   .setting-card { gap:0px; padding:0px 20px; }
   .block-fields { gap:0px; }
   .setting-item { gap:0px; }
@@ -1068,9 +1066,7 @@ export default {
   .view-method { width:100%; }
   .tag-setting .setting-copy .view-depth { width:auto; flex:1; min-width:0px; }
   .tag-region { height:112px; min-width:0px; padding:6px 18px 6px 6px; border:1px solid var(--card-border); border-radius:6px; }
-  .history-entry { gap:0px; padding:0px 12px; border:1px solid var(--card-border); border-radius:8px; }
-  .history-entry.light, .light .root-header { background:var(--card-bg); }
-  .history-entry.dark, .dark .root-header { background:#2b2b2b; }
+  .history-entry { gap:0px; padding:0px 12px; }
   .history-entry > .action-row { padding-bottom:10px; }
   .record-switch { width:48px; flex-shrink:0; }
   .password-table-row { flex-direction:row; align-items:center; gap:12px; }
@@ -1096,7 +1092,7 @@ export default {
   .history-text { width:100%; white-space:pre-wrap; }
   .root-table { flex:1; gap:6px; }
   .root-columns { flex-direction:row; align-items:center; gap:8px; }
-  .root-header { padding:10px 12px; margin:2px 18px 0px 2px; flex-shrink:0; border:1px solid var(--card-border); border-radius:8px; }
+  .root-header { padding:10px 12px; margin:2px 18px 0px 2px; flex-shrink:0; }
   .root-header > label { align-self:stretch; white-space:normal; }
   .root-header .root-path-column { padding-left:11px; }
   .root-header .root-toggle-column { text-align:center; }
